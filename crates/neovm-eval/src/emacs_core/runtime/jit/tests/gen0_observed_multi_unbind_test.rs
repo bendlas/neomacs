@@ -5,6 +5,7 @@ use crate::emacs_core::eval::subr_abi::SubrFn;
 use crate::emacs_core::eval::subr_abi::SubrValueExt;
 use crate::emacs_core::eval::{SubrEntry, register_global_subr_entry};
 use neovm_value::error::EvalResult;
+use neovm_value::intern::intern;
 use neovm_value::tagged::collection_reads::{
     CompiledJournalMode, capture, force_compiled_journal_for_test, is_observed,
 };
@@ -21,14 +22,18 @@ impl Drop for ObservedMode {
 }
 
 fn loaded_local(context: &Context, name: &str) -> Value {
-    let symbol = context
-        .obarray()
-        .get_by_id(intern(name))
-        .expect("localized symbol");
-    assert_eq!(symbol.redirect(), SymbolRedirect::Localized);
-    // SAFETY: the checked symbol retains its BLV; fixture lookup loaded this
-    // buffer's actual local pair, without replacing any production fields.
-    let blv = unsafe { &*symbol.localized_blv().expect("localized").as_ptr() };
+    let id = intern(name);
+    assert_eq!(
+        context
+            .obarray()
+            .get_by_id(id)
+            .expect("localized symbol")
+            .redirect(),
+        SymbolRedirect::Localized
+    );
+    // Obarray::blv is the public reader of this symbol's BLV record. Fixture
+    // lookup loaded this buffer's actual local pair; nothing here writes it.
+    let blv = context.obarray().blv(id).expect("localized");
     assert!(blv.found);
     blv.valcell.get()
 }
@@ -125,8 +130,8 @@ fn check_multi_blv_unbind() {
             Op::Return,
         ],
         &[
-            Value::symbol(observed_name),
-            Value::symbol(refine_name),
+            Value::from_sym_id(intern(observed_name)),
+            Value::from_sym_id(intern(refine_name)),
             Value::make_int(31),
             Value::make_int(37),
             Value::from_sym_id(observer),

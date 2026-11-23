@@ -1,6 +1,7 @@
 use super::*;
 use crate::emacs_core::eval::AllocationFailureContextExt;
 use crate::emacs_core::eval::LispArgVec;
+use crate::emacs_core::subr::{NativeFn, SubrArity, SubrSpec};
 #[doc(hidden)]
 pub use neovm_value::error::{
     expect_args, expect_args_range, expect_fixnum, expect_max_args, expect_min_args,
@@ -9,6 +10,14 @@ use neovm_value::hashtab::hash_key_to_visible_value;
 use neovm_value::heap_registry::{HeapRegistryHandle, HeapRegistrySlot};
 use neovm_value::tagged::value::SymbolMode;
 use neovm_value::value::{HashProbe, HashTableMakeKeyword, ValueKind, VecLikeType};
+
+/// Canonical production/unit descriptor; retain the original Core closure and metadata.
+#[doc(hidden)]
+pub static HASH_TABLE_COUNT_SUBR: SubrSpec = crate::emacs_core::subr::world_subr!(SubrSpec::new(
+    "hash-table-count",
+    NativeFn::ContextVec(|_ctx, args| builtin_hash_table_count(args)),
+    SubrArity::new(1, Some(1)),
+));
 
 // ===========================================================================
 // Vector operations
@@ -646,6 +655,10 @@ thread_local! {
     static HASH_TABLE_TEST_ALIASES: HeapRegistrySlot<HashTableTestRegistry> =
         HeapRegistrySlot::new(HashTableTestRegistry::default());
 }
+
+#[path = "hash_test_detach.rs"]
+mod hash_test_detach;
+pub(crate) use hash_test_detach::detach_hash_table_test_registry;
 
 /// A Context owns this registry and exclusively lends it to its mutator. The
 /// existing thread-local slot selects that owner; it does not own callback
@@ -1390,27 +1403,14 @@ fn builtin_puthash_values(
     match table.kind() {
         ValueKind::Veclike(VecLikeType::HashTable) => {
             check_mutable_hash_table(table)?;
-            let test = table.as_hash_table().unwrap().test;
             // SAFETY: the entry rejected Tier-H; this path calls no Lisp or GC.
             unsafe {
-                table.with_hash_table_mut_inactive(|ht| -> Result<(), Flow> {
-                    match ht
-                        .data
-                        .try_probe_for_insert(key_value, test, symbols_with_pos_enabled)?
-                    {
-                        HashProbe::Found(slot) => {
-                            if let Some(stored) = ht.data.slot_value_mut(slot) {
-                                *stored = value;
-                            }
-                        }
-                        HashProbe::Absent(hash) => {
-                            maybe_resize_hash_table_for_insert(ht, true);
-                            let key = key_value.to_hash_key_swp(&test, symbols_with_pos_enabled);
-                            ht.data.insert_absent(hash, key, key_value, value);
-                        }
-                    }
-                    Ok(())
-                })
+                table.with_hash_table_write_inactive(
+                    // Keep the terminal operation in the payload loan too:
+                    // outlining it recreates the callback environment ABI.
+                    #[inline(always)]
+                    |table| table.put(key_value, value, symbols_with_pos_enabled),
+                )
             }
             .unwrap_or(Ok(()))?;
             Ok(value)
@@ -1447,7 +1447,8 @@ fn builtin_puthash_values_concurrent(
                         }
                         HashProbe::Absent(hash) => {
                             maybe_resize_hash_table_for_insert(ht, true);
-                            let key = key_value.to_hash_key_swp(&test, symbols_with_pos_enabled);
+                            let key =
+                                key_value.to_hash_key_for_insert(test, symbols_with_pos_enabled);
                             ht.data.insert_absent(hash, key, key_value, value);
                         }
                     }
@@ -1585,14 +1586,12 @@ pub fn builtin_remhash_values(
     match table.kind() {
         ValueKind::Veclike(VecLikeType::HashTable) => {
             check_mutable_hash_table(table)?;
-            let test = table.as_hash_table().unwrap().test;
             // SAFETY: the entry rejected Tier-H; this path calls no Lisp or GC.
             unsafe {
-                table.with_hash_table_mut_inactive(|ht| {
-                    ht.data
-                        .try_remove_by_value(key_value, test, symbols_with_pos_enabled)
-                        .map(|_| ())
-                })
+                table.with_hash_table_write_inactive(
+                    #[inline(always)]
+                    |table| table.remove(key_value, symbols_with_pos_enabled),
+                )
             }
             .unwrap_or(Ok(()))?;
             Ok(Value::NIL)
@@ -1642,9 +1641,12 @@ pub fn builtin_clrhash(args: Vec<Value>) -> EvalResult {
             check_mutable_hash_table(args[0])?;
             // SAFETY: the entry rejected Tier-H; this path calls no Lisp or GC.
             let _ = unsafe {
-                args[0].with_hash_table_mut_inactive(|ht| {
-                    ht.data.clear();
-                })
+                args[0].with_hash_table_mut_inactive(
+                    #[inline(always)]
+                    |ht| {
+                        ht.data.clear();
+                    },
+                )
             };
             // Be compatible with GNU Emacs (and XEmacs): return the table.
             Ok(args[0])

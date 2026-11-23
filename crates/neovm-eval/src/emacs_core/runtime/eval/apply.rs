@@ -1735,7 +1735,17 @@ impl Context {
         if self.specpdl.len() == count + 1
             && let Some(SpecBinding::LexicalEnv { old_lexenv }) = self.specpdl.last()
         {
-            self.lexenv = *old_lexenv;
+            let old_lexenv = *old_lexenv;
+            // GNU stays inside `Flet` for the whole wait (eval.c:1151). The
+            // Ok return only tests `is_err`. The thread-id check and the
+            // closure capture are in the cold helper, so this fast path does
+            // not call them.
+            let result = if result.is_err() {
+                self.capture_blocked_lexenv_continuation(result)
+            } else {
+                result
+            };
+            self.lexenv = old_lexenv;
             // SAFETY: a `LexicalEnv` entry owns nothing (see
             // `pop_simple_specpdl_suffix`'s LexicalEnv arm, which retires it
             // the same way).
@@ -1743,6 +1753,52 @@ impl Context {
             return result;
         }
         self.unbind_to_with_result(count, result)
+    }
+
+    /// Close a simulated worker's blocked forms over the lexenv this frame
+    /// is about to pop. A bare closure or a condition-case marker already
+    /// names its own environment; a plain form list does not. Main and green
+    /// threads return the error unchanged.
+    #[cold]
+    #[inline(never)]
+    fn capture_blocked_lexenv_continuation(&mut self, result: EvalResult) -> EvalResult {
+        if self.threads.current_thread_id() == 0 || self.green_threads_running() {
+            return result;
+        }
+        match result.kinded() {
+            Err(FlowKind::ThreadBlocked(blocked))
+                if !blocked.remaining_forms.is_nil()
+                    && crate::emacs_core::threads::thread_condition_case_continuation_parts(
+                        blocked.remaining_forms,
+                    )
+                    .is_none()
+                    && blocked
+                        .remaining_forms
+                        .closure_slot(neovm_value::tagged::header::CLOSURE_ARGLIST)
+                        .is_none() =>
+            {
+                match builtins::symbols::make_interpreted_closure_from_parts(
+                    &Value::NIL,
+                    &blocked.remaining_forms,
+                    &self.lexenv,
+                    None,
+                    None,
+                ) {
+                    Ok(resume_function) => {
+                        let call = Value::cons(
+                            Value::symbol("funcall"),
+                            Value::cons(resume_function, Value::NIL),
+                        );
+                        Err(Flow::thread_blocked(
+                            blocked.blocker,
+                            Value::cons(call, Value::NIL),
+                        ))
+                    }
+                    Err(flow) => Err(flow),
+                }
+            }
+            other => other.map_err(Flow::from_kind),
+        }
     }
 
     /// GNU's post-call order for a frame [`Self::push_backtrace_frame`]
@@ -2408,8 +2464,11 @@ impl Context {
             CallableRoot::Specpdl
         };
         let result = {
-            if self.gc_safe_point_exact_should_collect() {
-                self.gc_collect_from_current_roots();
+            if self.gc_safe_point_exact_should_collect()
+                && let Err(flow) = self.gc_collect_from_current_roots_flow()
+            {
+                self.depth -= 1;
+                return self.finish_traced_call(bt_count, Err(flow));
             }
             // GNU Ffuncall eval.c:3185-3190 in order: record_in_backtrace,
             // maybe_gc, then `if (debug_on_next_call) do_debug_on_call
@@ -2440,13 +2499,19 @@ impl Context {
         self.finish_traced_call(bt_count, result)
     }
 
-    /// Apply a function value to evaluated arguments.
+    /// Apply a function value to evaluated arguments. A symbol naming
+    /// byte-code (`(apply 'f args)`, `apply1` of `#'f`) is called through
+    /// its function cell by [`Self::apply_named_bytecode`].
     #[doc(hidden)]
     pub fn apply<A>(&mut self, function: Value, args: A) -> EvalResult
     where
         A: Into<LispArgVec>,
     {
-        self.apply_internal(function, args.into(), true)
+        let args = args.into();
+        if self.named_bytecode_cell(function).is_some() {
+            return self.apply_named_bytecode(function, args);
+        }
+        self.apply_internal(function, args, true)
     }
 
     /// Call Lisp while suppressing signaled conditions, matching GNU Emacs's
@@ -2547,7 +2612,7 @@ impl Context {
     where
         A: Into<LispArgVec>,
     {
-        self.apply_internal(function, args.into(), true)
+        self.apply(function, args)
     }
 
     #[inline]
@@ -2820,6 +2885,83 @@ impl Context {
         self.apply(function, args)
     }
 
+    /// The byte-code in DESIGNATOR's function cell, when DESIGNATOR is a
+    /// canonical bare symbol and no compiler override can shadow that cell:
+    /// exactly the case where the generic named call resolves DESIGNATOR to
+    /// the cell's value and dispatches it as byte-code. Every other cell
+    /// (alias, autoload, macro, void, subr, closure) answers `None`.
+    #[inline]
+    pub(crate) fn named_bytecode_cell(&self, designator: Value) -> Option<Value> {
+        let ValueKind::Symbol(sym_id) = designator.kind() else {
+            return None;
+        };
+        if self.compiler_function_overrides_active()
+            || !super::builtins::is_canonical_symbol_id(sym_id)
+        {
+            return None;
+        }
+        match self.obarray.function_cell_snapshot(sym_id) {
+            neovm_value::symbol::FunctionCellSnapshot::Bound(function)
+                if function.veclike_type() == Some(VecLikeType::ByteCode) =>
+            {
+                Some(function)
+            }
+            _ => None,
+        }
+    }
+
+    /// `(funcall DESIGNATOR ARGS...)` for a symbol whose function cell holds
+    /// byte-code (`(mapcar #'f l)`, `(apply 'f args)`, a hook function): GNU
+    /// `Ffuncall` -> `funcall_general`, one load of the function cell, then
+    /// the call. [`Self::apply_internal`]'s prologue in its order, with a
+    /// backtrace frame naming DESIGNATOR; then the cell, read after that
+    /// prologue as GNU reads it (the debugger and `post-gc-hook` run inside
+    /// it and may redefine DESIGNATOR), is entered directly. The generic
+    /// path re-resolved the name on every call (canonical check, named-call
+    /// cache probe, autoload test, callability snapshot) and dispatched on
+    /// the value's kind a second time. A cell that is no longer byte-code
+    /// takes that generic path.
+    #[inline(never)]
+    pub(crate) fn apply_named_bytecode(
+        &mut self,
+        designator: Value,
+        args: LispArgVec,
+    ) -> EvalResult {
+        crate::emacs_core::subr::leaf::debug_assert_no_leaf_active!("apply");
+        self.maybe_quit_before_gc()?;
+        self.enter_interpreted_eval_depth()?;
+        let bt_count = self.specpdl.len();
+        self.push_backtrace_frame(designator, &args);
+        let result = {
+            if self.gc_safe_point_exact_should_collect()
+                && let Err(flow) = self.gc_collect_from_current_roots_flow()
+            {
+                self.depth -= 1;
+                return self.finish_traced_call(bt_count, Err(flow));
+            }
+            let entered = match self.take_debug_on_call_arm(DebugOnCallCode::Funcall) {
+                Some(arm) => self.do_debug_on_call(arm),
+                None => Ok(()),
+            };
+            match entered {
+                Err(flow) => Err(flow),
+                Ok(()) => self.maybe_grow_eval_stack(|ctx| {
+                    match ctx.named_bytecode_cell(designator) {
+                        // As `funcall_general_untraced`: fetched after the
+                        // safe point (it may materialize a dump stub).
+                        Some(function) => {
+                            let bc_data = function.get_bytecode_data().unwrap();
+                            ctx.execute_bytecode_call(bc_data, args, function)
+                        }
+                        None => ctx.funcall_general_untraced(designator, args),
+                    }
+                }),
+            }
+        };
+        self.depth -= 1;
+        self.finish_traced_call(bt_count, result)
+    }
+
     /// For a mapping builtin's callback: when FUNCTION is a canonical symbol
     /// naming its own builtin subr -- the `#'car` shape, nearly every
     /// `mapcar` callback -- that subr, plus the function epoch it stays valid
@@ -2866,8 +3008,11 @@ impl Context {
         let bt_count = self.specpdl.len();
         self.push_backtrace_frame(designator, std::slice::from_ref(&arg0));
         let result = {
-            if self.gc_safe_point_exact_should_collect() {
-                self.gc_collect_from_current_roots();
+            if self.gc_safe_point_exact_should_collect()
+                && let Err(flow) = self.gc_collect_from_current_roots_flow()
+            {
+                self.depth -= 1;
+                return self.finish_traced_call(bt_count, Err(flow));
             }
             let entered = match self.take_debug_on_call_arm(DebugOnCallCode::Funcall) {
                 Some(arm) => self.do_debug_on_call(arm),
@@ -2912,8 +3057,11 @@ impl Context {
         let bt_count = self.specpdl.len();
         self.push_backtrace_frame(designator, &[arg0, arg1]);
         let result = {
-            if self.gc_safe_point_exact_should_collect() {
-                self.gc_collect_from_current_roots();
+            if self.gc_safe_point_exact_should_collect()
+                && let Err(flow) = self.gc_collect_from_current_roots_flow()
+            {
+                self.depth -= 1;
+                return self.finish_traced_call(bt_count, Err(flow));
             }
             let entered = match self.take_debug_on_call_arm(DebugOnCallCode::Funcall) {
                 Some(arm) => self.do_debug_on_call(arm),
@@ -2970,8 +3118,11 @@ impl Context {
         let bt_count = self.specpdl.len();
         self.push_backtrace_frame(function, std::slice::from_ref(&arg0));
         let result = {
-            if self.gc_safe_point_exact_should_collect() {
-                self.gc_collect_from_current_roots();
+            if self.gc_safe_point_exact_should_collect()
+                && let Err(flow) = self.gc_collect_from_current_roots_flow()
+            {
+                self.depth -= 1;
+                return self.finish_traced_call(bt_count, Err(flow));
             }
             let entered = match self.take_debug_on_call_arm(DebugOnCallCode::Funcall) {
                 Some(arm) => self.do_debug_on_call(arm),
@@ -3156,8 +3307,11 @@ impl Context {
         let args = [arg0, arg1];
         self.push_backtrace_frame(function, &args);
         let result = {
-            if self.gc_safe_point_exact_should_collect() {
-                self.gc_collect_from_current_roots();
+            if self.gc_safe_point_exact_should_collect()
+                && let Err(flow) = self.gc_collect_from_current_roots_flow()
+            {
+                self.depth -= 1;
+                return self.finish_traced_call(bt_count, Err(flow));
             }
             let entered = match self.take_debug_on_call_arm(DebugOnCallCode::Funcall) {
                 Some(arm) => self.do_debug_on_call(arm),
@@ -4187,7 +4341,7 @@ impl Context {
         invalid_fn: Value,
         rewrite_builtin_wrong_arity: bool,
     ) -> EvalResult {
-        let frame_function = Value::symbol(name);
+        let frame_function = Value::from_sym_id(intern(name));
         let bt_count = self.specpdl.len();
         self.push_backtrace_frame(frame_function, &args);
         let result =
@@ -4271,7 +4425,7 @@ impl Context {
                     {
                         Err(signal(
                             LispCondition::InvalidFunction,
-                            vec![Value::symbol(name)],
+                            vec![Value::from_sym_id(intern(name))],
                         ))
                     }
                     other => other.map_err(Flow::from_kind),
@@ -4293,7 +4447,7 @@ impl Context {
             }
             NamedCallTarget::Void => Err(signal(
                 LispCondition::VoidFunction,
-                vec![Value::symbol(name)],
+                vec![Value::from_sym_id(intern(name))],
             )),
         }
     }
@@ -4444,10 +4598,10 @@ impl Context {
     /// (ROOT_COUNT), so the skip is a no-op.
     ///
     /// The skip's premise is checked here, at the decision point, in debug
-    /// builds: a body runner (or the bind-error path) that ever stopped
-    /// restoring the specpdl fails this assert before the skip could leave
-    /// bindings behind. `debug_assert_eq!` compiles out, so release code is
-    /// unchanged.
+    /// builds. Every result that is not a blocked simulated worker leaves
+    /// the specpdl at `count`. That worker is the only exemption: its frames
+    /// stay so they can be parked after `apply` returns. The assert compiles
+    /// out of release code.
     #[inline(always)]
     #[doc(hidden)]
     pub fn unwind_call_root(
@@ -4459,9 +4613,15 @@ impl Context {
         match root {
             CallableRoot::Specpdl => self.unbind_to_with_result(count, result),
             CallableRoot::Witnessed(_) => {
-                debug_assert_eq!(
-                    self.specpdl.len(),
-                    count,
+                // A simulated worker's `ThreadBlocked` keeps the Lisp stack
+                // (`unbind_to_with_result_slow`). `preserve_blocked_sim_worker`
+                // parks those frames after `apply` returns. Popping them here
+                // would run a `with-mutex` cleanup before the wait relocks.
+                let blocked = matches!(result.as_ref(), Err(flow) if flow.is_thread_blocked())
+                    && self.threads.current_thread_id() != 0
+                    && !self.green_threads_running();
+                debug_assert!(
+                    blocked || self.specpdl.len() == count,
                     "witnessed lexical call left specpdl entries above ROOT_COUNT"
                 );
                 result
@@ -4620,7 +4780,10 @@ impl Context {
     }
 
     /// A lambda body that blocked a thread mid-way resumes as a closure over
-    /// the forms it had left, in the current lexical environment.
+    /// the forms it had left, in the current lexical environment. A remaining
+    /// value that is already a closure keeps the env captured when its `let`
+    /// frame popped; wrapping that closure as a body is `wrong-type-argument
+    /// consp`.
     #[inline]
     #[doc(hidden)]
     pub fn rewrap_thread_blocked_in_lexenv(&mut self, result: EvalResult) -> EvalResult {
@@ -4630,7 +4793,11 @@ impl Context {
                     && crate::emacs_core::threads::thread_condition_case_continuation_parts(
                         blocked.remaining_forms,
                     )
-                    .is_none() =>
+                    .is_none()
+                    && blocked
+                        .remaining_forms
+                        .closure_slot(neovm_value::tagged::header::CLOSURE_ARGLIST)
+                        .is_none() =>
             {
                 match builtins::symbols::make_interpreted_closure_from_parts(
                     &Value::NIL,

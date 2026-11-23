@@ -31,6 +31,10 @@ static CANONICAL_EVAL_HOOK_SET: OnceLock<EvalHookSet> = OnceLock::new();
 /// refusal, which this process-level entry treats as a fatal invariant
 /// violation (two canonical sets can never exist).
 pub fn install_eval_hooks() -> EvalHooksInstalled {
+    // Beside the sqlite finalizer slot below. Every runtime boot publishes
+    // the system module-scope probe here, so a linked neovm-system cannot
+    // leave source entry unregistered.
+    install_source_module_scope_probe_for_eval_hooks();
     let set = CANONICAL_EVAL_HOOK_SET.get_or_init(|| {
         EvalHookSet::new(
             crate::emacs_core::lifecycle_hooks::canonical_lifecycle_hooks(),
@@ -39,6 +43,7 @@ pub fn install_eval_hooks() -> EvalHooksInstalled {
             crate::emacs_core::interactive::canonical_call_interactively_hooks(),
             crate::emacs_core::casetab_entries::canonical_case_table_hooks(),
             crate::emacs_core::buffer_ops::canonical_buffer_kill_hooks(),
+            crate::emacs_core::fileio::canonical_auto_save_hooks(),
             crate::emacs_core::kmacro::canonical_kmacro_hooks(),
             crate::emacs_core::xdisp::canonical_display_query_hooks(),
             crate::emacs_core::perf_trace::canonical_perf_enabled(),
@@ -68,6 +73,13 @@ fn install_sqlite_finalizer_hook_for_eval_hooks() -> Result<HookInstallStatus, H
     // No finalizer table is compiled in; report it as published so the one
     // boot entry stays uniform across feature configurations.
     Ok(HookInstallStatus::Installed)
+}
+
+fn install_source_module_scope_probe_for_eval_hooks() {
+    match crate::emacs_core::dynamic_module::register_source_module_scope_probe() {
+        Ok(HookInstallStatus::Installed | HookInstallStatus::AlreadyInstalled) => {}
+        Err(_) => panic!("a different source-module scope probe is already installed"),
+    }
 }
 
 // The wait/timer/frontend/display slots call the upper-layer service
@@ -112,6 +124,14 @@ fn wait_for_resize_ack_until(
     deadline: std::time::Instant,
 ) -> Result<bool, neovm_value::error::Flow> {
     ctx.wait_for_resize_ack_until(deadline)
+}
+
+fn wait_for_duration_until_timer_deadline(
+    ctx: &mut crate::emacs_core::eval::Context,
+    duration: std::time::Duration,
+    timer_deadline: crate::emacs_core::eval::GnuTimerTimestamp,
+) -> Result<(), neovm_value::error::Flow> {
+    ctx.wait_for_duration_until_timer_deadline(duration, timer_deadline)
 }
 
 fn timer_next_ordinary_gnu_timer_timeout_before(
@@ -160,6 +180,7 @@ static CANONICAL_WAIT_SERVICE: WaitServiceHooks = WaitServiceHooks {
     service_timers_without_redisplay: wait_service_timers_without_redisplay,
     wait_for_command_input_with_idle_policy: wait_for_command_input_with_idle_policy,
     wait_for_resize_ack_until: wait_for_resize_ack_until,
+    wait_for_duration_until_timer_deadline: wait_for_duration_until_timer_deadline,
 };
 
 static CANONICAL_TIMER_SERVICE: TimerServiceHooks = TimerServiceHooks {
@@ -262,6 +283,7 @@ mod concurrent_boot_tests {
             crate::emacs_core::interactive::canonical_call_interactively_hooks(),
             crate::emacs_core::casetab_entries::canonical_case_table_hooks(),
             crate::emacs_core::buffer_ops::canonical_buffer_kill_hooks(),
+            crate::emacs_core::fileio::canonical_auto_save_hooks(),
             crate::emacs_core::kmacro::canonical_kmacro_hooks(),
             crate::emacs_core::xdisp::canonical_display_query_hooks(),
             perf_enabled,

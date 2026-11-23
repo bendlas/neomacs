@@ -46,7 +46,10 @@ fn mutator(role: usize, commands: Receiver<Command>, reports: Sender<Report>) {
     force_mode_for_test(Some(BgMode::Threaded));
     force_deferred_install_for_test(false);
     force_deopt_for_test(false);
-    let mut ctx = Context::new();
+    // The private body is two instructions. Unarmed, that backend runs in
+    // line and the first call is not a pending tier-up.
+    force_inline_insts_for_test(Some(0));
+    let mut ctx = Context::new(crate::test_utils::unit_runtime());
     let payload = ctx
         .eval_str(if role == 0 {
             "(list (make-string 3 ?a) (cons 7 9))"
@@ -70,7 +73,7 @@ fn mutator(role: usize, commands: Receiver<Command>, reports: Sender<Report>) {
     ctx.gc_collect_exact();
     ctx.gc_collect_exact();
     let mut roots = Vec::new();
-    let heap = ctx.tagged_heap.identity();
+    let heap = ctx.tagged_heap.tagged_heap_identity();
     cache::collect_jit_reloc_gc_roots_for_heap(&mut roots, heap);
     assert!(roots.iter().any(|value| value.bits() == expected_bits));
     assert!(cache::compiled_cache_probe().1 >= 1);
@@ -135,7 +138,10 @@ fn mutator(role: usize, commands: Receiver<Command>, reports: Sender<Report>) {
                 .expect("ready private leaf installs");
             assert_eq!(bits, expected_bits);
             assert_eq!(cache::cache_entry_kind_for_test(id), "compiled");
-            let value = crate::emacs_core::print::print_value(&Value::from_bits(bits));
+            let value = crate::emacs_core::print::print_value(&unsafe {
+                /* SAFETY: the compiled-call Ok word is a real Value's tagged bits */
+                Value::from_bits(bits)
+            });
             reports
                 .send(Report::Installed {
                     role,

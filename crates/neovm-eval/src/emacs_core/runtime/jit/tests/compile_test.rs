@@ -857,7 +857,7 @@ fn mir_rooting_skip_on_an_inferred_fixnum_param_across_an_allocating_call() {
     ev.gc_stress = true;
     let ctx = &mut ev as *mut Context;
     let mk_sym = |name: &str| {
-        let s = Value::symbol(name);
+        let s = Value::from_sym_id(intern(name));
         let neovm_value::value::ValueKind::Symbol(id) = s.kind() else {
             panic!("symbol");
         };
@@ -974,7 +974,10 @@ fn mir_rooting_skip_on_an_inferred_fixnum_param_across_an_allocating_call() {
         let NativeRun::Ok(bits) = leaf.call(ctx as *mut u8, &[c]) else {
             panic!("F(list) must run natively");
         };
-        let p = Value::from_bits(bits);
+        let p = unsafe {
+            /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+            Value::from_bits(bits)
+        };
         assert!(p.is_cons());
         let c2 = p.cons_car();
         assert!(c2.is_cons(), "c survived the collection (got {c2:?})");
@@ -988,7 +991,10 @@ fn mir_rooting_skip_on_an_inferred_fixnum_param_across_an_allocating_call() {
     let NativeRun::Ok(bits) = leaf.call(ctx as *mut u8, &[Value::NIL]) else {
         panic!("F(nil) must run natively");
     };
-    let p = Value::from_bits(bits);
+    let p = unsafe {
+        /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+        Value::from_bits(bits)
+    };
     assert!(p.cons_car().is_nil() && p.cons_cdr() == Value::make_int(2));
 }
 
@@ -1212,7 +1218,7 @@ fn inline_plus_residual_call_keeps_shared_speculation_in_mir() {
     let mut ev = Context::new(crate::test_utils::unit_runtime());
     let ctx = &mut ev as *mut Context;
     let mk_sym = |name: &str| {
-        let s = Value::symbol(name);
+        let s = Value::from_sym_id(intern(name));
         let neovm_value::value::ValueKind::Symbol(id) = s.kind() else {
             panic!("symbol");
         };
@@ -1302,7 +1308,7 @@ fn precise_eviction_only_evicts_inlined_dependents() {
     let mut ev = Context::new(crate::test_utils::unit_runtime());
     let ctx = &mut ev as *mut Context;
     let mk_sym = |name: &str| {
-        let s = Value::symbol(name);
+        let s = Value::from_sym_id(intern(name));
         let neovm_value::value::ValueKind::Symbol(id) = s.kind() else {
             panic!("symbol");
         };
@@ -1415,7 +1421,11 @@ fn mir_allocates_escaping_cons() {
     match leaf.call(ctx as *mut u8, &[Value::make_int(3), Value::make_int(5)]) {
         NativeRun::Ok(bits) => assert!(
             matches!(
-                Value::from_bits(bits).kind(),
+                unsafe {
+                    /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+                    Value::from_bits(bits)
+                }
+                .kind(),
                 neovm_value::value::ValueKind::Cons
             ),
             "(cons 3 5) allocates a cons"
@@ -1430,6 +1440,7 @@ fn mir_allocates_escaping_cons() {
 /// picks the tier.
 #[test]
 fn a_compiled_loop_polls_quit_whichever_tier_compiles_it() {
+    let _harness = crate::test_utils::unit_harness();
     let _backend = crate::emacs_core::jit::compile::opt_mode_scope_for_test(
         crate::emacs_core::jit::compile::OptMode::Legacy,
     );
@@ -1626,7 +1637,10 @@ fn mir_loop_keeps_native_list_alive_across_exact_gc() {
     };
     assert!(ev.tagged_heap.gc_collections() >= before + 4);
     assert_eq!(ev.jit_root_stack_top, 0);
-    let mut list = Value::from_bits(bits);
+    let mut list = unsafe {
+        /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+        Value::from_bits(bits)
+    };
     for n in 1..=1024 {
         assert!(list.is_cons(), "missing list cell {n}");
         assert_eq!(list.cons_car(), Value::make_int(n));
@@ -2087,7 +2101,14 @@ fn compiles_direct_builtin_ops() {
     ) else {
         panic!("memq must succeed");
     };
-    assert_eq!(Value::from_bits(tail).cons_car(), bsym);
+    assert_eq!(
+        unsafe {
+            /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+            Value::from_bits(tail)
+        }
+        .cons_car(),
+        bsym
+    );
 
     // equal on structurally-equal fresh lists -> t.
     let l1 = Value::cons(
@@ -2246,7 +2267,7 @@ fn arith_intrinsic_bitops_jit_match_interp_and_deopt() {
         });
         f.lexical = true;
         f.ops = ops;
-        f.constants = vec![Value::symbol(op_name)].into();
+        f.constants = vec![Value::from_sym_id(intern(op_name))].into();
         f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
         compile_bytecode_function_with(&f, Some(ob)).expect("bit-op body compiles")
     };
@@ -2305,7 +2326,10 @@ fn arith_intrinsic_bitops_jit_match_interp_and_deopt() {
         let NativeRun::Ok(bits) = leaf.call(ctx, &[int(1), int(100)]) else {
             panic!("(ash 1 100) must return Ok (a bignum via generic)");
         };
-        let got = Value::from_bits(bits);
+        let got = unsafe {
+            /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+            Value::from_bits(bits)
+        };
         let interp = ev.eval_str("(ash 1 100)").expect("interp ash");
         assert!(
             neovm_value::value::equal_value(&got, &interp, 0),
@@ -2365,7 +2389,7 @@ fn arith_intrinsic_inline_level_b_matches_interp() {
         });
         f.lexical = true;
         f.ops = ops;
-        f.constants = vec![Value::symbol(op_name)].into();
+        f.constants = vec![Value::from_sym_id(intern(op_name))].into();
         f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
         compile_bytecode_function_with(&f, Some(ob)).expect("inline bit-op body compiles")
     };
@@ -2473,7 +2497,10 @@ fn osr_entry_resumes_loop_from_seeded_stack() {
         let args = [Value::make_int(seed).bits() as i64];
         match leaf.call_premarshaled(ctx, args.as_ptr()) {
             NativeRun::Ok(bits) => assert_eq!(
-                Value::from_bits(bits),
+                unsafe {
+                    /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+                    Value::from_bits(bits)
+                },
                 Value::make_int(want),
                 "OSR resume from i={seed} must return {want}"
             ),
@@ -2800,7 +2827,10 @@ fn mir_pure_lowering_matches_interpreter() {
 
         match leaf.call_for_test(&args) {
             Some(bits) => assert_eq!(
-                Value::from_bits(bits),
+                unsafe {
+                    /* SAFETY: the compiled-call Ok word is a real Value's tagged bits */
+                    Value::from_bits(bits)
+                },
                 want,
                 "MIR-lowered native result must equal the interpreter for {ops:?}"
             ),
@@ -2813,6 +2843,7 @@ fn mir_pure_lowering_matches_interpreter() {
 /// baseline tier, since the pure subset reruns the interpreter from start.
 #[test]
 fn mir_pure_lowering_deopts_on_nonfixnum() {
+    let _harness = crate::test_utils::unit_harness();
     // (lambda (a b) (+ a b)) called with a string -> the fixnum guard fails.
     let ops = vec![Op::StackRef(1), Op::StackRef(1), Op::Add, Op::Return];
     let mir = mir::build_mir(&ops, &[], None, 2).expect("builds");
@@ -2948,7 +2979,10 @@ fn mir_hoists_the_root_window_across_shim_sites() {
         let NativeRun::Ok(bits) = leaf.call(ctx, &[l]) else {
             panic!("must run natively");
         };
-        let h = Value::from_bits(bits);
+        let h = unsafe {
+            /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+            Value::from_bits(bits)
+        };
         assert!(h.is_cons(), "h survived the exact collection (got {h:?})");
         assert_eq!(h.cons_car(), Value::make_int(1), "car intact");
         assert_eq!(h.cons_cdr(), Value::make_int(2), "cdr intact");
@@ -3242,12 +3276,13 @@ fn baseline_handler_dispatch_blocks_do_not_trust_the_block_end_store_record() {
 ///     0: (foo) [k acc] 2: (setq acc (cons 1 acc)) ... (switch k (a -> 0) (b -> 2)) (foo) acc
 #[test]
 fn baseline_switch_back_edge_polls_store_their_own_roots() {
+    let _harness = crate::test_utils::unit_harness();
     use neovm_value::value::HashTableTest;
     let table = Value::hash_table(HashTableTest::Eq);
     let _ = table.with_hash_table_mut(|ht| {
         for (name, target) in [("jit-sw-carry-a", 0), ("jit-sw-carry-b", 2)] {
-            let key = Value::symbol(name).to_hash_key(&ht.test);
-            ht.insert(key, Value::symbol(name), Value::fixnum(target));
+            let key = Value::from_sym_id(intern(name)).to_hash_key(&ht.test);
+            ht.insert(key, Value::from_sym_id(intern(name)), Value::fixnum(target));
         }
     });
     let ops = [
@@ -3420,7 +3455,13 @@ fn gc_free_unary_builtin_sites_root_no_residual() {
     let NativeRun::Ok(bits) = leaf.call(ctx, &[l]) else {
         panic!("length must run natively");
     };
-    assert_eq!(Value::from_bits(bits), Value::make_int(3));
+    assert_eq!(
+        unsafe {
+            /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+            Value::from_bits(bits)
+        },
+        Value::make_int(3)
+    );
 }
 
 /// A GC-free builtin site roots nothing: two `memq` sites with a live
@@ -3454,7 +3495,10 @@ fn gc_free_builtin_sites_root_no_residual() {
         panic!("memq must run natively");
     };
     assert_eq!(
-        crate::emacs_core::print::print_value(&Value::from_bits(bits)),
+        crate::emacs_core::print::print_value(&unsafe {
+            /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+            Value::from_bits(bits)
+        }),
         "(2 3)"
     );
 }
@@ -3508,7 +3552,10 @@ fn compiled_aset_matches_the_builtin() {
             args.cons_cdr().cons_cdr().cons_car(),
         );
         let native = match leaf.call(ctx, &[a, i, v]) {
-            NativeRun::Ok(bits) => Ok(Value::from_bits(bits)),
+            NativeRun::Ok(bits) => Ok(unsafe {
+                /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+                Value::from_bits(bits)
+            }),
             NativeRun::Signal => {
                 match take_pending_flow().map(neovm_value::error::Flow::into_kind) {
                     Some(FlowKind::Signal(sig)) => Err(format!("signal {}", sig.symbol_name())),
@@ -3570,7 +3617,10 @@ fn redefined_aset_cannot_reenter_through_an_opcode() {
     let NativeRun::Ok(bits) = leaf.call(ctx, &[v]) else {
         panic!("aset must run natively");
     };
-    let h = Value::from_bits(bits);
+    let h = unsafe {
+        /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+        Value::from_bits(bits)
+    };
     assert_eq!(h.cons_car(), Value::make_int(1));
     assert_eq!(crate::emacs_core::print::print_value(&v), "[9 0]");
     // The collecting replacement must never run from this opcode.
@@ -3581,7 +3631,10 @@ fn redefined_aset_cannot_reenter_through_an_opcode() {
         let NativeRun::Ok(bits) = leaf.call(ctx, &[v]) else {
             panic!("Baset must still run");
         };
-        let h = Value::from_bits(bits);
+        let h = unsafe {
+            /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+            Value::from_bits(bits)
+        };
         assert!(
             h.is_cons(),
             "h remains intact across the primitive (got {h:?})"
@@ -3835,7 +3888,10 @@ fn mir_cons_only_body_does_not_hoist() {
     let NativeRun::Ok(bits) = leaf.call(ctx, &[Value::make_int(1), Value::make_int(2)]) else {
         panic!("a cons-only body runs natively");
     };
-    let c = Value::from_bits(bits);
+    let c = unsafe {
+        /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+        Value::from_bits(bits)
+    };
     assert_eq!(c.cons_car().bits(), Value::make_int(1).bits());
     assert_eq!(c.cons_cdr().bits(), Value::make_int(2).bits());
 }
@@ -3935,7 +3991,10 @@ fn mir_adapter_sizes_the_args_slot_for_a_wide_list() {
     let NativeRun::Ok(bits) = leaf.call(ctx, &[Value::make_int(9)]) else {
         panic!("(list a a a a a) must run natively");
     };
-    let mut l = Value::from_bits(bits);
+    let mut l = unsafe {
+        /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+        Value::from_bits(bits)
+    };
     for _ in 0..5 {
         assert!(l.is_cons(), "a 5-list");
         assert_eq!(l.cons_car().bits(), Value::make_int(9).bits());
@@ -3986,7 +4045,10 @@ fn mir_adapter_keeps_conses_real_across_a_shim() {
         let NativeRun::Ok(bits) = leaf.call(ctx, &[Value::make_int(42), Value::NIL]) else {
             panic!("must run natively");
         };
-        let l = Value::from_bits(bits);
+        let l = unsafe {
+            /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+            Value::from_bits(bits)
+        };
         assert!(l.is_cons(), "(car p) is the fresh list (got {l:?})");
         assert_eq!(
             l.cons_car(),
@@ -4094,7 +4156,13 @@ fn list_and_slice_builtins_run_natively() {
     let NativeRun::Ok(bits) = leaf.call(ctx_ptr, &[]) else {
         panic!("native list failed");
     };
-    assert_eq!(print_value(&Value::from_bits(bits)), "(1 2 3)");
+    assert_eq!(
+        print_value(&unsafe {
+            /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+            Value::from_bits(bits)
+        }),
+        "(1 2 3)"
+    );
 
     // (concat "foo" "bar")
     let leaf = lower_nullary_leaf(
@@ -4105,7 +4173,13 @@ fn list_and_slice_builtins_run_natively() {
     let NativeRun::Ok(bits) = leaf.call(ctx_ptr, &[]) else {
         panic!("native concat failed");
     };
-    assert_eq!(print_value(&Value::from_bits(bits)), "\"foobar\"");
+    assert_eq!(
+        print_value(&unsafe {
+            /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+            Value::from_bits(bits)
+        }),
+        "\"foobar\""
+    );
 
     // (substring "hello" 1 3)
     let leaf = lower_nullary_leaf(
@@ -4126,7 +4200,13 @@ fn list_and_slice_builtins_run_natively() {
     let NativeRun::Ok(bits) = leaf.call(ctx_ptr, &[]) else {
         panic!("native substring failed");
     };
-    assert_eq!(print_value(&Value::from_bits(bits)), "\"el\"");
+    assert_eq!(
+        print_value(&unsafe {
+            /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+            Value::from_bits(bits)
+        }),
+        "\"el\""
+    );
 
     // (nconc (list 1 2) (list 3)) — built natively end-to-end.
     let leaf = lower_nullary_leaf(
@@ -4145,7 +4225,13 @@ fn list_and_slice_builtins_run_natively() {
     let NativeRun::Ok(bits) = leaf.call(ctx_ptr, &[]) else {
         panic!("native nconc failed");
     };
-    assert_eq!(print_value(&Value::from_bits(bits)), "(1 2 3)");
+    assert_eq!(
+        print_value(&unsafe {
+            /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+            Value::from_bits(bits)
+        }),
+        "(1 2 3)"
+    );
 
     // Signal path: (substring 5 0 1) is a wrong-type-argument.
     let leaf = lower_nullary_leaf(
@@ -4844,7 +4930,11 @@ fn switch_equal_cons_table_dispatches_natively() {
     });
     let leaf = lower_switch_on_arg(table);
     let answer = |arg: Value| match leaf.call(ctx_ptr, &[arg]) {
-        NativeRun::Ok(bits) => Value::from_bits(bits).as_fixnum(),
+        NativeRun::Ok(bits) => unsafe {
+            /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+            Value::from_bits(bits)
+        }
+        .as_fixnum(),
         other => panic!("expected a native answer for {arg:?}, got {other:?}"),
     };
     for _ in 0..4 {
@@ -4859,8 +4949,6 @@ fn switch_equal_cons_table_dispatches_natively() {
         table
             .as_hash_table()
             .expect("a hash table")
-            .data
-            .switch_plan
             .shape()
             .is_some(),
         "native dispatch planned the jump table"
@@ -4877,8 +4965,8 @@ fn switch_follows_mutation_after_compile() {
     let mut ev =
         crate::emacs_core::eval::Context::new_minimal_vm_harness(crate::test_utils::unit_runtime());
     let ctx_ptr = &mut ev as *mut crate::emacs_core::eval::Context as *mut u8;
-    let [a, b, c, d, e] =
-        ["a", "b", "c", "d", "e"].map(|n| Value::symbol(format!("jit-sw-mut-{n}")));
+    let [a, b, c, d, e] = ["a", "b", "c", "d", "e"]
+        .map(|n| Value::from_sym_id(intern((format!("jit-sw-mut-{n}")).as_ref())));
     let table = Value::hash_table(HashTableTest::Eq);
     let _ = table.with_hash_table_mut(|ht| {
         for (key, offset) in [(a, 8), (b, 12)] {
@@ -4969,7 +5057,13 @@ fn handler_body_compiles_and_runs_catch_throw_natively() {
     let base = ev.condition_stack.len();
     match leaf.call(ctx_ptr, &[]) {
         NativeRun::Ok(bits) => {
-            assert_eq!(Value::from_bits(bits), Value::make_int(42));
+            assert_eq!(
+                unsafe {
+                    /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+                    Value::from_bits(bits)
+                },
+                Value::make_int(42)
+            );
         }
         other => panic!("expected native catch, got {other:?}"),
     }
@@ -5062,7 +5156,10 @@ fn compiles_varbind_unbind_with_full_unwind_semantics() {
     let global_now = |ev: &mut crate::emacs_core::eval::Context| {
         let p = ev as *mut crate::emacs_core::eval::Context as *mut u8;
         match read.call(p, &[]) {
-            NativeRun::Ok(bits) => Value::from_bits(bits),
+            NativeRun::Ok(bits) => unsafe {
+                /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+                Value::from_bits(bits)
+            },
             other => panic!("global read failed: {other:?}"),
         }
     };
@@ -5239,7 +5336,7 @@ fn compiled_unbind_and_frame_exit_propagate_restore_watcher_signals() {
             Op::Unbind(1),
             Op::Return,
         ],
-        &[Value::symbol(variable), Value::make_int(1)],
+        &[Value::from_sym_id(intern(variable)), Value::make_int(1)],
     )
     .expect("explicit unbind body compiles");
     assert_eq!(explicit.call(explicit_ptr, &[]), NativeRun::Signal);
@@ -5257,7 +5354,7 @@ fn compiled_unbind_and_frame_exit_propagate_restore_watcher_signals() {
     let frame_ptr = &mut frame_ctx as *mut crate::emacs_core::eval::Context as *mut u8;
     let dangling = lower_nullary_leaf(
         &[Op::Constant(1), Op::VarBind(0), Op::True, Op::Return],
-        &[Value::symbol(variable), Value::make_int(1)],
+        &[Value::from_sym_id(intern(variable)), Value::make_int(1)],
     )
     .expect("dangling binding body compiles");
     assert_eq!(dangling.call(frame_ptr, &[]), NativeRun::Signal);
@@ -5415,6 +5512,7 @@ fn mul_non_fixnum_deopts() {
 
 #[test]
 fn compiles_type_predicates() {
+    let _harness = crate::test_utils::unit_harness();
     // Inspects only tag bits; never dereferences, so heap values needn't be
     // kept alive (no GC safepoint in the JIT call).
     fn pred(op: Op, v: Value) -> Option<usize> {
@@ -5447,6 +5545,7 @@ fn compiles_type_predicates() {
 
 #[test]
 fn compiles_car_cdr() {
+    let _harness = crate::test_utils::unit_harness();
     // No GC safepoint in the JIT call, so the cons local stays alive across it.
     let cons = Value::cons(Value::make_int(11), Value::make_int(22));
     let car_ops = [Op::Constant(0), Op::Car, Op::Return];
@@ -5517,7 +5616,10 @@ fn compiles_cons() {
     let NativeRun::Ok(bits) = leaf.call(ctx, &[]) else {
         panic!("cons runs");
     };
-    let cell = Value::from_bits(bits);
+    let cell = unsafe {
+        /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+        Value::from_bits(bits)
+    };
     assert!(cell.is_cons());
     assert_eq!(cell.cons_car(), Value::make_int(1));
     assert_eq!(cell.cons_cdr(), Value::make_int(2));
@@ -5545,7 +5647,10 @@ fn compiles_nested_cons_list() {
     let NativeRun::Ok(bits) = leaf.call(ctx, &[]) else {
         panic!("nested cons runs");
     };
-    let result = Value::from_bits(bits);
+    let result = unsafe {
+        /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+        Value::from_bits(bits)
+    };
     assert_eq!(result.cons_car(), Value::make_int(7));
     let tail = result.cons_cdr();
     assert!(tail.is_cons());
@@ -5558,7 +5663,7 @@ fn compiles_nested_cons_list() {
 fn harness_with_inc_callee(name: &str) -> (crate::emacs_core::eval::Context, Value) {
     let mut ev =
         crate::emacs_core::eval::Context::new_minimal_vm_harness(crate::test_utils::unit_runtime());
-    let sym_val = Value::symbol(name);
+    let sym_val = Value::from_sym_id(intern(name));
     let neovm_value::value::ValueKind::Symbol(sym_id) = sym_val.kind() else {
         panic!("Value::symbol must produce a symbol");
     };
@@ -5850,7 +5955,7 @@ fn compiles_eq_and_symbolp() {
     let mut ev =
         crate::emacs_core::eval::Context::new_minimal_vm_harness(crate::test_utils::unit_runtime());
     let ctx_ptr = &mut ev as *mut crate::emacs_core::eval::Context as *mut u8;
-    let sym_a = Value::symbol("jit-eq-sym-a");
+    let sym_a = Value::from_sym_id(intern(("jit-eq-sym-a").as_ref()));
     let s = Value::string("eq-str");
 
     let eq2 = |a: Value, b: Value, ctx: *mut u8| {
@@ -5907,7 +6012,7 @@ fn compiles_apply_with_leading_args() {
     // (apply 'add2 40 (list 2)) -> 42: leading args + spread tail.
     let mut ev =
         crate::emacs_core::eval::Context::new_minimal_vm_harness(crate::test_utils::unit_runtime());
-    let sym_val = Value::symbol("jit-test-add2-apply");
+    let sym_val = Value::from_sym_id(intern(("jit-test-add2-apply").as_ref()));
     let neovm_value::value::ValueKind::Symbol(sym_id) = sym_val.kind() else {
         panic!("symbol expected");
     };
@@ -6019,6 +6124,7 @@ fn two_arg_addition_preserves_args_via_stackref() {
 
 #[test]
 fn compile_bytecode_function_accepts_required_args_when_lexical() {
+    let _harness = crate::test_utils::unit_harness();
     let mut f = ByteCodeFunction::new(LambdaParams {
         required: vec![
             // SAFETY: test placeholder id, never resolved (peer seal N8).
@@ -6042,6 +6148,7 @@ fn compile_bytecode_function_accepts_required_args_when_lexical() {
 
 #[test]
 fn compile_bytecode_function_bails_on_dynamic_params() {
+    let _harness = crate::test_utils::unit_harness();
     // Required params but dynamic binding (not lexical, arglist not a
     // fixnum) -> params are not on the stack -> bail.
     let mut dynp = ByteCodeFunction::new(LambdaParams {
@@ -6061,6 +6168,7 @@ fn compile_bytecode_function_bails_on_dynamic_params() {
 
 #[test]
 fn compiles_optional_params_with_nil_padding() {
+    let _harness = crate::test_utils::unit_harness();
     // (lambda (a &optional b) b): frame = [a, b]; missing b is nil-padded.
     let mut f = ByteCodeFunction::new(LambdaParams {
         // SAFETY: test placeholder id, never resolved (peer seal N8).
@@ -6092,6 +6200,7 @@ fn compiles_optional_params_with_nil_padding() {
 
 #[test]
 fn compiles_rest_param_as_list() {
+    let _harness = crate::test_utils::unit_harness();
     // (lambda (&rest xs) xs): frame = [xs]; surplus args become a list.
     let mut f = ByteCodeFunction::new(LambdaParams {
         required: Vec::new(),
@@ -6116,7 +6225,10 @@ fn compiles_rest_param_as_list() {
     ) else {
         panic!("rest call must succeed");
     };
-    let xs = Value::from_bits(bits);
+    let xs = unsafe {
+        /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+        Value::from_bits(bits)
+    };
     assert_eq!(xs.cons_car(), Value::make_int(10));
     assert_eq!(xs.cons_cdr().cons_car(), Value::make_int(20));
     assert!(xs.cons_cdr().cons_cdr().is_nil());
@@ -6575,7 +6687,13 @@ fn fuzz_straightline_bodies_match_interpreter() {
                     panic!("seed {seed}: JIT Ok but interpreter erred ({e:?}): {ops:?}")
                 });
                 assert!(
-                    same(Value::from_bits(bits), *want),
+                    same(
+                        unsafe {
+                            /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+                            Value::from_bits(bits)
+                        },
+                        *want
+                    ),
                     "seed {seed}: JIT/interpreter mismatch on {ops:?}"
                 );
             }
@@ -6637,7 +6755,13 @@ fn fuzz_straightline_bodies_match_interpreter() {
                 NativeRun::Ok(bits) => {
                     if let Ok(want) = &interp {
                         assert!(
-                            same(Value::from_bits(bits), *want),
+                            same(
+                                unsafe {
+                                    /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+                                    Value::from_bits(bits)
+                                },
+                                *want
+                            ),
                             "seed {seed}: MIR/interpreter mismatch on {ops:?}"
                         );
                     }
@@ -6683,12 +6807,12 @@ fn fuzz_varset_bodies_match_interpreter_state() {
     let mut ev = Context::new_minimal_vm_harness(crate::test_utils::unit_runtime());
     let ctx_ptr = &mut ev as *mut Context as *mut u8;
 
-    // Seeded special variables at constant indices 0..VARS; every stored
-    // value in the op soup is an immediate, so state compares exactly by bits.
+    // Seeded special variables at constant indices 0..VARS. Arithmetic can
+    // promote their values to bignums, allocated independently by each run.
     const VARS: usize = 3;
     let var_vals: Vec<Value> = ["fuzz-jit-var-a", "fuzz-jit-var-b", "fuzz-jit-var-c"]
         .iter()
-        .map(Value::symbol)
+        .map(|name| Value::symbol(*name))
         .collect();
     let var_ids: Vec<SymId> = var_vals
         .iter()
@@ -6715,9 +6839,25 @@ fn fuzz_varset_bodies_match_interpreter_state() {
             ev.obarray.set_symbol_value_id(*id, *v);
         }
     }
-    fn snap(ev: &Context, ids: &[SymId]) -> Vec<Option<usize>> {
+    #[derive(Debug, PartialEq, Eq)]
+    enum ObservedValue {
+        Bits(usize),
+        Bignum(malachite::Integer),
+    }
+
+    fn observe(value: Value) -> ObservedValue {
+        match value.as_bignum() {
+            // Keep both the bignum type and its exact immutable contents.
+            // Owning the snapshot also survives later resets and collections.
+            Some(integer) => ObservedValue::Bignum(integer.clone()),
+            // Preserve every bit for immediates and every other heap identity.
+            None => ObservedValue::Bits(value.bits()),
+        }
+    }
+
+    fn snap(ev: &Context, ids: &[SymId]) -> Vec<Option<ObservedValue>> {
         ids.iter()
-            .map(|id| ev.obarray.symbol_value_id_copied(*id).map(|v| v.bits()))
+            .map(|id| ev.obarray.symbol_value_id_copied(*id).map(observe))
             .collect()
     }
 
@@ -6802,7 +6942,7 @@ fn fuzz_varset_bodies_match_interpreter_state() {
         reset(&mut ev, &var_ids, &init);
         let interp = {
             let mut vm = Vm::from_context(&mut ev);
-            vm.execute(&f, vec![])
+            vm.execute(&f, vec![]).map(observe)
         };
         let want_state = snap(&ev, &var_ids);
 
@@ -6855,8 +6995,8 @@ fn fuzz_varset_bodies_match_interpreter_state() {
         leaf: &CompiledLeaf,
         f: &ByteCodeFunction,
         ops: &[Op],
-        interp: &Result<Value, E>,
-        want_state: &[Option<usize>],
+        interp: &Result<ObservedValue, E>,
+        want_state: &[Option<ObservedValue>],
         var_ids: &[SymId],
         init: &[Value],
         seed: u64,
@@ -6869,9 +7009,10 @@ fn fuzz_varset_bodies_match_interpreter_state() {
                 let want = interp.as_ref().unwrap_or_else(|e| {
                     panic!("seed {seed} [{tier}]: JIT Ok but interpreter erred ({e:?}): {ops:?}")
                 });
+                // SAFETY: NativeRun::Ok carries a real Value's tagged bits.
+                let got = observe(unsafe { Value::from_bits(bits) });
                 assert_eq!(
-                    bits,
-                    want.bits(),
+                    &got, want,
                     "seed {seed} [{tier}]: result mismatch on {ops:?}"
                 );
                 assert_eq!(
@@ -6894,7 +7035,7 @@ fn fuzz_varset_bodies_match_interpreter_state() {
                 };
                 match (&rerun, interp) {
                     (Ok(got), Ok(want)) => {
-                        assert_eq!(got.bits(), want.bits(), "seed {seed} [{tier}]: {ops:?}");
+                        assert_eq!(&observe(*got), want, "seed {seed} [{tier}]: {ops:?}");
                         assert_eq!(
                             snap(ev, var_ids),
                             want_state,
@@ -6939,7 +7080,7 @@ fn fuzz_varset_bodies_match_interpreter_state() {
                 };
                 match (&resumed, interp) {
                     (Ok(got), Ok(want)) => {
-                        assert_eq!(got.bits(), want.bits(), "seed {seed} [{tier}]: {ops:?}");
+                        assert_eq!(&observe(*got), want, "seed {seed} [{tier}]: {ops:?}");
                         assert_eq!(
                             snap(ev, var_ids),
                             want_state,
@@ -7003,7 +7144,7 @@ fn disarmed_spec_slot_never_arms_and_does_not_rearm() {
     // Even though (sym, expected) MATCHES the live binding, the DISARMED
     // sentinel forces `false` and leaves the epoch untouched (no re-arm).
     assert!(
-        !subr_spec_armed(&mut ev, car.0 as i64, expected, &disarmed),
+        !subr_spec_armed(&mut ev, car.to_raw() as i64, expected, &disarmed),
         "a DISARMED slot must report not-armed"
     );
     assert_eq!(
@@ -7017,7 +7158,7 @@ fn disarmed_spec_slot_never_arms_and_does_not_rearm() {
     // the live epoch and returns true because `expected` matches the cell.)
     let fresh = SpecSlot::at_epoch(0);
     assert!(
-        subr_spec_armed(&mut ev, car.0 as i64, expected, &fresh),
+        subr_spec_armed(&mut ev, car.to_raw() as i64, expected, &fresh),
         "control: a matching live binding arms a non-disarmed slot"
     );
 }
@@ -7074,7 +7215,7 @@ fn subr_spec_many_allowlist_disjoint_from_manyslice() {
 fn subr_spec_kind_rejects_registered_manyslice() {
     use crate::emacs_core::eval::Context;
     let ev = Context::new(crate::test_utils::unit_runtime());
-    let sid = |name: &str| match Value::symbol(name).kind() {
+    let sid = |name: &str| match Value::from_sym_id(intern(name)).kind() {
         neovm_value::value::ValueKind::Symbol(id) => id,
         _ => panic!("symbol"),
     };
@@ -7130,7 +7271,7 @@ fn subr_spec_kind_rejects_registered_manyslice() {
 fn subr_spec_kind_classifies_bitwise_arith_at_two_args() {
     use crate::emacs_core::eval::Context;
     let ev = Context::new(crate::test_utils::unit_runtime());
-    let sid = |name: &str| match Value::symbol(name).kind() {
+    let sid = |name: &str| match Value::from_sym_id(intern(name)).kind() {
         neovm_value::value::ValueKind::Symbol(id) => id,
         _ => panic!("symbol"),
     };
@@ -7619,7 +7760,10 @@ fn contained_shim_panic_is_caught_by_leaf_local_condition_case() {
     let NativeRun::Ok(bits) = leaf.call(ctx_ptr, &[]) else {
         panic!("expected the leaf-local handler to catch the contained panic");
     };
-    let err = Value::from_bits(bits);
+    let err = unsafe {
+        /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+        Value::from_bits(bits)
+    };
     assert_eq!(
         err.cons_car().as_bare_symbol_name(),
         Some("error"),
@@ -7699,7 +7843,10 @@ fn contained_shim_panic_with_leaked_callee_handler_still_matches_leaf_handler() 
         let NativeRun::Ok(bits) = leaf.call(ctx_ptr, &[]) else {
             panic!("leaf handler must catch the contained panic");
         };
-        let err = Value::from_bits(bits);
+        let err = unsafe {
+            /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+            Value::from_bits(bits)
+        };
         assert_eq!(
             err.cons_car().as_bare_symbol_name(),
             Some("error"),
@@ -8038,6 +8185,7 @@ fn wide_arg_call_panic_releases_backtrace_args_cleanly() {
 
 #[test]
 fn ctxless_shim_panic_re_raised_when_gc_locks_poisoned() {
+    let _harness = crate::test_utils::unit_harness();
     // The ctx-less wrapped shims probe the lock-poison half of the
     // unrecoverable check through the thread heap: with a poisoned GC
     // lock the panic must be re-raised (abort at the shim in
@@ -8053,77 +8201,6 @@ fn ctxless_shim_panic_re_raised_when_gc_locks_poisoned() {
         "nothing stashed on the re-raise path"
     );
     assert!(take_pending_flow().is_none());
-}
-
-#[test]
-fn contained_panic_in_load_unwinds_load_bookkeeping() {
-    // `load` bookkeeping rides the specpdl: a panic contained mid-load
-    // must leave `load-in-progress` nil and `loads_in_progress` empty
-    // once the deferred unwind runs, and repeated containment must not
-    // accumulate entries into a spurious "Recursive load".
-    let mut ev = crate::emacs_core::eval::Context::new(crate::test_utils::unit_runtime());
-    let ctx_ptr = &mut ev as *mut crate::emacs_core::eval::Context as *mut u8;
-    let dir = tempfile::tempdir().expect("tempdir");
-    let fixture = dir.path().join("jit-fx-panic-load.el");
-    std::fs::write(&fixture, "(neovm--internal-panic \"load-boom\")\n")
-        .expect("write load fixture");
-    let path_str = fixture.to_string_lossy().into_owned();
-    let var = Value::symbol("jit-fx-load-dynvar");
-    let leaf = lower_nullary_leaf(
-        &[
-            Op::Constant(1), // 5
-            Op::VarBind(0),  // has_binds: exit parity unwind sweeps the leak
-            Op::Constant(2), // 'load
-            Op::Constant(3), // absolute fixture path
-            Op::Call(1),
-            Op::Unbind(1),
-            Op::Return,
-        ],
-        &[
-            var,
-            Value::make_int(5),
-            Value::symbol("load"),
-            Value::string(&path_str),
-        ],
-    )
-    .expect("load call body compiles");
-    let spec0 = ev.specpdl.len();
-    // GNU signals "Recursive load" once the same file is in flight five
-    // times; five leaked entries would previously get there. Every round
-    // must instead report the contained panic with clean state.
-    for round in 0..5 {
-        assert_eq!(leaf.call(ctx_ptr, &[]), NativeRun::Signal, "round {round}");
-        let flow = take_pending_flow().expect("panic flow stashed");
-        let sig = match flow.into_kind() {
-            FlowKind::Signal(sig) => sig,
-            flow => {
-                panic!("round {round}: expected Signal, got {flow:?}");
-            }
-        };
-        let msg = sig.data[0].as_str_owned().expect("string payload");
-        assert!(
-            msg.contains("load-boom") && !msg.contains("Recursive load"),
-            "round {round}: unexpected message: {msg}"
-        );
-        assert!(
-            ev.loads_in_progress.is_empty(),
-            "round {round}: loads_in_progress leaked"
-        );
-        assert_eq!(
-            ev.obarray
-                .symbol_value_copied("load-in-progress")
-                .unwrap_or(Value::NIL),
-            Value::NIL,
-            "round {round}: load-in-progress wedged"
-        );
-        assert_eq!(ev.specpdl.len(), spec0, "round {round}: specpdl swept");
-    }
-    // And a healthy load of a well-formed file still works afterwards.
-    let ok_file = dir.path().join("jit-fx-ok-load.el");
-    std::fs::write(&ok_file, "(setq jit-fx-load-ok t)\n").expect("write ok fixture");
-    ev.eval_str(&format!("(load {:?} nil t)", ok_file.to_string_lossy()))
-        .expect("normal load succeeds after repeated containment");
-    assert!(ev.loads_in_progress.is_empty());
 }
 
 /// `NEOVM_JIT_REGALLOC` accepts the two allocators under a few spellings and
@@ -8204,6 +8281,7 @@ fn a_body_that_calls_itself_is_classified_by_identity() {
 /// the full allocator, straight-line entry compiles the fast one.
 #[test]
 fn regalloc_policy_is_forced_then_shape_then_request() {
+    let _harness = crate::test_utils::unit_harness();
     use super::lowering::{RegallocChoice, RegallocPolicy, choose_regalloc};
     let (a, f) = (RegallocPolicy::Auto, RegallocPolicy::Full);
     assert_eq!(
@@ -8274,6 +8352,7 @@ fn regalloc_policy_is_forced_then_shape_then_request() {
 /// is `Full`, and a `Full` request is honored.
 #[test]
 fn entry_compiles_pick_the_allocator_by_shape_and_request() {
+    let _harness = crate::test_utils::unit_harness();
     use super::lowering::{
         RegallocChoice, RegallocPolicy, active_regalloc_choice, forced_regalloc,
     };
@@ -8429,7 +8508,10 @@ fn a_pure_body_with_a_float_feedback_site_is_rejected_from_the_mir_tier() {
     let mut eval = Context::new(crate::test_utils::unit_runtime());
     let ctx_ptr = &mut eval as *mut Context as *mut u8;
     let got = match leaf.call(ctx_ptr, &[Value::make_float(1.5), Value::make_float(2.5)]) {
-        NativeRun::Ok(bits) => Value::from_bits(bits),
+        NativeRun::Ok(bits) => unsafe {
+            /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+            Value::from_bits(bits)
+        },
         other => panic!("the baseline leaf must run the float path natively, got {other:?}"),
     };
     assert!(
@@ -8442,7 +8524,10 @@ fn a_pure_body_with_a_float_feedback_site_is_rejected_from_the_mir_tier() {
     // FIXNUM 5 — and it must run natively (no deopt) or every fixnum call
     // after a single float pair pays a rerun. Mixed operands promote.
     let fix = match leaf.call(ctx_ptr, &[Value::make_int(2), Value::make_int(3)]) {
-        NativeRun::Ok(bits) => Value::from_bits(bits),
+        NativeRun::Ok(bits) => unsafe {
+            /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+            Value::from_bits(bits)
+        },
         other => panic!("fixnum operands at a Float site must run natively, got {other:?}"),
     };
     assert_eq!(
@@ -8451,7 +8536,10 @@ fn a_pure_body_with_a_float_feedback_site_is_rejected_from_the_mir_tier() {
         "(+ 2 3) is the fixnum 5, not 5.0"
     );
     let mixed = match leaf.call(ctx_ptr, &[Value::make_int(2), Value::make_float(0.5)]) {
-        NativeRun::Ok(bits) => Value::from_bits(bits),
+        NativeRun::Ok(bits) => unsafe {
+            /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+            Value::from_bits(bits)
+        },
         other => panic!("mixed operands at a Float site must promote natively, got {other:?}"),
     };
     assert!(matches!(mixed.kind(), neovm_value::value::ValueKind::Float));
@@ -8682,7 +8770,10 @@ fn generic_arith_sites_match_the_interpreter_without_deopting() {
                         };
                         let want = interp(&mut eval, op, nargs, args.clone());
                         let got = match leaf.call(ctx_ptr, &args) {
-                            NativeRun::Ok(bits) => print_value(&Value::from_bits(bits)),
+                            NativeRun::Ok(bits) => print_value(&unsafe {
+                                /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+                                Value::from_bits(bits)
+                            }),
                             NativeRun::Signal => {
                                 outcome_of_flow(take_pending_flow().expect("flow stashed"))
                             }
@@ -8741,7 +8832,10 @@ fn a_generic_site_result_is_not_a_known_fixnum_across_a_block_edge() {
         match leaf.call(ctx_ptr, &[two40, two40, c]) {
             NativeRun::Ok(bits) => panic!(
                 "(1+ bignum) at a FixnumOnly site cannot finish natively; got bits {bits:#x} ({})",
-                crate::emacs_core::print::print_value(&Value::from_bits(bits))
+                crate::emacs_core::print::print_value(&unsafe {
+                    /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+                    Value::from_bits(bits)
+                })
             ),
             NativeRun::Deopt | NativeRun::DeoptAt(_) => {}
             other => panic!("unexpected {other:?}"),
@@ -8830,14 +8924,20 @@ fn a_generic_arith_signal_is_caught_by_a_leaf_local_handler() {
     let big = eval.eval_str("(expt 2 70)").expect("big");
     match leaf.call(ctx_ptr, &[big, Value::symbol("oops")]) {
         NativeRun::Ok(bits) => assert_eq!(
-            crate::emacs_core::print::print_value(&Value::from_bits(bits)),
+            crate::emacs_core::print::print_value(&unsafe {
+                /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+                Value::from_bits(bits)
+            }),
             "(caught (wrong-type-argument number-or-marker-p oops))"
         ),
         other => panic!("the handler must catch natively, got {other:?}"),
     }
     match leaf.call(ctx_ptr, &[big, Value::make_int(1)]) {
         NativeRun::Ok(bits) => assert_eq!(
-            crate::emacs_core::print::print_value(&Value::from_bits(bits)),
+            crate::emacs_core::print::print_value(&unsafe {
+                /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+                Value::from_bits(bits)
+            }),
             "1180591620717411303425"
         ),
         other => panic!("bignum + fixnum must run natively, got {other:?}"),
@@ -8892,7 +8992,10 @@ fn generic_arith_fallbacks_keep_the_residual_rooted() {
             .expect("operands");
         match leaf.call(ctx_ptr, &[pair.cons_car(), pair.cons_cdr()]) {
             NativeRun::Ok(bits) => {
-                let h = Value::from_bits(bits);
+                let h = unsafe {
+                    /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+                    Value::from_bits(bits)
+                };
                 assert!(h.is_cons(), "h survived (got {h:?})");
                 assert_eq!(h.cons_car(), Value::make_int(1));
                 assert_eq!(h.cons_cdr(), Value::make_int(2));
@@ -8952,7 +9055,10 @@ fn a_generic_arith_signal_hook_that_collects_keeps_the_residual_alive() {
         let big = eval.eval_str("(expt 2 70)").expect("big");
         match leaf.call(ctx_ptr, &[big, Value::symbol("oops")]) {
             NativeRun::Ok(bits) => {
-                let h = Value::from_bits(bits);
+                let h = unsafe {
+                    /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+                    Value::from_bits(bits)
+                };
                 assert!(h.is_cons(), "h survived the hook's collection (got {h:?})");
                 assert_eq!(h.cons_car(), Value::make_int(1), "car intact");
                 assert_eq!(h.cons_cdr(), Value::make_int(2), "cdr intact");
@@ -9064,7 +9170,7 @@ fn a_record_type_of_site_answers_inline() {
         f.constants = vec![
             Value::symbol("symbol-name"),
             Value::symbol("zzz"),
-            Value::symbol(name),
+            Value::from_sym_id(intern(name)),
         ]
         .into();
         f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(8);
@@ -9085,7 +9191,10 @@ fn a_record_type_of_site_answers_inline() {
         // Resolve the memoized debug-on-next-call cell the inline test reads.
         let _ = ev.debug_on_next_call_is_armed();
         let run = |item: Value| match leaf.call(ctx, &[item]) {
-            NativeRun::Ok(bits) => crate::emacs_core::print::print_value(&Value::from_bits(bits)),
+            NativeRun::Ok(bits) => crate::emacs_core::print::print_value(&unsafe {
+                /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+                Value::from_bits(bits)
+            }),
             other => format!("{other:?}"),
         };
         for &item in &items {
@@ -9277,7 +9386,10 @@ fn fboundp_call_sites_answer_as_the_builtin_on_the_fast_path() {
             &mut ev, *item,
         ));
         let got = match leaf.call(ctx, &[*item]) {
-            NativeRun::Ok(bits) => crate::emacs_core::print::print_value(&Value::from_bits(bits)),
+            NativeRun::Ok(bits) => crate::emacs_core::print::print_value(&unsafe {
+                /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+                Value::from_bits(bits)
+            }),
             NativeRun::Signal => outcome(Err(take_pending_flow().expect("stashed flow"))),
             other => panic!(
                 "(fboundp {}) : {other:?}",
@@ -9320,7 +9432,10 @@ fn fboundp_call_sites_answer_as_the_builtin_on_the_fast_path() {
     ev.depth = 99;
     match leaf.call(ctx, &[Value::symbol("car")]) {
         NativeRun::Ok(bits) => assert_eq!(
-            crate::emacs_core::print::print_value(&Value::from_bits(bits)),
+            crate::emacs_core::print::print_value(&unsafe {
+                /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+                Value::from_bits(bits)
+            }),
             "t",
             "one below the limit"
         ),
@@ -9338,7 +9453,10 @@ fn fboundp_call_sites_answer_as_the_builtin_on_the_fast_path() {
         .expect("fset");
     match leaf.call(ctx, &[Value::symbol("car")]) {
         NativeRun::Ok(bits) => assert_eq!(
-            crate::emacs_core::print::print_value(&Value::from_bits(bits)),
+            crate::emacs_core::print::print_value(&unsafe {
+                /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+                Value::from_bits(bits)
+            }),
             "redefined"
         ),
         other => panic!("redefined fboundp: {other:?}"),
@@ -9347,7 +9465,10 @@ fn fboundp_call_sites_answer_as_the_builtin_on_the_fast_path() {
         .set_symbol_function_id(intern("fboundp"), original);
     match leaf.call(ctx, &[Value::symbol("car")]) {
         NativeRun::Ok(bits) => assert_eq!(
-            crate::emacs_core::print::print_value(&Value::from_bits(bits)),
+            crate::emacs_core::print::print_value(&unsafe {
+                /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+                Value::from_bits(bits)
+            }),
             "t"
         ),
         other => panic!("restored fboundp: {other:?}"),
@@ -9374,7 +9495,7 @@ fn fboundp_sites_use_the_dedicated_shim() {
         });
         f.lexical = true;
         f.ops = vec![Op::Constant(0), Op::StackRef(1), Op::Call(1), Op::Return];
-        f.constants = vec![Value::symbol(name)].into();
+        f.constants = vec![Value::from_sym_id(intern(name))].into();
         f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(8);
         f
     };
@@ -9422,7 +9543,10 @@ fn fboundp_sites_use_the_dedicated_shim() {
     let count0 = FBOUNDP_SPEC_COUNT.load(Ordering::Relaxed);
     match fboundp_leaf.call(ctx, &[Value::symbol("car")]) {
         NativeRun::Ok(bits) => assert_eq!(
-            crate::emacs_core::print::print_value(&Value::from_bits(bits)),
+            crate::emacs_core::print::print_value(&unsafe {
+                /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+                Value::from_bits(bits)
+            }),
             "t"
         ),
         other => panic!("after an unrelated epoch bump: {other:?}"),
@@ -9559,7 +9683,10 @@ fn autoload_do_load_call_sites_answer_as_the_builtin_on_the_fast_path() {
             ));
             let got = match leaf.call(ctx, &[*item]) {
                 NativeRun::Ok(bits) => {
-                    crate::emacs_core::print::print_value(&Value::from_bits(bits))
+                    crate::emacs_core::print::print_value(&unsafe {
+                        /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+                        Value::from_bits(bits)
+                    })
                 }
                 NativeRun::Signal => outcome(Err(take_pending_flow().expect("stashed flow"))),
                 other => panic!(
@@ -9608,7 +9735,10 @@ fn autoload_do_load_call_sites_answer_as_the_builtin_on_the_fast_path() {
         .expect("fset");
     match leaf.call(ctx, &[Value::make_int(1)]) {
         NativeRun::Ok(bits) => assert_eq!(
-            crate::emacs_core::print::print_value(&Value::from_bits(bits)),
+            crate::emacs_core::print::print_value(&unsafe {
+                /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+                Value::from_bits(bits)
+            }),
             "redefined"
         ),
         other => panic!("redefined autoload-do-load: {other:?}"),
@@ -9617,7 +9747,10 @@ fn autoload_do_load_call_sites_answer_as_the_builtin_on_the_fast_path() {
         .set_symbol_function_id(intern("autoload-do-load"), original);
     match leaf.call(ctx, &[Value::make_int(1)]) {
         NativeRun::Ok(bits) => assert_eq!(
-            crate::emacs_core::print::print_value(&Value::from_bits(bits)),
+            crate::emacs_core::print::print_value(&unsafe {
+                /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+                Value::from_bits(bits)
+            }),
             "1"
         ),
         other => panic!("restored autoload-do-load: {other:?}"),
@@ -9648,7 +9781,7 @@ fn type_tag_predicate_sites_answer_inline() {
         });
         f.lexical = true;
         f.ops = vec![Op::Constant(0), Op::StackRef(1), Op::Call(1), Op::Return];
-        f.constants = vec![Value::symbol(name)].into();
+        f.constants = vec![Value::from_sym_id(intern(name))].into();
         f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(8);
         f
     };
@@ -9680,7 +9813,10 @@ fn type_tag_predicate_sites_answer_inline() {
             let shim0 = SUBR_SPEC_COUNT.load(Ordering::Relaxed);
             for &item in &items {
                 let got = match leaf.call(ctx, &[item]) {
-                    NativeRun::Ok(bits) => Value::from_bits(bits),
+                    NativeRun::Ok(bits) => unsafe {
+                        /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+                        Value::from_bits(bits)
+                    },
                     other => panic!(
                         "({name} {}) inline={inline}: {other:?}",
                         crate::emacs_core::print::print_value(&item)
@@ -9765,7 +9901,14 @@ fn type_tag_predicate_sites_answer_inline() {
         ev.depth = 99;
         match leaf.call(ctx, &[record]) {
             NativeRun::Ok(bits) => {
-                assert_eq!(Value::from_bits(bits), expected, "{name}: one below")
+                assert_eq!(
+                    unsafe {
+                        /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+                        Value::from_bits(bits)
+                    },
+                    expected,
+                    "{name}: one below"
+                )
             }
             other => panic!("({name}) one below the limit: {other:?}"),
         }
@@ -9778,7 +9921,10 @@ fn type_tag_predicate_sites_answer_inline() {
             .expect("fset");
         match leaf.call(ctx, &[record]) {
             NativeRun::Ok(bits) => assert_eq!(
-                crate::emacs_core::print::print_value(&Value::from_bits(bits)),
+                crate::emacs_core::print::print_value(&unsafe {
+                    /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+                    Value::from_bits(bits)
+                }),
                 "redefined",
                 "{name} redefined"
             ),
@@ -9786,7 +9932,14 @@ fn type_tag_predicate_sites_answer_inline() {
         }
         ev.obarray.set_symbol_function_id(intern(name), original);
         match leaf.call(ctx, &[record]) {
-            NativeRun::Ok(bits) => assert_eq!(Value::from_bits(bits), expected, "{name} restored"),
+            NativeRun::Ok(bits) => assert_eq!(
+                unsafe {
+                    /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+                    Value::from_bits(bits)
+                },
+                expected,
+                "{name} restored"
+            ),
             other => panic!("restored {name}: {other:?}"),
         }
     }
@@ -9857,7 +10010,10 @@ fn autoload_do_load_sites_answer_non_autoload_inline() {
             let ctx = &mut ev as *mut Context as *mut u8;
             let got = match leaf.call(ctx, &[item]) {
                 NativeRun::Ok(bits) => {
-                    crate::emacs_core::print::print_value(&Value::from_bits(bits))
+                    crate::emacs_core::print::print_value(&unsafe {
+                        /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+                        Value::from_bits(bits)
+                    })
                 }
                 NativeRun::Signal => outcome(Err(take_pending_flow().expect("stashed flow"))),
                 other => panic!(
@@ -9916,7 +10072,10 @@ fn autoload_do_load_sites_answer_non_autoload_inline() {
         let shim0 = SUBR_SPEC_COUNT.load(Ordering::Relaxed);
         let ctx = &mut ev as *mut Context as *mut u8;
         let got = match leaf.call(ctx, &[item]) {
-            NativeRun::Ok(bits) => crate::emacs_core::print::print_value(&Value::from_bits(bits)),
+            NativeRun::Ok(bits) => crate::emacs_core::print::print_value(&unsafe {
+                /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+                Value::from_bits(bits)
+            }),
             NativeRun::Signal => outcome(Err(take_pending_flow().expect("stashed flow"))),
             other => panic!("(autoload-do-load swp): {other:?}"),
         };
@@ -9942,7 +10101,10 @@ fn autoload_do_load_sites_answer_non_autoload_inline() {
         .expect("fset");
     match leaf.call(ctx, &[Value::make_int(1)]) {
         NativeRun::Ok(bits) => assert_eq!(
-            crate::emacs_core::print::print_value(&Value::from_bits(bits)),
+            crate::emacs_core::print::print_value(&unsafe {
+                /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+                Value::from_bits(bits)
+            }),
             "redefined"
         ),
         other => panic!("redefined autoload-do-load: {other:?}"),
@@ -9951,7 +10113,10 @@ fn autoload_do_load_sites_answer_non_autoload_inline() {
         .set_symbol_function_id(intern("autoload-do-load"), original);
     match leaf.call(ctx, &[Value::make_int(1)]) {
         NativeRun::Ok(bits) => assert_eq!(
-            crate::emacs_core::print::print_value(&Value::from_bits(bits)),
+            crate::emacs_core::print::print_value(&unsafe {
+                /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+                Value::from_bits(bits)
+            }),
             "1"
         ),
         other => panic!("restored autoload-do-load: {other:?}"),
@@ -9980,7 +10145,7 @@ fn type_of_call_sites_answer_as_the_builtin_on_the_fast_path() {
         });
         f.lexical = true;
         f.ops = vec![Op::Constant(0), Op::StackRef(1), Op::Call(1), Op::Return];
-        f.constants = vec![Value::symbol(name)].into();
+        f.constants = vec![Value::from_sym_id(intern(name))].into();
         f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(8);
         // The site is the GC-free predicate intrinsic, not a general subr
         // speculation (which counts as a fast completion too).
@@ -10014,7 +10179,10 @@ fn type_of_call_sites_answer_as_the_builtin_on_the_fast_path() {
             .expect("builtin answers");
             match leaf.call(ctx, &[*item]) {
                 NativeRun::Ok(bits) => assert_eq!(
-                    crate::emacs_core::print::print_value(&Value::from_bits(bits)),
+                    crate::emacs_core::print::print_value(&unsafe {
+                        /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+                        Value::from_bits(bits)
+                    }),
                     crate::emacs_core::print::print_value(&want),
                     "({name} {})",
                     crate::emacs_core::print::print_value(item)
@@ -10037,7 +10205,10 @@ fn type_of_call_sites_answer_as_the_builtin_on_the_fast_path() {
             .expect("fset");
         match leaf.call(ctx, &[Value::make_int(1)]) {
             NativeRun::Ok(bits) => assert_eq!(
-                crate::emacs_core::print::print_value(&Value::from_bits(bits)),
+                crate::emacs_core::print::print_value(&unsafe {
+                    /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+                    Value::from_bits(bits)
+                }),
                 "redefined",
                 "{name} redefined"
             ),
@@ -10060,7 +10231,7 @@ fn an_unrelated_redefinition_keeps_an_inlining_leaf_compiled() {
     let mut ev = Context::new(crate::test_utils::unit_runtime());
     let ctx = &mut ev as *mut Context;
     let mk_sym = |name: &str| {
-        let s = Value::symbol(name);
+        let s = Value::from_sym_id(intern(name));
         let neovm_value::value::ValueKind::Symbol(id) = s.kind() else {
             panic!("symbol");
         };
@@ -10271,7 +10442,7 @@ fn subr_spec_screened_entry_cache_engages_and_a_rewrite_invalidates_it() {
     });
     f.lexical = true;
     f.ops = vec![Op::Constant(0), Op::StackRef(1), Op::Call(1), Op::Return];
-    f.constants = vec![Value::symbol(name)].into();
+    f.constants = vec![Value::from_sym_id(intern(name))].into();
     f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
     let leaf = compile_bytecode_function_with(&f, Some(&ev.obarray)).expect("subr spec body");
 

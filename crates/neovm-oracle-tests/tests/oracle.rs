@@ -7,6 +7,9 @@
 #[path = "../src/common.rs"]
 mod common;
 
+#[path = "../src/arithcompare_marker_order.rs"]
+mod arithcompare_marker_order;
+
 #[path = "oracle_backend_quit_binding.rs"]
 mod oracle_backend_quit_binding;
 
@@ -15,6 +18,9 @@ mod oracle_backtrace_local_remake;
 
 #[path = "oracle_backtrace_locals.rs"]
 mod oracle_backtrace_locals;
+
+#[path = "oracle_buffer_copy_consumers.rs"]
+mod oracle_buffer_copy_consumers;
 
 #[path = "oracle_buffer_local_completion.rs"]
 mod oracle_buffer_local_completion;
@@ -37,6 +43,12 @@ mod oracle_copy_lisp_face_defaults;
 #[path = "oracle_default_threads.rs"]
 mod oracle_default_threads;
 
+#[path = "oracle_gc_pacing.rs"]
+mod oracle_gc_pacing;
+
+#[path = "oracle_gc_rows.rs"]
+mod oracle_gc_rows;
+
 #[path = "oracle_divergence.rs"]
 mod oracle_divergence;
 
@@ -58,6 +70,9 @@ mod oracle_dual_width_text;
 #[path = "oracle_eob_overlay_motion.rs"]
 mod oracle_eob_overlay_motion;
 
+#[path = "oracle_echo_clear_callback.rs"]
+mod oracle_echo_clear_callback;
+
 #[path = "oracle_window_text_chrome.rs"]
 mod oracle_window_text_chrome;
 
@@ -72,6 +87,15 @@ mod oracle_face_sentinel_identity;
 
 #[path = "oracle_face_theme.rs"]
 mod oracle_face_theme;
+
+#[path = "oracle_signal_conditions_once.rs"]
+mod oracle_signal_conditions_once;
+
+#[path = "oracle_signal_matcher_callers.rs"]
+mod oracle_signal_matcher_callers;
+
+#[path = "oracle_filelock_identity.rs"]
+mod oracle_filelock_identity;
 
 #[path = "oracle_fill_column_stipple.rs"]
 mod oracle_fill_column_stipple;
@@ -115,6 +139,12 @@ mod oracle_green_two_owner;
 #[path = "oracle_integer_width.rs"]
 mod oracle_integer_width;
 
+#[path = "oracle_kill_emacs_shutdown.rs"]
+mod oracle_kill_emacs_shutdown;
+
+#[path = "oracle_make_indirect_buffer_validation.rs"]
+mod oracle_make_indirect_buffer_validation;
+
 #[path = "oracle_minibuffer_selected_window.rs"]
 mod oracle_minibuffer_selected_window;
 
@@ -123,6 +153,9 @@ mod oracle_mode_line_flow;
 
 #[path = "oracle_mode_line_live_spine.rs"]
 mod oracle_mode_line_live_spine;
+
+#[path = "oracle_network_interface_info.rs"]
+mod oracle_network_interface_info;
 
 #[path = "oracle_org_mode.rs"]
 mod oracle_org_mode;
@@ -136,8 +169,14 @@ mod oracle_prefix_help;
 #[path = "oracle_read_file_name_completion_ignore_case.rs"]
 mod oracle_read_file_name_completion_ignore_case;
 
+#[path = "oracle_safe_hooks.rs"]
+mod oracle_safe_hooks;
+
 #[path = "oracle_shift_selection.rs"]
 mod oracle_shift_selection;
+
+#[path = "oracle_symbol_members.rs"]
+mod oracle_symbol_members;
 
 #[path = "oracle_tab_line.rs"]
 mod oracle_tab_line;
@@ -160,6 +199,12 @@ mod oracle_tty_terminal_output;
 #[path = "tls_fixture_cleanup.rs"]
 mod tls_fixture_cleanup;
 
+#[path = "oracle_treesit_node_type.rs"]
+mod oracle_treesit_node_type;
+
+#[path = "oracle_treesit_real_node.rs"]
+mod oracle_treesit_real_node;
+
 #[path = "treesit_grammar_loading.rs"]
 mod treesit_grammar_loading;
 
@@ -168,3 +213,6 @@ mod oracle_startup_frame_lifecycle;
 
 #[path = "oracle_category_word_wrap.rs"]
 mod oracle_category_word_wrap;
+
+#[path = "oracle_buffer_fontification_snapshot.rs"]
+mod oracle_buffer_fontification_snapshot;

@@ -77,9 +77,12 @@ const TLS_CLASSIFICATION: &[(&str, &str, TlsClass)] = &[
     // carrier_loop accepts the next job only after run_carrier_job returns).
     // switch.rs retires/parks the old job before the NEXT job's deferred reset.
     // Deferred reuse asserts zero before clearing; PARK must preserve depth.
-    // MustReset: cache::reset_carrier_tls asserts zero before its zero store
-    // at deferred reuse. Static and store share cfg(any(test, debug_assertions));
-    // ordinary Green waits retain the live native frame on the same carrier.
+    // MustReset: the counter is compiled for test, debug, and test-support.
+    // A production release image has no `NATIVE_DEPTH` symbol; that mint
+    // reads `CURRENT_LEAF_BASES` instead. reset_carrier_tls mints a serial
+    // receipt before its zero store, under the same cfg as the counter.
+    // A leaked guard refuses that mint and keeps the depth. Ordinary Green
+    // waits retain the live native frame on the same carrier.
     (
         "neovm-eval/src/emacs_core/runtime/jit/cache.rs",
         "NATIVE_DEPTH",
@@ -643,6 +646,14 @@ const TLS_CLASSIFICATION: &[(&str, &str, TlsClass)] = &[
         "IN_FLIGHT_ROOTS",
         TlsClass::OwnerCarried,
     ),
+    // Test-support instrumentation: the admission-probe runner slot holds a
+    // cfg(any(test, feature)) fn pointer, no Lisp Values, and is absent from
+    // the shipped binary.
+    (
+        "neovm-value/src/tagged/gc/mutator_registration/admission_probe.rs",
+        "PROBE_RUNNER",
+        TlsClass::SourceOnly,
+    ),
     // Invariant flag: the real deferred GC boundary rejects a live mutation
     // closure before zeroing it; never silently hide a leaked extent.
     // MustReset: gc_thread::reset_carrier_tls calls mutate::reset_carrier_tls
@@ -961,9 +972,9 @@ const TLS_CLASSIFICATION: &[(&str, &str, TlsClass)] = &[
         TlsClass::CarrierIntrinsic,
     ),
     (BINARY_CENSUS, "PROFILER", TlsClass::CarrierIntrinsic),
-    // macOS-only menu redirect target (display-runtime
-    // macos_quit_redirect.rs): absent from the shipped Linux census and holds
-    // a retained AppKit object, not Lisp Values.
+    // Retained AppKit redirect target plus the weak frame->NSView registry:
+    // main-thread only, macOS only, absent from the shipped Linux census,
+    // no Lisp Values (display-runtime macos_quit_redirect.rs).
     (
         "neomacs-display-runtime/src/render_thread/macos_quit_redirect.rs",
         "QUIT_REDIRECT",
@@ -1303,6 +1314,15 @@ const TLS_CLASSIFICATION: &[(&str, &str, TlsClass)] = &[
         "TEST_HEAP_GRAVEYARD",
         TlsClass::SourceOnly,
     ),
+    // Test-support package harness (tui package_harness.rs): the caught-panic
+    // report annotates where the panic started, which a message-less payload
+    // cannot say for itself.  SourceOnly: instrumentation only, holds no Lisp
+    // Value, and this test-support crate is not part of the shipped binary.
+    (
+        "neomacs-tui-tests/src/package_harness.rs",
+        "PANIC_ORIGIN",
+        TlsClass::SourceOnly,
+    ),
     (BINARY_CENSUS, "TEXT", TlsClass::CarrierIntrinsic),
     (BINARY_CENSUS, "THREAD", TlsClass::CarrierIntrinsic),
     (
@@ -1509,7 +1529,7 @@ const ENCLOSING_TEST_GATES: &[EnclosingTestGate] = &[
     EnclosingTestGate {
         root_file: "neovm-eval/src/lib.rs",
         file: "neovm-eval/src/emacs_core/runtime/jit/aot.rs",
-        line: 5789,
+        line: 5791,
         cfg: "#[cfg(any(test, feature = \"test-support\"))]",
         module: "emacs_core::jit::aot::test_support",
         resolved_files: &[

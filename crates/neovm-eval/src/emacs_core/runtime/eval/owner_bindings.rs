@@ -220,7 +220,7 @@ impl OwnerRecordId {
 /// record. No `Value`: the record's values live in the slab, which the
 /// collector traces.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct OwnerBindingRef {
+pub struct OwnerBindingRef {
     sym: SymId,
     record: OwnerRecordId,
 }
@@ -229,7 +229,7 @@ impl OwnerBindingRef {
     /// The specpdl's handle on RECORD, a binding of SYM.
     #[inline]
     #[doc(hidden)]
-    pub fn new(sym: SymId, record: OwnerRecordId) -> Self {
+    pub(crate) fn new(sym: SymId, record: OwnerRecordId) -> Self {
         Self { sym, record }
     }
 
@@ -272,6 +272,16 @@ pub struct OwnerSlab {
     /// GNU fileio.c's auto-saving flag and mode bits, local to this owner.
     /// No Lisp argument, manager reference or native handle is retained.
     native_fileio: AutoSaveNativeWritePolicy,
+    /// GNU fileio.c's `auto_saving_dir_umask` (fileio.c:159): zero normally,
+    /// `077` only while `do_auto_save_make_dir` (fileio.c:6297-6306) runs the
+    /// `make-directory` funcall, with `do_auto_save_eh` (:6308-6313) clearing
+    /// it on error. Kept beside `native_fileio` but separate, exactly as GNU
+    /// keeps the write policy and the directory umask as independent statics.
+    native_fileio_dir_umask: u32,
+    /// Dormant selection arm. No Lisp values, so the collector does not
+    /// trace it. The clipboard stubs do not read it. Absent until this
+    /// owner allocates a slab, and uninstalled when the slab is new.
+    pub(crate) selection_activation: super::activation::SelectionActivation,
     _thread_confined: PhantomData<*const ()>,
 }
 
@@ -284,6 +294,7 @@ impl std::fmt::Debug for OwnerSlab {
             .field("heap", &format_args!("{:#x}", self.heap))
             .field("records", &self.records.len())
             .field("locals", &self.locals.len())
+            .field("selection", &self.selection_activation.phase())
             .finish_non_exhaustive()
     }
 }
@@ -319,6 +330,8 @@ impl OwnerSlab {
             parked: Vec::new(),
             green: None,
             native_fileio: AutoSaveNativeWritePolicy::Ordinary { preserved_mode: 0 },
+            native_fileio_dir_umask: 0,
+            selection_activation: super::activation::SelectionActivation::dormant(),
             _thread_confined: PhantomData,
         }
     }
@@ -542,6 +555,12 @@ impl OwnerSlab {
         self.green.as_deref_mut()
     }
 
+    /// This owner's Green seat for a read-only classification (owner vs
+    /// main); no seat mutation or channel access.
+    pub(crate) fn green_seat(&self) -> Option<&super::green::GreenSeat> {
+        self.green.as_deref()
+    }
+
     /// A Context's cold retirement breaks the seat's Baton -> World cycle
     /// and cancels any unused root-batch reservation before heap destruction.
     pub(crate) fn take_green_seat(&mut self) -> Option<Box<super::green::GreenSeat>> {
@@ -666,6 +685,32 @@ impl OwnerSlab {
         while self.records.last().is_some_and(Option::is_none) {
             self.records.pop();
         }
+    }
+
+    /// The id of the innermost live record.
+    ///
+    /// [`Self::take_record`] of the top pops it and trims trailing holes, and
+    /// a take below the top leaves the last slot live, so the last slot is
+    /// the top whenever any record remains. O(1).
+    pub(crate) fn top_record_id(&self) -> Option<OwnerRecordId> {
+        let record = self.records.last()?.as_ref()?;
+        let depth = u32::try_from(self.records.len())
+            .ok()
+            .and_then(NonZeroU32::new)?;
+        Some(OwnerRecordId {
+            depth,
+            generation: record.generation,
+        })
+    }
+
+    /// Take the record `id` names when it is the top, and nothing otherwise.
+    ///
+    /// A record below the top, or one already taken, leaves the stack as it
+    /// was. [`Self::take_record`] of a record below the top takes it and
+    /// leaves a hole, so the top check has to happen first.
+    pub(crate) fn take_top_record(&mut self, id: OwnerRecordId) -> Option<OwnerBindingRecord> {
+        let top = self.top_record_id()?;
+        (top == id).then(|| self.take_record(id)).flatten()
     }
 
     /// The live records binding SYM, outermost first.
@@ -980,6 +1025,27 @@ impl Context {
         policy: AutoSaveNativeWritePolicy,
     ) -> AutoSaveNativeWritePolicy {
         std::mem::replace(&mut self.ensure_owner_slab().native_fileio, policy)
+    }
+
+    /// Copy this owner's directory-creation umask without activating an owner
+    /// slab. GNU's static `auto_saving_dir_umask` begins at zero; a dormant
+    /// owner has exactly that state, so `make-directory-internal` outside the
+    /// list-file window always sees the ordinary umask.
+    #[doc(hidden)]
+    pub fn auto_saving_dir_umask(&self) -> u32 {
+        self.owner
+            .slab()
+            .map_or(0, |slab| slab.native_fileio_dir_umask)
+    }
+
+    /// Replace only this owner's directory-creation umask, returning its
+    /// prior value. The system file-I/O scope owns GNU's set/clear window:
+    /// `do_auto_save_make_dir` sets `077` around the funcall and both the
+    /// normal return and the error arm clear it, rather than restoring a
+    /// saved value. No slab borrow is retained while a caller invokes Lisp.
+    #[doc(hidden)]
+    pub fn replace_auto_saving_dir_umask(&mut self, umask: u32) -> u32 {
+        std::mem::replace(&mut self.ensure_owner_slab().native_fileio_dir_umask, umask)
     }
 
     /// This owner's slab, made and registered with the World on first use.
@@ -2340,34 +2406,56 @@ impl Context {
                 .set_canonical_value(CanonicalAccess::STORAGE, base, value);
         });
     }
+}
 
-    /// [`Context::makunbound_variable`] of a projected cell.
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn makunbound_owner_variable(&mut self, id: SymId) {
-        debug_assert!(
-            self.owner.slab().is_some(),
-            "a Context that sees a projected cell has an owner slab"
-        );
-        let Some((base, projection)) = self.projection_behind(id) else {
-            self.obarray
-                .makunbound_canonical(CanonicalAccess::ROUTED, id);
-            return;
-        };
-        let index = projection.index();
-        if let Some(slab) = self.owner.slab_mut()
-            && slab.slot(index, Channel::Default).value().is_some()
-        {
-            slab.set_slot(
-                index,
-                Channel::Default,
-                SlotState::Bound(SlotValue::new(Value::UNBOUND)),
-            );
-            return;
-        }
-        self.with_revealed_projection(base, |ctx| {
-            ctx.obarray
-                .makunbound_canonical(CanonicalAccess::STORAGE, base);
-        });
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use neovm_value::intern::NIL_SYM_ID;
+
+    fn push(slab: &mut OwnerSlab) -> OwnerRecordId {
+        slab.push_record(
+            NIL_SYM_ID,
+            TlsIndex::VOID,
+            BindingKind::Let,
+            Channel::Default,
+            UndoTarget::Retired,
+        )
+    }
+
+    #[test]
+    fn top_record_id_is_the_last_live_slot_and_take_top_refuses_below() {
+        let mut slab = OwnerSlab::new(1);
+        assert_eq!(slab.top_record_id(), None);
+
+        let outer = push(&mut slab);
+        assert_eq!(slab.top_record_id(), Some(outer));
+        let inner = push(&mut slab);
+        assert_eq!(slab.top_record_id(), Some(inner));
+        assert_eq!(outer.position(), 0);
+        assert_eq!(inner.position(), 1);
+
+        assert!(slab.take_top_record(outer).is_none());
+        assert_eq!(slab.top_record_id(), Some(inner));
+        assert_eq!(slab.live_records().count(), 2);
+
+        let holed = slab
+            .take_record_below(outer)
+            .expect("the record below the top");
+        assert!(matches!(holed.undo, UndoTarget::Retired));
+        assert_eq!(slab.top_record_id(), Some(inner));
+        assert_eq!(slab.live_records().count(), 1);
+
+        let taken = slab.take_top_record(inner).expect("the top record");
+        assert!(matches!(taken.undo, UndoTarget::Retired));
+        assert_eq!(slab.top_record_id(), None);
+        assert_eq!(slab.live_records().count(), 0);
+        assert!(slab.take_top_record(inner).is_none());
+
+        let again = push(&mut slab);
+        assert_eq!(again.position(), 0, "trailing holes are trimmed");
+        assert_ne!(again, inner);
+        assert!(slab.take_top_record(inner).is_none());
+        assert_eq!(slab.top_record_id(), Some(again));
     }
 }

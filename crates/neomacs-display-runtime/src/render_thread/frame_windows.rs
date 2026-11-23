@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use winit::dpi::{PhysicalPosition, PhysicalSize, Position, Size};
 use winit::event_loop::ActiveEventLoop;
@@ -31,7 +32,7 @@ use super::terminal_expansion::TerminalExpansion;
 use super::transitions::clear_frame_transition_textures;
 use crate::core::frame_glyphs::{FrameGlyph, FrameGlyphBuffer};
 use neomacs_display_protocol::effect_config::IdleDimConfig;
-use neomacs_display_protocol::frame_time::EventTime;
+use neomacs_display_protocol::frame_time::{EventTime, observe_platform_now};
 use neomacs_display_protocol::{
     DeviceScale, FrameRect, GeometrySize, LogicalPixels, PresentMapping, PresentationExtent,
     PresentationFramePoint, PresentationId, PresentedHit, PresentedHitError, PresentedHitQuery,
@@ -295,6 +296,7 @@ impl ActivePresentationTransition {
 
 /// Frame-owned render, input, overlay, and transient visual state.
 pub(crate) struct GuiFrameRenderState {
+    font_raster_options: crate::display_raster::DisplayRasterOptions,
     /// The Emacs frame_id that owns this window (used for routing).
     pub emacs_frame_id: u64,
     /// Chromeless glyph composition and rendering state.
@@ -338,6 +340,42 @@ pub(crate) struct GuiFrameRenderState {
     /// remains useful for input coordinates after leave, but must not reactivate
     /// a visual range on a captured release.
     pub(super) pointer_inside: bool,
+    /// The extent a native size report asked the evaluator for, while the
+    /// retained presentation still describes a different one.
+    ///
+    /// GNU queues the native size in the GTK resize handler
+    /// (gtkutil.c:1159, `change_frame_size (..., delay=true)`), and
+    /// `change_frame_size_1` records it for the next redisplay to apply
+    /// before drawing (dispnew.c:6694-6742); Emacs therefore never draws the
+    /// pre-resize layout into the resized surface. Neomacs applies the
+    /// surface size here, but the relaid presentation comes back
+    /// asynchronously from the evaluator. Until a presentation of the
+    /// requested extent is installed, drawing the retained scene would put
+    /// the old layout on the resized surface.
+    ///
+    /// Keyed by extent, not by "any presentation arrived": a no-op native
+    /// size report must not withhold, and a presentation already in flight
+    /// when the resize was sent still carries the old extent. The deadline
+    /// bounds the wait so a size the evaluator clamps (min-size policy,
+    /// rounding) cannot freeze the window forever.
+    native_resize_awaiting: Option<NativeResizeAwaiting>,
+}
+
+/// How long a requested native extent may be withheld before the retained
+/// presentation is drawn anyway. GNU does not face this because its redisplay
+/// applies the queued size itself; Neomacs' relayout crosses to the evaluator,
+/// so a size it cannot reproduce (for example a window clamped to a minimum
+/// width) must not leave the window blank.
+const NATIVE_RESIZE_WITHHOLD_LIMIT: Duration = Duration::from_secs(1);
+
+/// One outstanding native size report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NativeResizeAwaiting {
+    /// Requested frame extent in Emacs pixels, the same units the evaluator
+    /// receives in [`crate::thread_comm::InputEvent::WindowResize`].
+    width: u32,
+    height: u32,
+    deadline: EventTime,
 }
 
 /// Compile-time separation of a suspended surface from drawable geometry.
@@ -481,7 +519,10 @@ impl GuiFrameRenderState {
     ) -> Self {
         Self::with_glyph_atlas(
             emacs_frame_id,
-            Some(WgpuGlyphAtlas::new_with_scale(device, scale_factor as f32)),
+            Some(
+                crate::display_raster::DisplayRasterOptions::default()
+                    .glyph_atlas(device, scale_factor as f32),
+            ),
             fps_enabled,
             at,
         )
@@ -512,6 +553,7 @@ impl GuiFrameRenderState {
     ) -> Self {
         Self {
             emacs_frame_id,
+            font_raster_options: Default::default(),
             compositor: FrameCompositor::new(glyph_atlas),
             present_state: GuiFramePresentState::Suspended,
             chrome: ChromeState::default(),
@@ -540,13 +582,23 @@ impl GuiFrameRenderState {
             mouse_pos: (0.0, 0.0),
             scroll_input: super::scroll_input::ScrollInput::default(),
             pointer_inside: false,
+            native_resize_awaiting: None,
         }
     }
 
     pub(super) fn populate_glyph_atlas(&mut self, device: &wgpu::Device, scale_factor: f64) {
         if self.compositor.glyph_atlas.is_none() {
-            self.compositor.glyph_atlas =
-                Some(WgpuGlyphAtlas::new_with_scale(device, scale_factor as f32));
+            self.compositor.glyph_atlas = Some(
+                self.font_raster_options
+                    .glyph_atlas(device, scale_factor as f32),
+            );
+        }
+    }
+
+    fn set_font_raster_options(&mut self, options: crate::display_raster::DisplayRasterOptions) {
+        self.font_raster_options = options;
+        if let Some(atlas) = self.compositor.glyph_atlas.as_mut() {
+            options.apply(atlas);
         }
     }
 
@@ -1142,15 +1194,115 @@ impl GuiFrameRenderState {
         self.compositor.dirty = true;
     }
 
+    /// Record a native size report for this window.
+    ///
+    /// A report whose extent the retained presentation already has is not a
+    /// change: GNU skips an unchanged native size (gtkutil.c:1146-1150) and
+    /// the evaluator publishes a frame only when the root window's bounds
+    /// move, so latching on it would leave nothing able to clear the latch.
+    pub(super) fn note_native_resize(&mut self, width: u32, height: u32) {
+        self.note_native_resize_at(width, height, observe_platform_now());
+    }
+
+    /// [`Self::note_native_resize`] observed at the pass instant.
+    ///
+    /// A repeated report of a changed extent updates the requested target but
+    /// keeps the first report's deadline: a continuous drag, or a stream of
+    /// state-only reports while the evaluator lags, must not push the bounded
+    /// wait forward one second at a time. Only a presentation matching the
+    /// target, or a report the retained presentation already matches, ends
+    /// the wait.
+    ///
+    /// An *expired* wait is not a wait. It is what remains when the evaluator
+    /// never reproduces the requested extent (the minimum-size clamp the
+    /// failsafe exists for), and reusing it would keep its past deadline and
+    /// leave every later resize unwithheld, reinstating the #178 staleness.
+    fn note_native_resize_at(&mut self, width: u32, height: u32, now: EventTime) {
+        if self.retained_extent_matches(width, height) {
+            self.native_resize_awaiting = None;
+            return;
+        }
+        match self.native_resize_awaiting {
+            Some(ref mut awaiting) if now < awaiting.deadline => {
+                awaiting.width = width;
+                awaiting.height = height;
+            }
+            _ => {
+                self.native_resize_awaiting = Some(NativeResizeAwaiting {
+                    width,
+                    height,
+                    deadline: now.plus(NATIVE_RESIZE_WITHHOLD_LIMIT),
+                });
+            }
+        }
+    }
+
+    /// Whether drawing the retained presentation would put a layout for a
+    /// different extent on the current surface.
+    pub(super) fn native_resize_withheld(&self) -> bool {
+        self.native_resize_withheld_at(observe_platform_now())
+    }
+
+    fn native_resize_withheld_at(&self, now: EventTime) -> bool {
+        let Some(awaiting) = self.native_resize_awaiting else {
+            return false;
+        };
+        now < awaiting.deadline && !self.retained_extent_matches(awaiting.width, awaiting.height)
+    }
+
+    /// When the bounded wait expires, observed at the pass instant, so the
+    /// frame coordinator can schedule the failsafe presentation instead of
+    /// relying on an unrelated event to wake the loop. `None` once the wait
+    /// has expired or been answered. This must agree with
+    /// [`Self::has_presentable_dirty_content_at`] for the same `now`: the
+    /// demand declaration retracts the previous schedule and this call
+    /// re-arms it, so two clock reads straddling the deadline would drop the
+    /// wake entirely.
+    pub(super) fn native_resize_withhold_deadline_at(&self, now: EventTime) -> Option<EventTime> {
+        let awaiting = self.native_resize_awaiting?;
+        (now < awaiting.deadline && !self.retained_extent_matches(awaiting.width, awaiting.height))
+            .then_some(awaiting.deadline)
+    }
+
+    fn retained_extent_matches(&self, width: u32, height: u32) -> bool {
+        self.compositor.current_frame.as_ref().is_some_and(|frame| {
+            frame.width.round() as i64 == i64::from(width)
+                && frame.height.round() as i64 == i64::from(height)
+        })
+    }
+
+    /// Test convenience: sample the platform clock. Production demand
+    /// decisions go through [`Self::has_presentable_dirty_content_at`] so one
+    /// pass observes one instant.
+    #[cfg(test)]
     pub(super) fn has_presentable_dirty_content(&self) -> bool {
-        self.compositor.dirty && self.compositor.current_frame.is_some()
+        self.has_presentable_dirty_content_at(observe_platform_now())
+    }
+
+    /// [`Self::has_presentable_dirty_content`] observed at the pass instant.
+    /// The frame coordinator must use this form: its retract of the Redisplay
+    /// reason and [`Self::native_resize_withhold_deadline_at`] must be decided
+    /// from the same `now`.
+    pub(super) fn has_presentable_dirty_content_at(&self, now: EventTime) -> bool {
+        self.compositor.dirty
+            && self.compositor.current_frame.is_some()
+            && !self.native_resize_withheld_at(now)
     }
 
     /// Whether only the cursor layer needs to reach the screen. Never true at
     /// the same time as a content repaint is owed: the caller checks
-    /// [`Self::has_presentable_dirty_content`] first and that wins.
+    /// [`Self::has_presentable_dirty_content_at`] first and that wins.
+    /// Test convenience: sample the platform clock.
+    #[cfg(test)]
     pub(super) fn has_presentable_cursor_change(&self) -> bool {
-        self.compositor.cursor_dirty && self.compositor.current_frame.is_some()
+        self.has_presentable_cursor_change_at(observe_platform_now())
+    }
+
+    /// [`Self::has_presentable_cursor_change`] observed at the pass instant.
+    pub(super) fn has_presentable_cursor_change_at(&self, now: EventTime) -> bool {
+        self.compositor.cursor_dirty
+            && self.compositor.current_frame.is_some()
+            && !self.native_resize_withheld_at(now)
     }
 
     /// Consume only the damage the selected rendering strategy will paint.
@@ -1302,7 +1454,17 @@ impl GuiFrameRenderState {
             installed_at,
         )
         .apply(self);
-        if let Some(window) = self.compositor.input_scroll.reconcile(frame.as_ref()) {
+        // Install-or-expire retained coverage before anything consults it: the
+        // renewal decision is per publish, and reconcile/push/paint below must
+        // all see the same verdict for this presentation.
+        if let Some(frame) = frame.as_ref() {
+            self.compositor.coverage_retention.refresh(frame);
+        }
+        if let Some(window) = self
+            .compositor
+            .input_scroll
+            .reconcile(&self.compositor.coverage_retention, frame.as_ref())
+        {
             // Projected motion has already been drawn; do not animate it twice.
             self.compositor
                 .pending
@@ -1324,6 +1486,18 @@ impl GuiFrameRenderState {
             ActivePresentationTransition::between(previous_presentation, current)
         });
         self.compositor.child_frames.set_root_frame(frame.as_ref());
+        if let Some(frame) = frame.as_ref() {
+            // Only a presentation of the requested extent answers the native
+            // size report. A frame already in flight when the resize was sent
+            // still describes the old geometry, however recently it arrived.
+            let (width, height) = (frame.width.round() as u32, frame.height.round() as u32);
+            if self
+                .native_resize_awaiting
+                .is_some_and(|awaiting| awaiting.width == width && awaiting.height == height)
+            {
+                self.native_resize_awaiting = None;
+            }
+        }
         self.compositor.current_frame = frame;
         #[cfg(feature = "neo-term")]
         {
@@ -1690,6 +1864,7 @@ impl GuiFrameWindowState {
         &mut self,
         width: u32,
         height: u32,
+        resize_request_id: Option<neovm_core::window::GuiResizeRequestId>,
     ) -> super::surface_resize::ResizeRequestOutcome {
         use super::surface_resize::ResizeRequestOutcome;
         match &mut self.lifecycle {
@@ -1703,6 +1878,7 @@ impl GuiFrameWindowState {
                     Some(size) => ResizeRequestOutcome::Applied {
                         window: native.window.id(),
                         size,
+                        resize_request_id,
                     },
                     None => ResizeRequestOutcome::AwaitingConfigure,
                 }
@@ -1920,12 +2096,30 @@ impl GuiFrameWindowState {
         self.lifecycle.request_redraw();
     }
 
+    #[cfg(test)]
     pub(super) fn has_presentable_dirty_content(&self) -> bool {
         self.lifecycle.is_active() && self.render.has_presentable_dirty_content()
     }
 
+    /// [`Self::has_presentable_dirty_content`] observed at the pass instant.
+    pub(super) fn has_presentable_dirty_content_at(
+        &self,
+        now: neomacs_display_protocol::frame_time::EventTime,
+    ) -> bool {
+        self.lifecycle.is_active() && self.render.has_presentable_dirty_content_at(now)
+    }
+
+    #[cfg(test)]
     pub(super) fn has_presentable_cursor_change(&self) -> bool {
         self.lifecycle.is_active() && self.render.has_presentable_cursor_change()
+    }
+
+    /// [`Self::has_presentable_cursor_change`] observed at the pass instant.
+    pub(super) fn has_presentable_cursor_change_at(
+        &self,
+        now: neomacs_display_protocol::frame_time::EventTime,
+    ) -> bool {
+        self.lifecycle.is_active() && self.render.has_presentable_cursor_change_at(now)
     }
 
     pub fn window(&self) -> Option<&Arc<dyn Window>> {
@@ -1958,6 +2152,7 @@ impl FrameKey {
 
 /// Manages top-level GUI frame windows in the render thread.
 pub(crate) struct GuiFrameWindowManager {
+    font_raster_options: crate::display_raster::DisplayRasterOptions,
     /// All top-level frame windows, keyed by [`FrameKey`].
     pub windows: HashMap<FrameKey, GuiFrameWindowState>,
     /// Winit WindowId → Emacs frame_id (reverse mapping for event dispatch)
@@ -1970,6 +2165,10 @@ pub(crate) struct GuiFrameWindowManager {
     pub pending_creates: Vec<PendingWindow>,
     /// Pending window destruction requests
     pub pending_destroys: Vec<u64>,
+    /// Activation requested for the primary window before native realization.
+    /// The primary window lives in `windows` under a pending lifecycle, not in
+    /// `pending_creates`.
+    pub(super) pending_primary_focus: bool,
     /// Native chrome defaults applied to future secondary frame windows.
     pub(super) chrome_defaults: WindowChrome,
     /// Whether future secondary frame windows should start with FPS enabled.
@@ -1991,21 +2190,33 @@ pub(crate) struct PendingWindow {
     pub visibility: WindowVisibility,
     /// Outer position requested before the native window exists.
     pub position: Option<(i32, i32)>,
+    /// Activation requested before the native window exists.
+    pub focus: bool,
 }
 
 impl GuiFrameWindowManager {
     pub fn new() -> Self {
         Self {
+            font_raster_options: Default::default(),
             windows: HashMap::new(),
             winit_to_emacs: HashMap::new(),
             primary_emacs_frame_id: None,
             primary_winit_id: None,
             pending_creates: Vec::new(),
             pending_destroys: Vec::new(),
+            pending_primary_focus: false,
             chrome_defaults: WindowChrome::default(),
             fps_enabled: false,
             option_as_alt: neomacs_display_protocol::OptionAsAltShape::Both,
         }
+    }
+
+    pub(super) fn set_font_raster_options(
+        &mut self,
+        options: crate::display_raster::DisplayRasterOptions,
+    ) {
+        self.font_raster_options = options;
+        self.for_each_top_level_window_mut(|state| state.render.set_font_raster_options(options));
     }
 
     pub(super) fn cursor_target_for_frame(
@@ -2046,6 +2257,8 @@ impl GuiFrameWindowManager {
             ws.render.set_emacs_frame_id(emacs_frame_id);
         }
         self.sync_primary_mapping();
+        #[cfg(target_os = "macos")]
+        super::macos_quit_redirect::refresh_frame_views(self);
     }
 
     #[allow(dead_code)] // used by the frame-window manager tests
@@ -2073,12 +2286,16 @@ impl GuiFrameWindowManager {
         self.windows.get_mut(&self.primary_frame_key())
     }
 
-    pub(super) fn set_primary_pending(&mut self, window_state: GuiFrameWindowState) {
+    pub(super) fn set_primary_pending(&mut self, mut window_state: GuiFrameWindowState) {
+        window_state
+            .render
+            .set_font_raster_options(self.font_raster_options);
         self.windows.insert(FrameKey::Pending, window_state);
         self.sync_primary_mapping();
     }
 
     pub(super) fn populate_primary_native(&mut self, mut native: GuiFrameNativeWindowState) {
+        let pending_focus = std::mem::take(&mut self.pending_primary_focus);
         native.refresh_content_geometry();
         let key = self.primary_frame_key();
         if let Some(window_state) = self.windows.get_mut(&key) {
@@ -2100,9 +2317,16 @@ impl GuiFrameWindowManager {
             if let Some((x, y)) = pending_position {
                 window_state.set_outer_position(x, y);
             }
+            if pending_focus && let Some(window) = window_state.window() {
+                // Activation requested before the primary window existed;
+                // GNU's Fx_focus_frame focuses an already-created window.
+                window.focus_window();
+            }
             window_state.render.set_surface_state(surface_state);
             self.sync_primary_mapping();
         }
+        #[cfg(target_os = "macos")]
+        super::macos_quit_redirect::refresh_frame_views(self);
     }
 
     pub(super) fn take_primary_window(&mut self) -> Option<GuiFrameWindowState> {
@@ -2110,7 +2334,10 @@ impl GuiFrameWindowManager {
         if let Some(winit_id) = self.primary_winit_id.take() {
             self.winit_to_emacs.remove(&winit_id);
         }
-        self.windows.remove(&key)
+        let state = self.windows.remove(&key);
+        #[cfg(target_os = "macos")]
+        super::macos_quit_redirect::refresh_frame_views(self);
+        state
     }
 
     pub fn is_primary_winit(&self, winit_id: WindowId) -> bool {
@@ -2152,6 +2379,7 @@ impl GuiFrameWindowManager {
             override_redirect,
             visibility,
             position: None,
+            focus: false,
         });
     }
 
@@ -2175,6 +2403,59 @@ impl GuiFrameWindowManager {
             found = true;
         }
         found
+    }
+
+    /// Activate a frame's native window, GNU's `x-focus-frame` host half.
+    ///
+    /// A presented child frame activates the top-level window that owns it.
+    /// A frame whose native window does not exist yet records the request and
+    /// activates the window once it is realized; the primary window lives in
+    /// `windows` under a pending lifecycle rather than in `pending_creates`.
+    /// The latest request is authoritative: a presented activation clears
+    /// every deferred request, and a deferred activation replaces them. False
+    /// when the frame is unknown.
+    pub(super) fn focus(&mut self, emacs_frame_id: u64) -> bool {
+        let presented = self
+            .get_mut_by_presented_frame(emacs_frame_id)
+            .map(|window_state| window_state.window().cloned());
+        match presented {
+            Some(Some(window)) => {
+                window.focus_window();
+                self.clear_deferred_focus();
+                true
+            }
+            Some(None) => {
+                // The primary frame before `populate_primary_native`.
+                self.pending_primary_focus = true;
+                self.clear_pending_create_focus();
+                true
+            }
+            None => {
+                if !self
+                    .pending_creates
+                    .iter()
+                    .any(|pending| pending.emacs_frame_id == emacs_frame_id)
+                {
+                    return false;
+                }
+                self.pending_primary_focus = false;
+                for pending in self.pending_creates.iter_mut() {
+                    pending.focus = pending.emacs_frame_id == emacs_frame_id;
+                }
+                true
+            }
+        }
+    }
+
+    fn clear_deferred_focus(&mut self) {
+        self.pending_primary_focus = false;
+        self.clear_pending_create_focus();
+    }
+
+    fn clear_pending_create_focus(&mut self) {
+        for pending in self.pending_creates.iter_mut() {
+            pending.focus = false;
+        }
     }
 
     /// Move a frame's outer window, or keep the position for a window whose
@@ -2221,6 +2502,8 @@ impl GuiFrameWindowManager {
         adapter: &wgpu::Adapter,
     ) {
         let pending = std::mem::take(&mut self.pending_creates);
+        #[cfg(target_os = "macos")]
+        let refresh_views = !pending.is_empty();
         for req in pending {
             if self
                 .windows
@@ -2323,6 +2606,11 @@ impl GuiFrameWindowManager {
                     NativeTextInputPolicy::for_gui_frame().apply_to_window(window.as_ref());
                     apply_option_key_policy(window.as_ref(), self.option_as_alt);
                     apply_window_geometry_hints(window.as_ref(), req.geometry_hints);
+                    if req.focus {
+                        // Activation requested before the window existed; GNU's
+                        // Fx_focus_frame focuses a window that already exists.
+                        window.focus_window();
+                    }
 
                     let winit_id = window.id();
                     // Publish this frame's X11 window ids (if any) before the
@@ -2357,6 +2645,7 @@ impl GuiFrameWindowManager {
                         self.fps_enabled,
                         neomacs_display_protocol::frame_time::observe_platform_now(),
                     );
+                    render.set_font_raster_options(self.font_raster_options);
                     render.set_surface_state(
                         SurfaceState::from_device_size(
                             phys.width,
@@ -2423,6 +2712,10 @@ impl GuiFrameWindowManager {
                 }
             }
         }
+        #[cfg(target_os = "macos")]
+        if refresh_views {
+            super::macos_quit_redirect::refresh_frame_views(self);
+        }
     }
 
     /// Process pending window destructions, reporting the frames that went
@@ -2439,6 +2732,10 @@ impl GuiFrameWindowManager {
                 tracing::info!("Destroyed window for frame {}", frame_id);
             }
         }
+        #[cfg(target_os = "macos")]
+        if !destroyed.is_empty() {
+            super::macos_quit_redirect::refresh_frame_views(self);
+        }
         destroyed
     }
 
@@ -2450,6 +2747,8 @@ impl GuiFrameWindowManager {
         self.primary_winit_id = None;
         self.primary_emacs_frame_id = None;
         self.windows.clear();
+        #[cfg(target_os = "macos")]
+        super::macos_quit_redirect::refresh_frame_views(self);
     }
 
     /// Look up the Emacs frame_id for a winit WindowId.

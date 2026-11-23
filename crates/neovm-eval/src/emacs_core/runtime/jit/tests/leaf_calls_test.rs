@@ -11,6 +11,7 @@ use crate::emacs_core::bytecode::Vm;
 use crate::emacs_core::eval::Context;
 use crate::emacs_core::print::print_value;
 use crate::emacs_core::subr::leaf::{Containment, LEAVES, LeafEntry, LeafExit, LeafId, LeafShape};
+use neovm_value::intern::intern;
 use neovm_value::value::LambdaParams;
 
 fn lexical_fn(nargs: u32, ops: Vec<Op>, constants: Vec<Value>) -> ByteCodeFunction {
@@ -63,7 +64,10 @@ fn interpret(eval: &mut Context, f: &ByteCodeFunction, args: Vec<Value>) -> Stri
 
 fn native(ctx_ptr: *mut u8, leaf: &CompiledLeaf, args: &[Value], what: &str) -> String {
     match leaf.call(ctx_ptr, args) {
-        NativeRun::Ok(bits) => print_value(&Value::from_bits(bits)),
+        NativeRun::Ok(bits) => print_value(&unsafe {
+            /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+            Value::from_bits(bits)
+        }),
         NativeRun::Signal => flow_text(take_pending_flow().expect("flow stashed")),
         other => panic!("{what} must not leave native code: {other:?}"),
     }
@@ -430,7 +434,14 @@ fn leaf_signals_are_caught_by_a_leaf_local_handler() {
         );
         match leaf.call(ctx_ptr, &[a, b]) {
             NativeRun::Ok(bits) => {
-                assert_eq!(print_value(&Value::from_bits(bits)), want, "{op:?}")
+                assert_eq!(
+                    print_value(&unsafe {
+                        /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+                        Value::from_bits(bits)
+                    }),
+                    want,
+                    "{op:?}"
+                )
             }
             other => panic!("{op:?}: the handler must catch natively, got {other:?}"),
         }
@@ -473,7 +484,10 @@ fn leaf_site_signal_edge_keeps_the_residual_alive() {
         let l = eval.eval_str("(cons 'a 'b)").expect("improper");
         match leaf.call(ctx_ptr, &[Value::fixnum(3), l]) {
             NativeRun::Ok(bits) => {
-                let h = Value::from_bits(bits);
+                let h = unsafe {
+                    /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+                    Value::from_bits(bits)
+                };
                 assert!(h.is_cons(), "h survived");
                 assert_eq!(h.cons_car(), Value::make_int(1));
                 assert_eq!(h.cons_cdr(), Value::make_int(2));
@@ -489,6 +503,7 @@ fn leaf_site_signal_edge_keeps_the_residual_alive() {
 /// Each compiled opcode leaf site counts in the exit census.
 #[test]
 fn opcode_leaf_sites_are_counted() {
+    let _harness = crate::test_utils::unit_harness();
     let before = LEAF_STATS[LeafId::Elt.index()]
         .opcode_sites
         .load(Ordering::Relaxed);
@@ -516,7 +531,7 @@ fn bcall_fn(callee: &str, nargs: usize) -> ByteCodeFunction {
     }
     ops.push(Op::Call(nargs as u16));
     ops.push(Op::Return);
-    let mut f = lexical_fn(nargs as u32, ops, vec![Value::symbol(callee)]);
+    let mut f = lexical_fn(nargs as u32, ops, vec![Value::from_sym_id(intern(callee))]);
     f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
     f
 }
@@ -739,7 +754,7 @@ fn the_bcall_guard_declines_every_observable_protocol_step() {
     let sym = neovm_value::intern::intern("gethash");
     let expected = ev.obarray.symbol_function_id(sym).expect("fbound").bits() as u64;
     let slot = SpecSlot::at_epoch(ev.obarray.function_epoch());
-    slot.bind_subr(sym.0, expected);
+    slot.bind_subr(sym.to_raw(), expected);
     let call = |ev: &mut Context, slot: &SpecSlot| {
         // SAFETY: the test frame supplies the live `ctx` and argument words; the shim contract holds.
         unsafe {
@@ -802,7 +817,7 @@ fn the_bcall_guard_declines_every_observable_protocol_step() {
 
     // A loader-disarmed slot never re-arms.
     let disarmed = SpecSlot::at_epoch(SPEC_EPOCH_DISARMED);
-    disarmed.bind_subr(sym.0, expected);
+    disarmed.bind_subr(sym.to_raw(), expected);
     assert_eq!(call(&mut ev, &disarmed), generic, "a disarmed slot");
 }
 
@@ -851,7 +866,10 @@ fn a_bcall_leaf_signal_edge_keeps_the_residual_alive() {
     for _ in 0..3 {
         match leaf.call(ctx_ptr, &[Value::fixnum(1), Value::fixnum(5)]) {
             NativeRun::Ok(bits) => {
-                let r = Value::from_bits(bits);
+                let r = unsafe {
+                    /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+                    Value::from_bits(bits)
+                };
                 assert!(r.is_cons(), "r survived");
                 assert_eq!(r.cons_car(), Value::make_int(1));
                 assert_eq!(r.cons_cdr(), Value::make_int(2));

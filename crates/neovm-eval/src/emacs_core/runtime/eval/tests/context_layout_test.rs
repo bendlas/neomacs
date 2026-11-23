@@ -2,12 +2,25 @@
 //! rustc chose for main at e5fd507ac9, so moving GNU-global state into the
 //! World moves no field. This pins every offset; a failure means a field
 //! changed size or was added out of place, which shifts the hot set and the
-//! JIT's Context ABI.
+//! JIT's Context ABI. The later native-stack probe and bytecode-position
+//! fields are explicitly included below; test instrumentation is accounted
+//! for separately from the production layout.
 
 use super::Context;
-use crate::emacs_core::eval::data::process_state::NativeConnectObservationSlot;
+use crate::emacs_core::eval::data::minibuffer::MinibufferManager;
+use crate::emacs_core::eval::data::process_state::{
+    BackendWaitEntry, NativeConnectObservationSlot, ProcessManager, ProcessWaitBackend,
+};
+use crate::emacs_core::eval::interactive_registry::InteractiveRegistry;
+use crate::emacs_core::eval::native_stack::NativeStackProbe;
 use neovm_text::emacs_core::regex::MatchData;
 use std::mem::{offset_of, size_of};
+
+/// Offset of a private `EditRuntime` field inside `Context`.
+/// The field offset is read in neovm-edit; `edit` itself stays public.
+fn edit_field(offset_in_edit: usize) -> usize {
+    offset_of!(Context, edit) + offset_in_edit
+}
 
 #[test]
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
@@ -16,7 +29,10 @@ fn every_context_offset_is_mains() {
     // only debug/release difference: `read_mask` (`#[cfg(debug_assertions)]
     // read_mask: Cell<u64>`, text/regex/mod.rs:807, consumed by
     // `match_stats::count_first_some_read` at :1541/:1568). Context embeds
-    // MatchData inline at `match_data` (offset 2752); MatchData is 232 bytes in
+    // MatchData inline at `match_data` (offset 2816: 2824 after the 2815726c83
+    // frame-input growth, less 16 for the CommandLoop::prefix_arg removal
+    // recorded below, plus 8 for the GcRuntimeSettingsCache growth recorded
+    // below); MatchData is 232 bytes in
     // debug and 224 in release, so every later field moves by that word in a
     // debug build. Pinning the size of MatchData makes a future layout change
     // fail here instead of being absorbed by the offset adjustment.
@@ -24,26 +40,91 @@ fn every_context_offset_is_mains() {
     assert_eq!(size_of::<MatchData>(), 232, "MatchData size (debug)");
     #[cfg(not(debug_assertions))]
     assert_eq!(size_of::<MatchData>(), 224, "MatchData size (release)");
-    // Native-connect observation adds a separately typed, cfg(test)-only slot
-    // inside ProcessManager. Its owner pins the slot size at compile time, so
-    // a future change cannot be absorbed into the production layout contract.
-    let observation_extra = size_of::<NativeConnectObservationSlot>();
+    // These inline owners retain test-only state. Pin every owner and each
+    // extra independently: subtracting a measured owner size would silently
+    // accept future production or instrumentation growth. The release table
+    // predates these test adjustments (1808505616) and records production
+    // InteractiveRegistry=272, MinibufferManager=80, ProcessManager=200.
+    const INTERACTIVE_EXTRA: usize = 16; // two reverse-index usize counters
+    const MINIBUFFER_EXTRA: usize = 8; // cfg(test) max_depth: usize
+    const WAIT_GATE_EXTRA: usize = 24;
+    const OBSERVATION_EXTRA: usize = 40;
+    type WaitGate = std::sync::Mutex<Option<Box<dyn FnOnce(BackendWaitEntry) + Send>>>;
+    assert_eq!(size_of::<usize>(), 8);
+    assert_eq!(size_of::<InteractiveRegistry>(), 272 + INTERACTIVE_EXTRA);
+    assert_eq!(size_of::<MinibufferManager>(), 80 + MINIBUFFER_EXTRA);
+    assert_eq!(size_of::<WaitGate>(), WAIT_GATE_EXTRA);
+    assert_eq!(size_of::<NativeConnectObservationSlot>(), OBSERVATION_EXTRA);
+    assert_eq!(
+        size_of::<ProcessWaitBackend>(),
+        24 + WAIT_GATE_EXTRA + OBSERVATION_EXTRA
+    );
+    assert_eq!(
+        size_of::<ProcessManager>(),
+        200 + WAIT_GATE_EXTRA + OBSERVATION_EXTRA
+    );
+    // f919779a16 added two usize probe words; 8659f75255 added one bytecode
+    // accounting word (renamed to position in 69eb051e9e). These are real
+    // production fields after jit_stack_limit, so all later pins move by 24.
+    // The per-cycle collector bank moved off Context onto the heap. Removing
+    // that Duration (16 bytes) pulls `retained_frame_pins` back to the offset
+    // the Duration occupied and shrinks both Context totals by 16. No earlier
+    // offset moves. This commit re-blesses that pin.
+    //
+    // Deleted-frame keyboard pins (`retained_frame_pins`, a `Vec<Value>`,
+    // 24 bytes) stay at offset 44648. No earlier offset moves.
+    //
+    // Condition-snapshot admission is one niche-optimized pointer, and it is
+    // the trailing field. Nothing follows it, so no existing offset moves.
+    // Measured: both profiles grow by 8. Release 44664 -> 44672. Debug
+    // 44672 -> 44680. The pointer does not sit in trailing pad.
+    //
+    // 4e9d670c53 changed GcRuntimeSettingsCache from 48 to 56 bytes
+    // (`gc_cons_percentage` became Option<f64>). The cache is an inline
+    // Context field at offset 2128, so every production offset after its
+    // 56-byte extent moved +8 and both totals grew by 8: release
+    // 44696 -> 44704, debug 44704 -> 44712. The table below is in production
+    // coordinates and carries that one-word shift; the instrumentation
+    // boundaries in `adjusted` moved with it.
+    assert_eq!(size_of::<NativeStackProbe>(), 16);
+    const TEST_EXTRA: usize =
+        INTERACTIVE_EXTRA + MINIBUFFER_EXTRA + WAIT_GATE_EXTRA + OBSERVATION_EXTRA;
+    // 2815726c83 widened FrameLayoutInputState::smallest_opened_font_height from
+    // u32 to Option<u32> (+8 padded). FrameLayoutInputState sits inline inside
+    // RedisplaySignature's WorldSlot at offset 2528 (2512 after the -16
+    // below), so every field from match_data onward shifts +8 in both
+    // profiles; the Context total grows by the same single word
+    // (frame_and_buffer_state is Option<Value>, unchanged).
+    //
+    // PEER 5806 removed the never-read `CommandLoop::prefix_arg` (16 bytes)
+    // from `Context::command_loop` (offset 464). CommandLoop is stored inline
+    // by WorldSlot, so every field after command_loop, the four adjustment
+    // boundaries below, and the Context total each moved -16 in both
+    // profiles. This is a deliberate, gate-verified layout change: the JIT
+    // reads Context offsets through `offset_of!` and hashes them for AOT
+    // invalidation, so no hard-coded ABI number outlives the deletion.
+    // The automatic-composition metrics seam appends
+    // `font_glyph_metrics_fn: Option<FontGlyphMetricsFn>` (16 bytes in both
+    // profiles) after the pinned layout: it is the LAST Context field, so
+    // every field offset above and every JIT-baked offset are unchanged and
+    // only the Context total moves.  The per-method driver boxes will be
+    // collapsed into one FontDriver slot by N-font-driver-vtable.
     #[cfg(debug_assertions)]
     assert_eq!(
         size_of::<Context>(),
-        44632 + observation_extra,
-        "Context size (debug with test observer)"
+        44728 + TEST_EXTRA,
+        "Context size (debug with test instrumentation)"
     );
     #[cfg(not(debug_assertions))]
     assert_eq!(
         size_of::<Context>(),
-        44624 + observation_extra,
-        "Context size (release with test observer)"
+        44720 + TEST_EXTRA,
+        "Context size (release with test instrumentation)"
     );
     let table: &[(usize, usize, &str)] = &[
         (
-            2312,
-            offset_of!(Context, edit.combine_after_change_buffer),
+            2304,
+            edit_field(neovm_edit::test_support::offset_of_combine_after_change_buffer()),
             "combine_after_change_buffer",
         ),
         (
@@ -69,82 +150,82 @@ fn every_context_offset_is_mains() {
         ),
         (128, offset_of!(Context, threads), "threads"),
         (464, offset_of!(Context, command_loop), "command_loop"),
-        (1616, offset_of!(Context, scroll_goal), "scroll_goal"),
+        (1600, offset_of!(Context, scroll_goal), "scroll_goal"),
         (
-            1664,
+            1648,
             offset_of!(Context, materialized_face_table_source),
             "materialized_face_table_source",
         ),
         (
-            1688,
+            1672,
             offset_of!(Context, gnu_redisplay_hooks),
             "gnu_redisplay_hooks",
         ),
         (
-            2144,
+            2128,
             offset_of!(Context, gc_runtime_settings_cache),
             "gc_runtime_settings_cache",
         ),
         (
-            2192,
+            2184,
             offset_of!(Context, interpreted_closure_filter_fn),
             "interpreted_closure_filter_fn",
         ),
         (
-            2208,
+            2200,
             offset_of!(Context, in_flight_registry),
             "in_flight_registry",
         ),
         (
-            2232,
+            2224,
             offset_of!(Context, cached_standard_case_table),
             "cached_standard_case_table",
         ),
-        (2248, offset_of!(Context, edit.buffers), "buffers"),
-        (2248, offset_of!(Context, edit), "edit"),
-        (2248, offset_of!(Context, edit.buffers), "edit.buffers"),
+        (2240, offset_of!(Context, edit.buffers), "buffers"),
+        (2240, offset_of!(Context, edit), "edit"),
+        (2240, offset_of!(Context, edit.buffers), "edit.buffers"),
         (
-            2312,
-            offset_of!(Context, edit.combine_after_change_buffer),
+            2304,
+            edit_field(neovm_edit::test_support::offset_of_combine_after_change_buffer()),
             "edit.combine_after_change_buffer",
         ),
         (
-            2328,
-            offset_of!(Context, edit.combine_after_change_list),
+            2320,
+            edit_field(neovm_edit::test_support::offset_of_combine_after_change_list()),
             "edit.combine_after_change_list",
         ),
         (
-            2352,
-            offset_of!(Context, edit.last_overlay_modification_hooks),
+            2344,
+            edit_field(neovm_edit::test_support::offset_of_last_overlay_modification_hooks()),
             "edit.last_overlay_modification_hooks",
         ),
         (
-            2376,
-            offset_of!(Context, edit.interval_insert_behind_hooks),
+            2368,
+            edit_field(neovm_edit::test_support::offset_of_interval_insert_behind_hooks()),
             "edit.interval_insert_behind_hooks",
         ),
         (
-            2384,
-            offset_of!(Context, edit.interval_insert_in_front_hooks),
+            2376,
+            edit_field(neovm_edit::test_support::offset_of_interval_insert_in_front_hooks()),
             "edit.interval_insert_in_front_hooks",
         ),
         (
-            2392,
+            2384,
             offset_of!(Context, window_layout_query_adapter),
             "window_layout_query_adapter",
         ),
         (
-            2416,
+            2408,
             offset_of!(Context, pending_menu_bar_popup_anchor),
             "pending_menu_bar_popup_anchor",
         ),
         (
-            2504,
+            2496,
             offset_of!(Context, code_conversion_workspace),
             "code_conversion_workspace",
         ),
         (
-            2520,
+            2512,
             offset_of!(Context, last_redisplay_signature),
             "last_redisplay_signature",
         ),
@@ -169,13 +250,13 @@ fn every_context_offset_is_mains() {
             "load_read_cursors",
         ),
         (
-            2352,
-            offset_of!(Context, edit.last_overlay_modification_hooks),
+            2344,
+            edit_field(neovm_edit::test_support::offset_of_last_overlay_modification_hooks()),
             "last_overlay_modification_hooks",
         ),
         (
-            2328,
-            offset_of!(Context, edit.combine_after_change_list),
+            2320,
+            edit_field(neovm_edit::test_support::offset_of_combine_after_change_list()),
             "combine_after_change_list",
         ),
         (3192, offset_of!(Context, bookmarks), "bookmarks"),
@@ -355,13 +436,13 @@ fn every_context_offset_is_mains() {
             "unwind_cleanup_depth",
         ),
         (
-            2376,
-            offset_of!(Context, edit.interval_insert_behind_hooks),
+            2368,
+            edit_field(neovm_edit::test_support::offset_of_interval_insert_behind_hooks()),
             "interval_insert_behind_hooks",
         ),
         (
-            2384,
-            offset_of!(Context, edit.interval_insert_in_front_hooks),
+            2376,
+            edit_field(neovm_edit::test_support::offset_of_interval_insert_in_front_hooks()),
             "interval_insert_in_front_hooks",
         ),
         (
@@ -494,194 +575,213 @@ fn every_context_offset_is_mains() {
         ),
         (
             10896,
+            offset_of!(Context, native_stack_probe),
+            "native_stack_probe",
+        ),
+        (
+            10912,
+            offset_of!(Context, bytecode_stack_position),
+            "bytecode_stack_position",
+        ),
+        (
+            10920,
             offset_of!(Context, jit_stack_scratch),
             "jit_stack_scratch",
         ),
-        (10952, offset_of!(Context, next_resume_id), "next_resume_id"),
-        (10960, offset_of!(Context, owner), "owner"),
+        (10976, offset_of!(Context, next_resume_id), "next_resume_id"),
+        (10984, offset_of!(Context, owner), "owner"),
         (
-            10968,
+            10992,
             offset_of!(Context, apply_fast_path_epoch),
             "apply_fast_path_epoch",
         ),
         (
-            10976,
+            11000,
             offset_of!(Context, form_head_cache),
             "form_head_cache",
         ),
         (
-            43744,
+            43768,
             offset_of!(Context, lexenv_assq_cache),
             "lexenv_assq_cache",
         ),
         (
-            44256,
+            44280,
             offset_of!(Context, lexenv_special_cache),
             "lexenv_special_cache",
         ),
         (
-            44512,
+            44536,
             offset_of!(Context, macro_expansion_scope_depth),
             "macro_expansion_scope_depth",
         ),
         (
-            44520,
+            44544,
             offset_of!(Context, macro_expansion_mutation_epoch),
             "macro_expansion_mutation_epoch",
         ),
         (
-            44528,
+            44552,
             offset_of!(Context, macro_expand_calls),
             "macro_expand_calls",
         ),
         (
-            44536,
+            44560,
             offset_of!(Context, macro_expand_total_us),
             "macro_expand_total_us",
         ),
         (
-            44544,
+            44568,
             offset_of!(Context, internal_interpreter_environment_symbol),
             "internal_interpreter_environment_symbol",
         ),
         (
-            44548,
+            44572,
             offset_of!(Context, quit_flag_symbol),
             "quit_flag_symbol",
         ),
         (
-            44552,
+            44576,
             offset_of!(Context, inhibit_quit_symbol),
             "inhibit_quit_symbol",
         ),
         (
-            44556,
+            44580,
             offset_of!(Context, throw_on_input_symbol),
             "throw_on_input_symbol",
         ),
         (
-            44560,
+            44584,
             offset_of!(Context, kill_emacs_symbol),
             "kill_emacs_symbol",
         ),
-        (44564, offset_of!(Context, attention), "attention"),
+        (44588, offset_of!(Context, attention), "attention"),
         (
-            44568,
+            44592,
             offset_of!(Context, noninteractive_symbol),
             "noninteractive_symbol",
         ),
         (
-            44572,
+            44596,
             offset_of!(Context, symbols_with_pos_enabled_symbol),
             "symbols_with_pos_enabled_symbol",
         ),
         (
-            44576,
+            44600,
             offset_of!(Context, print_symbols_bare_symbol),
             "print_symbols_bare_symbol",
         ),
         (
-            44580,
+            44604,
             offset_of!(Context, load_read_stream_token),
             "load_read_stream_token",
         ),
         (
-            44584,
+            44608,
             offset_of!(Context, _reserved_debugging_output_file),
             "_reserved_debugging_output_file",
         ),
         (
-            44588,
+            44612,
             offset_of!(Context, compiler_function_overrides_symbol),
             "compiler_function_overrides_symbol",
         ),
         (
-            44592,
+            44616,
             offset_of!(Context, after_pdump_load_hook_pending),
             "after_pdump_load_hook_pending",
         ),
-        (44593, offset_of!(Context, noninteractive), "noninteractive"),
+        (44617, offset_of!(Context, noninteractive), "noninteractive"),
         (
-            44594,
+            44618,
             offset_of!(Context, symbols_with_pos_enabled),
             "symbols_with_pos_enabled",
         ),
         (
-            44595,
+            44619,
             offset_of!(Context, print_symbols_bare),
             "print_symbols_bare",
         ),
         (
-            44596,
+            44620,
             offset_of!(Context, _reserved_message_log_need_newline),
             "_reserved_message_log_need_newline",
         ),
         (
-            44597,
+            44621,
             offset_of!(Context, echo_area_resize_exact_pending),
             "echo_area_resize_exact_pending",
         ),
         (
-            44598,
+            44622,
             offset_of!(Context, _reserved_message_buf_print),
             "_reserved_message_buf_print",
         ),
-        (44599, offset_of!(Context, shutdown_phase), "shutdown_phase"),
+        (44623, offset_of!(Context, shutdown_phase), "shutdown_phase"),
         (
-            44600,
+            44624,
             offset_of!(Context, _reserved_input_mode_interrupt),
             "_reserved_input_mode_interrupt",
         ),
         (
-            44601,
+            44625,
             offset_of!(Context, waiting_for_user_input),
             "waiting_for_user_input",
         ),
-        (44602, offset_of!(Context, gc_pending), "gc_pending"),
+        (44626, offset_of!(Context, gc_pending), "gc_pending"),
         (
-            44603,
+            44627,
             offset_of!(Context, gc_driver_active),
             "gc_driver_active",
         ),
-        (44604, offset_of!(Context, gc_stress), "gc_stress"),
+        (44628, offset_of!(Context, gc_stress), "gc_stress"),
         (
-            44605,
+            44629,
             offset_of!(Context, compiler_function_overrides_active),
             "compiler_function_overrides_active",
         ),
         (
-            44606,
+            44630,
             offset_of!(Context, macro_perf_enabled),
             "macro_perf_enabled",
         ),
-        (44607, offset_of!(Context, custom), "custom"),
+        (44631, offset_of!(Context, custom), "custom"),
         (
-            44608,
+            44632,
             offset_of!(Context, frame_and_buffer_state),
             "frame_and_buffer_state",
         ),
         (
-            44607,
+            44631,
             offset_of!(Context, loadup_dump_mode),
             "loadup_dump_mode",
         ),
+        (
+            44648,
+            offset_of!(Context, retained_frame_pins),
+            "retained_frame_pins",
+        ),
+        (
+            44672,
+            offset_of!(Context, condition_snapshots),
+            "condition_snapshots",
+        ),
     ];
-    // The table pins the shipped release layout. A debug build adds MatchData's
-    // extra word to every field after `match_data`; derive that shift from the
-    // measured type sizes rather than hard-coding it. The cfg(test) native
-    // connect slot shifts only fields after ProcessManager; every original
-    // production offset remains pinned in the table.
-    let match_data = offset_of!(Context, match_data);
-    let processes = offset_of!(Context, processes);
+    // Adjust only for independently pinned test/debug storage. Boundaries
+    // use the table's production coordinates, never actual shifted offsets.
+    // WorldSlot reserves its T's full size, so inline owner instrumentation
+    // shifts exactly the later fields, while every production pin stays fixed.
     let debug_extra = size_of::<MatchData>() - 224;
     let adjusted = |pinned: usize| {
-        let debug_shift = if pinned > match_data { debug_extra } else { 0 };
-        let observation_shift = if pinned > processes {
-            observation_extra
-        } else {
-            0
-        };
-        pinned + debug_shift + observation_shift
+        pinned
+            + if pinned > 2816 { debug_extra } else { 0 }
+            + if pinned > 3296 { INTERACTIVE_EXTRA } else { 0 }
+            + if pinned > 3568 { MINIBUFFER_EXTRA } else { 0 }
+            + if pinned > 9152 {
+                WAIT_GATE_EXTRA + OBSERVATION_EXTRA
+            } else {
+                0
+            }
     };
     let moved: Vec<String> = table
         .iter()

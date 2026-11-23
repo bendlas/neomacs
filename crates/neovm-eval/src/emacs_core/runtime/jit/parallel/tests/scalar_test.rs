@@ -1,5 +1,5 @@
+use super::execution_fixtures::{ExecutionTestHomes, with_test_prepared_execution};
 use super::*;
-use neovm_value::tagged::gc::{ExecutionTestHomes, with_test_prepared_execution};
 use neovm_value::tagged::value::{Fixnum, TaggedValue};
 
 fn with_scalar(
@@ -50,6 +50,12 @@ pub(crate) fn compiled_entry_manifest() -> Result<(), String> {
     )
 }
 
+#[test]
+fn nmjit_n4_compiled_entry_manifest() {
+    let _harness = crate::test_utils::unit_harness();
+    compiled_entry_manifest().unwrap();
+}
+
 fn samples() -> [ImmediateResult; 6] {
     [
         ImmediateResult::Nil,
@@ -63,6 +69,7 @@ fn samples() -> [ImmediateResult; 6] {
 
 #[test]
 fn nmjit_n4_scalar_constant_returns_in_resident_home() {
+    let _harness = crate::test_utils::unit_harness();
     for expected in samples() {
         with_scalar(
             ScalarProgram::Constant(expected),
@@ -78,6 +85,7 @@ fn nmjit_n4_scalar_constant_returns_in_resident_home() {
 
 #[test]
 fn nmjit_n4_scalar_argument_returns_in_resident_home() {
+    let _harness = crate::test_utils::unit_harness();
     with_scalar(
         ScalarProgram::Argument,
         |code, admission, run, destination| {
@@ -92,6 +100,7 @@ fn nmjit_n4_scalar_argument_returns_in_resident_home() {
 
 #[test]
 fn nmjit_n4_scalar_stale_home_refuses_before_native_entry() {
+    let _harness = crate::test_utils::unit_harness();
     with_scalar(
         ScalarProgram::Constant(ImmediateResult::True),
         |code, admission, run, destination| {
@@ -114,6 +123,7 @@ fn nmjit_n4_scalar_stale_home_refuses_before_native_entry() {
 
 #[test]
 fn nmjit_n4_scalar_code_uses_fresh_activations() {
+    let _harness = crate::test_utils::unit_harness();
     with_scalar(
         ScalarProgram::Argument,
         |code, admission, run, destination| {
@@ -157,6 +167,7 @@ fn nmjit_n4_scalar_status_decode_is_total() {
 
 #[test]
 fn nmjit_n4_scalar_compile_drop_without_entry() {
+    let _harness = crate::test_utils::unit_harness();
     // Code prepared with the real exclusive witness, never entered, then freed
     // only after the fixture returns its collector/keeper and finishes the era.
     with_scalar(
@@ -197,12 +208,11 @@ fn assert_slot_probe(index: usize) {
         |code, admission, run, home| {
             let covered = admission
                 .with_activation(run, home, |activation| {
-                    let view = activation.table_view();
-                    let table = view.table();
-                    index < table.slots().get()
-                        && table
-                            .chunk((index / table.chunk_slots().get()).into())
-                            .is_some()
+                    // Copied census of the same published table. A chunk is
+                    // present exactly when its index is below the chunk count.
+                    let (slots, chunks, chunk_slots, _) =
+                        activation.published_table_census_for_test();
+                    index < slots && index / chunk_slots < chunks
                 })
                 .unwrap();
             code.run(admission, run, home, ImmediateResult::Nil)
@@ -237,6 +247,7 @@ fn assert_slot_probe(index: usize) {
 
 #[test]
 fn nmjit_n4_native_descriptor_first_and_chunk_boundary() {
+    let _harness = crate::test_utils::unit_harness();
     // Use the backing's own chunk-size definition, then compare with the
     // actual immutable table rather than assuming the fixture's chunk count.
     let chunk = neovm_value::symbol::OBARRAY_CHUNK_SLOTS;
@@ -247,6 +258,7 @@ fn nmjit_n4_native_descriptor_first_and_chunk_boundary() {
 
 #[test]
 fn nmjit_n4_native_descriptor_large_slot_is_a_total_miss() {
+    let _harness = crate::test_utils::unit_harness();
     for index in [usize::MAX, usize::MAX - 1, usize::MAX / 2] {
         assert_slot_probe(index);
     }
@@ -260,7 +272,16 @@ fn nmjit_n4_native_descriptor_source_guard_test() {
     );
     assert_eq!(native.matches(".atomic_load(").count(), 1);
     assert!(native.contains("activation.publication()"));
-    assert!(execution.contains("pub(crate) fn publication(&self) -> PublicationView<'_>"));
+    // The value extraction (7b915d972c98, TOKEN-USE A3 ledger row)
+    // made this cross-crate consumer public. Authority still comes from the
+    // borrowed activation: the view lifetime stays tied to `&self`, and the
+    // accessor returns only the registry's immutable publication slot.
+    assert!(
+        execution.contains("#[doc(hidden)]\n    pub fn publication(&self) -> PublicationView<'_>")
+    );
+    assert!(execution.contains(
+        "pub fn publication(&self) -> PublicationView<'_> {\n        self.registry.symbols.tables.publication()\n    }"
+    ));
     assert!(!native.contains("spine_addr"));
     assert!(!native.contains("initial_symbols"));
 }

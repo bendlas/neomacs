@@ -11,8 +11,8 @@ use neovm_core::window::DisplayFrameExt;
 use neovm_core::window::DisplayFrameManagerExt;
 use std::cell::{Cell, RefCell};
 
-use neomacs_display_protocol::SealedFramePresentation;
 use neomacs_display_protocol::glyph_matrix::FrameDisplayState;
+use neomacs_display_protocol::{GraphicalDisplayIdentity, SealedFramePresentation};
 use neomacs_layout_engine::LayoutEngine;
 use neomacs_layout_engine::engine::{
     FrameLayoutAttempt, WindowLayoutQueryEngine, WindowLayoutQuerySeed,
@@ -20,6 +20,7 @@ use neomacs_layout_engine::engine::{
 use neomacs_layout_engine::font::metrics::FontMetricsService;
 use neomacs_layout_engine::font::sizing::FontSizing;
 use neovm_core::emacs_core::eval::Context;
+use neovm_core::emacs_core::{Value, error::EvalResult};
 use neovm_core::window::geometry::{PresentationActivateError, PresentationId};
 use neovm_core::window::{FrameId, WindowId, WindowLayoutQueryOutcome};
 
@@ -129,6 +130,9 @@ pub struct RedisplayRuntime {
     query_seed: RefCell<WindowLayoutQuerySeed>,
     cosmic_metrics_enabled: Cell<bool>,
     font_sizing: Cell<FontSizing>,
+    /// One frontend connection shared by presentation, reentrant queries and
+    /// shaping. The runtime is already boxed behind the existing TLS handle.
+    display_identity: RefCell<Option<GraphicalDisplayIdentity>>,
 }
 
 impl RedisplayRuntime {
@@ -175,7 +179,23 @@ impl RedisplayRuntime {
             shaping_metrics: RefCell::new(FontMetricsService::new()),
             cosmic_metrics_enabled: Cell::new(false),
             font_sizing: Cell::new(FontSizing::native_gui()),
+            display_identity: RefCell::new(None),
         }
+    }
+
+    /// Bind every evaluator-thread font opener to this native connection.
+    /// Standalone and detached measurement services remain unbound.
+    pub fn set_display_identity(&self, identity: GraphicalDisplayIdentity) {
+        self.engine
+            .borrow_mut()
+            .set_display_identity(identity.clone());
+        self.shaping_metrics
+            .borrow_mut()
+            .set_display_identity(identity.clone());
+        if let Some(engine) = self.reentrant_query_engine.borrow_mut().as_mut() {
+            engine.set_display_identity(identity.clone());
+        }
+        *self.display_identity.borrow_mut() = Some(identity);
     }
 
     pub fn enable_cosmic_metrics(&self) {
@@ -188,6 +208,9 @@ impl RedisplayRuntime {
         let mut query_engine = self.reentrant_query_engine.borrow_mut();
         let engine =
             query_engine.get_or_insert_with(WindowLayoutQueryEngine::new_without_font_metrics);
+        if let Some(identity) = self.display_identity.borrow().as_ref() {
+            engine.set_display_identity(identity.clone());
+        }
         engine.enable_cosmic_metrics();
         engine.set_font_sizing(self.font_sizing.get());
         engine.synchronize(self.query_seed.borrow().clone());
@@ -235,6 +258,40 @@ impl RedisplayRuntime {
         )
     }
 
+    /// The installed `font->driver->text_extents` seam (GNU
+    /// `font_fill_lglyph_metrics`): encoded code and unshaped extents for
+    /// one character of an opened font object.  Uses the same disjoint
+    /// shaping-metrics instance the shaping driver uses, so a call from a
+    /// gstring constructor during a layout/redisplay borrow cannot conflict
+    /// with the engine.
+    pub fn glyph_text_metrics(
+        &self,
+        font: neovm_core::Value,
+        ch: u32,
+    ) -> Option<neovm_core::display_vocab::GlyphTextMetrics> {
+        let (family, pixel_size) =
+            neovm_core::emacs_core::font::font_object_family_and_pixel_size(&font)?;
+        let ch = char::from_u32(ch)?;
+        let selection = neomacs_layout_engine::font::metrics::RealizedFaceFontSelection::new(
+            &family,
+            400,
+            false,
+            pixel_size as f32,
+        );
+        let metrics = self
+            .shaping_metrics
+            .borrow_mut()
+            .gstring_glyph_metrics_for_realized_face_char(ch, selection)?;
+        Some(neovm_core::display_vocab::GlyphTextMetrics {
+            code: metrics.code,
+            width: metrics.extents.advance_px as i64,
+            lbearing: metrics.extents.lbearing_px as i64,
+            rbearing: metrics.extents.rbearing_px as i64,
+            ascent: metrics.extents.ascent_px as i64,
+            descent: metrics.extents.descent_px as i64,
+        })
+    }
+
     /// Produce one logical frame through the presentation engine.
     pub fn prepare_frame(
         &self,
@@ -269,19 +326,40 @@ impl RedisplayRuntime {
         }
     }
 
-    /// Prepare only mini/echo geometry before the owned hook pass. This uses
-    /// the exclusively borrowed idle presentation engine, publishes no paint
-    /// ticket, and carries a callback Flow to the enclosing transaction.
+    /// Answer a nested preparation using the geometry already committed in
+    /// Context. The caller has stored the echo text; an active producer must
+    /// keep its window bounds and starts stable until its walk finishes.
+    ///
+    /// Nil is the ordinary unchanged-height result. The next complete
+    /// redisplay still requests mini geometry and runs the full producer.
+    /// A whole-pass lease can use this answer without borrowing its engine.
+    pub fn retain_committed_minibuffer_geometry() -> EvalResult {
+        Ok(Value::NIL)
+    }
+
+    /// Prepare only mini/echo geometry before the owned hook pass. An idle
+    /// engine runs the full producer; a nested request keeps committed
+    /// geometry. Neither answer publishes a paint ticket. Producer Flow still
+    /// belongs to the enclosing transaction.
     pub fn prepare_minibuffer_geometry(
         &self,
         evaluator: &mut Context,
         request: neovm_core::emacs_core::eval::RedisplayMiniGeometryRequest,
     ) -> Result<neovm_core::emacs_core::Value, neovm_core::emacs_core::error::Flow> {
-        let mut engine = self.engine.try_borrow_mut().map_err(|_| {
-            evaluator.failed_redisplay_mini_preparation(
-                neovm_core::emacs_core::eval::RedisplayMiniPreparationFailure::PresentationBorrowed,
-            )
-        })?;
+        let Ok(mut engine) = self.engine.try_borrow_mut() else {
+            // A fontification callback in a synchronous window-end query can
+            // rebind inhibit-redisplay and call message. GNU accepts a
+            // same-height message here; a Rust borrow conflict is not a Lisp
+            // error and cannot authorize a second preparatory row walk.
+            // A taller message remains a known divergence: GNU grows the mini
+            // window synchronously, echo_area_display runs redisplay_internal,
+            // and dsafe__call throws to top-level so window-end never returns.
+            // This committed answer returns without growing. Follow-up
+            // N-mini-taller-message pairs a two-line message with
+            // resize-mini-windows=t, records mini height inside the callback,
+            // and distinguishes top-level exit from normal query completion.
+            return Self::retain_committed_minibuffer_geometry();
+        };
         engine.prepare_minibuffer_geometry(evaluator, request)
     }
 
@@ -337,6 +415,9 @@ impl RedisplayRuntime {
             } else {
                 WindowLayoutQueryEngine::new_without_font_metrics()
             };
+            if let Some(identity) = self.display_identity.borrow().as_ref() {
+                engine.set_display_identity(identity.clone());
+            }
             engine.set_font_sizing(self.font_sizing.get());
             engine.synchronize(self.query_seed.borrow().clone());
             engine

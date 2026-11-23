@@ -86,7 +86,7 @@ impl TaggedValueBytecodeExt for TaggedValue {
     /// data. Everything that reads bytecode data routes through this (the
     /// architecture test pins it), so a stub can never leak empty vectors.
     fn get_bytecode_data(self) -> Option<&'static super::ByteCodeFunction> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         neovm_value::value::note_bytecode_data_access();
         // Observe before the header and data projections, which share this
         // identity and have no intervening Lisp call or write.
@@ -116,7 +116,7 @@ impl TaggedValueBytecodeExt for TaggedValue {
     #[inline(always)]
     fn get_bytecode_data_unobserved(self) -> Option<&'static super::ByteCodeFunction> {
         debug_assert!(!neovm_value::tagged::collection_reads::is_active());
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         neovm_value::value::note_bytecode_data_access();
         if !self.is_veclike() {
             return None;
@@ -159,7 +159,7 @@ impl TaggedValueBytecodeExt for TaggedValue {
     #[inline(always)]
     fn bytecode_data_typechecked_by_caller(self) -> &'static super::ByteCodeFunction {
         debug_assert_eq!(self.veclike_type(), Some(VecLikeType::ByteCode));
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         neovm_value::value::note_bytecode_data_access();
         let ptr = (self.bits() & !TAG_MASK) as *const ByteCodeObj;
         // SAFETY: the caller's type proof (debug-asserted above) establishes
@@ -187,7 +187,7 @@ impl TaggedValueBytecodeExt for TaggedValue {
     #[inline(always)]
     unsafe fn bytecode_data_materialized_by_caller(self) -> &'static super::ByteCodeFunction {
         debug_assert_eq!(self.veclike_type(), Some(VecLikeType::ByteCode));
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         neovm_value::value::note_bytecode_data_access();
         let ptr = (self.bits() & !TAG_MASK) as *const ByteCodeObj;
         // SAFETY: the caller's type and materialization proofs (debug-asserted)
@@ -301,6 +301,11 @@ pub(crate) trait TaggedValueBytecodePolicyExt {
     fn bytecode_slot_object(self, slot: ByteCodeSlotObject) -> Option<Value>;
 
     fn bytecode_slot_object_if_created(self, slot: ByteCodeSlotObject) -> Option<Value>;
+
+    /// The typed slot source every Lisp-visible reader must consult: `None`
+    /// when `self` is not byte code, otherwise `Native` or the materialized
+    /// GNU slot vector.
+    fn bytecode_slot_source(self) -> Option<neovm_value::tagged::header::ClosureSlotSource>;
 }
 
 impl TaggedValueBytecodePolicyExt for TaggedValue {
@@ -370,6 +375,15 @@ impl TaggedValueBytecodePolicyExt for TaggedValue {
         // SAFETY: a live byte-code object (the type test above).
         let cached = unsafe { (*ptr).slot_objects.get(slot) };
         (!cached.is_nil()).then_some(cached)
+    }
+
+    fn bytecode_slot_source(self) -> Option<neovm_value::tagged::header::ClosureSlotSource> {
+        if self.veclike_type()? != VecLikeType::ByteCode {
+            return None;
+        }
+        let ptr = self.as_veclike_ptr().unwrap() as *const ByteCodeObj;
+        // SAFETY: a live byte-code object (the type test above).
+        Some(unsafe { (*ptr).slot_objects.slot_source() })
     }
 }
 

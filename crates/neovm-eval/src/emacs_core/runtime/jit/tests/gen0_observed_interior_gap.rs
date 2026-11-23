@@ -230,7 +230,8 @@ fn gen0_native_exact_cons_and_large_gap_both_survive_alternating_stores() {
     let old_address = owners[1].bits() & !TAG_MASK;
     let initial = compiled_observation_gate(context.tagged_heap.collection_dump_window());
     assert_eq!(
-        initial.single_cons, old_address,
+        initial.single_cons_for_test(),
+        old_address,
         "the first tiny-gap miss prepares an exact exemption"
     );
     assert_eq!(
@@ -241,7 +242,8 @@ fn gen0_native_exact_cons_and_large_gap_both_survive_alternating_stores() {
     native(&mut context, &setcdr, &[owners[5], Value::make_int(12)]);
     let learned = compiled_observation_gate(context.tagged_heap.collection_dump_window());
     assert_eq!(
-        learned.single_cons, old_address,
+        learned.single_cons_for_test(),
+        old_address,
         "the large-gap miss preserves the exact exemption"
     );
     assert_eq!(
@@ -250,7 +252,7 @@ fn gen0_native_exact_cons_and_large_gap_both_survive_alternating_stores() {
         "the second publication retains the exact native word"
     );
     let gap = learned
-        .excluded
+        .excluded_for_test()
         .expect("the larger empty interval is retained");
     assert!(gap.covers(owners[5].bits() & !TAG_MASK));
     assert!(!gap.covers(old_address));
@@ -298,7 +300,8 @@ fn gen0_native_two_store_leaf_closes_only_the_first_read_owner() {
     let _mode = ObservedMode;
     // No initial collection: both physical empty intervals come from this
     // retained bump sequence rather than unrelated recycled cells.
-    let mut context = crate::test_utils::with_legacy_gc(Context::new);
+    let mut context =
+        crate::test_utils::with_legacy_gc(|| Context::new(crate::test_utils::unit_runtime()));
     context.gc_stress = false;
     context.tagged_heap.set_gc_threshold(usize::MAX);
     assert!(!context.tagged_heap.tagged_heap_generational_enabled());
@@ -362,10 +365,10 @@ fn gen0_native_two_store_leaf_closes_only_the_first_read_owner() {
         Value::make_int(12)
     );
     let learned = compiled_observation_gate(context.tagged_heap.collection_dump_window());
-    assert_eq!(learned.single_cons, owners[1].bits() & !TAG_MASK);
+    assert_eq!(learned.single_cons_for_test(), owners[1].bits() & !TAG_MASK);
     assert!(
         learned
-            .excluded
+            .excluded_for_test()
             .expect("the second owner has a range proof")
             .covers(owners[5].bits() & !TAG_MASK)
     );

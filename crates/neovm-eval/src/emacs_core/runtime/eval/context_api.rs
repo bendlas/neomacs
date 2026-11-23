@@ -151,6 +151,18 @@ impl Context {
         &self.obarray
     }
 
+    /// Publish an existing canonical `SymId` as an obarray member and return
+    /// it as a Value.
+    ///
+    /// Use when the id was resolved earlier (for example a priority list of
+    /// category ids) and GNU interns the name at publication. A non-canonical
+    /// `make-symbol` id is left uninterned, as in GNU.
+    #[inline]
+    pub(crate) fn intern_member_id_value(&mut self, id: SymId) -> Value {
+        self.obarray.ensure_interned_global_id(id);
+        Value::from_sym_id(id)
+    }
+
     /// R-b (PC11-F f1): the Context's tagged-heap view. The field this reads
     /// narrows to `pub(crate)`; cross-crate test code uses this accessor.
     #[doc(hidden)]
@@ -417,7 +429,8 @@ impl Context {
     /// lookup (buffer-local, then `buffer_defaults`) — the obarray value cell of
     /// a forwarded slot var is always nil, so the resolver must read the default
     /// slot directly.
-    pub fn buffer_default_value(&self, name: &str) -> Option<Value> {
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    pub(crate) fn buffer_default_value(&self, name: &str) -> Option<Value> {
         // GNU default read: BVAR (&buffer_defaults, slot) for a slot-backed
         // per-buffer variable (src/buffer.c:1116, 2289); for any other
         // variable the obarray default cell is GNU's Fdefault_value.
@@ -677,6 +690,62 @@ impl Context {
     #[inline]
     pub fn jit_stack_limit_for_test(&self) -> usize {
         self.jit_stack_limit
+    }
+
+    /// Copied GC-driver activity flag (widening-hub read view; the write
+    /// path stays `test_support::authority::set_gc_driver_active_for_test`).
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    #[inline]
+    pub fn gc_driver_active_for_test(&self) -> bool {
+        self.gc_driver_active
+    }
+
+    /// The JIT root stack, observed as a slice (widening-hub read view; the
+    /// field stays pub(crate)).
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    #[inline]
+    pub fn jit_root_stack_for_test(&self) -> &[Value] {
+        &self.jit_root_stack
+    }
+
+    /// The eval temp-root stack, observed as a slice (widening-hub read
+    /// view; the field is private in every arm).
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    #[inline]
+    pub fn eval_temp_roots_for_test(&self) -> &[Value] {
+        &self.eval_temp_roots
+    }
+
+    /// Whether the default owner slot for `projection` holds no value
+    /// (widening-hub observed read; the owner slot, slab and channel enums
+    /// stay crate-private).
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    #[inline]
+    pub fn owner_slot_value_is_none_for_test(
+        &self,
+        projection: &neovm_value::forward::ThreadProjectionDescriptor,
+    ) -> bool {
+        self.owner
+            .slab()
+            .and_then(|slab| {
+                slab.slot(projection.index(), super::owner_bindings::Channel::Default)
+                    .value()
+            })
+            .is_none()
+    }
+
+    /// Whether this Context runs Green threading (widening-hub observed
+    /// read; LEAD #1877(2) keeps `ThreadingMode` private, so this names the
+    /// one observation the moved tests need instead of the enum).
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    #[inline]
+    pub fn threading_mode_is_green_for_test(&self) -> bool {
+        self.threading_mode() == super::admission::ThreadingMode::Green
     }
 
     /// Typed GC-root push for a Rust-local fixture the collector cannot see.
@@ -1078,6 +1147,69 @@ impl Context {
     ) -> &mut std::collections::HashMap<neovm_value::display_vocab::GstringShapeCacheKey, Value>
     {
         &mut self.gstring_shape_cache
+    }
+
+    /// Process-wide monotonic source for a cached gstring's ID.
+    ///
+    /// GNU stores the header with `hash_put` and uses the returned table index
+    /// as the ID (`composition_gstring_put_cache`, src/composite.c:651-668).
+    /// That value is only ever tested for non-nil — it marks the gstring as
+    /// already shaped so `autocmp_chars` skips the rule (src/composite.c:973)
+    /// — so Neomacs only needs a unique non-nil fixnum.  A counter is O(1); the
+    /// previous maximum-live-ID scan was O(entries) per `font-shape-gstring`,
+    /// and an ID is never reused after `clear-composition-cache` / `close-font`
+    /// removes its entry.
+    fn next_gstring_shape_cache_id() -> i64 {
+        static NEXT_ID: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+        NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// GNU `composition_gstring_put_cache (gstring, -1)`
+    /// (src/composite.c:650-670): store a copy of GSTRING's header and of its
+    /// glyphs up to the first nil, keyed by the header, and return that copy
+    /// with its ID slot set.  The display path calls this after a rule
+    /// returns an unshaped gstring (`composition_reseat_it`,
+    /// src/composite.c:1410-1412), so the next search hits
+    /// `composition_get_gstring`'s cache and skips the rule entirely.
+    ///
+    /// A gstring that already carries an ID, or whose header cannot be
+    /// fingerprinted, is returned unchanged.  The input is not the cached
+    /// object: like GNU's copy, `eq` distinguishes them.
+    #[doc(hidden)]
+    pub fn composition_gstring_put_cache(&mut self, gstring: Value) -> Value {
+        let Some(slots) = gstring.as_vector_data() else {
+            return gstring;
+        };
+        if slots.len() < 2 || !slots[1].is_nil() {
+            return gstring;
+        }
+        let Some(header) = slots[0].as_vector_data() else {
+            return gstring;
+        };
+        let Some(key) = neovm_value::display_vocab::gstring_cache_key_from_header_slots(header)
+        else {
+            return gstring;
+        };
+        if let Some(cached) = self.gstring_shape_cache.get(&key) {
+            return cached.clone();
+        }
+        let glyph_count = slots[2..]
+            .iter()
+            .take_while(|glyph| !glyph.is_nil())
+            .count();
+        let id = Self::next_gstring_shape_cache_id();
+        let mut copy_slots = Vec::with_capacity(2 + glyph_count);
+        copy_slots.push(Value::vector(header.to_vec()));
+        copy_slots.push(Value::fixnum(id));
+        for glyph in &slots[2..2 + glyph_count] {
+            let Some(glyph) = glyph.as_vector_data() else {
+                break;
+            };
+            copy_slots.push(Value::vector(glyph.to_vec()));
+        }
+        let copy = Value::vector(copy_slots);
+        self.gstring_shape_cache.insert(key, copy.clone());
+        copy
     }
 
     /// Split borrow: the frame manager mutably and the two minibuffer
@@ -1619,7 +1751,6 @@ impl Context {
         }
 
         let had_current_message = self.current_message.is_some();
-        let mut called_clear_function = false;
         let mut clear_result = EchoMessageClearResult::ClearEchoArea;
 
         let clear_message_function =
@@ -1628,7 +1759,6 @@ impl Context {
             && self.gc_inhibit_depth == 0
             && self.function_value_is_callable(&clear_message_function)
         {
-            called_clear_function = true;
             let specpdl_count = self.specpdl.len();
             if let Err(err) = self.try_specbind_or_unwind_to(
                 specpdl_count,
@@ -1658,10 +1788,12 @@ impl Context {
             }
         }
 
+        // GNU clear_message (xdisp.c:13635-13661) calls the clear function
+        // without invalidating body geometry. The default callback is a no-op
+        // for ordinary input with no minibuffer message; invalidating merely
+        // because it ran would discard retained motion rows on every key.
+        // Callback mutations publish their own display invalidations.
         if clear_result == EchoMessageClearResult::PreserveEchoArea {
-            if called_clear_function {
-                self.invalidate_redisplay();
-            }
             return clear_result;
         }
 
@@ -1673,11 +1805,8 @@ impl Context {
             let _ = crate::emacs_core::hook_runtime::safe_run_named_hook(self, hook, &[]);
         }
 
-        let changed = self.current_message.take().is_some();
-        if changed {
+        if self.current_message.take().is_some() {
             let _ = self.mirror_message_to_echo_area_buffer(None);
-        }
-        if changed || called_clear_function {
             self.invalidate_redisplay();
         }
         clear_result
@@ -1718,7 +1847,8 @@ impl Context {
         let _ = self.clear_echo_area_message_with_hook(false);
     }
 
-    pub fn clear_current_message(&mut self) {
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    pub(crate) fn clear_current_message(&mut self) {
         self.cancel_key_echo_state();
         if self.clear_echo_area_message() == EchoMessageClearResult::PreserveEchoArea {}
     }
@@ -1740,12 +1870,7 @@ impl Context {
 
     #[doc(hidden)]
     pub fn route_keyboard_input_to_frame(&mut self, emacs_frame_id: u64) {
-        let frame_id = if emacs_frame_id == 0 {
-            self.frames.selected_frame().map(|frame| frame.id)
-        } else {
-            Some(neovm_value::display_vocab::FrameId(emacs_frame_id))
-        };
-        if let Some(frame_id) = frame_id {
+        if let Some(frame_id) = self.keyboard_input_frame(emacs_frame_id) {
             self.observe_keyboard_input_frame(frame_id);
         } else {
             self.command_loop
@@ -1754,14 +1879,58 @@ impl Context {
         }
     }
 
+    /// Make current the kboard `route_keyboard_input_to_frame` would select,
+    /// without recording the event frame or raising a switch-frame.  GNU
+    /// `kbd_buffer_get_event` returns the event's kboard on every read, also
+    /// when it re-reads an event it left queued behind a switch-frame.
+    pub(super) fn select_keyboard_input_kboard(&mut self, emacs_frame_id: u64) {
+        if let Some(frame_id) = self.keyboard_input_frame(emacs_frame_id) {
+            self.select_input_frame_kboard(frame_id);
+        } else {
+            self.command_loop
+                .keyboard
+                .select_terminal(crate::emacs_core::eval::protocol::tty_host::TERMINAL_ID);
+        }
+    }
+
+    fn keyboard_input_frame(
+        &self,
+        emacs_frame_id: u64,
+    ) -> Option<neovm_value::display_vocab::FrameId> {
+        if emacs_frame_id == 0 {
+            self.frames.selected_frame().map(|frame| frame.id)
+        } else {
+            Some(neovm_value::display_vocab::FrameId(emacs_frame_id))
+        }
+    }
+
     #[doc(hidden)]
     pub fn route_tty_keyboard_input(
         &mut self,
         target: crate::emacs_core::eval::keyboard::TtyInputTarget,
     ) {
+        if let Some(frame_id) = self.tty_keyboard_input_frame(target) {
+            self.observe_keyboard_input_frame(frame_id);
+        }
+    }
+
+    /// TTY counterpart of `select_keyboard_input_kboard`.
+    pub(super) fn select_tty_keyboard_input_kboard(
+        &mut self,
+        target: crate::emacs_core::eval::keyboard::TtyInputTarget,
+    ) {
+        if let Some(frame_id) = self.tty_keyboard_input_frame(target) {
+            self.select_input_frame_kboard(frame_id);
+        }
+    }
+
+    fn tty_keyboard_input_frame(
+        &self,
+        target: crate::emacs_core::eval::keyboard::TtyInputTarget,
+    ) -> Option<neovm_value::display_vocab::FrameId> {
         use crate::emacs_core::eval::keyboard::TtyInputTarget;
 
-        let frame_id = match target {
+        match target {
             TtyInputTarget::SelectedFrame => self.frames.selected_frame().map(|frame| frame.id),
             TtyInputTarget::Frame(frame_id) => self
                 .frames
@@ -1774,9 +1943,14 @@ impl Context {
                 .filter(|frame| frame.terminal_id == terminal_id)
                 .map(|frame| frame.id)
                 .or_else(|| self.frames.top_frame_on_terminal(terminal_id)),
-        };
-        if let Some(frame_id) = frame_id {
-            self.observe_keyboard_input_frame(frame_id);
+        }
+    }
+
+    fn select_input_frame_kboard(&mut self, frame_id: neovm_value::display_vocab::FrameId) {
+        if let Some(frame) = self.frames.get(frame_id) {
+            self.command_loop
+                .keyboard
+                .select_terminal(frame.terminal_id);
         }
     }
 
@@ -1787,11 +1961,13 @@ impl Context {
     /// selected most recently.
     #[doc(hidden)]
     pub fn observe_keyboard_input_frame(&mut self, frame_id: neovm_value::display_vocab::FrameId) {
-        if let Some(frame) = self.frames.get(frame_id) {
-            self.command_loop
-                .keyboard
-                .select_terminal(frame.terminal_id);
-        }
+        // A key event stores a bare id. The queue pins the object while the
+        // event is unread. Once the object is gone, recording the id would
+        // leave a (D) hold that the next `make_frame` would refuse.
+        let Some(frame_value) = Value::registered_frame(frame_id.0) else {
+            return;
+        };
+        self.select_input_frame_kboard(frame_id);
 
         let selected_frame = self.frames.selected_frame().map(|frame| frame.id);
         let last_event_frame = self
@@ -1799,7 +1975,15 @@ impl Context {
             .keyboard
             .kboard
             .internal_last_event_frame();
-        let switching = Some(frame_id) != last_event_frame && Some(frame_id) != selected_frame;
+        let selected_terminal_differs = self
+            .frames
+            .get(frame_id)
+            .zip(selected_frame.and_then(|selected_id| self.frames.get(selected_id)))
+            .is_some_and(|(input_frame, selected_frame)| {
+                input_frame.terminal_id != selected_frame.terminal_id
+            });
+        let switching = Some(frame_id) != selected_frame
+            && (Some(frame_id) != last_event_frame || selected_terminal_differs);
         self.command_loop
             .keyboard
             .kboard
@@ -1809,7 +1993,8 @@ impl Context {
         // observed updates the former and previously re-interned it.
         static LAST_EVENT_FRAME: WellKnown = WellKnown::LastEventFrame;
         static SWITCH_FRAME: WellKnown = WellKnown::SwitchFrame;
-        let frame_value = Value::make_frame(frame_id.0);
+        // `frame_value` was resolved above. The symbol value is the root
+        // GNU's `Vlast_event_frame` is; the bare id is pinned beside it.
         self.store_variable(LAST_EVENT_FRAME.id(), frame_value);
         if switching || self.command_loop.keyboard.has_unread_selection_event() {
             self.command_loop

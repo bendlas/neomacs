@@ -352,6 +352,17 @@ impl IterativeArgRange {
         Self { required, nonrest }
     }
 
+    /// Copy the admission bounds as `(required, nonrest)`.
+    ///
+    /// The pair is the only cross-crate view of these fields. A caller that
+    /// compares arity keeps that comparison; this reader does not decide it.
+    #[cfg(any(test, feature = "test-support"))]
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    #[inline]
+    pub(crate) fn bounds_for_test(&self) -> (u16, u16) {
+        (self.required, self.nonrest)
+    }
+
     #[inline(always)]
     #[doc(hidden)]
     pub fn accepts(self, nargs: usize) -> bool {
@@ -515,8 +526,7 @@ impl ByteCodeFunction {
     /// Test-only forge of the saved-image marker shape: no resident ops and
     /// the sealed marker set. Callers go through
     /// `neovm_value::test_support::authority::forge_pdump_marker_ops_for_test`.
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn forge_pdump_marker_ops_for_test(&mut self) {
+    pub fn forge_pdump_marker_ops_for_test(&mut self) {
         self.ops.clear();
         self.ops_sealed = true;
     }
@@ -576,6 +586,7 @@ impl ByteCodeFunction {
     }
 
     #[inline]
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
     pub(crate) fn resident_ops_capacity(&self) -> usize {
         match &self.lazy_gnu_code {
             Some(lazy) => lazy
@@ -704,8 +715,12 @@ impl ByteCodeFunction {
     }
 
     /// Add a symbol name to the constant pool and return its index.
+    ///
+    /// The bytecode compiler has no obarray; the loader publishes the
+    /// constants through `intern_member_symbols_in` (its ByteCode branch),
+    /// which is where GNU's `intern`-on-read effect lands.
     pub fn add_symbol(&mut self, name: &str) -> u16 {
-        self.add_constant(Value::symbol(name))
+        self.add_constant(Value::from_sym_id(crate::intern::intern(name)))
     }
 
     /// Emit an instruction.

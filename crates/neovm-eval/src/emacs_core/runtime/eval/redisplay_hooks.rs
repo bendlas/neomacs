@@ -16,6 +16,64 @@ use neovm_edit::emacs_core::display_metrics::WindowId;
 use neovm_value::display_vocab::FrameId;
 use neovm_value::intern::WellKnown;
 
+/// Readjust only at an actual redisplay or a committed geometry change.
+/// The existing body-dimension hook is a pure query; getters never enter here.
+pub(crate) fn adjust_gui_glyph_matrices(eval: &Context, frame_id: FrameId, pending_only: bool) {
+    use super::data::window_state::FrameDisplayIdentity;
+    let Some(frame) = eval.frames.get(frame_id) else {
+        return;
+    };
+    if frame.effective_window_system().is_none() {
+        return;
+    }
+    let min_height = match frame.display_identity() {
+        FrameDisplayIdentity::Graphical(identity) => identity.smallest_opened_font_height(),
+        FrameDisplayIdentity::None => return,
+    };
+    let windows = frame.live_window_ids_with_minibuffer();
+    if pending_only
+        && !windows.iter().any(|id| {
+            frame
+                .find_window(*id)
+                .and_then(Window::display)
+                .is_some_and(|display| display.glyph_matrix_row_scale.needs_adjustment(min_height))
+        })
+    {
+        return;
+    }
+    for id in windows {
+        let Some(window) = frame.find_window(id) else {
+            continue;
+        };
+        let (Some(display), Some(redisplay)) = (window.display(), window.redisplay_state()) else {
+            continue;
+        };
+        let Ok((_, body_height)) = super::display_query_hooks::window_body_dimensions(
+            &eval.frames,
+            &eval.edit.buffers,
+            frame_id,
+            id,
+        ) else {
+            continue;
+        };
+        display
+            .glyph_matrix_row_scale
+            .adjust(body_height, redisplay.vscroll, min_height);
+    }
+}
+
+pub(crate) fn prepare_pending_gui_glyph_matrices(eval: &Context) {
+    for id in eval.frames.frame_list() {
+        if eval
+            .frames
+            .get(id)
+            .is_some_and(|frame| frame.visibility.is_visible())
+        {
+            adjust_gui_glyph_matrices(eval, id, true);
+        }
+    }
+}
+
 // Fixed redisplay spellings with GNU DEFSYM ids. GNU holds these as statics
 // (`Qpre_redisplay_function`, `Qinhibit_redisplay`, `Qinhibit_quit`, ...); the
 // redisplay transaction runs on every command and previously re-interned each
@@ -36,7 +94,8 @@ use std::collections::{HashMap, HashSet};
 /// minibuffer uses its live buffer even before a reader is active. No body/chrome presentation is accepted.
 /// Each exclusive Context request owns a copy of this immutable numeric selector.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RedisplayMiniGeometrySource {
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) enum RedisplayMiniGeometrySource {
     EchoArea,
     ActiveMinibuffer,
 }
@@ -132,6 +191,104 @@ pub struct RedisplayHookOwnership {
     accepted_serial: u64,
 }
 
+/// Historical layout whose `active` word was a `bool`. `RedisplayActiveOwner`
+/// keeps that word's size and alignment, and this record keeps every later
+/// field at the same offset. The check is a production invariant: the test
+/// that used to own it now only asserts runtime behaviour.
+struct PreviousBoolHookOwnership {
+    active: bool,
+    windows: PendingScope,
+    mode_lines: PendingScope,
+    redisplay_windows: HashSet<WindowId>,
+    mode_line_windows: HashSet<WindowId>,
+    redisplay_frames: HashSet<FrameId>,
+    physical_redraw_frames: HashSet<FrameId>,
+    redisplay_text: HashSet<BufferId>,
+    last_points: HashMap<WindowId, LispCharPos1>,
+    frame_window_change: HashSet<FrameId>,
+    dimensions: HashMap<WindowId, HookWindowDimensions>,
+    old_selected_frame: Option<FrameId>,
+    old_selected_window: Option<WindowId>,
+    layout_flow: Option<Flow>,
+    echo_geometry_window: Option<WindowId>,
+    accepted_serial: u64,
+}
+
+const _: () = {
+    assert!(
+        std::mem::size_of::<RedisplayHookOwnership>()
+            == std::mem::size_of::<PreviousBoolHookOwnership>()
+    );
+    assert!(
+        std::mem::align_of::<RedisplayHookOwnership>()
+            == std::mem::align_of::<PreviousBoolHookOwnership>()
+    );
+    assert!(
+        std::mem::offset_of!(RedisplayHookOwnership, active)
+            == std::mem::offset_of!(PreviousBoolHookOwnership, active)
+    );
+    assert!(
+        std::mem::offset_of!(RedisplayHookOwnership, windows)
+            == std::mem::offset_of!(PreviousBoolHookOwnership, windows)
+    );
+    assert!(
+        std::mem::offset_of!(RedisplayHookOwnership, mode_lines)
+            == std::mem::offset_of!(PreviousBoolHookOwnership, mode_lines)
+    );
+    assert!(
+        std::mem::offset_of!(RedisplayHookOwnership, redisplay_windows)
+            == std::mem::offset_of!(PreviousBoolHookOwnership, redisplay_windows)
+    );
+    assert!(
+        std::mem::offset_of!(RedisplayHookOwnership, mode_line_windows)
+            == std::mem::offset_of!(PreviousBoolHookOwnership, mode_line_windows)
+    );
+    assert!(
+        std::mem::offset_of!(RedisplayHookOwnership, redisplay_frames)
+            == std::mem::offset_of!(PreviousBoolHookOwnership, redisplay_frames)
+    );
+    assert!(
+        std::mem::offset_of!(RedisplayHookOwnership, physical_redraw_frames)
+            == std::mem::offset_of!(PreviousBoolHookOwnership, physical_redraw_frames)
+    );
+    assert!(
+        std::mem::offset_of!(RedisplayHookOwnership, redisplay_text)
+            == std::mem::offset_of!(PreviousBoolHookOwnership, redisplay_text)
+    );
+    assert!(
+        std::mem::offset_of!(RedisplayHookOwnership, last_points)
+            == std::mem::offset_of!(PreviousBoolHookOwnership, last_points)
+    );
+    assert!(
+        std::mem::offset_of!(RedisplayHookOwnership, frame_window_change)
+            == std::mem::offset_of!(PreviousBoolHookOwnership, frame_window_change)
+    );
+    assert!(
+        std::mem::offset_of!(RedisplayHookOwnership, dimensions)
+            == std::mem::offset_of!(PreviousBoolHookOwnership, dimensions)
+    );
+    assert!(
+        std::mem::offset_of!(RedisplayHookOwnership, old_selected_frame)
+            == std::mem::offset_of!(PreviousBoolHookOwnership, old_selected_frame)
+    );
+    assert!(
+        std::mem::offset_of!(RedisplayHookOwnership, old_selected_window)
+            == std::mem::offset_of!(PreviousBoolHookOwnership, old_selected_window)
+    );
+    assert!(
+        std::mem::offset_of!(RedisplayHookOwnership, layout_flow)
+            == std::mem::offset_of!(PreviousBoolHookOwnership, layout_flow)
+    );
+    assert!(
+        std::mem::offset_of!(RedisplayHookOwnership, echo_geometry_window)
+            == std::mem::offset_of!(PreviousBoolHookOwnership, echo_geometry_window)
+    );
+    assert!(
+        std::mem::offset_of!(RedisplayHookOwnership, accepted_serial)
+            == std::mem::offset_of!(PreviousBoolHookOwnership, accepted_serial)
+    );
+};
+
 impl RedisplayHookOwnership {
     #[doc(hidden)]
     pub fn initial() -> Self {
@@ -164,7 +321,6 @@ impl RedisplayHookOwnership {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RedisplayMiniPreparationFailure {
     DidNotConverge,
-    PresentationBorrowed,
 }
 
 impl Context {
@@ -180,6 +336,14 @@ impl Context {
         self.gnu_redisplay_hooks.dimensions.is_empty()
     }
 
+    /// Whether no frame-level redisplay mark is pending. The set itself stays
+    /// private; `frame_redisplay_pending` answers one frame.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn gnu_redisplay_hooks_redisplay_frames_empty(&self) -> bool {
+        self.gnu_redisplay_hooks.redisplay_frames.is_empty()
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn gnu_redisplay_hooks_windows_are_all(&self) -> bool {
@@ -190,6 +354,12 @@ impl Context {
     #[doc(hidden)]
     pub fn gnu_redisplay_hooks_accepted_serial(&self) -> u64 {
         self.gnu_redisplay_hooks.accepted_serial
+    }
+
+    /// Plain copy of the echo-geometry window. The ownership field stays in this module.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn echo_geometry_window_for_test(&self) -> Option<WindowId> {
+        self.gnu_redisplay_hooks.echo_geometry_window
     }
 
     /// Build a rooted failure for the full minibuffer display-motion producer.
@@ -205,9 +375,6 @@ impl Context {
             RedisplayMiniPreparationFailure::DidNotConverge => {
                 "Minibuffer geometry preparation did not converge"
             }
-            RedisplayMiniPreparationFailure::PresentationBorrowed => {
-                "Minibuffer geometry preparation is already active"
-            }
         };
         neovm_value::error::signal("error", vec![Value::string(message)])
     }
@@ -215,6 +382,7 @@ impl Context {
     /// A successful preparatory resize owns the GNU frame geometry/change
     /// flags before window-change hooks; it is not a painted-frame acceptance.
     pub fn gnu_publish_mini_geometry_changed(&mut self, frame: FrameId) {
+        adjust_gui_glyph_matrices(self, frame, false);
         if !gnu_redisplay_hooks_enabled() {
             return;
         }
@@ -1002,6 +1170,9 @@ impl RedisplayTransaction<'_> {
             );
         }
         self.eval.gnu_run_pre_redisplay()?;
+        // GNU xdisp.c:17464 consumes font changes before echo/minibuffer
+        // preparation and the later window-change hooks (17526–17563).
+        prepare_pending_gui_glyph_matrices(self.eval);
         if let Some(request) = self.eval.gnu_mini_geometry_request() {
             self.preparation = self.eval.redisplay_prepare_fn.take();
             if let Some(prepare) = self.preparation.as_mut() {
@@ -1359,14 +1530,6 @@ impl Drop for CommittedScrollGuard<'_> {
     }
 }
 
-#[cfg(test)]
-#[path = "tests/redisplay_mini_source_eligibility_test.rs"]
-mod mini_source_eligibility_tests;
-
-#[cfg(test)]
-#[path = "tests/redisplay_transaction_owner_test.rs"]
-mod transaction_owner_tests;
-
 #[doc(hidden)]
 pub fn restore_gnu_configuration_hook_default(obarray: &mut Obarray) {
     if !crate::emacs_core::eval::gnu_redisplay_hooks_enabled() {
@@ -1522,21 +1685,19 @@ fn named_hook_call(
     authorization: &crate::emacs_core::hook_runtime::HookWalkAuthorization<'_>,
 ) -> EvalResult {
     use crate::emacs_core::hook_runtime::HookRuntime;
-    match eval.call_hook_callable(function, args, authorization) {
-        Err(flow) => {
-            if mode == NamedHookCall::Safe
-                && let Some(signal) = flow.as_signal()
+    match mode {
+        NamedHookCall::Ordinary => eval
+            .call_hook_callable(function, args, authorization)
+            .map(|_| Value::NIL),
+        NamedHookCall::Safe => {
+            if let Some(signal) =
+                hook_runtime::call_safe_hook_callable(eval, function, args, authorization)?
             {
-                // The owned carrier keeps the signal's in-flight roots live
-                // while error reporting can call arbitrary Lisp and collect.
-                eval.report_safe_hook_error(symbol, function, signal)?;
-                eval.remove_hook_function_after_error(symbol, function);
-                Ok(Value::NIL)
-            } else {
-                Err(flow)
+                eval.report_safe_hook_error(symbol, function, &signal)?;
+                eval.remove_hook_function_after_error(symbol, function)?;
             }
+            Ok(Value::NIL)
         }
-        Ok(_) => Ok(Value::NIL),
     }
 }
 

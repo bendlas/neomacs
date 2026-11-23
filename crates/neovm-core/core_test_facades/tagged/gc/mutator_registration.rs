@@ -152,3 +152,57 @@ mod mutator_registration_era_tests;
 #[cfg(all(test, not(feature = "gc-memory-telemetry")))]
 #[path = "../../../core_tests/tagged/gc/mutator_registration/keeper_table_scope_tests.rs"]
 mod keeper_table_scope_tests;
+
+/// Admission-probe re-home out of the value lib test. The shell admits the
+/// symbol era; the body and its assertions stay in value.
+#[cfg(all(test, not(feature = "gc-memory-telemetry")))]
+#[path = "../../../core_tests/tagged/gc/mutator_registration/admission_probe_tests.rs"]
+mod admission_probe_tests;
+
+/// Real STW collection rows re-homed out of the value lib test. The shell
+/// performs the serial setup, admits each era, and passes the baton World
+/// walk. Assertions stay in the value bodies.
+#[cfg(all(test, not(feature = "gc-memory-telemetry")))]
+#[path = "../../../core_tests/tagged/gc/mutator_registration/collection_tests.rs"]
+mod collection_tests;
+
+/// Cons-allocation rows re-homed out of the value lib test. The shell performs
+/// the serial setup, admits each era, and passes the baton World walk.
+/// Assertions stay in the value bodies.
+#[cfg(all(test, not(feature = "gc-memory-telemetry")))]
+#[path = "../../../core_tests/tagged/gc/mutator_registration/cons_allocation_tests.rs"]
+mod cons_allocation_tests;
+
+/// Rooted-rendezvous rows re-homed out of the value lib test. The shell opens
+/// the real rooted or plain mutator era; the bodies and assertions stay in
+/// value. One core row per former value row.
+#[cfg(all(test, not(feature = "gc-memory-telemetry")))]
+#[path = "../../../core_tests/tagged/gc/mutator_registration/rendezvous_tests.rs"]
+mod rendezvous_tests;
+
+/// Symbol-authority rows re-homed out of the value lib test. The shell owns
+/// the Context entry points and obarray setup; the bodies stay in value.
+#[cfg(all(test, not(feature = "gc-memory-telemetry")))]
+#[path = "../../../core_tests/tagged/gc/mutator_registration/symbol_authority_tests.rs"]
+mod symbol_authority_tests;
+
+/// Combined-inputs rows re-homed out of the value lib test. The shell owns
+/// the Context call and the backing; the bodies stay in value.
+#[cfg(all(test, not(feature = "gc-memory-telemetry")))]
+#[path = "../../../core_tests/tagged/gc/mutator_registration/combined_inputs_tests.rs"]
+mod combined_inputs_tests;
+
+/// Weak-policy rows re-homed out of the value lib test. The shell owns the
+/// Context construction, the keeper scopes and the owned weak-table
+/// projection; the bodies and assertions stay in value.
+#[cfg(all(test, not(feature = "gc-memory-telemetry")))]
+#[path = "../../../core_tests/tagged/gc/mutator_registration/weak_policy_tests.rs"]
+mod weak_policy_tests;
+
+/// E3 slice 1 shells: one real ordinary-admission stopped major per case, then
+/// heap inspection after the job. Admission must accept the finalizer, weak,
+/// and resource registries and the stop must run the shared post-mark
+/// adapters before the sweep.
+#[cfg(all(test, not(feature = "gc-memory-telemetry")))]
+#[path = "../../../core_tests/tagged/gc/mutator_registration/stopped_adapter_arm_tests.rs"]
+mod stopped_adapter_arm_tests;

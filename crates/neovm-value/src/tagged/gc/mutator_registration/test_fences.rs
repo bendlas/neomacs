@@ -3,7 +3,7 @@
 //!
 //! The module is `pub(crate)`; `neovm_value::test_support::authority` is the
 //! only public re-export path, so a compile-fail fixture that names an
-//! original item keeps failing. Each item has one AUTHORITY-ITEMS row.
+//! original item keeps failing.
 //! The module also carries two VIS re-exports (the catalog-waits observer fn
 //! and its snapshot type); each public route site has a TEST-SUPPORT-VIS
 //! `use` row, and no second fn definition exists.
@@ -45,6 +45,29 @@ pub fn begin_restore_retry_for_test<'owner, 'era>(
     owner.begin_restore_retry(native)
 }
 
+/// One-shot hook for the instant `prepare_restore` holds the registry gate,
+/// before the condvar wait. The `Mutator` field stays cfg(test) inside this
+/// crate so a test-support build does not put `dyn FnOnce` on `Mutator`.
+#[cfg(any(test, feature = "test-support"))]
+std::thread_local! {
+    static RESTORE_GATE_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Install the hook on this thread. The next non-keeper `prepare_restore`
+/// that waits out `Stopping` or `Tracing` runs it while the gate is held.
+#[cfg(any(test, feature = "test-support"))]
+pub fn install_restore_gate_hook_for_test(hook: Box<dyn FnOnce()>) {
+    RESTORE_GATE_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(hook);
+    });
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn take_restore_gate_hook_for_test() -> Option<Box<dyn FnOnce()>> {
+    RESTORE_GATE_HOOK.with(|slot| slot.borrow_mut().take())
+}
+
 /// Name and public route for the peer-approved MEMQ-TAIL-SHAPES (5) copied
 /// catalog-waits observer. `cons_storage` is a private module, so without this
 /// re-export the A'-widened items have no cross-crate path. Same items and
@@ -59,6 +82,7 @@ pub fn begin_restore_retry_for_test<'owner, 'era>(
 #[cfg(feature = "test-support")]
 pub use super::super::cons_storage::{CatalogWaitsSnapshot, catalog_waits_for_test};
 #[cfg(not(feature = "test-support"))]
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
 pub(crate) use super::super::cons_storage::{CatalogWaitsSnapshot, catalog_waits_for_test};
 
 /// Peer-signed 18:40Z shape (a): typed scoped seam over the owner-private
@@ -289,6 +313,152 @@ pub unsafe fn with_stopped_tables_for_test<'a, 'era, R, K: crate::tagged::gc::Er
         "collector tables leaked past the scope"
     );
     result
+}
+
+/// FENCE (peer-signed A composite; peer #1482 condition 3 audit): hand the
+/// body a run admitted by `Mutator::run_access_after_resume_drain`. The
+/// registry field, park ticket, predicate gate and resume wait stay inside
+/// that cold API. The caller sees only `RunAccess`. Body, panic and
+/// cons-region close ordering stay here; a close error is never a reason to
+/// repeat the body.
+pub fn with_registry_admission_gate_for_test<'era, R>(
+    owner: &mut super::Mutator<'era>,
+    mut body: impl FnMut(
+        &mut crate::tagged::gc::mutator_registration::RunAccess<'_, 'era>,
+    ) -> Result<R, String>,
+) -> Result<R, String> {
+    fn failure(payload: Box<dyn std::any::Any + Send>) -> String {
+        payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| payload.downcast_ref::<&str>().map(|text| text.to_string()))
+            .unwrap_or_else(|| "non-string cohort assertion".into())
+    }
+
+    let mut run = owner
+        .run_access_after_resume_drain()
+        .map_err(|error| format!("cohort run admission: {error:?}"))?;
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(&mut run)));
+    // A close error is terminal evidence, never a reason to repeat the body or
+    // the close. Normal local-region closure requires no registry mutex.
+    let closed = run.close_cons_region();
+    drop(run);
+    let result = match result {
+        Ok(result) => result,
+        Err(payload) => Err(failure(payload)),
+    };
+    match closed {
+        Ok(()) => result,
+        Err(error) => Err(match result {
+            Ok(_) => format!("cohort close: {error:?}"),
+            Err(body) => format!("cohort close: {error:?}; body={body}"),
+        }),
+    }
+}
+
+/// FENCE (copied read; peer #1482 design rubric 7): the retained collector
+/// heap's generational mode, so the fixture keeps a REAL pre-admission mode
+/// observation without widening the collector's heap accessor.
+pub fn collector_generational_enabled_for_test(
+    collector: &mut crate::tagged::gc::QuiescentCollector<'_>,
+) -> bool {
+    collector
+        .registration_heap_mut()
+        .tagged_heap_generational_enabled()
+}
+
+/// FENCE (re-homed execution fixtures): construct a HOF singleton on the
+/// calling owner. The constructor reserves root homes and cons storage, so
+/// it is a WRITE; the original `HofSingleton::new` stays `pub(crate)`.
+pub fn hof_singleton_new_for_test<'era>(
+    run: &mut crate::tagged::gc::mutator_registration::RunAccess<'_, 'era>,
+    element: crate::tagged::gc::mutator_registration::ImmediateResult,
+) -> Result<
+    crate::tagged::gc::mutator_registration::HofSingleton<'era>,
+    crate::tagged::gc::mutator_registration::RegistrationError,
+> {
+    crate::tagged::gc::mutator_registration::HofSingleton::new(run, element)
+}
+
+/// FENCE (re-homed execution fixtures): construct the resident HOF scratch
+/// homes. Root allocation is a WRITE; the original stays `pub(crate)`.
+pub fn hof_scratch_new_for_test<'era>(
+    run: &mut crate::tagged::gc::mutator_registration::RunAccess<'_, 'era>,
+) -> Result<
+    crate::tagged::gc::mutator_registration::HofScratch<'era>,
+    crate::tagged::gc::mutator_registration::HofError,
+> {
+    crate::tagged::gc::mutator_registration::HofScratch::new(run)
+}
+
+/// FENCE (re-homed execution fixture): prepare the canonical HOF builtin
+/// under the era's checked function-write authority. The preparation takes
+/// the exclusive admission writer, so the original `pub(crate)` era method
+/// stays crate-private and this fence is the cross-crate route.
+pub fn era_prepare_hof_builtin_for_test<'heap, K: crate::tagged::gc::EraKeeper>(
+    era: &crate::tagged::gc::ParallelHeapEra<'heap, K>,
+    operation: crate::tagged::gc::HofOperation,
+    key: &crate::tagged::gc::mutator_registration::SymbolHandle,
+) -> Result<
+    crate::tagged::gc::PreparedHofBuiltin,
+    crate::tagged::gc::mutator_registration::FunctionError,
+> {
+    era.prepare_hof_builtin(operation, key)
+}
+
+/// FENCE (re-homed execution fixture): prepare a unary function symbol under
+/// the same checked write authority. The original stays `pub(crate)`.
+pub fn era_prepare_unary_function_symbol_for_test<'heap, K: crate::tagged::gc::EraKeeper>(
+    era: &crate::tagged::gc::ParallelHeapEra<'heap, K>,
+    key: &crate::tagged::gc::mutator_registration::SymbolHandle,
+) -> Result<
+    crate::tagged::gc::PreparedUnaryFunction,
+    crate::tagged::gc::mutator_registration::FunctionError,
+> {
+    era.prepare_unary_function_symbol(key)
+}
+
+/// FENCE (copied read; peer #1482 condition 3 audit): the retained
+/// registry's published-table shape and statistics for the re-homed
+/// execution fixtures. Only Copy scalars cross; the registry, the sidecar,
+/// the publication view and the backing table stay internal. The stats
+/// snapshot keeps its historical expect point and message.
+pub fn registry_publication_facts_for_test<'heap, K: crate::tagged::gc::EraKeeper>(
+    era: &crate::tagged::gc::ParallelHeapEra<'heap, K>,
+) -> (
+    crate::tagged::gc::symbol_table::SymbolSlotCount,
+    crate::tagged::gc::symbol_table::SymbolChunkCount,
+    crate::tagged::gc::symbol_table::SymbolChunkSlots,
+    crate::tagged::gc::symbol_table::publication::TableStatistics,
+) {
+    let registry = era.core.registry();
+    let tables = &registry.symbols.tables;
+    let view = tables.view();
+    let table = view.table();
+    (
+        table.slots(),
+        table.chunk_count(),
+        table.chunk_slots(),
+        tables
+            .stats()
+            .expect("publication initial table statistics"),
+    )
+}
+
+/// FENCE (copied read): the registry-side address word of the published
+/// table's first chunk, captured by the fixture at prepare time. No chunk,
+/// pointer descriptor or table crosses; `None` means no first chunk.
+pub fn registry_first_chunk_word_for_test<'heap, K: crate::tagged::gc::EraKeeper>(
+    era: &crate::tagged::gc::ParallelHeapEra<'heap, K>,
+) -> Option<usize> {
+    let registry = era.core.registry();
+    registry
+        .symbols
+        .tables
+        .view()
+        .table()
+        .chunk(0.into())
+        .map(|chunk| chunk.as_ptr().addr())
 }
 
 /// Counter reset for the A8 driver (peer MEMQ-TAIL-SHAPES (5)): a write, so

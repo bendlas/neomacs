@@ -153,6 +153,7 @@ fn mixed_select(local_value: bool, local_on_true: bool) -> ir::Func {
 
 #[test]
 fn opt_fold_select_mixed_local_and_incoming_bool_materializes_gnu_boolean() {
+    let _harness = crate::test_utils::unit_harness();
     let _settings = Settings::enter();
     let source = function(
         vec![Op::StackRef(1), Op::StackRef(1), Op::Eq, Op::Return],
@@ -195,7 +196,13 @@ fn opt_fold_select_mixed_local_and_incoming_bool_materializes_gnu_boolean() {
                     else {
                         panic!("native Bool Select must return")
                     };
-                    assert_eq!(Value::from_bits(bits), expected);
+                    assert_eq!(
+                        unsafe {
+                            /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+                            Value::from_bits(bits)
+                        },
+                        expected
+                    );
                 }
             }
         }

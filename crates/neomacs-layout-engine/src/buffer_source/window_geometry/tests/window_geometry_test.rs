@@ -52,6 +52,9 @@ fn window_params() -> WindowParams {
         char_width: 8.0,
         char_height: 16.0,
         window_system: true,
+        glyph_matrix_row_scale: std::num::NonZeroU32::MIN,
+        glyph_matrix_rows: None,
+        smallest_opened_font_height: Some(16),
         font_pixel_size: 14.0,
         image_scale_environment: Default::default(),
         font_ascent: 11.0,
@@ -90,6 +93,7 @@ fn window_params() -> WindowParams {
         horizontal_scroll_bar: false,
         scroll_bar_pixel_width: 0.0,
         scroll_bar_pixel_height: 0.0,
+        bidi_paragraph_directions: Default::default(),
     }
 }
 
@@ -144,7 +148,8 @@ fn geometry_request_derives_text_area_and_matrix_rows() {
     let params = window_params();
     let request = geometry_request(&params, 8.0, 16.0, 12.0, 10.0, 6.0);
 
-    assert_eq!(request.line_number_row_capacity(), 5);
+    // GNU uses ceil(92 / 16) font rows plus five matrix reserve rows.
+    assert_eq!(request.line_number_row_capacity(), 11);
 
     let geometry = request.into_geometry(
         crate::display_row::walk_state::LineNumberFieldLayout::new(3, 8.0),
@@ -481,4 +486,292 @@ fn local_display_policy_builds_row_prelude_context() {
     assert_eq!(context.line_number_mode(), DisplayLineNumbersMode::Relative);
     assert_eq!(context.prefix_values(), prefix_values);
     assert_eq!(context.char_width(), 8.0);
+}
+
+fn gutter_buffer() -> neovm_core::buffer::Buffer {
+    use neovm_core::buffer::{Buffer, BufferId};
+    use neovm_core::emacs_core::Value;
+
+    let mut buffer = Buffer::new_standalone(BufferId(42), Value::string("*gutter-geometry*"));
+    buffer.insert(&"row\n".repeat(1200));
+    buffer.set_buffer_local("display-line-numbers-current-absolute", Value::T);
+    buffer.set_buffer_local("display-line-numbers-width", Value::NIL);
+    buffer
+}
+
+fn gutter_params() -> WindowParams {
+    let mut params = window_params();
+    params.bounds = Rect::new(0.0, 0.0, 80.0, 24.0);
+    params.text_bounds = params.bounds;
+    params.left_fringe_width = 0.0;
+    params.right_fringe_width = 0.0;
+    params.char_width = 1.0;
+    params.char_height = 1.0;
+    params.window_start = 4000;
+    params.point = 4008;
+    params.window_system = false;
+    params
+}
+
+fn gutter_plan(
+    buffer: &neovm_core::buffer::Buffer,
+    params: &WindowParams,
+    face_cell_width: f32,
+) -> BufferWindowGeometryPlan {
+    let policy = BufferWindowLocalDisplayPolicy::from_window(buffer, params);
+    geometry_request(params, 1.0, 1.0, 0.0, 0.0, 0.0).into_window_plan(
+        &policy,
+        &RustBufferAccess::new(buffer),
+        params.window_start,
+        params.point,
+        face_cell_width,
+    )
+}
+
+#[test]
+fn line_number_geometry_uses_narrowed_viewport_for_all_modes() {
+    use neovm_core::buffer::EmacsByteRange;
+    use neovm_core::emacs_core::Value;
+
+    let _runtime = neovm_core::emacs_core::eval_hook_installers::new_context();
+    let mut buffer = gutter_buffer();
+    buffer.narrow_to_emacs_byte_range(EmacsByteRange::from_usize(4000, 4020));
+    let mut params = gutter_params();
+    for mode in [
+        DisplayLineNumbersMode::Absolute,
+        DisplayLineNumbersMode::Relative,
+        DisplayLineNumbersMode::Visual,
+    ] {
+        params.display_line_numbers = mode;
+        for (widen, columns, first_line, point_line) in
+            [(Value::NIL, 4, 1, 3), (Value::T, 6, 1001, 1003)]
+        {
+            buffer.set_buffer_local("display-line-numbers-widen", widen);
+            let plan = gutter_plan(&buffer, &params, 2.0);
+            assert_eq!(
+                plan.line_number_field.columns(),
+                columns,
+                "{mode:?}/{widen:?}"
+            );
+            assert_eq!(plan.geometry.line_number_pixel_width, columns as f32 * 2.0);
+            let state = BufferWindowLocalDisplayPolicy::from_window(&buffer, &params)
+                .initial_line_numbers(&RustBufferAccess::new(&buffer), 4000, 4008);
+            assert_eq!(state.current_line(), first_line);
+            assert_eq!(state.point_line(), point_line);
+        }
+    }
+    params.display_line_numbers = DisplayLineNumbersMode::Off;
+    assert_eq!(
+        gutter_plan(&buffer, &params, 2.0)
+            .line_number_field
+            .columns(),
+        0
+    );
+
+    let mut small = neovm_core::buffer::Buffer::new_standalone(
+        neovm_core::buffer::BufferId(43),
+        Value::string("*small-gutter*"),
+    );
+    small.insert("one\ntwo\nthree\nfour\nfive");
+    params.display_line_numbers = DisplayLineNumbersMode::Absolute;
+    params.window_start = 0;
+    params.point = 8;
+    // The 24-row viewport reserves two digits even for only five lines.
+    assert_eq!(
+        gutter_plan(&small, &params, 1.0)
+            .line_number_field
+            .columns(),
+        4
+    );
+}
+
+#[test]
+fn line_number_geometry_uses_window_start_and_point_at_digit_thresholds() {
+    use neovm_core::emacs_core::Value;
+
+    let _runtime = neovm_core::emacs_core::eval_hook_installers::new_context();
+    let mut buffer = gutter_buffer();
+    let mut params = gutter_params();
+    params.bounds.height = 4.0;
+    params.text_bounds.height = 4.0;
+    params.window_start = 96 * 4; // Line 97: the viewport bound is 99.
+    params.point = 98 * 4;
+    params.display_line_numbers = DisplayLineNumbersMode::Absolute;
+    assert_eq!(
+        gutter_plan(&buffer, &params, 1.0)
+            .line_number_field
+            .columns(),
+        4
+    );
+    params.window_start = 97 * 4; // Line 98: the bound crosses 100.
+    assert_eq!(
+        gutter_plan(&buffer, &params, 1.0)
+            .line_number_field
+            .columns(),
+        5
+    );
+
+    params.window_start = 96 * 4;
+    params.display_line_numbers = DisplayLineNumbersMode::Visual;
+    // Visual/current-absolute uses point's logical index, not window start.
+    assert_eq!(
+        gutter_plan(&buffer, &params, 1.0)
+            .line_number_field
+            .columns(),
+        5
+    );
+    buffer.set_buffer_local("display-line-numbers-current-absolute", Value::NIL);
+    for mode in [
+        DisplayLineNumbersMode::Relative,
+        DisplayLineNumbersMode::Visual,
+    ] {
+        params.display_line_numbers = mode;
+        assert_eq!(
+            gutter_plan(&buffer, &params, 1.0)
+                .line_number_field
+                .columns(),
+            3
+        );
+    }
+}
+
+#[test]
+fn line_number_geometry_clips_minimum_using_canonical_text_width() {
+    use neovm_core::emacs_core::Value;
+
+    let _runtime = neovm_core::emacs_core::eval_hook_installers::new_context();
+    let mut buffer = gutter_buffer();
+    let mut params = gutter_params();
+    params.bounds.width = 20.0;
+    params.text_bounds.width = 20.0;
+    params.bounds.height = 4.0;
+    params.text_bounds.height = 4.0;
+    params.window_start = 0;
+    params.point = 0;
+    params.display_line_numbers = DisplayLineNumbersMode::Absolute;
+    buffer.set_buffer_local("display-line-numbers-width", Value::fixnum(100));
+    let plan = gutter_plan(&buffer, &params, 1.0);
+    assert_eq!(plan.line_number_field.columns(), 15); // 20 - 7 digits + 2 spaces.
+    assert_eq!(plan.geometry.line_number_pixel_width, 15.0);
+    for width in [
+        Value::fixnum(0),
+        Value::fixnum(-4),
+        Value::make_float(100.0),
+    ] {
+        buffer.set_buffer_local("display-line-numbers-width", width);
+        assert_eq!(
+            gutter_plan(&buffer, &params, 1.0)
+                .line_number_field
+                .columns(),
+            3
+        );
+    }
+}
+
+#[test]
+fn line_number_geometry_offset_shares_the_rendered_counting_origin() {
+    use neovm_core::buffer::EmacsByteRange;
+    use neovm_core::emacs_core::Value;
+
+    let _runtime = neovm_core::emacs_core::eval_hook_installers::new_context();
+    let mut buffer = gutter_buffer();
+    buffer.narrow_to_emacs_byte_range(EmacsByteRange::from_usize(4000, 4020));
+    buffer.set_buffer_local("display-line-numbers-widen", Value::NIL);
+    buffer.set_buffer_local("display-line-numbers-offset", Value::fixnum(7));
+    let mut params = gutter_params();
+    for (mode, columns, first_line) in [
+        (DisplayLineNumbersMode::Absolute, 6, 1001),
+        (DisplayLineNumbersMode::Relative, 4, 1),
+        (DisplayLineNumbersMode::Visual, 4, 1),
+    ] {
+        params.display_line_numbers = mode;
+        assert_eq!(
+            gutter_plan(&buffer, &params, 1.0)
+                .line_number_field
+                .columns(),
+            columns
+        );
+        let state = BufferWindowLocalDisplayPolicy::from_window(&buffer, &params)
+            .initial_line_numbers(&RustBufferAccess::new(&buffer), 4000, 4008);
+        assert_eq!(state.current_line(), first_line);
+    }
+}
+
+#[test]
+fn identity_less_gui_frames_keep_line_count_matrix_capacity() {
+    let mut params = window_params();
+    params.bounds.height = 80.0;
+    params.text_bounds.height = 80.0;
+    params.smallest_opened_font_height = None;
+    let request = geometry_request(&params, 8.0, 16.0, 0.0, 0.0, 0.0);
+    // GNU required_matrix_height falls back to WINDOW_TOTAL_LINES when the
+    // frame has no graphical display (src/dispnew.c:1758-1772): one row per
+    // body pixel would exhaust the prepared-viewport row budget and make the
+    // semantic capacity boundary unreachable for such frames.
+    assert_eq!(request.line_number_row_capacity(), 5);
+    let geometry = request.into_geometry(LineNumberFieldLayout::new(0, params.char_width));
+    assert_eq!(geometry.desired_matrix_rows, None);
+    assert_eq!(geometry.matrix_body_rows, geometry.display_text_rows);
+}
+
+#[test]
+fn gui_gutter_matrix_capacity_does_not_change_physical_viewport_rows() {
+    let mut params = window_params();
+    params.bounds.height = 80.0;
+    params.text_bounds.height = 80.0;
+    params.smallest_opened_font_height = Some(8);
+    params.glyph_matrix_row_scale = std::num::NonZeroU32::new(2).unwrap();
+    let request = geometry_request(&params, 8.0, 16.0, 0.0, 0.0, 0.0);
+    assert_eq!(request.line_number_row_capacity(), 25);
+    let geometry = request.into_geometry(LineNumberFieldLayout::new(0, params.char_width));
+    assert_eq!(geometry.max_rows, 5);
+}
+
+#[test]
+fn semantic_matrix_exhaustion_is_independent_of_fixed_viewport_limits() {
+    let params = window_params();
+    let setup = setup_request().into_setup();
+    let context = BufferSourceLoopRequestContext::new(
+        neovm_core::buffer::BufferId(42),
+        0,
+        100,
+        0,
+        &params,
+        0.0,
+        false,
+        DisplayRowFallbackMetrics::from_default_face_extents(8.0, 16.0, 11.0),
+        crate::display_row::geometry::DisplayRowVisibilityLimit {
+            allow_partial: true,
+            max_rows: 5,
+            bottom_y: 80.0,
+        },
+        setup.row_geometry_defaults,
+        2,
+        5,
+        crate::display_row::geometry::DisplayRowLimit { max_rows: 5 },
+        Color::from_pixel(0),
+    )
+    .with_desired_matrix_rows(Some(11));
+    let row = |index, y| {
+        crate::display_row::geometry::DisplayRowGeometryState::for_measurement_mode(
+            index,
+            y,
+            0.0,
+            1.0,
+            1.0,
+            DisplayRowMeasurementMode::LogicalCells,
+        )
+    };
+    // The physical five-row budget is not a semantic matrix overflow.
+    assert!(!context.glyph_matrix_capacity_exhausted(&row(5, 40.0)));
+    // Two top-chrome rows make body row9 the actual matrix row11.
+    assert!(!context.glyph_matrix_capacity_exhausted(&row(8, 60.0)));
+    assert!(context.glyph_matrix_capacity_exhausted(&row(9, 60.0)));
+    // A clipped next row and a measurement without capacity authority do not grow scale.
+    assert!(!context.glyph_matrix_capacity_exhausted(&row(9, 80.0)));
+    assert!(
+        !context
+            .with_desired_matrix_rows(None)
+            .glyph_matrix_capacity_exhausted(&row(9, 60.0))
+    );
 }

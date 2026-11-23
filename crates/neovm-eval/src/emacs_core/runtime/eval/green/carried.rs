@@ -15,7 +15,30 @@ type Placeholder = fn() -> Box<dyn Any>;
 /// Exchange a piece with this OS thread's thread-locals.
 type Swap = fn(&mut dyn Any);
 
+#[path = "carried/source.rs"]
+mod source;
+pub(crate) use source::SourceWorldCarriers;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum CarrierId {
+    Composition,
+    Processes,
+    Sqlite,
+    Dbus,
+    Selection,
+    Lossage,
+    Undo,
+    Terminal,
+    AllocationCounts,
+    Observations,
+    PropertyRevision,
+    DisplayEpochs,
+    TimeZone,
+}
+
 /// Every carried piece of World state, with its GNU anchor.
+/// This table is the green park list. The source sidecar below names the
+/// same callbacks in the same order and does not replace it.
 const CARRIERS: &[(Placeholder, Swap)] = &[
     // composite.c `composition_table`.
     (
@@ -84,6 +107,42 @@ const CARRIERS: &[(Placeholder, Swap)] = &[
     ),
 ];
 
+const CARRIER_IDS: [CarrierId; 13] = [
+    CarrierId::Composition,
+    CarrierId::Processes,
+    CarrierId::Sqlite,
+    CarrierId::Dbus,
+    CarrierId::Selection,
+    CarrierId::Lossage,
+    CarrierId::Undo,
+    CarrierId::Terminal,
+    CarrierId::AllocationCounts,
+    CarrierId::Observations,
+    CarrierId::PropertyRevision,
+    CarrierId::DisplayEpochs,
+    CarrierId::TimeZone,
+];
+
+const fn source_declarations() -> [source::CarrierDeclaration; 13] {
+    let mut index = 0;
+    let mut declarations = [source::CarrierDeclaration {
+        id: CARRIER_IDS[0],
+        placeholder: CARRIERS[0].0,
+        swap: CARRIERS[0].1,
+    }; 13];
+    while index < CARRIER_IDS.len() {
+        declarations[index] = source::CarrierDeclaration {
+            id: CARRIER_IDS[index],
+            placeholder: CARRIERS[index].0,
+            swap: CARRIERS[index].1,
+        };
+        index += 1;
+    }
+    declarations
+}
+
+const SOURCE_DECLARATIONS: &[source::CarrierDeclaration] = &source_declarations();
+
 /// The World's thread-local state while its holder is parked, and the
 /// placeholders the running holder's thread-locals gave up for it otherwise.
 pub(crate) struct CarriedState {
@@ -139,6 +198,137 @@ impl CarriedState {
     pub fn swap(&mut self) {
         for ((_, swap), piece) in CARRIERS.iter().zip(&mut self.pieces) {
             swap(&mut **piece);
+        }
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<(Placeholder, Swap)>() == 16);
+    assert!(std::mem::size_of::<CarriedState>() == 32);
+};
+
+#[cfg(test)]
+mod carriers_round_trip {
+    use super::CARRIERS;
+    use crate::emacs_core::eval::{Context, ThreadingMode};
+
+    /// Every carrier a green park executes, including one added later.
+    /// A panicking stub fails here instead of in the 213-test bucket.
+    #[test]
+    fn every_carrier_round_trips_in_the_unit_runtime() {
+        let _green =
+            Context::new_with_threading(ThreadingMode::Green, crate::test_utils::unit_runtime());
+        assert!(!CARRIERS.is_empty());
+        for (placeholder, swap) in CARRIERS {
+            let mut slot = placeholder();
+            swap(&mut *slot);
+            swap(&mut *slot);
+        }
+    }
+}
+
+/// Empty carried slots for the unlinked upper layers (peer rulings 5685/5690).
+///
+/// A park stores the placeholder and a resume swaps it back: the same pair
+/// `green/carried.rs` runs for sqlite, dbus, terminal, and timefns.
+#[cfg(test)]
+mod absent_carried_world_state {
+    use std::any::Any;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use crate::emacs_core::eval::lifecycle::{
+        dbusbind_swap_world_state, dbusbind_world_state_placeholder,
+        live_terminal_ids_in_keyboard_poll_order, sqlite_swap_world_state,
+        sqlite_world_state_placeholder, terminal_swap_world_state,
+        terminal_world_state_placeholder, timefns_swap_world_state,
+        timefns_world_state_placeholder,
+    };
+    use crate::emacs_core::eval::{Context, ThreadingMode};
+
+    fn green() -> Context {
+        Context::new_with_threading(ThreadingMode::Green, crate::test_utils::unit_runtime())
+    }
+
+    fn panic_text(payload: Box<dyn Any + Send>) -> String {
+        match payload.downcast::<String>() {
+            Ok(text) => *text,
+            Err(payload) => match payload.downcast::<&str>() {
+                Ok(text) => (*text).to_owned(),
+                Err(_) => "<non-string panic>".to_owned(),
+            },
+        }
+    }
+
+    #[test]
+    fn a_green_park_resume_round_trips_the_empty_slots() {
+        let _green = green();
+        let carriers: [(fn() -> Box<dyn Any>, fn(&mut dyn Any)); 4] = [
+            (sqlite_world_state_placeholder, sqlite_swap_world_state),
+            (dbusbind_world_state_placeholder, dbusbind_swap_world_state),
+            (terminal_world_state_placeholder, terminal_swap_world_state),
+            (timefns_world_state_placeholder, timefns_swap_world_state),
+        ];
+        for (placeholder, swap) in carriers {
+            let mut slot = placeholder();
+            swap(&mut *slot);
+            swap(&mut *slot);
+        }
+    }
+
+    /// The terminal live-ids slot is an exact premise-asserting unit
+    /// implementation, not an absent-layer panic: this runtime holds no
+    /// terminal record, so the exact answer is no terminals — GNU's
+    /// keyboard.c:8113-8124 zero-live-terminal branch. A terminal record
+    /// would make the slot refuse instead; core's registry tests cover the
+    /// non-empty answer.
+    #[test]
+    fn a_terminal_live_ids_slot_answers_exact_empty_in_the_unit_runtime() {
+        let _green = green();
+        assert!(live_terminal_ids_in_keyboard_poll_order().is_empty());
+    }
+
+    #[test]
+    fn a_sqlite_subr_still_panics_absent() {
+        let mut ctx = green();
+        let err = catch_unwind(AssertUnwindSafe(|| {
+            let _ = ctx.eval_str("(sqlitep nil)");
+        }));
+        let text = panic_text(err.expect_err("sqlitep must still panic"));
+        assert!(
+            text.contains("ABSENT-LAYER system::sqlitep"),
+            "sqlite subr panic was {text}"
+        );
+    }
+
+    #[test]
+    fn a_mismatched_slot_panics() {
+        let _green = green();
+        let swaps: [(fn(&mut dyn Any), &str); 4] = [
+            (
+                sqlite_swap_world_state,
+                "ABSENT-LAYER system::sqlite.world_state_swap (non-empty slot)",
+            ),
+            (
+                dbusbind_swap_world_state,
+                "ABSENT-LAYER system::dbusbind.world_state_swap (non-empty slot)",
+            ),
+            (
+                terminal_swap_world_state,
+                "ABSENT-LAYER display::terminal.world_state_swap (non-empty slot)",
+            ),
+            (
+                timefns_swap_world_state,
+                "ABSENT-LAYER system::timefns.world_state_swap (non-empty slot)",
+            ),
+        ];
+        for (swap, marker) in swaps {
+            let err = catch_unwind(AssertUnwindSafe(|| {
+                let mut foreign: Box<dyn Any> = Box::new(0x5151_u64);
+                swap(&mut *foreign);
+            }));
+            let text = panic_text(err.expect_err(marker));
+            assert!(text.contains(marker), "panic was {text}, wanted {marker}");
         }
     }
 }

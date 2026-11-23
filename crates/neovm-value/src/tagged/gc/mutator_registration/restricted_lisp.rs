@@ -2,9 +2,10 @@
 //! call into this module. Evaluator boot, eval, and admit for the re-homed
 //! shells come from the core shell through `HostParts`.
 //!
-//! `weak_copy` and `weak_tables` stay the `7a7d474cd8` `#[test]` bodies.
-//! They are mounted only under `cfg(test)`, which is also when this module
-//! imports `Context`. A `test-support` dependency build does not compile them.
+//! `weak_copy` and `weak_tables` keep the `7a7d474cd8` bodies. They name no
+//! `Context`: `WeakTableHost`, implemented by eval's `Context`, supplies
+//! eval, the tagged heap, weak-table admission, and the World root walk.
+//! The `#[test]` entry points live in neovm-eval.
 //!
 //! Owners allocate conses through `RunSlice::cons_into` inside `with_slice`,
 //! and tables through the rooted `RunAccess` make/copy operations.
@@ -36,8 +37,6 @@ pub(crate) mod globals;
 #[cfg(feature = "test-support")]
 pub(crate) use globals::run_globals_executor_test;
 mod intern;
-#[cfg(test)]
-use crate::emacs_core::eval::Context;
 use crate::tagged::gc::ProofEra as ParallelHeapEra;
 use crate::tagged::transport::SharedRoot;
 use crate::tagged::value::{Fixnum, TaggedValue};
@@ -78,6 +77,114 @@ impl<K, F> WorldRoots<K> for F where
             RendezvousError,
         >
 {
+}
+
+/// Names `'heap` on the closure argument. A bare `FnOnce(H::Proj<'heap>)`
+/// return that borrows `'heap` is rejected: the GAT does not count as the
+/// lifetime appearing in `FnOnce`'s input types.
+struct AdmitIn<'heap, P> {
+    projection: P,
+    _lt: std::marker::PhantomData<&'heap ()>,
+}
+
+/// Closed proof projection. Value names `ProofEra`; eval's `Context` supplies
+/// the concrete projection (`OwnedProofProjection`).
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) trait WeakProjection<'heap> {
+    type Keeper: crate::tagged::gc::mutator_registration::EraKeeper;
+    type FinishError: std::fmt::Debug;
+    // Name the crate-internal route in both builds. The underlying type is
+    // public; only this re-export is crate-private. Dependency fixtures name
+    // the same type through the signed authority alias.
+    fn era(&self) -> &crate::tagged::gc::ProofEra<'heap, Self::Keeper>;
+    fn finish(
+        self,
+    ) -> Result<(crate::tagged::gc::QuiescentCollector<'heap>, Self::Keeper), Self::FinishError>;
+}
+
+/// Serial weak-table host. The four B8 bodies keep their call text; eval's
+/// `#[test]` wrappers pass a `Context`.
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) trait WeakTableHost {
+    type EvalError: std::fmt::Debug;
+    type AdmitError: std::fmt::Debug;
+    type Keeper: crate::tagged::gc::mutator_registration::EraKeeper;
+    type Roots: Copy
+        + for<'k, 's, 'e, 'o> Fn(
+            &'k Self::Keeper,
+            &'s mut AllStopped<'e>,
+            &'o mut Vec<TaggedValue>,
+        ) -> Result<
+            Vec<*mut *mut crate::tagged::header::MarkerObj>,
+            RendezvousError,
+        >;
+    type Proj<'heap>: WeakProjection<'heap, Keeper = Self::Keeper, FinishError = Self::AdmitError>
+    where
+        Self: 'heap;
+
+    fn eval_str(&mut self, source: &str) -> Result<TaggedValue, Self::EvalError>;
+    fn tagged_heap(&self) -> &crate::tagged::gc::TaggedHeap;
+    fn world_roots(&self) -> Self::Roots;
+    fn admit_owned_parallel_with_weak_tables_for_test<R>(
+        &mut self,
+        tables: &[TaggedValue],
+        body: impl WeakAdmit<Self, Out = R>,
+    ) -> Result<R, Self::AdmitError>
+    where
+        Self: Sized;
+}
+
+/// Lending admit callback. The heap lifetime sits on `call`: a
+/// `for<'heap> WeakAdmit<'heap>` impl cannot be proved from one
+/// higher-ranked `FnOnce`.
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) trait WeakAdmit<H: WeakTableHost> {
+    type Out;
+    fn call<'heap>(
+        self,
+        projection: H::Proj<'heap>,
+    ) -> (
+        crate::tagged::gc::QuiescentCollector<'heap>,
+        H::Keeper,
+        Self::Out,
+    )
+    where
+        H: 'heap;
+}
+
+impl<H, R, F> WeakAdmit<H> for F
+where
+    H: WeakTableHost,
+    F: for<'heap> FnOnce(
+        AdmitIn<'heap, H::Proj<'heap>>,
+    ) -> (crate::tagged::gc::QuiescentCollector<'heap>, H::Keeper, R),
+{
+    type Out = R;
+    fn call<'heap>(
+        self,
+        projection: H::Proj<'heap>,
+    ) -> (crate::tagged::gc::QuiescentCollector<'heap>, H::Keeper, R)
+    where
+        H: 'heap,
+    {
+        self(AdmitIn {
+            projection,
+            _lt: std::marker::PhantomData,
+        })
+    }
+}
+
+fn admit_weak_tables<H, R>(
+    host: &mut H,
+    tables: &[TaggedValue],
+    body: impl for<'heap> FnOnce(
+        AdmitIn<'heap, H::Proj<'heap>>,
+    ) -> (crate::tagged::gc::QuiescentCollector<'heap>, H::Keeper, R),
+) -> Result<R, H::AdmitError>
+where
+    H: WeakTableHost,
+{
+    host.admit_owned_parallel_with_weak_tables_for_test(tables, body)
 }
 
 /// Native switch answer. `Other` is the `Debug` text of the evaluator's
@@ -2118,7 +2225,7 @@ fn plain_put(
                 }
                 HashProbe::Absent(hash) => {
                     ht.maybe_resize_for_insert(true);
-                    let key = key_tv.to_hash_key_swp(&test, false);
+                    let key = key_tv.to_hash_key_for_insert(test, false);
                     ht.data.insert_absent(hash, key, key_tv, value_tv);
                 }
             }
@@ -2582,6 +2689,15 @@ fn complete(stopped: AllStopped<'_>) {
     .unwrap_or_else(|failure| panic!("complete: {:?}", failure.reason))
 }
 
+// Every caller has already received all native-ready receipts and retains
+// the done senders, so no owner can contend with this keeper completion.
+// ACK/restore-driven rounds retain their separate active admission path.
+fn complete_parked(stopped: AllStopped<'_>) {
+    stopped
+        .complete()
+        .unwrap_or_else(|failure| panic!("complete: {:?}", failure.reason))
+}
+
 fn on_heap<R, K: crate::tagged::gc::mutator_registration::EraKeeper>(
     era: &ParallelHeapEra<'_, K>,
     stopped: &AllStopped<'_>,
@@ -2903,7 +3019,7 @@ impl<'body, 'heap, K: crate::tagged::gc::mutator_registration::EraKeeper> Sessio
         let mut permits = Vec::with_capacity(n);
         for index in 0..n {
             let id = id_base + index as u64;
-            permits.push(retry_reg(|| era.register(id, nslots)));
+            permits.push(era.register(id, nslots).unwrap());
         }
         for (index, permit) in permits.into_iter().enumerate() {
             let id = id_base + index as u64;
@@ -2996,16 +3112,16 @@ impl<'body, 'heap, K: crate::tagged::gc::mutator_registration::EraKeeper> Sessio
             assert!(!seen[index], "duplicate ready");
             seen[index] = true;
         }
-        let mut stopped = retry_rv(|| self.era.stop());
+        let mut stopped = self.era.stop().unwrap();
         let epoch = stopped.epoch().get();
         assert_eq!(epoch, self.next_epoch, "reclaim epoch");
         self.next_epoch += 1;
-        retry_reg(|| self.era.return_cons_storage(&stopped));
-        let report = retry_rv(|| self.era.collect_stopped(&mut stopped, roots));
+        self.era.return_cons_storage(&stopped).unwrap();
+        let report = self.era.collect_stopped(&mut stopped, roots).unwrap();
         assert!(report.major);
         after(self.era, &stopped);
         // Catalog stays on the heap: `finish` refuses a suspended cons catalog.
-        complete(stopped);
+        complete_parked(stopped);
         for tx in &self.done_txs {
             tx.send(())
                 .unwrap_or_else(|_| panic!("done channel closed"));
@@ -3350,14 +3466,14 @@ fn a6_runtime_refuses_foreign_cons_without_writing<H: HostParts>(host: &mut H) {
             assert_eq!(car, Some(1));
             assert_eq!(recv(&ready_rx), 0);
             let mut next_epoch = 1u64;
-            let mut stopped = retry_rv(|| era.stop());
+            let mut stopped = era.stop().unwrap();
             assert_eq!(stopped.epoch().get(), next_epoch);
             next_epoch += 1;
             let _ = next_epoch;
-            retry_reg(|| era.return_cons_storage(&stopped));
-            let report = retry_rv(|| era.collect_stopped(&mut stopped, roots));
+            era.return_cons_storage(&stopped).unwrap();
+            let report = era.collect_stopped(&mut stopped, roots).unwrap();
             assert!(report.major);
-            complete(stopped);
+            complete_parked(stopped);
             done_tx.send(()).unwrap();
             assert_eq!(recv(&retired_rx), 0);
         });
@@ -3419,11 +3535,11 @@ fn a6_arithmetic_matches_gnu_oracle<H: HostParts>(host: &mut H) {
             let end = recv(&end_rx);
             assert_eq!(end.lines, oracle[..8]);
             assert_eq!(recv(&ready_rx), 0);
-            let mut stopped = retry_rv(|| era.stop());
+            let mut stopped = era.stop().unwrap();
             assert_eq!(stopped.epoch().get(), 1);
-            retry_reg(|| era.return_cons_storage(&stopped));
-            assert!(retry_rv(|| era.collect_stopped(&mut stopped, roots)).major);
-            complete(stopped);
+            era.return_cons_storage(&stopped).unwrap();
+            assert!(era.collect_stopped(&mut stopped, roots).unwrap().major);
+            complete_parked(stopped);
             done_tx.send(()).unwrap();
             assert_eq!(recv(&retired_rx), 0);
         });
@@ -3864,7 +3980,7 @@ fn run_ht_session<H: HostParts>(
             };
             let heap = era.heap_identity();
             let registry = era.registry();
-            let permit = retry_reg(|| era.register(6600, setup.nslots));
+            let permit = era.register(6600, setup.nslots).unwrap();
             let (end_tx, end_rx) = channel();
             let (ready_tx, ready_rx) = channel();
             let (done_tx, done_rx) = channel();
@@ -3897,11 +4013,11 @@ fn run_ht_session<H: HostParts>(
             scope.spawn(move || launch.run());
             let end = recv(&end_rx);
             assert_eq!(recv(&ready_rx), 0);
-            let mut stopped = retry_rv(|| era.stop());
+            let mut stopped = era.stop().unwrap();
             assert_eq!(stopped.epoch().get(), 1);
-            retry_reg(|| era.return_cons_storage(&stopped));
-            assert!(retry_rv(|| era.collect_stopped(&mut stopped, roots)).major);
-            complete(stopped);
+            era.return_cons_storage(&stopped).unwrap();
+            assert!(era.collect_stopped(&mut stopped, roots).unwrap().major);
+            complete_parked(stopped);
             done_tx.send(()).unwrap();
             assert_eq!(recv(&retired_rx), 0);
             lines = end.lines;
@@ -4127,7 +4243,7 @@ fn a6_ht_user_test_refuses_mutation_inside_the_test<H: HostParts>(host: &mut H) 
             };
             let heap = era.heap_identity();
             let registry = era.registry();
-            let permit = retry_reg(|| era.register(6601, setup.nslots));
+            let permit = era.register(6601, setup.nslots).unwrap();
             let abort_flag = &abort;
             let env_ref = &env;
             let planted_ref = &planted;
@@ -4168,13 +4284,13 @@ fn a6_ht_user_test_refuses_mutation_inside_the_test<H: HostParts>(host: &mut H) 
             );
             assert_eq!(recv(&ready_rx), 0);
             let mut next_epoch = 1u64;
-            let mut stopped = retry_rv(|| era.stop());
+            let mut stopped = era.stop().unwrap();
             assert_eq!(stopped.epoch().get(), next_epoch);
             next_epoch += 1;
             let _ = next_epoch;
-            retry_reg(|| era.return_cons_storage(&stopped));
-            assert!(retry_rv(|| era.collect_stopped(&mut stopped, roots)).major);
-            complete(stopped);
+            era.return_cons_storage(&stopped).unwrap();
+            assert!(era.collect_stopped(&mut stopped, roots).unwrap().major);
+            complete_parked(stopped);
             done_tx.send(()).unwrap();
             assert_eq!(recv(&retired_rx), 0);
         });
@@ -4289,7 +4405,7 @@ fn a6_ht_lease_mints_from_a_live_run_access<H: HostParts>(host: &mut H) {
             };
             let heap = era.heap_identity();
             let registry = era.registry();
-            let permit = retry_reg(|| era.register(6602, 1));
+            let permit = era.register(6602, 1).unwrap();
             let abort_flag = &abort;
             let root = root.clone();
             let (ready_tx, ready_rx) = channel();
@@ -4362,11 +4478,11 @@ fn a6_ht_lease_mints_from_a_live_run_access<H: HostParts>(host: &mut H) {
                 "the read-back sees the edit"
             );
             assert_eq!(recv(&ready_rx), 0);
-            let mut stopped = retry_rv(|| era.stop());
+            let mut stopped = era.stop().unwrap();
             assert_eq!(stopped.epoch().get(), 1);
-            retry_reg(|| era.return_cons_storage(&stopped));
-            assert!(retry_rv(|| era.collect_stopped(&mut stopped, roots)).major);
-            complete(stopped);
+            era.return_cons_storage(&stopped).unwrap();
+            assert!(era.collect_stopped(&mut stopped, roots).unwrap().major);
+            complete_parked(stopped);
             done_tx.send(()).unwrap();
             assert_eq!(recv(&retired_rx), 0);
         });
@@ -4551,7 +4667,7 @@ where
     // Design 3.3: register every permit before spawning any owner thread.
     let mut permits = Vec::with_capacity(n);
     for index in 0..n {
-        permits.push(retry_reg(|| era.register(6300 + index as u64, nslots)));
+        permits.push(era.register(6300 + index as u64, nslots).unwrap());
     }
     for (index, permit) in permits.into_iter().enumerate() {
         let (go_tx, go_rx) = channel();
@@ -4722,13 +4838,13 @@ fn tp_drive<H: HostParts>(
             for _ in 0..owners {
                 recv(&session.ready_rx);
             }
-            let mut stopped = retry_rv(|| session.era.stop());
+            let mut stopped = session.era.stop().unwrap();
             assert_eq!(stopped.epoch().get(), session.next_epoch, "reclaim epoch");
             session.next_epoch += 1;
-            retry_reg(|| session.era.return_cons_storage(&stopped));
-            let report = retry_rv(|| session.era.collect_stopped(&mut stopped, roots));
+            session.era.return_cons_storage(&stopped).unwrap();
+            let report = session.era.collect_stopped(&mut stopped, roots).unwrap();
             assert!(report.major);
-            complete(stopped);
+            complete_parked(stopped);
             for tx in &session.done_txs {
                 tx.send(())
                     .unwrap_or_else(|_| panic!("done channel closed"));
@@ -4953,9 +5069,7 @@ fn run_ht_overlap_session<H: HostParts>(
             let mut done_txs = Vec::with_capacity(n);
             let mut permits = Vec::with_capacity(n);
             for index in 0..n {
-                permits.push(retry_reg(|| {
-                    era.register(id_base + index as u64, setup.nslots)
-                }));
+                permits.push(era.register(id_base + index as u64, setup.nslots).unwrap());
             }
             for (index, permit) in permits.into_iter().enumerate() {
                 let (done_tx, done_rx) = channel();
@@ -4990,11 +5104,11 @@ fn run_ht_overlap_session<H: HostParts>(
             drop(retired_tx);
             let ends = gather(&end_rx, n, |end| end.index);
             let _readies = gather(&ready_rx, n, |index| *index);
-            let mut stopped = retry_rv(|| era.stop());
+            let mut stopped = era.stop().unwrap();
             assert_eq!(stopped.epoch().get(), 1);
-            retry_reg(|| era.return_cons_storage(&stopped));
-            assert!(retry_rv(|| era.collect_stopped(&mut stopped, roots)).major);
-            complete(stopped);
+            era.return_cons_storage(&stopped).unwrap();
+            assert!(era.collect_stopped(&mut stopped, roots).unwrap().major);
+            complete_parked(stopped);
             for done in &done_txs {
                 done.send(()).unwrap();
             }
@@ -5522,8 +5636,8 @@ fn a6_ht_user_test_revalidates_under_another_owner<H: HostParts>(host: &mut H) {
             let registry = era.registry();
             let abort_flag = &abort;
             // Both permits exist before either owner thread (§3.3).
-            let permit_r = retry_reg(|| era.register(6800, setup.nslots));
-            let permit_e = retry_reg(|| era.register(6801, setup.nslots));
+            let permit_r = era.register(6800, setup.nslots).unwrap();
+            let permit_e = era.register(6801, setup.nslots).unwrap();
             let (end_tx, end_rx) = channel();
             let (ready_tx, ready_rx) = channel();
             let (done_tx_r, done_rx_r) = channel();
@@ -5604,11 +5718,11 @@ fn a6_ht_user_test_revalidates_under_another_owner<H: HostParts>(host: &mut H) {
             drop(retired_tx);
             let ends = gather(&end_rx, 1, |end| end.index);
             let _readies = gather(&ready_rx, 2, |index| *index);
-            let mut stopped = retry_rv(|| era.stop());
+            let mut stopped = era.stop().unwrap();
             assert_eq!(stopped.epoch().get(), 1);
-            retry_reg(|| era.return_cons_storage(&stopped));
-            assert!(retry_rv(|| era.collect_stopped(&mut stopped, roots)).major);
-            complete(stopped);
+            era.return_cons_storage(&stopped).unwrap();
+            assert!(era.collect_stopped(&mut stopped, roots).unwrap().major);
+            complete_parked(stopped);
             done_tx_r.send(()).unwrap();
             done_tx_e.send(()).unwrap();
             let _retired = gather(&retired_rx, 2, |index| *index);
@@ -5759,7 +5873,7 @@ fn a6_ht_sealed_edit_triggers_jit_switch_stale_shim<H: HostParts>(host: &mut H) 
                 abort: &abort,
             };
             let heap = era.heap_identity();
-            let permit = retry_reg(|| era.register(6831, 1));
+            let permit = era.register(6831, 1).unwrap();
             let (ready_tx, ready_rx) = channel();
             let (done_tx, done_rx) = channel();
             let (retired_tx, retired_rx) = channel();
@@ -5806,11 +5920,11 @@ fn a6_ht_sealed_edit_triggers_jit_switch_stale_shim<H: HostParts>(host: &mut H) 
                     .unwrap_or_else(|_| panic!("retired channel closed"));
             });
             assert_eq!(recv(&ready_rx), 0, "fill owner frozen");
-            let mut stopped = retry_rv(|| era.stop());
+            let mut stopped = era.stop().unwrap();
             assert_eq!(stopped.epoch().get(), 1);
-            retry_reg(|| era.return_cons_storage(&stopped));
-            assert!(retry_rv(|| era.collect_stopped(&mut stopped, roots)).major);
-            complete(stopped);
+            era.return_cons_storage(&stopped).unwrap();
+            assert!(era.collect_stopped(&mut stopped, roots).unwrap().major);
+            complete_parked(stopped);
             done_tx.send(()).unwrap();
             assert_eq!(recv(&retired_rx), 0);
         });
@@ -5872,7 +5986,7 @@ fn a6_ht_sealed_edit_triggers_jit_switch_stale_shim<H: HostParts>(host: &mut H) 
                 abort: &abort,
             };
             let heap = era.heap_identity();
-            let permit = retry_reg(|| era.register(6830, 1));
+            let permit = era.register(6830, 1).unwrap();
             let (ready_tx, ready_rx) = channel();
             let (done_tx, done_rx) = channel();
             let (retired_tx, retired_rx) = channel();
@@ -5953,11 +6067,11 @@ fn a6_ht_sealed_edit_triggers_jit_switch_stale_shim<H: HostParts>(host: &mut H) 
                     .unwrap_or_else(|_| panic!("retired channel closed"));
             });
             assert_eq!(recv(&ready_rx), 0, "corrupt owner frozen");
-            let mut stopped = retry_rv(|| era.stop());
+            let mut stopped = era.stop().unwrap();
             assert_eq!(stopped.epoch().get(), 1);
-            retry_reg(|| era.return_cons_storage(&stopped));
-            assert!(retry_rv(|| era.collect_stopped(&mut stopped, roots)).major);
-            complete(stopped);
+            era.return_cons_storage(&stopped).unwrap();
+            assert!(era.collect_stopped(&mut stopped, roots).unwrap().major);
+            complete_parked(stopped);
             done_tx.send(()).unwrap();
             assert_eq!(recv(&retired_rx), 0);
         });
@@ -6226,10 +6340,10 @@ fn a6_ht_bounded_growth_many_owners<H: HostParts>(host: &mut H) {
 /// B5 row 3: memory overhead (§7 B5). One owner grows a table through 100
 /// inserts and shrinks it by 20 rems: the charge must be at least the
 /// final entry footprint (the backings really were allocated) and within
-/// the amortized 8× bound. The serial arm then proves the other half of
-/// Rev R3: the identical put loop on a fresh versus an already-grown
-/// table, in plain serial Sim, charges the heap identically — growth in
-/// Sim stays the current code path, byte for byte.
+/// the amortized 8× bound. The serial arm runs the identical put loop on a
+/// fresh and an already-grown table: their charge difference must equal
+/// the actual backing growth, once, matching GNU's hash_table_alloc_bytes
+/// consing counter (alloc.c:5370-5385).
 fn a6_ht_growth_memory_overhead<H: HostParts>(host: &mut H) {
     // slots: 0 table; 15 one; 16 value/count/found; 17 limit/key; 18 k;
     // 19 cond.
@@ -6237,10 +6351,15 @@ fn a6_ht_growth_memory_overhead<H: HostParts>(host: &mut H) {
     const NSLOTS: usize = 20;
     let puts: usize = 100;
     let rems: usize = 20;
+    let image_table = host
+        .eval_form("(setq a6-tM2 (make-hash-table :test 'eq))")
+        .unwrap_or_else(|error| panic!("image table setup: {error}"));
+    // The serial host is active and no sealed owner has been admitted. Use
+    // loader registration so provenance and the image-hash index agree.
+    let stamp = crate::tagged::gc::with_tagged_heap(|heap| heap.note_image_object(image_table));
+    assert_eq!(stamp, crate::tagged::gc::ImageStamp::Stamped);
     let setup = HtSetup {
-        source: r#"(progn
-  (setq a6-tM2 (make-hash-table :test 'eq))
-  (list a6-tM2))"#,
+        source: "(list a6-tM2)",
         facts: vec![(TM, Abs::Table)],
         nslots: NSLOTS,
     };
@@ -6354,8 +6473,8 @@ fn a6_ht_growth_memory_overhead<H: HostParts>(host: &mut H) {
         "amortized bound: charged {charged} > 8x {entry_bytes}"
     );
 
-    // Serial arm: the same closure putting 100 fresh keys (growing) versus
-    // 100 overwrites (no growth) charges the serial heap identically.
+    // Serial arm: identical evaluator work differs by exactly the backing
+    // allocated for fresh keys, while overwriting keys does not grow storage.
     host.eval_form(
         r#"(progn
   (setq a6-tZ1 (make-hash-table :test 'eq))
@@ -6368,17 +6487,27 @@ fn a6_ht_growth_memory_overhead<H: HostParts>(host: &mut H) {
   (a6-arm a6-tZ2))"#,
     )
     .unwrap_or_else(|error| panic!("serial arm setup: {error}"));
+    let growing_table = host
+        .eval_form("a6-tZ1")
+        .unwrap_or_else(|error| panic!("growing table: {error}"));
+    let storage_before = test_support::serial_table_storage_bytes(host, growing_table);
     let before_growing = host.charged_bytes();
     host.eval_form("(a6-arm a6-tZ1)")
         .unwrap_or_else(|error| panic!("growing arm: {error}"));
     let growing = host.charged_bytes() - before_growing;
+    let storage_after = test_support::serial_table_storage_bytes(host, growing_table);
+    assert!(
+        storage_after > storage_before,
+        "fresh keys grow the backing"
+    );
     let before_steady = host.charged_bytes();
     host.eval_form("(a6-arm a6-tZ2)")
         .unwrap_or_else(|error| panic!("steady arm: {error}"));
     let steady = host.charged_bytes() - before_steady;
     assert_eq!(
-        growing, steady,
-        "serial growth stays uncharged: Sim is byte-for-byte the current path"
+        growing,
+        steady + storage_after - storage_before,
+        "serial and sealed edits both charge actual backing growth exactly once"
     );
 }
 
@@ -6605,8 +6734,8 @@ pub(crate) fn run_restricted_lisp_test<K, W>(
                 &mut host,
             )
         }
-        // The four b8 weak tests stay #[test] in weak_copy and weak_tables,
-        // the 7a7d474cd8 bodies. They are not dispatcher arms.
+        // The four b8 weak tests are not dispatcher arms. Their bodies stay in
+        // weak_copy and weak_tables; eval's cfg(test) wrappers are the #[test] home.
         other => panic!("unknown restricted lisp test {other}"),
     }
 }
@@ -6620,8 +6749,17 @@ mod allocation_tables;
 #[path = "restricted_lisp/copy_oracle.rs"]
 mod copy_oracle;
 
-#[cfg(test)]
-mod weak_copy;
+#[path = "restricted_lisp/test_support.rs"]
+mod test_support;
 
-#[cfg(test)]
+mod weak_copy;
 mod weak_tables;
+
+#[cfg(feature = "test-support")]
+pub(crate) use weak_copy::a6_ht_b8_weak_copy_refuses_before_allocation_or_root_publication;
+#[cfg(feature = "test-support")]
+pub(crate) use weak_tables::{
+    a6_ht_b8_cross_table_fixpoint_and_unrooted_cycles,
+    a6_ht_b8_four_weaknesses_shared_root_union_and_reclamation,
+    a6_ht_b8_removal_heavy_custom_hash_memos_and_slot_reuse,
+};

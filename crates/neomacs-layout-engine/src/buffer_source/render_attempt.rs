@@ -44,7 +44,7 @@ pub(crate) struct BufferSourceRenderAttemptContext<
     font_metrics: &'a mut Option<FontMetricsService>,
     face_resolver: &'face FS,
     face_attempt: FrameFaceAttempt,
-    window_snapshots: &'a mut Vec<WindowPresentationSnapshot>,
+    window_snapshot: &'a mut Option<WindowPresentationSnapshot>,
 }
 
 /// Which live window state may be published by a completed row walk.
@@ -189,6 +189,10 @@ pub(crate) enum BufferSourceRenderAttemptOutcome {
     /// source projection. The frame transaction must discard this attempt and
     /// recollect the live window/buffer pair.
     LogicalInputsChanged,
+    /// The walk consumed at or past a window-range overlay view's end, so
+    /// some displayed-region overlays were absent. The checkpoint was
+    /// restored; the leaf must retry once with the whole-buffer view.
+    OverlayViewExhausted,
     /// Actual EOB producer rows did not admit point. The evaluator-owned GNU
     /// mini redisplay must visit its bounded conservative/recenter sites.
     GnuMiniEobCursorUnavailable {
@@ -226,6 +230,9 @@ pub(crate) enum BufferSourceRenderAttemptOutcome {
     },
     /// A synchronous query needs more source, before any EOB publication.
     QuerySourceHorizonExhausted,
+    /// Actual GUI row production exceeded the semantic desired-matrix capacity.
+    /// The coordinator owns scale growth and geometry recollection.
+    GlyphMatrixCapacityExhausted,
     Finished {
         redisplay_positions: TextWindowRedisplayPositions,
         query_restart_rows: Vec<(neovm_core::buffer::LispCharPos1, i64)>,
@@ -358,14 +365,14 @@ impl<'a, 'face, FS: crate::neovm_bridge::FaceServices>
         font_metrics: &'a mut Option<FontMetricsService>,
         face_resolver: &'face FS,
         face_attempt: FrameFaceAttempt,
-        window_snapshots: &'a mut Vec<WindowPresentationSnapshot>,
+        window_snapshot: &'a mut Option<WindowPresentationSnapshot>,
     ) -> Self {
         Self {
             output: BufferSourceOutputState::from_parts(output, evaluator),
             font_metrics,
             face_resolver,
             face_attempt,
-            window_snapshots,
+            window_snapshot,
         }
     }
 
@@ -375,7 +382,7 @@ impl<'a, 'face, FS: crate::neovm_bridge::FaceServices>
         font_metrics: &'a mut Option<FontMetricsService>,
         face_resolver: &'face FS,
         face_attempt: FrameFaceAttempt,
-        window_snapshots: &'a mut Vec<WindowPresentationSnapshot>,
+        window_snapshot: &'a mut Option<WindowPresentationSnapshot>,
     ) -> Self {
         Self::new(
             frame_output.text_window_output_target(),
@@ -383,7 +390,7 @@ impl<'a, 'face, FS: crate::neovm_bridge::FaceServices>
             font_metrics,
             face_resolver,
             face_attempt,
-            window_snapshots,
+            window_snapshot,
         )
     }
 
@@ -396,7 +403,7 @@ impl<'a, 'face, FS: crate::neovm_bridge::FaceServices>
             font_metrics: self.font_metrics,
             face_resolver: self.face_resolver,
             face_attempt: self.face_attempt.clone(),
-            window_snapshots: self.window_snapshots,
+            window_snapshot: self.window_snapshot,
         }
     }
 
@@ -426,14 +433,14 @@ impl<'a, 'face, FS: crate::neovm_bridge::FaceServices>
         &'a mut Option<FontMetricsService>,
         &'face FS,
         FrameFaceAttempt,
-        &'a mut Vec<WindowPresentationSnapshot>,
+        &'a mut Option<WindowPresentationSnapshot>,
     ) {
         (
             self.output,
             self.font_metrics,
             self.face_resolver,
             self.face_attempt,
-            self.window_snapshots,
+            self.window_snapshot,
         )
     }
 }

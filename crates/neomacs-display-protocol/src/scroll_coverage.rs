@@ -9,6 +9,25 @@ use crate::{
     PresentedRegionKind, Rect, WindowMatrixEntry,
 };
 
+/// The publishing redisplay's assertion that a certified coverage epoch still
+/// describes this frame's rows, carried on publishes that re-export no
+/// coverage surface. A publish re-exports nothing whenever preparation adds no
+/// content (for example a cursor-only redisplay, or once the offscreen worker
+/// has drained), so surface presence alone cannot distinguish "still valid"
+/// from "revoked". The renewal can: it names the epoch that remains certified
+/// plus this publish's projection policy, and the compositor keeps its
+/// retained surface valid for exactly this presentation. Silence — neither a
+/// surface nor a renewal — expires the retained coverage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ScrollCoverageRenewal {
+    pub window: crate::DisplayWindowId,
+    pub epoch: u64,
+    #[serde(default)]
+    pub predict_pixels: bool,
+    #[serde(default)]
+    pub compositor_enabled: bool,
+}
+
 /// A destination already chosen by canonical command dispatch. This carries
 /// no command implementation and grants no permission to mutate the evaluator.
 #[derive(Clone, Debug)]
@@ -50,6 +69,99 @@ pub struct ScrollSurface {
     coverage: Arc<ScrollCoverage>,
     glyphs: Vec<FrameGlyph>,
     fringe_bitmaps: rustc_hash::FxHashMap<u16, crate::frame_glyphs::FringeBitmapData>,
+    cell_size: (f32, f32),
+    scroll_bars: Vec<crate::glyph_matrix::ScrollBarItem>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static COVERAGE_MATERIALIZE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn coverage_materialize_count() -> usize {
+    COVERAGE_MATERIALIZE_COUNT.with(std::cell::Cell::get)
+}
+
+/// One admission result for immutable coverage and the frame inputs it read.
+#[derive(Clone, Debug)]
+pub(crate) enum ScrollCoverageAdmission {
+    Ready(Arc<ScrollSurface>),
+    Rejected(Box<RejectedCoverageInputs>),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct RejectedCoverageInputs {
+    coverage: Arc<ScrollCoverage>,
+    presentation: crate::PresentationId,
+    cell_size: (f32, f32),
+    scroll_bars: Vec<crate::glyph_matrix::ScrollBarItem>,
+    // Conservatively retain the whole map: a missing bitmap may become
+    // available even though no successful surface identified its resources.
+    fringe_bitmaps: rustc_hash::FxHashMap<u16, crate::frame_glyphs::FringeBitmapData>,
+}
+
+impl ScrollCoverageAdmission {
+    pub(crate) fn prepare(coverage: Arc<ScrollCoverage>, frame: &FrameDisplayState) -> Self {
+        if let Some(surface) = coverage.materialize(frame) {
+            Self::Ready(surface)
+        } else {
+            let window = coverage.content.window_id;
+            Self::Rejected(Box::new(RejectedCoverageInputs {
+                coverage,
+                presentation: frame.presentation_id,
+                cell_size: (frame.char_width, frame.char_height),
+                scroll_bars: frame
+                    .scroll_bars
+                    .iter()
+                    .filter(|bar| bar.window_id == window)
+                    .cloned()
+                    .collect(),
+                fringe_bitmaps: frame.fringe_bitmaps.clone(),
+            }))
+        }
+    }
+
+    pub(crate) fn presentation(&self) -> crate::PresentationId {
+        match self {
+            Self::Ready(surface) => surface.coverage.hit_index.presentation(),
+            Self::Rejected(inputs) => inputs.presentation,
+        }
+    }
+
+    pub(crate) fn window(&self) -> crate::DisplayWindowId {
+        match self {
+            Self::Ready(surface) => surface.coverage.content.window_id,
+            Self::Rejected(inputs) => inputs.coverage.content.window_id,
+        }
+    }
+
+    pub(crate) fn matches(
+        &self,
+        coverage: &Arc<ScrollCoverage>,
+        frame: &FrameDisplayState,
+    ) -> bool {
+        match self {
+            Self::Ready(surface) => surface.reusable_for(coverage, frame),
+            Self::Rejected(inputs) => {
+                Arc::ptr_eq(&inputs.coverage, coverage)
+                    && inputs.presentation == frame.presentation_id
+                    && inputs.cell_size == (frame.char_width, frame.char_height)
+                    && inputs.scroll_bars.iter().eq(frame
+                        .scroll_bars
+                        .iter()
+                        .filter(|bar| bar.window_id == coverage.content.window_id))
+                    && inputs.fringe_bitmaps == frame.fringe_bitmaps
+            }
+        }
+    }
+
+    pub(crate) fn surface(&self) -> Option<Arc<ScrollSurface>> {
+        match self {
+            Self::Ready(surface) => Some(Arc::clone(surface)),
+            Self::Rejected(_) => None,
+        }
+    }
 }
 
 impl ScrollCoverage {
@@ -57,6 +169,8 @@ impl ScrollCoverage {
     /// Only ordinary text and whitespace are admitted by this first source
     /// domain; media and Lisp strings need their own interaction ownership.
     pub fn materialize(self: &Arc<Self>, frame: &FrameDisplayState) -> Option<Arc<ScrollSurface>> {
+        #[cfg(test)]
+        COVERAGE_MATERIALIZE_COUNT.with(|count| count.set(count.get() + 1));
         let window = self.content.window_id;
         let bounds = self.content.text_clip_bounds?;
         let valid_rect = |rect: Rect| {
@@ -85,15 +199,9 @@ impl ScrollCoverage {
         if region.window() != Some(window)
             || region.kind() != PresentedRegionKind::TextBody
             || region.bounds().raw() != bounds
-            || self.hit_index.text_positions().len() > 65_536
-            || self.hit_index.text_positions().iter().any(|position| {
-                let rect = position.bounds().raw();
-                position.window() != window
-                    || rect.x < bounds.x
-                    || rect.right() > bounds.right()
-                    || rect.y < bounds.y
-                    || rect.bottom() > bounds.bottom()
-            })
+            || !self
+                .hit_index
+                .text_positions_fit_region(window, region.bounds(), 65_536)
         {
             return None;
         }
@@ -202,11 +310,39 @@ impl ScrollCoverage {
             coverage: Arc::clone(self),
             glyphs,
             fringe_bitmaps,
+            cell_size: (frame.char_width, frame.char_height),
+            scroll_bars: source.scroll_bars,
         }))
     }
 }
 
 impl ScrollSurface {
+    /// Whether the frame resources read during admission still match: cell
+    /// size, this window's scroll bars, and referenced fringe bitmaps only.
+    /// This grants resource equality, not presentation or coverage freshness;
+    /// a caller reusing across publications must establish those separately.
+    pub fn frame_resources_match(&self, frame: &FrameDisplayState) -> bool {
+        self.cell_size == (frame.char_width, frame.char_height)
+            && self.scroll_bars.iter().eq(frame
+                .scroll_bars
+                .iter()
+                .filter(|bar| bar.window_id == self.coverage.content.window_id))
+            && self
+                .fringe_bitmaps
+                .iter()
+                .all(|(index, bitmap)| frame.fringe_bitmaps.get(index) == Some(bitmap))
+    }
+
+    /// A per-publication admission also requires the original presentation.
+    pub(crate) fn frame_inputs_match(&self, frame: &FrameDisplayState) -> bool {
+        self.coverage.hit_index.presentation() == frame.presentation_id
+            && self.frame_resources_match(frame)
+    }
+
+    fn reusable_for(&self, coverage: &Arc<ScrollCoverage>, frame: &FrameDisplayState) -> bool {
+        Arc::ptr_eq(&self.coverage, coverage) && self.frame_inputs_match(frame)
+    }
+
     pub fn coverage(&self) -> &ScrollCoverage {
         &self.coverage
     }
@@ -352,8 +488,12 @@ impl ScrollSurface {
             point.y() + self.clamp_offset(offset) + self.coverage.origin,
         )
         .expect("validated coverage offset");
+        // The index answers in its own frame of reference: it keeps its
+        // original export's stamp even while a renewal keeps the surface
+        // certified for later presentations, and the caller has already
+        // validated the projection against the presentation being asked about.
         let hit = self.coverage.hit_index.resolve(PresentedHitQuery::new(
-            PresentationFramePoint::from_witnessed(point.presentation(), mapped),
+            PresentationFramePoint::from_witnessed(self.coverage.hit_index.presentation(), mapped),
         ))?;
         let offset = self.clamp_offset(offset) + self.coverage.origin;
         let first = self
@@ -392,5 +532,435 @@ impl PartialEq for ScrollSurface {
                 && self.coverage.shaped_clusters == other.coverage.shaped_clusters
                 && self.fringe_bitmaps == other.fringe_bitmaps
                 && self.glyphs == other.glyphs)
+    }
+}
+
+#[cfg(test)]
+mod prepared_surface_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::frame_glyphs::FringeBitmapData;
+    use crate::glyph_matrix::{FringeBitmapInfo, ScrollBarItem};
+    use crate::{Color, DisplayWindowId, Face, FaceId, Glyph, GlyphMatrix, GlyphRow, MatrixRow};
+
+    fn frame() -> FrameDisplayState {
+        let mut state = FrameDisplayState::new(10, 2, 10.0, 10.0);
+        state.presentation_id = crate::PresentationId::new(1);
+        let window = DisplayWindowId::new(1);
+        let viewport = Rect::new(0.0, 0.0, 100.0, 20.0);
+        let bounds = Rect::new(0.0, 0.0, 100.0, 30.0);
+        let mut matrix = GlyphMatrix::new(3, 10);
+        for index in 0..3 {
+            let mut row = GlyphRow::new(GlyphRowRole::Text);
+            row.pixel_y = index as f32 * 10.0;
+            row.height_px = 10.0;
+            row.ascent_px = 8.0;
+            row.start_charpos = index * 2;
+            row.end_charpos = index * 2 + 1;
+            let mut glyph = Glyph::char('a', FaceId::new(0), index * 2);
+            glyph.pixel_width = 10.0;
+            row.glyphs[crate::GlyphArea::Text.index()].push(glyph);
+            if index == 0 {
+                row.right_fringe_bitmap = Some(FringeBitmapInfo {
+                    bitmap_index: 25,
+                    face_id: FaceId::new(0),
+                });
+            }
+            matrix.rows[index] = MatrixRow::new(row);
+        }
+        let content = WindowMatrixEntry {
+            window_id: window,
+            matrix,
+            pixel_bounds: Rect::new(0.0, 0.0, 120.0, 20.0),
+            text_pixel_bounds: viewport,
+            text_clip_bounds: Some(bounds),
+            selected: true,
+        };
+        let mut faces = crate::FrameFaceMap::default();
+        faces.insert(FaceId::new(0), Face::new(FaceId::new(0)));
+        let hit_index = PresentedHitIndex::from_parts(
+            state.presentation_id,
+            vec![crate::PresentedHitRegion::new(
+                Some(window),
+                PresentedRegionKind::TextBody,
+                FrameRect::new(0.0, 0.0, 100.0, 30.0).unwrap(),
+                0,
+            )],
+            Vec::new(),
+        )
+        .unwrap();
+        state.fringe_bitmaps.insert(
+            25,
+            FringeBitmapData {
+                bits: vec![0x8000],
+                width: 1,
+                height: 1,
+                period: 0,
+                align: 0,
+            },
+        );
+        state.scroll_bars.push(ScrollBarItem {
+            window_id: window,
+            row_role: GlyphRowRole::Text,
+            clip_rect: None,
+            horizontal: false,
+            x: 110.0,
+            y: 0.0,
+            width: 10.0,
+            height: 20.0,
+            position: 0,
+            portion: 20,
+            whole: 100,
+            thumb_start: 0.0,
+            thumb_size: 4.0,
+            track_color: Color::BLACK,
+            thumb_color: Color::WHITE,
+        });
+        state.scroll_coverage.push(Arc::new(ScrollCoverage {
+            epoch: 1,
+            predict_pixels: true,
+            compositor_enabled: true,
+            anchor_row: 0,
+            viewport,
+            origin: 0.0,
+            content,
+            faces,
+            fonts: Default::default(),
+            char_fonts: Default::default(),
+            shaped_clusters: Default::default(),
+            hit_index,
+            pointer_source: Default::default(),
+        }));
+        state
+    }
+
+    fn prepare(state: &mut FrameDisplayState) -> Arc<ScrollSurface> {
+        state
+            .prepare_scroll_coverage(Arc::clone(&state.scroll_coverage[0]))
+            .unwrap()
+    }
+
+    #[derive(Debug)]
+    struct AdmissionTextSource {
+        positions: Vec<crate::PresentedTextPosition>,
+        prove_region: bool,
+        flattened: AtomicUsize,
+    }
+
+    impl crate::PresentedTextPositionSource for AdmissionTextSource {
+        fn text_positions(&self) -> Result<Vec<crate::PresentedTextPosition>, PresentedHitError> {
+            self.flattened.fetch_add(1, Ordering::Relaxed);
+            Ok(self.positions.clone())
+        }
+
+        fn validate_region(
+            &self,
+            window: DisplayWindowId,
+            bounds: FrameRect,
+            max_positions: usize,
+        ) -> crate::PresentedTextRegionValidation {
+            let bounds = bounds.raw();
+            if self.prove_region
+                && self.positions.len() <= max_positions
+                && self.positions.iter().all(|position| {
+                    let rect = position.bounds().raw();
+                    position.window() == window
+                        && FrameRect::new(rect.x, rect.y, rect.width, rect.height).is_ok()
+                        && rect.x >= bounds.x
+                        && rect.right() <= bounds.right()
+                        && rect.y >= bounds.y
+                        && rect.bottom() <= bounds.bottom()
+                })
+            {
+                crate::PresentedTextRegionValidation::Validated
+            } else {
+                crate::PresentedTextRegionValidation::Unsupported
+            }
+        }
+    }
+
+    fn text_position(window: i64, x: f32) -> crate::PresentedTextPosition {
+        crate::PresentedTextPosition::new(
+            DisplayWindowId::new(window),
+            FrameRect::new(x, 0.0, 10.0, 10.0).unwrap(),
+            1,
+            0,
+            0,
+        )
+    }
+
+    fn deferred_coverage(
+        state: &FrameDisplayState,
+        positions: Vec<crate::PresentedTextPosition>,
+        prove_region: bool,
+    ) -> (Arc<ScrollCoverage>, Arc<AdmissionTextSource>) {
+        let source = Arc::new(AdmissionTextSource {
+            positions,
+            prove_region,
+            flattened: AtomicUsize::new(0),
+        });
+        let mut coverage = state.scroll_coverage[0].as_ref().clone();
+        coverage.hit_index = coverage.hit_index.with_deferred_text(source.clone());
+        (Arc::new(coverage), source)
+    }
+
+    #[test]
+    fn deferred_scroll_hit_source_stays_cold_through_real_admission() {
+        let state = frame();
+        let (coverage, source) = deferred_coverage(&state, vec![text_position(1, 0.0)], true);
+        assert!(coverage.hit_index.text_deferred());
+        let surface = coverage.materialize(&state).unwrap();
+        assert!(surface.coverage().hit_index.text_deferred());
+        assert_eq!(source.flattened.load(Ordering::Relaxed), 0);
+
+        // Structural equality and transport still observe the exact flat data.
+        let mut eager = state.scroll_coverage[0].as_ref().clone();
+        eager.hit_index = PresentedHitIndex::from_parts(
+            coverage.hit_index.presentation(),
+            coverage.hit_index.regions().to_vec(),
+            source.positions.clone(),
+        )
+        .unwrap();
+        assert_eq!(coverage.hit_index, eager.hit_index);
+        assert_eq!(source.flattened.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn unsupported_scroll_hit_source_keeps_exact_owner_bounds_and_budget_checks() {
+        let state = frame();
+        for (name, positions, accepted) in [
+            ("at budget", vec![text_position(1, 0.0); 65_536], true),
+            ("over budget", vec![text_position(1, 0.0); 65_537], false),
+            ("foreign owner", vec![text_position(2, 0.0)], false),
+            ("outside body", vec![text_position(1, 95.0)], false),
+        ] {
+            let (coverage, source) = deferred_coverage(&state, positions, false);
+            assert_eq!(coverage.materialize(&state).is_some(), accepted, "{name}");
+            assert!(!coverage.hit_index.text_deferred(), "{name}");
+            assert_eq!(source.flattened.load(Ordering::Relaxed), 1, "{name}");
+        }
+    }
+
+    #[test]
+    fn serialized_scroll_hit_source_loses_validation_proof() {
+        let state = frame();
+        for (name, positions, accepted) in [
+            ("valid", vec![text_position(1, 0.0)], true),
+            ("foreign owner", vec![text_position(2, 0.0)], false),
+            ("outside body", vec![text_position(1, 95.0)], false),
+            ("over budget", vec![text_position(1, 0.0); 65_537], false),
+        ] {
+            let (coverage, source) = deferred_coverage(&state, positions, true);
+            let encoded = serde_json::to_vec(coverage.as_ref()).unwrap();
+            let decoded: ScrollCoverage = serde_json::from_slice(&encoded).unwrap();
+            assert!(!decoded.hit_index.text_deferred(), "{name}");
+            assert_eq!(source.flattened.load(Ordering::Relaxed), 1, "{name}");
+            assert_eq!(
+                Arc::new(decoded).materialize(&state).is_some(),
+                accepted,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn admitted_scroll_surface_is_reused_without_rematerializing() {
+        let mut state = frame();
+        let surface = prepare(&mut state);
+        let rendered = state.materialize();
+        assert!(Arc::ptr_eq(&rendered.scroll_surfaces[0], &surface));
+        let cloned = state.clone().materialize();
+        assert!(Arc::ptr_eq(&cloned.scroll_surfaces[0], &surface));
+    }
+
+    #[test]
+    fn prepared_surface_rechecks_referenced_bitmap_and_own_scroll_bars() {
+        let mut state = frame();
+        let surface = prepare(&mut state);
+        state.fringe_bitmaps.get_mut(&25).unwrap().bits[0] = 0x4000;
+        assert!(!surface.frame_resources_match(&state));
+        let rendered = state.materialize();
+        assert!(!Arc::ptr_eq(&rendered.scroll_surfaces[0], &surface));
+        assert_eq!(
+            rendered.scroll_surfaces[0].fringe_bitmaps[&25].bits,
+            vec![0x4000]
+        );
+        state.fringe_bitmaps.remove(&25);
+        assert!(state.materialize().scroll_surfaces.is_empty());
+
+        let mut state = frame();
+        let surface = prepare(&mut state);
+        state.scroll_bars[0].x = 105.0;
+        assert!(!Arc::ptr_eq(
+            &state.materialize().scroll_surfaces[0],
+            &surface
+        ));
+    }
+
+    #[test]
+    fn prepared_surface_rechecks_cell_size_presentation_and_coverage_identity() {
+        let mut state = frame();
+        let surface = prepare(&mut state);
+        state.char_width = 12.0;
+        assert!(!Arc::ptr_eq(
+            &state.materialize().scroll_surfaces[0],
+            &surface
+        ));
+        state.char_width = 10.0;
+        state.char_height = 12.0;
+        assert!(!Arc::ptr_eq(
+            &state.materialize().scroll_surfaces[0],
+            &surface
+        ));
+        state.char_height = 10.0;
+        state.scroll_coverage[0] = Arc::new((*state.scroll_coverage[0]).clone());
+        assert!(!Arc::ptr_eq(
+            &state.materialize().scroll_surfaces[0],
+            &surface
+        ));
+        Arc::make_mut(&mut state.scroll_coverage[0]).predict_pixels = false;
+        let changed = state.materialize();
+        assert!(!changed.scroll_surfaces[0].coverage().predict_pixels);
+        state.presentation_id = crate::PresentationId::new(2);
+        assert!(surface.frame_resources_match(&state));
+        assert!(state.materialize().scroll_surfaces.is_empty());
+    }
+
+    #[test]
+    fn unrelated_resources_preserve_prepared_surface_and_cache_is_not_serialized() {
+        let mut state = frame();
+        let surface = prepare(&mut state);
+        state.fringe_bitmaps.insert(
+            99,
+            FringeBitmapData {
+                bits: vec![0x1000],
+                width: 1,
+                height: 1,
+                period: 0,
+                align: 0,
+            },
+        );
+        let mut other_bar = state.scroll_bars[0].clone();
+        other_bar.window_id = DisplayWindowId::new(2);
+        state.scroll_bars.push(other_bar);
+        assert!(surface.frame_resources_match(&state));
+        assert!(Arc::ptr_eq(
+            &state.materialize().scroll_surfaces[0],
+            &surface
+        ));
+        let serialized = serde_json::to_value(&state).unwrap();
+        assert!(serialized.get("prepared_scroll_admissions").is_none());
+    }
+
+    #[test]
+    fn preparing_coverage_replaces_each_window_and_retires_old_publications() {
+        let mut state = frame();
+        let first = prepare(&mut state);
+        for _ in 0..8 {
+            assert!(Arc::ptr_eq(&prepare(&mut state), &first));
+        }
+        assert_eq!(state.prepared_scroll_admission_count(), 1);
+
+        state.fringe_bitmaps.get_mut(&25).unwrap().bits[0] = 0x4000;
+        let replacement = prepare(&mut state);
+        assert_eq!(state.prepared_scroll_admission_count(), 1);
+        assert!(Arc::ptr_eq(
+            &state.materialize().scroll_surfaces[0],
+            &replacement
+        ));
+
+        let mut second = (*state.scroll_coverage[0]).clone();
+        second.content.window_id = DisplayWindowId::new(2);
+        second.hit_index = PresentedHitIndex::from_parts(
+            state.presentation_id,
+            vec![crate::PresentedHitRegion::new(
+                Some(DisplayWindowId::new(2)),
+                PresentedRegionKind::TextBody,
+                FrameRect::new(0.0, 0.0, 100.0, 30.0).unwrap(),
+                0,
+            )],
+            Vec::new(),
+        )
+        .unwrap();
+        let second = Arc::new(second);
+        assert!(state.prepare_scroll_coverage(Arc::clone(&second)).is_some());
+        state.scroll_coverage.push(second);
+        assert_eq!(state.prepared_scroll_admission_count(), 2);
+
+        state.presentation_id = crate::PresentationId::new(2);
+        state.scroll_coverage.truncate(1);
+        Arc::make_mut(&mut state.scroll_coverage[0]).hit_index = PresentedHitIndex::from_parts(
+            state.presentation_id,
+            vec![crate::PresentedHitRegion::new(
+                Some(DisplayWindowId::new(1)),
+                PresentedRegionKind::TextBody,
+                FrameRect::new(0.0, 0.0, 100.0, 30.0).unwrap(),
+                0,
+            )],
+            Vec::new(),
+        )
+        .unwrap();
+        let latest = prepare(&mut state);
+        assert_eq!(state.prepared_scroll_admission_count(), 1);
+        assert!(Arc::ptr_eq(
+            &state.materialize().scroll_surfaces[0],
+            &latest
+        ));
+    }
+
+    #[test]
+    fn admission_runs_once_for_ready_and_rejected_inputs_then_recovers_after_changes() {
+        let mut state = frame();
+        let before = coverage_materialize_count();
+        let surface = prepare(&mut state);
+        assert!(Arc::ptr_eq(&prepare(&mut state), &surface));
+        assert!(Arc::ptr_eq(
+            &state.materialize().scroll_surfaces[0],
+            &surface
+        ));
+        assert_eq!(coverage_materialize_count() - before, 1);
+
+        let mut state = frame();
+        let bitmap = state.fringe_bitmaps.remove(&25).unwrap();
+        let coverage = Arc::clone(&state.scroll_coverage[0]);
+        let before = coverage_materialize_count();
+        assert!(
+            state
+                .prepare_scroll_coverage(Arc::clone(&coverage))
+                .is_none()
+        );
+        assert!(
+            state
+                .prepare_scroll_coverage(Arc::clone(&coverage))
+                .is_none()
+        );
+        assert!(state.materialize().scroll_surfaces.is_empty());
+        assert_eq!(coverage_materialize_count() - before, 1);
+
+        state.char_width = 12.0;
+        assert!(
+            state
+                .prepare_scroll_coverage(Arc::clone(&coverage))
+                .is_none()
+        );
+        assert!(state.materialize().scroll_surfaces.is_empty());
+        assert_eq!(coverage_materialize_count() - before, 2);
+        state.scroll_bars[0].x = 105.0;
+        assert!(
+            state
+                .prepare_scroll_coverage(Arc::clone(&coverage))
+                .is_none()
+        );
+        assert_eq!(coverage_materialize_count() - before, 3);
+
+        state.fringe_bitmaps.insert(25, bitmap);
+        let recovered = state.prepare_scroll_coverage(coverage).unwrap();
+        assert!(Arc::ptr_eq(
+            &state.materialize().scroll_surfaces[0],
+            &recovered
+        ));
+        assert_eq!(coverage_materialize_count() - before, 4);
+        assert_eq!(state.prepared_scroll_admission_count(), 1);
     }
 }

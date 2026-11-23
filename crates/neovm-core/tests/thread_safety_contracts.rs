@@ -70,6 +70,12 @@ mod p2ht_contracts;
 #[path = "pentry_contracts.rs"]
 mod pentry_contracts;
 
+#[path = "pentry_e2_loan_contracts.rs"]
+mod pentry_e2_loan_contracts;
+
+#[path = "e51_turn_contracts.rs"]
+mod e51_turn_contracts;
+
 #[cfg(feature = "contract-fixtures")]
 #[test]
 fn nmjit_n1_sketch_compile_contracts() {
@@ -95,6 +101,9 @@ mod host_effect_contracts;
 
 #[path = "intern_shared_contracts.rs"]
 mod intern_shared_contracts;
+
+#[path = "jit_grace_contracts.rs"]
+mod jit_grace_contracts;
 
 #[test]
 #[cfg(feature = "contract-fixtures")]

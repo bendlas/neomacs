@@ -27,18 +27,13 @@ use strum::{EnumString, IntoStaticStr};
 mod desktop;
 #[doc(hidden)]
 pub use desktop::monitor_rect_in_display_pixels;
+mod selection_step;
 mod tooltip;
 mod x11_compat;
 #[doc(hidden)]
 pub use neovm_edit::emacs_core::edit_host::EditHost;
 #[doc(hidden)]
 pub use tooltip::{builtin_x_hide_tip_eval, builtin_x_show_tip_eval};
-
-/// Clear cached thread-local display values (must be called when heap changes).
-pub fn reset_display_thread_locals() {
-    super::terminal::pure::reset_terminal_thread_locals();
-    super::dispnew::pure::reset_dispnew_thread_locals();
-}
 
 // ---------------------------------------------------------------------------
 // Argument helpers
@@ -256,7 +251,7 @@ fn expect_display_designator_eval(
 
 fn expect_optional_display_designator_eval(
     eval: &mut neovm_eval::emacs_core::eval::Context,
-    name: &str,
+    name: &'static str,
     args: &[Value],
 ) -> Result<(), Flow> {
     expect_max_args(name, args, 1)?;
@@ -346,11 +341,13 @@ pub fn gui_window_system_active_value(value: Value) -> bool {
         .is_some_and(WindowSystemKind::is_neomacs_gui_compatible)
 }
 
+fn active_window_system_symbol(eval: &neovm_eval::emacs_core::eval::Context) -> Option<Value> {
+    selected_frame_window_system_symbol(eval).or_else(|| global_window_system_symbol(eval))
+}
+
 #[doc(hidden)]
 pub fn x_window_system_active(eval: &neovm_eval::emacs_core::eval::Context) -> bool {
-    let host_window_system =
-        selected_frame_window_system_symbol(eval).or_else(|| global_window_system_symbol(eval));
-    host_window_system.is_some_and(gui_window_system_active_value)
+    active_window_system_symbol(eval).is_some_and(gui_window_system_active_value)
 }
 
 #[allow(dead_code)] // grandfathered when dead_code lint was enabled; delete or wire up
@@ -500,7 +497,7 @@ fn x11_signal(error: x11_compat::X11Error) -> Flow {
 
 fn gui_x_query_target_eval(
     eval: &mut neovm_eval::emacs_core::eval::Context,
-    name: &str,
+    name: &'static str,
     args: &[Value],
 ) -> Result<bool, Flow> {
     expect_max_args(name, args, 1)?;
@@ -636,7 +633,7 @@ fn parse_x_geometry(spec: &str) -> Option<Value> {
 #[allow(dead_code)] // grandfathered when dead_code lint was enabled; delete or wire up
 fn display_optional_capability_p_eval(
     eval: &mut neovm_eval::emacs_core::eval::Context,
-    name: &str,
+    name: &'static str,
     args: &[Value],
 ) -> EvalResult {
     expect_max_args(name, args, 1)?;
@@ -656,7 +653,7 @@ fn display_optional_capability_p_eval(
     }
 }
 
-fn x_optional_display_query_error(name: &str, args: &[Value]) -> EvalResult {
+fn x_optional_display_query_error(name: &'static str, args: &[Value]) -> EvalResult {
     expect_max_args(name, args, 1)?;
     match args.first() {
         None => Err(x_windows_not_initialized_error()),
@@ -684,7 +681,7 @@ fn x_optional_display_query_error(name: &str, args: &[Value]) -> EvalResult {
 
 fn x_optional_display_query_error_eval(
     eval: &mut neovm_eval::emacs_core::eval::Context,
-    name: &str,
+    name: &'static str,
     args: Vec<Value>,
 ) -> EvalResult {
     expect_max_args(name, &args, 1)?;
@@ -1397,43 +1394,54 @@ pub fn builtin_display_supports_face_attributes_p(
 // X display builtins (compatibility stubs)
 // ---------------------------------------------------------------------------
 
-/// (x-display-list) -> nil in batch-style vm context.
+/// Return the list of display names that Emacs has connections to.
+///
+/// GNU `Fx_display_list` (xfns.c:7692) walks the open-connection chain; the
+/// live window-system terminals are Neo's connection registry, so the answer
+/// is their names. Nil in batch and TTY sessions (no display connection), and
+/// never derived from frames or the DISPLAY variable — a connection outlives
+/// its last frame.
 #[doc(hidden)]
 pub fn builtin_x_display_list(args: Vec<Value>) -> EvalResult {
     expect_max_args("x-display-list", &args, 0)?;
-    Ok(Value::NIL)
+    Ok(Value::list(
+        super::terminal::pure::graphical_display_names()
+            .into_iter()
+            .map(Value::string)
+            .collect(),
+    ))
 }
 
-/// (x-frame-edges &optional FRAME TYPE) -> nil in batch/no-X context.
+/// (x-frame-edges &optional FRAME TYPE) -> GNU's edge list for a live frame.
+///
+/// GNU's `Fx_frame_edges` is `frame_geometry (frame, TYPE)` with the edges
+/// attribute (src/xfns.c:7008-7027), the same builder `x-frame-geometry`
+/// uses; `frame_geometry` starts with `decode_live_frame (frame)`
+/// (src/xfns.c:6783), so a dead frame signals `wrong-type-argument
+/// frame-live-p` instead of answering nil.  Neomacs answers from the shared
+/// GUI edges builder it also exposes as `neomacs-frame-edges`, and a frame
+/// without a window system (or an initial frame) has no rectangle to report
+/// and keeps GNU's nil answer.
 #[doc(hidden)]
-pub fn builtin_x_frame_edges(args: Vec<Value>) -> EvalResult {
+pub fn builtin_x_frame_edges(ctx: &mut Context, args: Vec<Value>) -> EvalResult {
     expect_max_args("x-frame-edges", &args, 2)?;
-    if let Some(frame) = args.first()
-        && !frame.is_nil()
-        && !frame.is_frame()
-    {
-        return Err(signal(
-            LispCondition::WrongTypeArgument,
-            vec![Value::symbol("frame-live-p"), *frame],
-        ));
-    }
-    Ok(Value::NIL)
+    crate::emacs_core::window_cmds::gui_frame_edges_value(ctx, args.first(), args.get(1))
 }
 
-/// (x-frame-geometry &optional FRAME) -> nil in batch/no-X context.
+/// (x-frame-geometry &optional FRAME) -> GNU's `frame-geometry` alist.
+///
+/// GNU's `frame-geometry` dispatches to this function on an X frame
+/// (lisp/frame.el:2164-2214) and `Fx_frame_geometry` returns the same
+/// `frame_geometry` value (src/xfns.c:7006-7008).  Neomacs reports the
+/// geometry for a window-system frame and nil when the frame has none, the
+/// same answer `neomacs-frame-geometry` gives through `frame-geometry`.
+/// GNU's `frame_geometry` starts with `decode_live_frame (frame)`
+/// (src/xfns.c:6783), so a frame value that is not live signals
+/// `wrong-type-argument frame-live-p` through the shared validation.
 #[doc(hidden)]
-pub fn builtin_x_frame_geometry(args: Vec<Value>) -> EvalResult {
+pub fn builtin_x_frame_geometry(ctx: &mut Context, args: Vec<Value>) -> EvalResult {
     expect_max_args("x-frame-geometry", &args, 1)?;
-    if let Some(frame) = args.first()
-        && !frame.is_nil()
-        && !frame.is_frame()
-    {
-        return Err(signal(
-            LispCondition::WrongTypeArgument,
-            vec![Value::symbol("frame-live-p"), *frame],
-        ));
-    }
-    Ok(Value::NIL)
+    neovm_eval::emacs_core::builtins::neomacs_frame_geometry_value(ctx, args.first())
 }
 
 /// (x-frame-list-z-order &optional DISPLAY) -> error in batch/no-X context.
@@ -1540,12 +1548,17 @@ fn popup_menu_string(value: Value) -> Option<String> {
 struct PopupMenuPosition {
     request_id: Option<neomacs_display_protocol::menu::MenuBarRequestId>,
     placement: neomacs_display_protocol::PopupPlacement,
+    /// POSITION came from a menu-bar posn: the dropdown hangs from its
+    /// heading, so the heading already names the menu and a synthesized
+    /// keymap-pane title row would not match the toolkit dropdown.
+    menu_bar_anchor: bool,
 }
 
 impl PopupMenuPosition {
     fn at(x: f32, y: f32) -> Self {
         Self {
             request_id: None,
+            menu_bar_anchor: false,
             // Lisp normalizes mouse events to ((X Y) WINDOW), so both event
             // and coordinate forms need native menu constraints. The point
             // is a preferred origin, not permission to extend offscreen.
@@ -1606,6 +1619,24 @@ fn popup_menu_xy(value: Value) -> Option<(f32, f32)> {
 
 fn popup_menu_position(ctx: &mut Context, position: Value) -> PopupMenuPosition {
     let symbol_mode = ctx.symbol_mode();
+    // POSITION t is GNU's `get_current_pos_p`: use the mouse's current
+    // position (src/menu.c:1145-1148, 1182-1235).  The keyboard records
+    // that position from mouse-move input; with no recorded position GNU
+    // starts the coordinates at (0, 0) on the selected frame.
+    if position == Value::T {
+        let (x, y) = ctx
+            .command_loop()
+            .keyboard
+            .mouse_pixel_position()
+            .map(|state| (state.x as f32, state.y as f32))
+            .unwrap_or((0.0, 0.0));
+        tracing::debug!(
+            x,
+            y,
+            "x-popup-menu position: t uses the current mouse position"
+        );
+        return PopupMenuPosition::at(x, y);
+    }
     let Some(items) = list_to_vec(&position) else {
         tracing::debug!("x-popup-menu position: non-list position, fallback=(0, 0)");
         return PopupMenuPosition::at(0.0, 0.0);
@@ -1700,6 +1731,7 @@ fn popup_menu_position(ctx: &mut Context, position: Value) -> PopupMenuPosition 
         return PopupMenuPosition {
             placement,
             request_id,
+            menu_bar_anchor: menu_bar,
         };
     }
     tracing::debug!(
@@ -2045,7 +2077,17 @@ fn x_popup_menu_interactive(ctx: &mut Context, position: Value, menu: Value) -> 
     // None). On TTY each submenu collapses to one `" >"` line instead of being
     // inlined; on a window-system frame the toolkit owns nested panes.
     let is_tty = selected_frame_window_system_symbol(ctx).is_none();
-    let resolved = super::menu::resolve(ctx, menu, is_tty)?;
+    let popup_position = popup_menu_position(ctx, position);
+    // GNU gives a keymap pane a name from `Fkeymap_prompt` (src/menu.c:
+    // 1301-1320).  A true GUI popup renders it as a title row; a TTY menu
+    // and a menu-bar dropdown do not (GNU's TTY Help menu starts with its
+    // first item and marks the active heading in the menu-bar row; the
+    // toolkit menu-bar dropdown has no in-menu title).
+    let keymap_pane_title = !is_tty && !popup_position.menu_bar_anchor;
+    // GNU `x_popup_menu_1` decodes all three MENU shapes -- a keymap, a
+    // list of keymaps, or an old-fashioned `(TITLE PANE...)` list -- for
+    // both window-system and TTY frames (src/menu.c:1294-1364).
+    let resolved = super::menu::resolve_popup(ctx, menu, is_tty, keymap_pane_title)?;
     let entries = resolved.entries();
     let events = resolved.events();
     if entries.is_empty() {
@@ -2061,7 +2103,6 @@ fn x_popup_menu_interactive(ctx: &mut Context, position: Value, menu: Value) -> 
         return Ok(Value::NIL);
     }
 
-    let popup_position = popup_menu_position(ctx, position);
     let placement = popup_position.placement;
     let estimated_origin = popup_position.estimated_origin();
     let (x, y) = (estimated_origin.x, estimated_origin.y);
@@ -2094,6 +2135,15 @@ fn x_popup_menu_interactive(ctx: &mut Context, position: Value, menu: Value) -> 
         .map(|frame| frame.id)
         .unwrap_or(FrameId(0));
 
+    // GNU draws a TTY menu's keymap-pane title above the first item, on the
+    // menu-bar row for a drop-down (`tty_menu_activate`, src/term.c:
+    // 3595-3599); the GUI popup path renders it as a title entry instead.
+    // The pane has a submenu, so the title carries the " >" submenu marker.
+    let tty_title = if is_tty {
+        resolved.keymap_title().map(|title| format!("{title} >"))
+    } else {
+        None
+    };
     NativePopupSession {
         request_id: popup_position.request_id,
         position,
@@ -2102,7 +2152,7 @@ fn x_popup_menu_interactive(ctx: &mut Context, position: Value, menu: Value) -> 
         visible_rows,
         placement,
         frame_id,
-        title: None,
+        title: tty_title,
         selected,
     }
     .run(ctx)
@@ -2653,12 +2703,11 @@ pub fn builtin_x_popup_menu(ctx: &mut Context, args: Vec<Value>) -> EvalResult {
     let menu = args[1];
 
     if ctx.display_host.is_some() && ctx.input_rx().as_ref().is_some() && !position.is_nil() {
-        let map = neovm_eval::emacs_core::eval::keymap_lookup::get_keymap_in_runtime(
-            ctx, &menu, false, true,
-        )?;
-        if !map.is_nil() {
-            return x_popup_menu_interactive(ctx, position, map);
-        }
+        // Every MENU shape GNU accepts is decoded (and validated) by the
+        // interactive path now; the batch entry below remains the
+        // no-display/no-input validator, where GNU still builds the menu
+        // data but has no frame to show it on.
+        return x_popup_menu_interactive(ctx, position, menu);
     }
 
     builtin_x_popup_menu_batch(ctx, args)
@@ -2716,10 +2765,18 @@ pub fn builtin_x_focus_frame(eval: &mut Context, args: Vec<Value>) -> EvalResult
         .and_then(|frame| frame.effective_window_system())
         .is_some_and(gui_window_system_active_value)
     {
-        // GNU `x-focus-frame' moves the X input focus to the frame's X window.
-        // A window manager (EXWM) reparents that window and then relies on
-        // this call to route keyboard input to the frame, so a no-op here
-        // leaves the frame without key events.
+        // GNU calls the terminal's `focus_frame_hook` here (`src/frame.c:3767`); the win32 hook
+        // activates the frame window (`src/w32term.c:7386`). Selection alone
+        // leaves the OS focus where it was, which is what broke `other-frame`.
+        let no_activate = args.get(1).is_some_and(|value| value.is_truthy());
+        if let Some(host) = eval.display_host.as_mut() {
+            host.focus_gui_frame(fid, no_activate)
+                .map_err(|message| signal("error", vec![Value::string(message)]))?;
+        }
+        // GNU `x-focus-frame' also moves the X input focus to the frame's X
+        // window. A window manager (EXWM) reparents that window and then
+        // relies on this call to route keyboard input to the frame, so a
+        // no-op here leaves the frame without key events.
         let x_display = eval
             .frame_manager()
             .get(fid)
@@ -3309,7 +3366,7 @@ pub fn builtin_x_display_visual_class(
     args: Vec<Value>,
 ) -> EvalResult {
     if gui_x_query_target_eval(eval, "x-display-visual-class", &args)? {
-        return Ok(Value::symbol(GUI_X_VISUAL_CLASS));
+        return Ok(Value::from_sym_id(intern(GUI_X_VISUAL_CLASS)));
     }
     x_optional_display_query_error_eval(eval, "x-display-visual-class", args)
 }
@@ -3354,18 +3411,30 @@ pub fn builtin_x_display_set_last_user_time(
     x_optional_display_query_error_eval(eval, "x-display-set-last-user-time", query_args)
 }
 
-/// Check DISPLAY and a non-nil XRM-STRING, then admit a daemon connection.
+/// Check DISPLAY and a non-nil XRM-STRING before admitting a connection.
 ///
 /// GNU `Fx_open_connection` runs both `CHECK_STRING`s before `x_term_init`
-/// (`src/xfns.c:7645-7647`). A typed DISPLAY on the non-daemon GUI arm still
-/// returns nil; refusing an unopenable name there is a separate change.
+/// (`src/xfns.c:7645-7647`). Ordinary GUI contexts admit only a connection
+/// identified by their native host; a foreign name cannot reuse that terminal.
+///
+/// The `neo` frontend is Neomacs's pgtk analogue, and pgtk's own
+/// `Fx_open_connection` replaces a nil DISPLAY with the empty string before
+/// `CHECK_STRING` (`src/pgtkfns.c:2140-2143`). A native Wayland launch has no
+/// `DISPLAY`, and `window-system-initialization` passes nil; that must start.
 #[doc(hidden)]
 pub fn builtin_x_open_connection(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
     expect_args_range("x-open-connection", &args, 1, 3)?;
-    if !args[0].is_string() {
+    // `android-win`, `ns-win` and `w32-win` pass their own non-nil names;
+    // only the pgtk-like `neo` arm inherits pgtk's nil-is-empty rule.
+    let neo_frontend = eval.daemon().is_none()
+        && active_window_system_symbol(eval)
+            .and_then(|value| WindowSystemKind::from_symbol_value(&value))
+            == Some(WindowSystemKind::Neo);
+    let neo_nil_display = neo_frontend && args[0].is_nil();
+    if !args[0].is_string() && !neo_nil_display {
         return Err(signal(
             LispCondition::WrongTypeArgument,
             vec![Value::symbol("stringp"), args[0]],
@@ -3384,7 +3453,23 @@ pub fn builtin_x_open_connection(
         _ => None,
     };
     if eval.daemon().is_some() {
-        ensure_daemon_graphical_connection(eval, Some(args[0]))?;
+        ensure_daemon_graphical_connection(eval, Some(args[0])).map_err(|reason| {
+            if reason
+                .as_signal()
+                .is_some_and(|sig| sig.symbol_name() == "error")
+            {
+                let requested_display = display_string_text(&args[0]).expect("checked string");
+                tracing::debug!(%requested_display, ?reason, "x-open-connection daemon refused admission");
+                signal(
+                    "error",
+                    vec![Value::string(format!(
+                        "Display {requested_display} can’t be opened"
+                    ))],
+                )
+            } else {
+                reason
+            }
+        })?;
         if let Some(resources) = resources.as_deref()
             && let Some(host) = eval.display_host.as_mut()
         {
@@ -3392,18 +3477,49 @@ pub fn builtin_x_open_connection(
         }
         return Ok(Value::NIL);
     }
+    let requested_display = display_string_text(&args[0]).unwrap_or_default();
     if x_window_system_active(eval) {
-        if let Some(resources) = resources.as_deref()
-            && let Some(host) = eval.display_host.as_mut()
+        // GNU pgtk opens its empty name as the default display
+        // (src/gtkutil.c:246-250). The host's None selector names its owned
+        // default; an explicit empty X11/daemon name stays a strict request.
+        let host_display = if neo_frontend && requested_display.is_empty() {
+            None
+        } else {
+            Some(requested_display.as_str())
+        };
+        let admitted = match eval
+            .display_host
+            .as_ref()
+            .map(|host| host.graphical_connection_identity(host_display))
         {
-            host.set_gui_resource_database(resources);
+            Some(Ok(Some(_))) => true,
+            Some(Err(reason)) => {
+                tracing::debug!(%requested_display, %reason, "x-open-connection host refused admission");
+                false
+            }
+            Some(Ok(None)) => {
+                tracing::debug!(%requested_display, "x-open-connection host has no graphical connection");
+                false
+            }
+            None => {
+                tracing::debug!(%requested_display, "x-open-connection has no native display host");
+                false
+            }
+        };
+        if admitted {
+            if let Some(resources) = resources.as_deref()
+                && let Some(host) = eval.display_host.as_mut()
+            {
+                host.set_gui_resource_database(resources);
+            }
+            return Ok(Value::NIL);
         }
-        return Ok(Value::NIL);
     }
-    let display = display_string_text(&args[0]).expect("checked string");
     Err(signal(
         "error",
-        vec![Value::string(format!("Display {display} can’t be opened"))],
+        vec![Value::string(format!(
+            "Display {requested_display} can’t be opened"
+        ))],
     ))
 }
 

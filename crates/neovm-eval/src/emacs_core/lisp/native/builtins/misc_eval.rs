@@ -1,13 +1,324 @@
 use super::*;
+use crate::emacs_core::eval::GnuTimerTimestamp;
+use crate::emacs_core::subr::{FixedMin1, NativeFn, SubrArity, SubrSpec};
+use crate::emacs_core::threads::make_sleep_blocker;
+use malachite::base::num::conversion::traits::RoundingFrom;
+use malachite::base::rounding_modes::RoundingMode;
 use neovm_edit::buffer::text_props::PropertyPlistApplication;
 use neovm_edit::buffer::{CharLen, CharPos0, CharRange, EmacsByteLen, EmacsBytePos, LispCharPos1};
 use neovm_edit::emacs_core::edit_host::EditVariableRead;
+use neovm_value::error::{EvalResult, Flow, LispCondition, signal};
 #[doc(hidden)]
 pub use neovm_value::error::{
     expect_args, expect_args_range, expect_fixnum, expect_max_args, expect_min_args,
 };
 use neovm_value::symbol::Obarray;
+use neovm_value::system_vocab::time::WaitTimeout;
 use neovm_value::tagged::value::SymbolMode;
+use neovm_value::time_core::{LispTimeOutput, current_time_value};
+use neovm_value::value::{Value, ValueKind, VecLikeType};
+use std::time::Duration;
+
+/// The production `make-indirect-buffer` descriptor, shared by core and the unit runtime.
+#[doc(hidden)]
+pub static MAKE_INDIRECT_BUFFER_SUBR: SubrSpec =
+    crate::emacs_core::subr::world_subr!(SubrSpec::new(
+        "make-indirect-buffer",
+        NativeFn::ContextVec(|ctx, args| {
+            neovm_edit::emacs_core::buffer::builtin_make_indirect_buffer(ctx, args)
+        }),
+        SubrArity::new(2, Some(4)),
+    ))
+    .requires_eval_state()
+    .interactive(
+        crate::emacs_core::eval::interactive_registry::BuiltinInteractiveSpec::String(
+            "bMake indirect buffer (to buffer): \nBName of indirect buffer: ",
+        ),
+    );
+
+/// The production `try-completion` descriptor, shared by core and the unit runtime.
+#[doc(hidden)]
+pub static TRY_COMPLETION_SUBR: SubrSpec = crate::emacs_core::subr::world_subr!(SubrSpec::new(
+    "try-completion",
+    NativeFn::ContextVec(crate::emacs_core::eval::data::minibuffer_entry::builtin_try_completion),
+    SubrArity::new(2, Some(3)),
+));
+
+/// The production `all-completions` descriptor, shared by core and the unit runtime.
+#[doc(hidden)]
+pub static ALL_COMPLETIONS_SUBR: SubrSpec = crate::emacs_core::subr::world_subr!(SubrSpec::new(
+    "all-completions",
+    NativeFn::ContextVec(crate::emacs_core::eval::data::minibuffer_entry::builtin_all_completions),
+    SubrArity::new(2, Some(3)),
+));
+
+/// The production `test-completion` descriptor, shared by core and the unit runtime.
+#[doc(hidden)]
+pub static TEST_COMPLETION_SUBR: SubrSpec = crate::emacs_core::subr::world_subr!(SubrSpec::new(
+    "test-completion",
+    NativeFn::ContextVec(crate::emacs_core::eval::data::minibuffer_entry::builtin_test_completion),
+    SubrArity::new(2, Some(3)),
+));
+
+/// The production `commandp` descriptor, shared by core and the unit runtime.
+#[doc(hidden)]
+pub static COMMANDP_SUBR: SubrSpec = crate::emacs_core::subr::world_subr!(SubrSpec::new(
+    "commandp",
+    NativeFn::ContextSlice(
+        crate::emacs_core::eval::interactive_registry::builtin_commandp_interactive,
+    ),
+    SubrArity::new(1, Some(2)),
+));
+
+/// The production `command-modes` descriptor, shared by core and the unit runtime.
+#[doc(hidden)]
+pub static COMMAND_MODES_SUBR: SubrSpec = crate::emacs_core::subr::world_subr!(SubrSpec::new(
+    "command-modes",
+    NativeFn::ContextVec(crate::emacs_core::eval::interactive_registry::builtin_command_modes),
+    SubrArity::new(1, Some(1)),
+));
+
+/// GNU `process.c:Fwaiting_for_user_input_p`: read the command input wait state.
+/// Core and the eval unit runtime register this same evaluator-backed entry.
+#[doc(hidden)]
+pub fn builtin_waiting_for_user_input_p_ctx(
+    eval: &mut super::eval::Context,
+    args: Vec<Value>,
+) -> EvalResult {
+    expect_args("waiting-for-user-input-p", &args, 0)?;
+    Ok(Value::bool_val(eval.waiting_for_user_input()))
+}
+
+#[doc(hidden)]
+#[inline]
+pub fn single_command_key_vector_in_state(read_command_keys: &[Value]) -> Value {
+    if !read_command_keys.is_empty() {
+        return Value::vector(read_command_keys.to_vec());
+    }
+    Value::vector(Vec::<Value>::new())
+}
+
+#[doc(hidden)]
+pub fn builtin_this_single_command_keys_impl(
+    read_command_keys: &[Value],
+    args: Vec<Value>,
+) -> EvalResult {
+    expect_args("this-single-command-keys", &args, 0)?;
+    Ok(single_command_key_vector_in_state(read_command_keys))
+}
+
+/// `(this-single-command-keys)` -> vector of keys that invoked current command.
+#[doc(hidden)]
+pub fn builtin_this_single_command_keys(
+    eval: &mut super::eval::Context,
+    args: Vec<Value>,
+) -> EvalResult {
+    builtin_this_single_command_keys_impl(eval.read_command_keys(), args)
+}
+
+/// `current-time-list` selects the timestamp representation (GNU
+/// `timefns.c`): the selector reads a dynamically bound variable through
+/// the evaluator, so it lives beside Context as a free function.
+#[doc(hidden)]
+#[inline]
+pub fn lisp_time_output_from_context(eval: &super::eval::Context) -> Result<LispTimeOutput, Flow> {
+    eval.eval_symbol_by_id(intern("current-time-list"))
+        .map(|value| {
+            if value.is_truthy() {
+                LispTimeOutput::LegacyList
+            } else {
+                LispTimeOutput::TicksHz
+            }
+        })
+}
+
+#[doc(hidden)]
+pub fn builtin_current_time_in_context(
+    eval: &mut super::eval::Context,
+    args: Vec<Value>,
+) -> EvalResult {
+    expect_args("current-time", &args, 0)?;
+    Ok(current_time_value(lisp_time_output_from_context(eval)?))
+}
+
+#[cfg(test)]
+mod current_time_tests {
+    use super::*;
+    use crate::emacs_core::eval::Context;
+    use neovm_value::value::list_to_vec;
+
+    #[test]
+    fn current_time_unit_runtime_observes_dynamic_output_selection() {
+        let mut eval = Context::new(crate::test_utils::unit_runtime());
+        let list = eval
+            .eval_str("(let ((current-time-list t)) (current-time))")
+            .expect("current-time list output");
+        let fields = list_to_vec(&list).expect("proper timestamp list");
+        assert_eq!(fields.len(), 4);
+        assert!(fields.iter().all(|field| field.is_integer()));
+
+        let pair = eval
+            .eval_str("(let ((current-time-list nil)) (current-time))")
+            .expect("current-time ticks/hz output");
+        assert!(pair.is_cons());
+        assert!(pair.cons_car().is_integer());
+        assert!(pair.cons_cdr().is_integer());
+        assert_eq!(
+            lisp_time_output_from_context(&eval).unwrap(),
+            LispTimeOutput::LegacyList
+        );
+    }
+}
+
+/// The shared production/unit descriptor for the existing text-owned constructor.
+/// Keep the existing ContextVec ABI and GNU chartab.c's optional initializer.
+#[doc(hidden)]
+pub static MAKE_CHAR_TABLE_SUBR: SubrSpec = crate::emacs_core::subr::world_subr!(SubrSpec::new(
+    "make-char-table",
+    NativeFn::ContextVec(neovm_text::emacs_core::chartable::builtin_make_char_table),
+    SubrArity::new(1, Some(2)),
+));
+
+/// The shared production/unit descriptor for the existing edit-owned marker copy.
+/// Keep GNU marker.c's optional source/type and the existing ContextSlice ABI.
+#[doc(hidden)]
+pub static COPY_MARKER_SUBR: SubrSpec = crate::emacs_core::subr::world_subr!(SubrSpec::new(
+    "copy-marker",
+    NativeFn::ContextSlice(|ctx: &mut crate::emacs_core::eval::Context, args| {
+        neovm_edit::emacs_core::marker::builtin_copy_marker_in_buffers(&mut ctx.edit.buffers, args)
+    }),
+    SubrArity::new(0, Some(2)),
+));
+
+/// The original host-generic range setter shared by production and unit registration.
+/// Retain its ContextVec ABI, variable-aware errors, and lower mutation hooks.
+#[doc(hidden)]
+pub static SET_CHAR_TABLE_RANGE_SUBR: SubrSpec =
+    crate::emacs_core::subr::world_subr!(SubrSpec::new(
+        "set-char-table-range",
+        NativeFn::ContextVec(
+            neovm_text::emacs_core::chartable::builtin_set_char_table_range_in_state
+        ),
+        SubrArity::new(3, Some(3)),
+    ));
+
+/// Share the original fixed-A1 syntax-table installation descriptor.
+#[doc(hidden)]
+pub static SET_SYNTAX_TABLE_SUBR: SubrSpec =
+    crate::emacs_core::subr::world_subr!(SubrSpec::fixed1(
+        "set-syntax-table",
+        neovm_text::emacs_core::syntax::builtin_set_syntax_table_1,
+        FixedMin1::One
+    ));
+
+/// Share the original host-generic syntax-table copy descriptor.
+#[doc(hidden)]
+pub static COPY_SYNTAX_TABLE_SUBR: SubrSpec = crate::emacs_core::subr::world_subr!(SubrSpec::new(
+    "copy-syntax-table",
+    NativeFn::ContextVec(neovm_text::emacs_core::syntax::builtin_copy_syntax_table_in_state),
+    SubrArity::new(0, Some(1))
+));
+
+/// The shared production/unit descriptor for the evaluator-owned sleep builtin.
+/// Keep GNU dispnew.c's one-or-two-argument shape and the existing ContextVec ABI.
+#[doc(hidden)]
+pub static SLEEP_FOR_SUBR: SubrSpec = crate::emacs_core::subr::world_subr!(SubrSpec::new(
+    "sleep-for",
+    NativeFn::ContextVec(builtin_sleep_for),
+    SubrArity::new(1, Some(2)),
+));
+
+fn expect_sleep_number(value: &Value) -> Result<f64, Flow> {
+    match value.kind() {
+        ValueKind::Fixnum(n) => Ok(n as f64),
+        ValueKind::Float => Ok(value.xfloat()),
+        ValueKind::Veclike(VecLikeType::Bignum) => {
+            Ok(f64::rounding_from(value.as_bignum().unwrap(), RoundingMode::Nearest).0)
+        }
+        _ => Err(signal(
+            LispCondition::WrongTypeArgument,
+            vec![Value::symbol("numberp"), *value],
+        )),
+    }
+}
+
+fn expect_sleep_fixnum_like(value: &Value) -> Result<i64, Flow> {
+    match value.kind() {
+        ValueKind::Fixnum(n) => Ok(n),
+        _ => Err(signal(
+            LispCondition::WrongTypeArgument,
+            vec![Value::symbol("fixnump"), *value],
+        )),
+    }
+}
+
+fn sleep_duration_from_secs(seconds: f64) -> Duration {
+    match WaitTimeout::from(seconds) {
+        WaitTimeout::Poll => Duration::ZERO,
+        WaitTimeout::For(duration) => duration,
+        WaitTimeout::Forever => Duration::MAX,
+    }
+}
+
+/// `(sleep-for SECONDS &optional MILLISECONDS)` — GNU `Fsleep_for`
+/// (dispnew.c): pause, reading process output, without redisplay or servicing
+/// command input. The per-slice wait is the installed WaitServiceHooks slot;
+/// production supplies the system `wait_reading_process_output` path.
+#[doc(hidden)]
+pub fn builtin_sleep_for(
+    eval: &mut crate::emacs_core::eval::Context,
+    args: Vec<Value>,
+) -> EvalResult {
+    expect_min_args("sleep-for", &args, 1)?;
+    if args.len() > 2 {
+        return Err(signal(
+            LispCondition::WrongNumberOfArguments,
+            vec![Value::symbol("sleep-for"), Value::fixnum(args.len() as i64)],
+        ));
+    }
+
+    let secs = expect_sleep_number(&args[0])?;
+    let millis = if args.len() > 1 {
+        if args[1].is_nil() {
+            0.0
+        } else {
+            // GNU Emacs requires a fixnum for the MILLISECONDS argument.
+            expect_sleep_fixnum_like(&args[1])? as f64
+        }
+    } else {
+        0.0
+    };
+
+    let total_secs = secs + millis / 1000.0;
+    if total_secs > 0.0 {
+        if eval.threads().current_thread_id() != 0 && !eval.green_threads_running() {
+            // The worker is already running because its caller released the
+            // global lock (`thread_select`, src/thread.c:613-643). Parking
+            // returns that OS thread for the deadline. `thread-signal` does
+            // not wake the park (src/thread.c:974-982); the signal is raised
+            // when the select returns (src/thread.c:141-154).
+            return Err(Flow::thread_blocked(
+                make_sleep_blocker(total_secs),
+                Value::NIL,
+            ));
+        }
+        let total = sleep_duration_from_secs(total_secs);
+        let end_time = GnuTimerTimestamp::now().add_duration(total);
+
+        loop {
+            let now = GnuTimerTimestamp::now();
+            if now >= end_time {
+                break;
+            }
+            let remaining = end_time.duration_until(now);
+            crate::emacs_core::eval::hooks_proof::wait::wait_for_duration_until_timer_deadline(
+                eval, remaining, end_time,
+            )?;
+        }
+    }
+
+    Ok(Value::NIL)
+}
 
 #[cfg_attr(feature = "test-support", visibility::make(pub))]
 pub(crate) fn builtin_get_pos_property(
@@ -499,7 +810,8 @@ pub fn builtin_garbage_collect(eval: &mut super::eval::Context, args: Vec<Value>
     if eval.gc_inhibit_depth > 0 && neovm_value::hashtab::hash_test_parity_enabled() {
         return Ok(Value::NIL);
     }
-    eval.gc_collect_exact();
+    eval.tagged_heap.request_gc_object_counts();
+    eval.gc_collect_exact_flow()?;
     // Return GC stats.
     super::builtins_extra::builtin_garbage_collect_stats()
 }
@@ -1520,7 +1832,7 @@ impl TryFrom<Value> for PrintOverrideKey {
         let parsed = key
             .as_bare_symbol_name()
             .and_then(|name| name.parse::<Self>().ok())
-            .filter(|setting| key == Value::symbol(setting.as_ref()));
+            .filter(|setting| key == Value::from_sym_id(intern(setting.as_ref())));
         parsed.ok_or_else(|| {
             signal(
                 LispCondition::WrongTypeArgument,

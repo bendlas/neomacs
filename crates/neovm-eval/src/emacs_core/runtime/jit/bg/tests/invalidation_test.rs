@@ -16,6 +16,7 @@ use crate::emacs_core::jit::compile::force_deopt_for_test;
 use crate::emacs_core::jit::stats::epoch::{EpochCounters, SpecRevalidation};
 use crate::emacs_core::jit::try_run_compiled;
 use neovm_value::intern::SymId;
+use neovm_value::intern::intern;
 use neovm_value::value::{LambdaParams, Value, ValueKind};
 
 fn deferred_held() {
@@ -32,7 +33,7 @@ fn done() {
 }
 
 fn sym(name: &str) -> (Value, SymId) {
-    let s = Value::symbol(name);
+    let s = Value::from_sym_id(intern(name));
     let ValueKind::Symbol(id) = s.kind() else {
         panic!("symbol")
     };
@@ -94,7 +95,14 @@ fn call(ctx: *mut Context, f: &ByteCodeFunction, x: i64) -> Option<i64> {
     // SAFETY: `ctx` is the live `Context` this test owns; the call runs in this thread under the dormant-Context contract.
     unsafe { try_run_compiled(ctx, f, Value::NIL, &[Value::make_int(x)]) }
         .expect("no signal")
-        .map(|bits| Value::from_bits(bits).as_fixnum().expect("fixnum"))
+        .map(|bits| {
+            unsafe {
+                /* SAFETY: the compiled-call Ok word is a real Value's tagged bits */
+                Value::from_bits(bits)
+            }
+            .as_fixnum()
+            .expect("fixnum")
+        })
 }
 
 /// `f` run by the interpreter: a fresh copy (a clone would share `f`'s
@@ -130,7 +138,7 @@ fn spec(kind: SpecRevalidation) -> u64 {
 #[test]
 fn jit_bg_redefined_spec_callee_takes_effect_after_install() {
     deferred_held();
-    let mut ev = Context::new();
+    let mut ev = Context::new(crate::test_utils::unit_runtime());
     let ctx = &mut ev as *mut Context;
     let (g, g_id) = sym("jit-bg-t-i1-g");
     ev.obarray
@@ -155,7 +163,7 @@ fn jit_bg_redefined_spec_callee_takes_effect_after_install() {
 #[test]
 fn jit_bg_install_restamps_a_spec_slot_whose_binding_held() {
     deferred_held();
-    let mut ev = Context::new();
+    let mut ev = Context::new(crate::test_utils::unit_runtime());
     let ctx = &mut ev as *mut Context;
     let (g, g_id) = sym("jit-bg-restamp-g");
     let (_, h_id) = sym("jit-bg-restamp-unrelated");
@@ -195,7 +203,7 @@ fn jit_bg_redefined_inlined_callee_supersedes_the_pending_compile() {
         crate::emacs_core::jit::compile::OptMode::Legacy,
     );
     deferred_held();
-    let mut ev = Context::new();
+    let mut ev = Context::new(crate::test_utils::unit_runtime());
     let ctx = &mut ev as *mut Context;
     let (sq, sq_id) = sym("jit-bg-t-i2-sq");
     ev.obarray
@@ -249,7 +257,7 @@ fn jit_bg_moved_epoch_discards_a_guarded_inline_leaf_twice_then_compiles_in_line
         crate::emacs_core::jit::compile::OptMode::Legacy,
     );
     deferred_held();
-    let mut ev = Context::new();
+    let mut ev = Context::new(crate::test_utils::unit_runtime());
     let ctx = &mut ev as *mut Context;
     let (sq, sq_id) = sym("jit-bg-t-i3-sq");
     let (g, g_id) = sym("jit-bg-t-i3-g");
@@ -318,7 +326,7 @@ fn jit_bg_moved_epoch_discards_a_guarded_inline_leaf_twice_then_compiles_in_line
 #[test]
 fn jit_bg_a_replaced_heap_never_installs_a_pending_leaf() {
     deferred_held();
-    let mut ev = Context::new();
+    let mut ev = Context::new(crate::test_utils::unit_runtime());
     let ctx = &mut ev as *mut Context;
     let f = bytecode(
         1,
@@ -332,7 +340,7 @@ fn jit_bg_a_replaced_heap_never_installs_a_pending_leaf() {
             + s.discarded[DiscardReason::Superseded as usize]
     };
     let before = gone(&stats_snapshot());
-    let replacement = Context::new();
+    let replacement = Context::new(crate::test_utils::unit_runtime());
     assert_ne!(
         neovm_value::tagged::gc::current_tagged_heap_identity(),
         None,

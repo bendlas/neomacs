@@ -26,7 +26,7 @@ fn function(required: usize, ops: Vec<Op>, constants: Vec<Value>) -> ByteCodeFun
 /// feedback, source identities, or assigning compiled-cache ids.
 #[test]
 fn inline_census_classifies_sites_without_mutating_sources() {
-    let mut ev = Context::new();
+    let mut ev = Context::new(crate::test_utils::unit_runtime());
     let callee = function(1, vec![Op::StackRef(0), Op::Return], vec![]);
     callee.jit_runtime().set_hot_for_test();
     let target = Value::make_bytecode(callee);
@@ -69,7 +69,7 @@ fn inline_census_classifies_sites_without_mutating_sources() {
 /// the straight-line bytecode into mapc's callback argument.
 #[test]
 fn inline_census_recognizes_an_in_unit_map_closure() {
-    let ev = Context::new();
+    let ev = Context::new(crate::test_utils::unit_runtime());
     let template = function(1, vec![Op::StackRef(0), Op::Return], vec![]);
     template.jit_runtime().set_hot_for_test();
     let target = Value::make_bytecode(template);
@@ -96,7 +96,7 @@ fn inline_census_recognizes_an_in_unit_map_closure() {
     assert_eq!(rows[1].shape, CensusShape::Hof);
     assert_eq!(
         rows[1].target_source,
-        Some(target.get_bytecode_data().unwrap().source_id)
+        Some(target.get_bytecode_data().unwrap().source_id())
     );
     assert!(rows[1].v2.is_ok(), "{:?}", rows[1].v2);
     assert!(rows[1].replay.is_err());
@@ -106,9 +106,9 @@ fn inline_census_recognizes_an_in_unit_map_closure() {
 /// target count once enabled, with startup excluded by the loop mark.
 #[test]
 fn inline_census_callbacks_are_opt_in_and_share_source_identity() {
-    let _ev = Context::new();
+    let _ev = Context::new(crate::test_utils::unit_runtime());
     let f = function(1, vec![Op::StackRef(0), Op::Return], vec![]);
-    let source = f.source_id;
+    let source = f.source_id();
     let instance = Value::make_bytecode(f.clone());
     let target = Value::make_bytecode(f);
     FORCE_ENABLED.with(|on| on.set(Some(false)));
@@ -140,10 +140,10 @@ fn inline_census_callbacks_are_opt_in_and_share_source_identity() {
 #[test]
 fn inline_census_callback_entries_include_quit_and_depth_refusals() {
     FORCE_ENABLED.with(|on| on.set(Some(true)));
-    let mut ev = Context::new();
+    let mut ev = Context::new(crate::test_utils::unit_runtime());
     let _roots = ev.save_vm_roots();
     let f = function(1, vec![Op::StackRef(0), Op::Return], vec![]);
-    let source = f.source_id;
+    let source = f.source_id();
     let target = Value::make_bytecode(f);
     ev.push_vm_frame_root(target);
     assert!(ev.maybe_quit_hot_ok());
@@ -181,7 +181,7 @@ fn inline_census_callback_entries_include_quit_and_depth_refusals() {
 /// refusal keeps the source out of the compiled-leaf candidate totals.
 #[test]
 fn inline_census_refreshes_verdicts_and_records_compile_refusals() {
-    let ev = Context::new();
+    let ev = Context::new(crate::test_utils::unit_runtime());
     let target = Value::make_bytecode(function(1, vec![Op::StackRef(0), Op::Return], vec![]));
     let caller = function(
         1,
@@ -191,7 +191,7 @@ fn inline_census_refreshes_verdicts_and_records_compile_refusals() {
     FORCE_ENABLED.with(|on| on.set(Some(true)));
     note_compile(&caller, Some(&ev.obarray));
     assert_eq!(
-        snapshot().sources[&caller.source_id].sites[0].v2,
+        snapshot().sources[&caller.source_id()].sites[0].v2,
         Err("cold".into())
     );
     target
@@ -202,7 +202,7 @@ fn inline_census_refreshes_verdicts_and_records_compile_refusals() {
     note_compile(&caller, Some(&ev.obarray));
     note_compile_outcome(&caller, &Err(CompileError::NotProfitable));
     let snapshot = snapshot();
-    let source = &snapshot.sources[&caller.source_id];
+    let source = &snapshot.sources[&caller.source_id()];
     assert_eq!(source.compiles, 2);
     assert!(source.sites[0].v2.is_ok());
     assert_eq!(source.outcome.name(), "not_profitable");

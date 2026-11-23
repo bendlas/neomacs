@@ -406,6 +406,8 @@ pub(super) use neovm_value::value;
 // --- Submodules ---
 #[doc(hidden)]
 pub mod arithmetic;
+#[doc(hidden)]
+pub mod buffer_subrs;
 mod buffer_text_backend;
 #[doc(hidden)]
 pub mod collections;
@@ -427,7 +429,7 @@ pub use arithmetic::*;
 pub use buffer_text_backend::*;
 pub use collections::*;
 pub(crate) use cons_list::LIST_SCAN_BUDGET;
-pub use cons_list::lambda_to_closure_vector;
+pub(crate) use cons_list::lambda_to_closure_vector;
 pub use cons_list::*;
 pub use from_value::*;
 #[doc(hidden)]
@@ -858,13 +860,20 @@ pub fn define_coding_system_internal(
     args: Vec<Value>,
 ) -> EvalResult {
     let mode = eval.symbol_mode();
-    let result = neovm_text::emacs_core::coding::builtin_define_coding_system_internal(
-        &mut eval.coding_systems,
-        args.clone(),
-        mode,
-    )?;
-    // SAFETY: the completed coding-system registration is recorded only in
-    // symbol value/property cells. This helper is noncalling and preserves
+    // GNU routes `error()` templates through doprnt, which follows the
+    // current text-quoting-style (doprnt.c:493-499).
+    let quoting_style =
+        neovm_text::emacs_core::coding::effective_text_quoting_style(eval.variables(), mode);
+    let result =
+        neovm_text::emacs_core::coding::builtin_define_coding_system_internal_with_quoting_style(
+            &mut eval.coding_systems,
+            args.clone(),
+            mode,
+            quoting_style,
+        )?;
+    // SAFETY: the completed coding-system registration is recorded in
+    // symbol value/property cells and in obarray membership (GNU interns the
+    // `make_subsidiaries` names). This helper is noncalling and preserves
     // canonical dispatch metadata and manager storage identity.
     let owner = &mut eval.owner;
     unsafe {
@@ -880,24 +889,25 @@ pub fn define_coding_system_internal(
 #[doc(hidden)]
 pub fn define_coding_system_alias(eval: &mut super::eval::Context, args: Vec<Value>) -> EvalResult {
     let mode = eval.symbol_mode();
-    let result = neovm_text::emacs_core::coding::builtin_define_coding_system_alias(
+    let names = neovm_text::emacs_core::coding::define_coding_system_alias_with_subsidiaries(
         &mut eval.coding_systems,
         args.clone(),
         mode,
     )?;
-    // SAFETY: the completed coding-system registration is recorded only in
-    // symbol value/property cells. This helper is noncalling and preserves
+    // SAFETY: the completed coding-system registration is recorded in
+    // symbol value/property cells and in obarray membership (GNU interns the
+    // `make_subsidiaries` names). This helper is noncalling and preserves
     // canonical dispatch metadata and manager storage identity.
     let owner = &mut eval.owner;
     unsafe {
         eval.obarray.with_legacy_value_write(|obarray| {
             let mut vars = super::eval::VariableStore::new(obarray, Some(owner));
-            neovm_text::emacs_core::coding::record_lisp_define_coding_system_alias(
-                &mut vars, &args, mode,
+            neovm_text::emacs_core::coding::record_lisp_define_coding_system_alias_with_subsidiaries(
+                &mut vars, &names,
             );
         });
     }
-    Ok(result)
+    Ok(Value::NIL)
 }
 #[doc(hidden)]
 pub fn set_coding_system_priority(eval: &mut super::eval::Context, args: Vec<Value>) -> EvalResult {
@@ -911,7 +921,15 @@ pub fn set_coding_system_priority(eval: &mut super::eval::Context, args: Vec<Val
     // variable (coding.c) from the reordered category priorities.
     let categories =
         neovm_text::emacs_core::coding::coding_category_priority_list(&eval.coding_systems, mode);
-    let list = Value::list(categories.into_iter().map(Value::symbol).collect());
+    // GNU interns the `coding-category-*` symbols while building
+    // `Vcoding_category_list` (coding.c); publish them through the member
+    // funnel instead of wrapping bare name-registry ids (PEER 5786).
+    let list = Value::list(
+        categories
+            .into_iter()
+            .map(|category| eval.intern_member_id_value(category))
+            .collect(),
+    );
     eval.set_variable("coding-category-list", list);
     Ok(result)
 }
@@ -1245,3 +1263,11 @@ pub(crate) fn carrier_tls_fingerprint(h: &mut u64) {
     file_notify::carrier_tls_fingerprint(h);
     hooks::carrier_tls_fingerprint(h);
 }
+
+// The full registration test runs from core with its canonical factory;
+// the private classification assertions stay in this owner-only fixture.
+#[cfg(feature = "test-support")]
+#[path = "tests/inline_subr_shape_runtime_fixture.rs"]
+mod inline_subr_shape_runtime_fixture;
+#[cfg(feature = "test-support")]
+pub(crate) use inline_subr_shape_runtime_fixture::run_inline_subr_kinds_follow_the_gnu_inline_opcode_shape_fixture;

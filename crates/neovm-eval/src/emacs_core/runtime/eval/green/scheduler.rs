@@ -9,7 +9,9 @@
 //! deadline is not ready until another thread makes it so.
 
 use super::super::world::Baton;
-use super::host_service::{HostParkRegistration, HostRequestKey, RealWaitPermit, SettledHostCall};
+use super::host_service::{
+    HostParkRegistration, HostRequestKey, HostRequester, RealWaitPermit, SettledHostCall,
+};
 #[cfg(any(test, feature = "test-support"))]
 use crate::emacs_core::eval::data::process_state::{
     MainConnectPending, PendingConnectObservationError,
@@ -357,12 +359,12 @@ static_assertions::assert_not_impl_any!(ReservedServiceSlice: Send, Sync, Clone,
 #[must_use]
 pub(super) struct ServiceTransferPlan {
     key: HostRequestKey,
-    requester: ThreadKey,
+    requester: HostRequester,
     _confined: PhantomData<Rc<()>>,
 }
 impl ServiceTransferPlan {
     #[doc(hidden)]
-    pub fn requester(&self) -> ThreadKey {
+    pub fn requester(&self) -> HostRequester {
         self.requester
     }
 }
@@ -1255,7 +1257,7 @@ impl std::fmt::Debug for SelectParkGate {
 #[cfg(any(test, feature = "test-support"))]
 static_assertions::assert_impl_all!(SelectParkGate: Send, std::fmt::Debug);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MainNativeWaitEvent {
     Released,
@@ -1268,7 +1270,7 @@ pub(crate) enum MainNativeWaitEvent {
 #[derive(Default)]
 pub(crate) struct Control {
     state: Mutex<ControlState>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     main_native_events: Mutex<Vec<MainNativeWaitEvent>>,
     metadata_changed: Condvar,
     #[cfg(any(test, feature = "test-support"))]
@@ -1284,11 +1286,11 @@ impl std::fmt::Debug for Control {
 }
 
 impl Control {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn record_main_native_event_for_test(&self, event: MainNativeWaitEvent) {
         self.main_native_events.lock().unwrap().push(event);
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn main_native_events_for_test(&self) -> Vec<MainNativeWaitEvent> {
         self.main_native_events.lock().unwrap().clone()
     }
@@ -1486,7 +1488,7 @@ impl Control {
         let result = Self::transfer_local_metadata(
             &mut self.state(),
             plan.key,
-            plan.requester,
+            plan.requester.green_owner(),
             std::thread::current().id(),
         );
         match result {
@@ -2022,7 +2024,7 @@ impl Control {
         }
         Ok(ServiceTransferPlan {
             key: slice.key,
-            requester: slice.requester,
+            requester: HostRequester::green(slice.requester),
             _confined: PhantomData,
         })
     }
@@ -2034,7 +2036,8 @@ impl Control {
     ) -> Result<ServiceTransfer, ServiceTransferRefusal> {
         let mut state = self.state();
         let valid = state.services.get(&slice.key).is_some_and(|metadata| {
-            metadata.requester == slice.requester && metadata.phase == ServicePhase::Reserved
+            metadata.requester == slice.requester.green_owner()
+                && metadata.phase == ServicePhase::Reserved
         });
         if !valid || state.closing {
             return Err(ServiceTransferRefusal {
@@ -2056,12 +2059,16 @@ impl Control {
                 baton,
             });
         }
-        Self::set_wait(&mut state, slice.requester, Wait::HostRequest(slice.key));
-        state.ready.discard(slice.requester);
+        Self::set_wait(
+            &mut state,
+            slice.requester.green_owner(),
+            Wait::HostRequest(slice.key),
+        );
+        state.ready.discard(slice.requester.green_owner());
         Self::check_invariants(&state);
         state
             .physical
-            .insert(slice.requester, OwnerLocation::Receiving);
+            .insert(slice.requester.green_owner(), OwnerLocation::Receiving);
         match main_location {
             Some(OwnerLocation::Receiving) => {
                 if !state.pending_services.contains(&slice.key) {
@@ -2656,7 +2663,8 @@ impl Control {
                 });
             }
             if !state.services.get(&slice.key).is_some_and(|metadata| {
-                metadata.requester == slice.requester && metadata.phase == ServicePhase::Reserved
+                metadata.requester == slice.requester.green_owner()
+                    && metadata.phase == ServicePhase::Reserved
             }) {
                 return Err(ServiceTransferRefusal {
                     reason: ServiceRefusal::WrongServiceState,
@@ -2755,7 +2763,7 @@ impl Control {
         {
             std::process::abort();
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         self.main_native_events
             .lock()
             .unwrap()
@@ -2794,7 +2802,7 @@ impl Control {
         {
             std::process::abort();
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         self.main_native_events
             .lock()
             .unwrap()
@@ -4028,7 +4036,8 @@ mod tests {
     fn ended_service_owner_mint_accepts_exact_world_and_preserves_sibling_reservations() {
         use crate::emacs_core::eval::{Context, ThreadingMode};
 
-        let mut owner = Context::new_with_threading(ThreadingMode::Green);
+        let mut owner =
+            Context::new_with_threading(ThreadingMode::Green, crate::test_utils::unit_runtime());
         let baton = owner.start_green_runtime().unwrap();
         let control = owner.with_green_runtime(|runtime| std::sync::Arc::clone(&runtime.control));
         let requester = ThreadKey::Worker(NonZeroU64::MIN);
@@ -4076,7 +4085,8 @@ mod tests {
     fn ended_continuation_authority_survives_indexed_whole_key_retirement() {
         use crate::emacs_core::eval::{Context, ThreadingMode};
 
-        let mut owner = Context::new_with_threading(ThreadingMode::Green);
+        let mut owner =
+            Context::new_with_threading(ThreadingMode::Green, crate::test_utils::unit_runtime());
         let baton = owner.start_green_runtime().unwrap();
         let control = owner.with_green_runtime(|runtime| std::sync::Arc::clone(&runtime.control));
         let requester = ThreadKey::Worker(NonZeroU64::MIN);
@@ -4194,7 +4204,8 @@ mod tests {
     fn ended_service_owner_mint_rejects_live_requester_without_consuming_reservation() {
         use crate::emacs_core::eval::{Context, ThreadingMode};
 
-        let mut owner = Context::new_with_threading(ThreadingMode::Green);
+        let mut owner =
+            Context::new_with_threading(ThreadingMode::Green, crate::test_utils::unit_runtime());
         let baton = owner.start_green_runtime().unwrap();
         let control = owner.with_green_runtime(|runtime| std::sync::Arc::clone(&runtime.control));
         let requester = ThreadKey::Worker(NonZeroU64::MIN);
@@ -4227,7 +4238,8 @@ mod tests {
     fn ended_service_owner_mint_rejects_foreign_control_with_matching_ended_metadata() {
         use crate::emacs_core::eval::{Context, ThreadingMode};
 
-        let mut owner = Context::new_with_threading(ThreadingMode::Green);
+        let mut owner =
+            Context::new_with_threading(ThreadingMode::Green, crate::test_utils::unit_runtime());
         let baton = owner.start_green_runtime().unwrap();
         let control = owner.with_green_runtime(|runtime| std::sync::Arc::clone(&runtime.control));
         let foreign = Control::default();
@@ -4495,15 +4507,16 @@ mod tests {
 
     #[test]
     fn ended_owner_continuation_exit_notifies_registered_native_source() {
+        let _harness = crate::test_utils::unit_harness();
         use crate::host_effect::wake::{ControlDestination, ControlNudge, ControlWakeOutcome};
         let worker = ThreadKey::Worker(NonZeroU64::MIN);
         let manager = crate::emacs_core::eval::data::process_state::ProcessManager::new();
         let control = Control::default();
         let _main = control.register_main();
         let _worker = control.register_worker(worker);
-        control.install_select(crate::emacs_core::process_hooks::select_handle_for_manager(
-            &manager,
-        ));
+        control.install_select(
+            crate::emacs_core::eval::process_hooks::select::register_manager(&manager),
+        );
         let key = host_key();
         let phase = ServicePhase::Continuing(ContinuationEligibility::Released);
         {
@@ -5243,6 +5256,7 @@ mod tests {
 
     #[test]
     fn pending_native_owner_exit_publishes_readiness_before_native_reacquire() {
+        let _harness = crate::test_utils::unit_harness();
         use crate::host_effect::wake::{ControlDestination, ControlNudge, ControlWakeOutcome};
         let worker = ThreadKey::Worker(NonZeroU64::MIN);
         for original in [Wait::Runnable, Wait::Join(worker)] {
@@ -5250,9 +5264,9 @@ mod tests {
             let control = Control::default();
             let _main = control.register_main();
             let _worker = control.register_worker(worker);
-            control.install_select(crate::emacs_core::process_hooks::select_handle_for_manager(
-                &manager,
-            ));
+            control.install_select(
+                crate::emacs_core::eval::process_hooks::select::register_manager(&manager),
+            );
             {
                 let mut state = control.state();
                 Control::set_wait(&mut state, ThreadKey::Main, original);

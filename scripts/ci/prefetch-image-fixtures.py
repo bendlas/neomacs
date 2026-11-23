@@ -1,0 +1,279 @@
+#!/usr/bin/env python3
+"""Prepare image pins for archive tests without building a Rust executable."""
+
+import argparse
+from dataclasses import dataclass
+import errno
+import hashlib
+from http.client import IncompleteRead, RemoteDisconnected
+import os
+from pathlib import Path
+import re
+import socket
+import ssl
+import sys
+import tempfile
+import time
+from urllib.request import urlopen
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
+
+PIN_SOURCE = Path("crates/neomacs-infra/src/image_fixtures.rs")
+MAX_BYTES = 32 * 1024 * 1024
+IO_TIMEOUT_SECONDS = 30
+DOWNLOAD_BUDGET_SECONDS = 120
+FETCH_RETRY_BACKOFF = (2, 5, 15)
+FIELDS = {"NYAN_MODE_NAME", "NYAN_MODE_COMMIT", "NYAN_MODE_URL", "NYAN_MODE_SHA256"}
+DECLARATION = re.compile(
+    r'\s*pub const ([A-Z][A-Z0-9_]*)\s*:\s*&str\s*=\s*"([^"\\\r\n]*)"\s*;'
+)
+
+
+@dataclass(frozen=True)
+class Pin:
+    name: str
+    commit: str
+    url: str
+    sha256: str
+
+
+def parse_pin(source: str) -> Pin:
+    """Accept only comment/blank lines and ordinary literal Rust &str constants.
+
+    Deliberately reject escapes, macros, aliases, extra items and duplicates:
+    a source change outside this small grammar requires an explicit update.
+    """
+    text = "\n".join(
+        line for line in source.splitlines() if not line.lstrip().startswith("//")
+    )
+    values = {}
+    position = 0
+    while text[position:].strip():
+        match = DECLARATION.match(text, position)
+        if match is None:
+            raise ValueError(
+                "unsupported image pin declaration; expected ordinary pub const NAME: &str = literal"
+            )
+        name, value = match.groups()
+        if name not in FIELDS or name in values:
+            raise ValueError(f"unexpected or duplicate image pin declaration: {name}")
+        values[name] = value
+        position = match.end()
+    if values.keys() != FIELDS:
+        raise ValueError(
+            f"missing image pin declarations: {', '.join(sorted(FIELDS - values.keys()))}"
+        )
+    pin = Pin(
+        *(
+            values[name]
+            for name in (
+                "NYAN_MODE_NAME",
+                "NYAN_MODE_COMMIT",
+                "NYAN_MODE_URL",
+                "NYAN_MODE_SHA256",
+            )
+        )
+    )
+    if (
+        not pin.name
+        or pin.name in (".", "..")
+        or Path(pin.name).name != pin.name
+        or "\\" in pin.name
+    ):
+        raise ValueError("image pin filename must be a single cache filename")
+    if re.fullmatch(r"[0-9a-f]{40}", pin.commit) is None:
+        raise ValueError("image pin commit must be a lowercase 40-digit hash")
+    if re.fullmatch(r"[0-9a-f]{64}", pin.sha256) is None:
+        raise ValueError("image pin SHA-256 must be a lowercase 64-digit hash")
+    url = urlsplit(pin.url)
+    if url.scheme != "https" or not url.netloc or pin.commit not in url.path.split("/"):
+        raise ValueError("image pin URL must use HTTPS and contain the pinned commit")
+    return pin
+
+
+def read_pin(workspace: Path) -> Pin:
+    return parse_pin((workspace / PIN_SOURCE).read_text(encoding="utf-8"))
+
+
+class DownloadBudgetExceeded(TimeoutError):
+    """The shared download budget is exhausted, so a retry cannot help."""
+
+
+def transient_fetch_error(error: BaseException | str) -> bool:
+    # HTTPError is also a URLError: status takes precedence over reason text.
+    # All 4xx, including 408/429, are permanent for these immutable pins.
+    if isinstance(error, HTTPError):
+        return 500 <= error.code < 600
+    if isinstance(error, URLError):
+        return transient_fetch_error(error.reason)
+    if isinstance(
+        error, (ssl.SSLCertVerificationError, PermissionError, DownloadBudgetExceeded)
+    ):
+        return False
+    message = str(error).lower()
+    if any(
+        marker in message
+        for marker in (
+            "certificate verify failed",
+            "certificate verification failed",
+            "certificate is not trusted",
+            "ssl certificate problem",
+        )
+    ):
+        return False
+    if isinstance(
+        error,
+        (
+            TimeoutError,
+            ConnectionResetError,
+            ConnectionRefusedError,
+            ssl.SSLEOFError,
+            IncompleteRead,
+            RemoteDisconnected,
+        ),
+    ):
+        return True
+    if isinstance(error, socket.gaierror):
+        return error.errno in (socket.EAI_AGAIN, socket.EAI_NONAME)
+    if isinstance(error, OSError) and error.errno in (
+        errno.ETIMEDOUT,
+        errno.ECONNRESET,
+        errno.ECONNREFUSED,
+        errno.ENETUNREACH,
+        errno.EHOSTUNREACH,
+    ):
+        return True
+    return any(
+        marker in message
+        for marker in (
+            "unexpected eof while reading",
+            "temporary failure in name resolution",
+            "could not resolve host",
+            "timed out",
+            "connection timeout",
+            "timeout was reached",
+            "connection reset",
+            "connection refused",
+            "network is unreachable",
+            "no route to host",
+        )
+    )
+
+
+def download_once(url: str, deadline: float) -> bytes:
+    with urlopen(url, timeout=IO_TIMEOUT_SECONDS) as response:
+        data = bytearray()
+        while True:
+            if time.monotonic() >= deadline:
+                raise DownloadBudgetExceeded(
+                    f"image download exceeded {DOWNLOAD_BUDGET_SECONDS}s budget"
+                )
+            # read1 returns available bytes rather than waiting to fill a block.
+            chunk = response.read1(min(64 * 1024, MAX_BYTES + 1 - len(data)))
+            if time.monotonic() >= deadline:
+                raise DownloadBudgetExceeded(
+                    f"image download exceeded {DOWNLOAD_BUDGET_SECONDS}s budget"
+                )
+            if not chunk:
+                # HTTPResponse.read1 can return EOF without IncompleteRead even
+                # when a non-chunked Content-Length still has bytes outstanding.
+                remaining = getattr(response, "length", None)
+                if remaining is not None and remaining > 0:
+                    raise IncompleteRead(bytes(data), remaining)
+                return bytes(data)
+            data.extend(chunk)
+            if len(data) > MAX_BYTES:
+                raise ValueError(f"image download exceeds {MAX_BYTES}-byte limit")
+
+
+def fetch_bytes(url: str) -> bytes:
+    """Retry only transport/5xx failures, sharing the original time/size budget."""
+    deadline = time.monotonic() + DOWNLOAD_BUDGET_SECONDS
+    failures = []
+    for attempt, delay in enumerate((*FETCH_RETRY_BACKOFF, None), 1):
+        if attempt > 1 and time.monotonic() >= deadline:
+            raise DownloadBudgetExceeded(
+                f"image download exceeded {DOWNLOAD_BUDGET_SECONDS}s budget"
+            )
+        try:
+            return download_once(url, deadline)
+        except (OSError, IncompleteRead) as error:
+            if not transient_fetch_error(error):
+                raise
+            if isinstance(error, HTTPError):
+                error.close()
+            failures.append(f"attempt {attempt}: {error}")
+            if delay is None:
+                raise OSError(
+                    f"image fetch failed after {attempt} attempts:\n"
+                    + "\n".join(failures)
+                ) from error
+            print(
+                f"FIXTURE-FETCH: {url}: transient attempt {attempt}: {error}; "
+                f"retrying in {delay}s",
+                file=sys.stderr,
+            )
+            time.sleep(delay)
+
+
+def prefetch(workspace: Path, pin: Pin, fetch=fetch_bytes) -> Path:
+    destination = workspace / "tmp/pinned-fixtures" / pin.name
+    try:
+        cached = destination.read_bytes()
+    except FileNotFoundError:
+        cached = None
+    if cached is not None and hashlib.sha256(cached).hexdigest() == pin.sha256:
+        return destination
+
+    try:
+        data = fetch(pin.url)
+    except (OSError, ValueError) as error:
+        raise ValueError(f"url={pin.url} sha256={pin.sha256}: {error}") from error
+    if len(data) > MAX_BYTES:
+        raise ValueError(
+            f"url={pin.url} sha256={pin.sha256}: exceeds {MAX_BYTES}-byte limit"
+        )
+    actual = hashlib.sha256(data).hexdigest()
+    if actual != pin.sha256:
+        raise ValueError(f"url={pin.url} SHA-256 {actual}, expected {pin.sha256}")
+
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=destination.parent,
+            prefix=f".{pin.name}.",
+            suffix=".partial",
+            delete=False,
+        ) as stream:
+            temporary = Path(stream.name)
+            stream.write(data)
+        os.replace(temporary, destination)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+    return destination
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--workspace",
+        type=Path,
+        required=True,
+        help="live nextest --workspace-remap directory",
+    )
+    args = parser.parse_args(argv)
+    workspace = args.workspace.resolve()
+    try:
+        pin = read_pin(workspace)
+        destination = prefetch(workspace, pin)
+    except (OSError, ValueError) as error:
+        print(f"FIXTURE-FETCH: workspace={workspace}: {error}", file=sys.stderr)
+        return 1
+    print(f"verified {destination} url={pin.url} sha256={pin.sha256}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

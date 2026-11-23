@@ -1,5 +1,6 @@
 use super::*;
 use crate::emacs_core::bytecode::opcode::Op;
+use neovm_value::intern::intern;
 
 /// A simple arithmetic body builds the expected MIR shape.
 #[test]
@@ -623,8 +624,8 @@ fn jump_table(entries: &[(&str, i64)]) -> Value {
     let table = Value::hash_table(HashTableTest::Eq);
     let _ = table.with_hash_table_mut(|ht| {
         for &(sym, offset) in entries {
-            let key = Value::symbol(sym).to_hash_key(&ht.test);
-            ht.insert(key, Value::symbol(sym), Value::fixnum(offset));
+            let key = Value::from_sym_id(intern(sym)).to_hash_key(&ht.test);
+            ht.insert(key, Value::from_sym_id(intern(sym)), Value::fixnum(offset));
         }
     });
     table
@@ -637,6 +638,7 @@ fn jump_table(entries: &[(&str, i64)]) -> Value {
 /// model, the Switch itself; the leaders are exactly the resolved targets.
 #[test]
 fn switch_body_resolves_targets_through_the_gnu_offset_map() {
+    let _harness = crate::test_utils::unit_harness();
     use crate::emacs_core::bytecode::chunk::GnuByteOffsetMapEntry;
     // (lambda (x) (pcase x ('a 20) ('b 30) (_ 10))), byte offsets 8 and 12
     // naming instructions 5 and 7.
@@ -684,6 +686,7 @@ fn switch_body_resolves_targets_through_the_gnu_offset_map() {
 /// "inconsistent stack depth" (elb-pcase's kernel failed exactly so).
 #[test]
 fn switch_byte_offset_read_as_an_index_was_a_stack_model_error() {
+    let _harness = crate::test_utils::unit_harness();
     use crate::emacs_core::bytecode::chunk::GnuByteOffsetMapEntry;
     let ops = vec![
         Op::StackRef(0), // 0: [x x]

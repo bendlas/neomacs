@@ -150,7 +150,13 @@ fn gen0_cons_shim_rejects_outside_mutator_observations_before_exact_query() {
     assert!(!is_observed(target.bits()));
     // A concurrent mark still makes the ordinary native gate ALL. Its SATB
     // work must run even when this mutator's read envelope rejects the owner.
-    context.tagged_heap.set_concurrent_active_for_test(true);
+    // SAFETY: serial unit fixture; no concurrent marker is running on this heap.
+    unsafe {
+        neovm_value::test_support::authority::set_concurrent_active_for_test(
+            &mut *context.tagged_heap,
+            true,
+        );
+    };
     let queries = super::super::dispatch::CONS_OBSERVATION_QUERIES.with(|count| count.get());
     let revision = LispCollectionRevision::current();
     let vmctx = (&mut context as *mut Context).cast::<u8>();
@@ -177,10 +183,13 @@ fn gen0_cons_shim_rejects_outside_mutator_observations_before_exact_query() {
         Value::NIL.bits() as i64,
     );
     assert!(
-        context
-            .tagged_heap
-            .take_satb_shared_for_test()
-            .contains(&old_child),
+        unsafe {
+            // SAFETY: serial unit fixture; no concurrent marker is running on this heap.
+            neovm_value::test_support::authority::take_satb_shared_for_test(
+                &mut *context.tagged_heap,
+            )
+        }
+        .contains(&old_child),
         "the ordinary SATB barrier retains the overwritten child",
     );
     // Keep the reset in the compiled domain: ordinary mutation helpers
@@ -195,7 +204,10 @@ fn gen0_cons_shim_rejects_outside_mutator_observations_before_exact_query() {
             old_child.bits() as i64,
         );
     }
-    context.tagged_heap.take_satb_shared_for_test();
+    unsafe {
+        // SAFETY: serial unit fixture; no concurrent marker is running on this heap.
+        neovm_value::test_support::authority::take_satb_shared_for_test(&mut *context.tagged_heap)
+    };
     let calls = cons_shims();
     for leaf in [&setcar, &setcdr] {
         assert_eq!(
@@ -203,15 +215,24 @@ fn gen0_cons_shim_rejects_outside_mutator_observations_before_exact_query() {
             Value::NIL
         );
         assert!(
-            context
-                .tagged_heap
-                .take_satb_shared_for_test()
-                .contains(&old_child),
+            unsafe {
+                // SAFETY: serial unit fixture; no concurrent marker is running on this heap.
+                neovm_value::test_support::authority::take_satb_shared_for_test(
+                    &mut *context.tagged_heap,
+                )
+            }
+            .contains(&old_child),
             "each native empty-proof refusal retains its overwritten child",
         );
     }
     assert_eq!(cons_shims() - calls, 2, "ALL refuses both native stores");
-    context.tagged_heap.set_concurrent_active_for_test(false);
+    // SAFETY: serial unit fixture; no concurrent marker is running on this heap.
+    unsafe {
+        neovm_value::test_support::authority::set_concurrent_active_for_test(
+            &mut *context.tagged_heap,
+            false,
+        );
+    };
     assert_eq!(
         LispCollectionRevision::current().steps_since_for_test(revision),
         0
@@ -236,9 +257,11 @@ fn check_mapped_blv_binding() {
     let directory = tempfile::tempdir().expect("private dump fixture");
     let image = directory.path().join("mapped-blv.pdump");
     crate::emacs_core::pdump::dump_to_file(&source, &image).expect("dump the localized symbol");
+    let proof = source.hooks_installed();
     drop(source);
     let mut context = crate::test_utils::with_legacy_gc(|| {
-        crate::emacs_core::pdump::load_from_dump(&image).expect("map the localized symbol")
+        crate::emacs_core::pdump::load_from_dump_with_proof(&image, proof)
+            .expect("map the localized symbol")
     });
     set_tagged_heap(&mut context.tagged_heap);
     context.specpdl.reserve(16);
@@ -247,25 +270,28 @@ fn check_mapped_blv_binding() {
         .obarray()
         .symbol_value_copied("fx1-mapped-default-owner")
         .expect("mapped owner root");
-    let symbol = context
-        .obarray()
-        .get_by_id(intern("u34-inline-blv"))
-        .expect("dumped BLV");
+    let id = intern("u34-inline-blv");
     assert_eq!(
-        symbol.redirect(),
+        context
+            .obarray()
+            .get_by_id(id)
+            .expect("dumped BLV")
+            .redirect(),
         neovm_value::symbol::SymbolRedirect::Localized
     );
     // The image reconstructs ordinary BLV records with fresh defcells. Install
     // the same coherent (SYMBOL . DEFAULT) pair retained explicitly in this
     // image, so the remembered mapped-cell proof is exercised rather than
     // silently testing a newly allocated owner outside the dump window.
-    // SAFETY: this exclusive Context owns the checked BLV record; both cells
-    // are live and have identical symbol/default contents.
-    let blv = unsafe { &mut *symbol.localized_blv().expect("localized").as_ptr() };
-    if blv.valcell.get() == blv.defcell.get() {
-        blv.valcell.store_atomic(owner);
+    // Obarray::blv is the public reader of that record. store_atomic takes a
+    // shared cell, so the install does not need a mutable borrow.
+    {
+        let blv = context.obarray().blv(id).expect("localized");
+        if blv.valcell.get() == blv.defcell.get() {
+            blv.valcell.store_atomic(owner);
+        }
+        blv.defcell.store_atomic(owner);
     }
-    blv.defcell.store_atomic(owner);
     assert!(
         context
             .tagged_heap

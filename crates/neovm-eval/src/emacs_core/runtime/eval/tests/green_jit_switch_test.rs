@@ -20,6 +20,7 @@ use crate::emacs_core::print::print_value;
 pub use crate::emacs_core::subr::{FixedMin1, SubrSpec};
 use neovm_value::error::{EvalResult, Flow};
 use neovm_value::error::{LispCondition, signal};
+use neovm_value::intern::intern;
 use neovm_value::value::LambdaParams;
 use neovm_value::value::Value;
 use std::marker::PhantomData;
@@ -112,7 +113,8 @@ fn with_compiled_green(action: impl FnOnce(&mut Context)) {
     let _scope = JitFixtureScope::enter();
     let _profit = ProfitFixtureScope::enter();
     assert!(crate::emacs_core::jit::jit_runtime_enabled());
-    let mut context = Context::new_with_threading(ThreadingMode::Green);
+    let mut context =
+        Context::new_with_threading(ThreadingMode::Green, crate::test_utils::unit_runtime());
     context.set_lexical_binding(true);
     context.register_subr(SubrSpec::fixed0("f5-jit-witness", native_witness));
     context.register_subr(SubrSpec::fixed0("f5-jit-allocate", native_allocate));
@@ -311,7 +313,10 @@ fn worker_deopt(context: &mut Context) -> EvalResult {
             ],
         ));
     };
-    let value = Value::from_bits(bits);
+    let value = unsafe {
+        /* SAFETY: the compiled-call Ok word is a real Value's tagged bits */
+        Value::from_bits(bits)
+    };
     let after = crate::emacs_core::jit::stats::compile_stats_snapshot().deopts();
     let precise_after = cache::native_run_counters().2;
     if after <= before
@@ -410,7 +415,7 @@ fn run_worker_task(context: &mut Context, task: WorkerTask) -> EvalResult {
         WorkerTask::Signal => ("f5-jit-worker-error", Vec::new()),
         WorkerTask::Binding => ("f5-jit-own-binding", vec![Value::symbol("worker")]),
     };
-    context.apply(Value::symbol(function), arguments)
+    context.apply(Value::from_sym_id(intern(function)), arguments)
 }
 
 fn worker_limit(context: &mut Context) -> EvalResult {
@@ -426,7 +431,7 @@ fn worker_binding(context: &mut Context) -> EvalResult {
     run_worker_task(context, WorkerTask::Binding)
 }
 
-fn yield_then(name: &str) -> ByteCodeFunction {
+fn yield_then(name: &'static str) -> ByteCodeFunction {
     bytecode(
         vec![
             Op::Constant(0),
@@ -436,7 +441,10 @@ fn yield_then(name: &str) -> ByteCodeFunction {
             Op::Call(0),
             Op::Return,
         ],
-        vec![Value::symbol("thread-yield"), Value::symbol(name)],
+        vec![
+            Value::symbol("thread-yield"),
+            Value::from_sym_id(intern(name)),
+        ],
         FixtureArity::Nullary,
     )
 }
@@ -484,7 +492,7 @@ fn compiled_blocking_call(operation: BlockingCall) -> ByteCodeFunction {
         vec![
             Value::symbol("f5-jit-allocate"),
             Value::symbol("f5-jit-witness"),
-            Value::symbol(function),
+            Value::from_sym_id(intern(function)),
             Value::symbol("mutex-unlock"),
         ],
         FixtureArity::Unary,
@@ -844,7 +852,13 @@ fn green_jit_switch_osr_entry_yields_with_its_own_native_roots() {
         }
         .expect("the exact header snapshot enters a real OSR leaf");
         match run {
-            NativeRun::Ok(bits) => assert_eq!(Value::from_bits(bits), Value::fixnum(3)),
+            NativeRun::Ok(bits) => assert_eq!(
+                unsafe {
+                    /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+                    Value::from_bits(bits)
+                },
+                Value::fixnum(3)
+            ),
             NativeRun::Deopt | NativeRun::DeoptAt(_) | NativeRun::Signal => {
                 panic!("OSR yield should return normally: {run:?}");
             }
@@ -1324,7 +1338,8 @@ fn green_yield_jit_enabled_switch_micro() {
         .and_then(|n| n.parse().ok())
         .unwrap_or(1000);
     let _jit = JitFixtureScope::enter();
-    let mut context = Context::new_with_threading(ThreadingMode::Green);
+    let mut context =
+        Context::new_with_threading(ThreadingMode::Green, crate::test_utils::unit_runtime());
     context
         .eval_str(
             "(progn
@@ -1587,7 +1602,7 @@ fn run_throughput(mode: ThreadingMode, n: usize, stride: usize) {
     assert!(stride <= Value::MOST_POSITIVE_FIXNUM as usize);
     let _jit = JitFixtureScope::enter();
     let _profit = ProfitFixtureScope::enter();
-    let mut context = Context::new_with_threading(mode);
+    let mut context = Context::new_with_threading(mode, crate::test_utils::unit_runtime());
     context.set_lexical_binding(true);
     context.register_subr(SubrSpec::fixed0("tgt-worker", throughput_worker));
     context.register_subr(SubrSpec::fixed0("tgt-tick", throughput_tick));

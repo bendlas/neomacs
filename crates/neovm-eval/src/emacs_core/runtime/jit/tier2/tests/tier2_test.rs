@@ -95,7 +95,10 @@ fn run(ctx: &mut Context, f: &ByteCodeFunction, args: &[Value]) -> Option<Value>
     let fv = Value::NIL;
     crate::emacs_core::jit::test_support::run_compiled(ctx, f, fv, args)
         .expect("no signal")
-        .map(|bits| Value::from_bits(bits))
+        .map(|bits| unsafe {
+            /* SAFETY: the compiled-call Ok word is a real Value's tagged bits */
+            Value::from_bits(bits)
+        })
 }
 
 /// The current leaf of `f` on this thread.
@@ -159,7 +162,7 @@ fn tier2_off_leaves_carry_no_countdown() {
         on: false,
         ..knob(2, 64)
     }));
-    let mut ev = Context::new();
+    let mut ev = Context::new(crate::test_utils::unit_runtime());
     let f = seven();
     for _ in 0..10 {
         assert_eq!(run(&mut ev, &f, &[]), Some(Value::make_int(7)));
@@ -188,7 +191,7 @@ fn tier2_fast_leaf_retiers_at_the_countdown() {
     }
     const WINDOW: u32 = 6;
     force_tier2_for_test(Some(knob(WINDOW, 64)));
-    let mut ev = Context::new();
+    let mut ev = Context::new(crate::test_utils::unit_runtime());
     let f = seven();
     assert_eq!(run(&mut ev, &f, &[]), Some(Value::make_int(7)));
     let t1 = current(&f);
@@ -250,7 +253,7 @@ fn tier2_spec_reached_leaf_upgrades_and_serves_the_work() {
     force_tier2_for_test(Some(knob(WINDOW, 64)));
     force_profit_gate_for_test(false);
     count_work();
-    let mut ev = Context::new();
+    let mut ev = Context::new(crate::test_utils::unit_runtime());
     // Not lexical, so the MIR tier's pure inliner leaves the call a call.
     let mut callee = seven();
     callee.lexical = false;
@@ -385,7 +388,7 @@ fn tier2_loop_credit_requests_inside_one_call_at_the_poll_cadence() {
     const N: i64 = 1_000_000;
     let polls_with = |k: Tier2Knob| {
         force_tier2_for_test(Some(k));
-        let mut ev = Context::new();
+        let mut ev = Context::new(crate::test_utils::unit_runtime());
         let f = countdown_loop();
         reset_bytecode_branch_poll_count();
         assert_eq!(
@@ -394,7 +397,7 @@ fn tier2_loop_credit_requests_inside_one_call_at_the_poll_cadence() {
         );
         let polls = bytecode_branch_poll_count();
         let state = current(&f).obs.t2.state.get();
-        cache::clear();
+        cache::clear_with_serial_receipt().expect("serial jit grace");
         (polls, state)
     };
     let (off_polls, off_state) = polls_with(Tier2Knob {
@@ -441,7 +444,7 @@ fn tier2_loop_credit_requests_at_the_expected_tick() {
         floor_ms: 5,
         max_reopt: 3,
     }));
-    let mut ev = Context::new();
+    let mut ev = Context::new(crate::test_utils::unit_runtime());
     let f = countdown_loop();
     assert_eq!(
         run(&mut ev, &f, &[Value::make_int(1_000_000)]),
@@ -465,7 +468,7 @@ fn tier2_mapping_builtin_credits_its_sequence() {
     force_profit_gate_for_test(false);
     let requested_with = |k: Tier2Knob| {
         force_tier2_for_test(Some(k));
-        let mut ev = Context::new();
+        let mut ev = Context::new(crate::test_utils::unit_runtime());
         // (lambda (f l) (mapc f l))
         let caller = lexical_fn(
             2,
@@ -489,7 +492,7 @@ fn tier2_mapping_builtin_credits_its_sequence() {
         assert_eq!(current(&caller).obs.t2.state.get(), T2State::Idle);
         assert_eq!(run(&mut ev, &caller, &[identity, list]), Some(list));
         let state = current(&caller).obs.t2.state.get();
-        cache::clear();
+        cache::clear_with_serial_receipt().expect("serial jit grace");
         state
     };
     let before = stats().hof_credits;

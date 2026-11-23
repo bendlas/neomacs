@@ -26,7 +26,7 @@ fn process_signal_recipient(args: &[Value]) -> ProcessSignalRecipient {
 
 /// (internal-default-interrupt-process &optional PROCESS CURRENT-GROUP) -> process-or-nil
 #[doc(hidden)]
-pub fn builtin_internal_default_interrupt_process(
+pub(crate) fn builtin_internal_default_interrupt_process(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -61,7 +61,7 @@ pub(crate) fn builtin_internal_default_interrupt_process_impl(
 
 /// (internal-default-signal-process PROCESS SIGNAL &optional CURRENT-GROUP) -> int-or-nil
 #[doc(hidden)]
-pub fn builtin_internal_default_signal_process(
+pub(crate) fn builtin_internal_default_signal_process(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -89,6 +89,10 @@ pub(crate) fn builtin_internal_default_signal_process_impl(
     let signal_num = parse_signal_number(&args[1])?;
     match resolve_signal_process_target_in_state(processes, buffers, args.first())? {
         SignalProcessTarget::Process(id) => {
+            // Early child status: GNU's async handler has already reaped an
+            // exited child, so `p->alive` is 0 and `process_send_signal`
+            // returns -1 without a kill. Record the same before signalling.
+            processes.reap_observed_child(id);
             // `get_any_mut`, not `get_mut`: GNU's `CHECK_PROCESS` +
             // `XPROCESS (process)->pid` (src/process.c:7379-7382) does not ask
             // whether the process is still in `Vprocess_alist`.
@@ -105,9 +109,17 @@ pub(crate) fn builtin_internal_default_signal_process_impl(
             Ok(Value::fixnum(-1))
         }
         SignalProcessTarget::MissingNamedProcess => Ok(Value::NIL),
-        SignalProcessTarget::Pid(pid) => Ok(Value::fixnum(
-            sys::send_signal(pid, signal_num.into()) as i64,
-        )),
+        SignalProcessTarget::Pid(pid) => {
+            // A numeric pid that names one of this World's live children is
+            // reaped first, matching the handler: after the reap `kill` sees
+            // no process and returns -1, as GNU does.
+            if let Some(id) = processes.process_with_os_pid(pid) {
+                processes.reap_observed_child(id);
+            }
+            Ok(Value::fixnum(
+                sys::send_signal(pid, signal_num.into()) as i64
+            ))
+        }
     }
 }
 
@@ -285,7 +297,8 @@ pub(super) fn insert_default_process_buffer_payload(
 /// buffer at the process mark position (or end of buffer when mark is None).
 /// This matches GNU Emacs's `internal-default-process-filter` behavior.
 #[doc(hidden)]
-pub fn builtin_internal_default_process_filter(
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn builtin_internal_default_process_filter(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -318,7 +331,8 @@ pub fn builtin_internal_default_process_filter(
 
 /// (internal-default-process-sentinel PROCESS STRING) -> nil
 #[doc(hidden)]
-pub fn builtin_internal_default_process_sentinel(
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn builtin_internal_default_process_sentinel(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -354,7 +368,7 @@ pub fn builtin_internal_default_process_sentinel(
 /// supplies SNI and certificate hostname validation, while `:trustfiles`
 /// supplies additional PEM trust anchors.
 #[doc(hidden)]
-pub fn builtin_gnutls_boot(
+pub(crate) fn builtin_gnutls_boot(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -373,7 +387,7 @@ pub fn builtin_gnutls_boot(
 }
 
 #[doc(hidden)]
-pub fn builtin_gnutls_asynchronous_parameters(
+pub(crate) fn builtin_gnutls_asynchronous_parameters(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -388,7 +402,8 @@ pub fn builtin_gnutls_asynchronous_parameters(
 }
 
 #[doc(hidden)]
-pub fn builtin_gnutls_bye(
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn builtin_gnutls_bye(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -408,7 +423,7 @@ pub fn builtin_gnutls_bye(
 }
 
 #[doc(hidden)]
-pub fn builtin_gnutls_deinit(
+pub(crate) fn builtin_gnutls_deinit(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -428,7 +443,7 @@ pub fn builtin_gnutls_deinit(
 }
 
 #[doc(hidden)]
-pub fn builtin_gnutls_get_initstage(
+pub(crate) fn builtin_gnutls_get_initstage(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -442,7 +457,7 @@ pub fn builtin_gnutls_get_initstage(
 }
 
 #[doc(hidden)]
-pub fn builtin_gnutls_peer_status(
+pub(crate) fn builtin_gnutls_peer_status(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -470,7 +485,7 @@ pub fn builtin_gnutls_peer_status(
 /// native TLS backend. This is intentionally separate from GNU's `gnutls-*`
 /// API: rustls provides TLS transport, not libgnutls semantics.
 #[doc(hidden)]
-pub fn builtin_neomacs_open_tls_stream(
+pub(crate) fn builtin_neomacs_open_tls_stream(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -595,61 +610,8 @@ pub(super) fn signal_neomacs_tls_error(err: TlsBackendError) -> Flow {
     signal("error", vec![Value::string(err.to_string())])
 }
 
-/// (isearch-process-search-string STRING MESSAGE) -> nil
-/// (minibuffer--sort-preprocess-history HISTORY) -> nil
-/// (print--preprocess OBJECT) -> nil
-///
-/// Extracts sharing info from OBJECT needed to print it: fills the
-/// `print-number-table` hash when `print-circle' is non-nil, and does nothing
-/// otherwise.  Mirrors GNU `Fprint_preprocess` (src/print.c).
 #[doc(hidden)]
-pub fn builtin_print_preprocess(
-    eval: &mut neovm_eval::emacs_core::eval::Context,
-    args: Vec<Value>,
-) -> EvalResult {
-    expect_args("print--preprocess", &args, 1)?;
-    let object = args[0];
-
-    // GNU: does nothing if `print-circle' is nil.
-    let print_circle = eval
-        .builtin_var_value_by_name("print-circle")
-        .is_some_and(|v| v.is_truthy());
-    if !print_circle {
-        return Ok(Value::NIL);
-    }
-
-    let print_gensym = eval
-        .builtin_var_value_by_name("print-gensym")
-        .is_some_and(|v| v.is_truthy());
-    let print_continuous_numbering = eval
-        .builtin_var_value_by_name("print-continuous-numbering")
-        .is_some_and(|v| v.is_truthy());
-
-    // GNU: `if (!HASH_TABLE_P (Vprint_number_table)) Vprint_number_table = make-hash-table :test eq`.
-    let table_value = match eval.builtin_var_value_by_name("print-number-table") {
-        Some(v) if v.is_hash_table() => v,
-        _ => {
-            let table = Value::hash_table(neovm_value::value::HashTableTest::Eq);
-            eval.set_variable("print-number-table", table);
-            table
-        }
-    };
-
-    // Root the object and table across the (allocation-heavy) traversal.
-    let roots = eval.save_specpdl_roots();
-    eval.push_specpdl_root(object);
-    eval.push_specpdl_root(table_value);
-    neovm_eval::emacs_core::print::preprocess_print_number_table(
-        eval,
-        &object,
-        table_value,
-        print_gensym,
-        print_continuous_numbering,
-    );
-    eval.restore_specpdl_roots(roots);
-
-    Ok(Value::NIL)
-}
+pub use neovm_eval::emacs_core::print::builtin_print_preprocess;
 
 /// (syntax-propertize--in-process-p) -> nil
 /// (window--adjust-process-windows) -> nil
@@ -659,7 +621,8 @@ pub fn builtin_print_preprocess(
 /// (window-adjust-process-window-size-smallest PROCESS WINDOW) -> nil
 /// (format-network-address ADDRESS &optional OMIT-PORT) -> string-or-nil
 #[doc(hidden)]
-pub fn builtin_format_network_address(
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn builtin_format_network_address(
     _eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -711,7 +674,7 @@ pub(crate) fn builtin_format_network_address_impl(args: Vec<Value>) -> EvalResul
 
 /// (network-interface-list &optional FULL FAMILY) -> interface-list
 #[doc(hidden)]
-pub fn builtin_network_interface_list(
+pub(crate) fn builtin_network_interface_list(
     _eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -776,7 +739,7 @@ pub(crate) fn builtin_network_interface_list_impl(args: Vec<Value>) -> EvalResul
 
 /// (network-interface-info IFNAME) -> interface-info-or-nil
 #[doc(hidden)]
-pub fn builtin_network_interface_info(
+pub(crate) fn builtin_network_interface_info(
     _eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -786,16 +749,20 @@ pub fn builtin_network_interface_info(
 #[cfg_attr(feature = "test-support", visibility::make(pub))]
 pub(crate) fn builtin_network_interface_info_impl(args: Vec<Value>) -> EvalResult {
     expect_args("network-interface-info", &args, 1)?;
-    let ifname_raw = expect_string_strict(&args[0])?;
-    // Match C-string interface-name handling: embedded NUL truncates lookup.
-    let ifname = ifname_raw.split('\0').next().unwrap_or_default();
-    // Emacs applies IFNAMSIZ-style byte limits, not character counts.
-    if ifname.len() >= 16 {
+    let ifname_raw = args[0]
+        .as_lisp_string()
+        .ok_or_else(|| signal_wrong_type_string(args[0]))?;
+    // GNU process.c:4499-4501 checks the whole string's SBYTES against
+    // sizeof ifr_name before copying it. Count stored bytes, including NULs,
+    // before decoding the name or letting the kernel interpret its first NUL.
+    if ifname_raw.sbytes() >= 16 {
         return Err(signal(
             "error",
-            vec![Value::string("interface name too long")],
+            vec![Value::string("Interface name too long")],
         ));
     }
+    let ifname_raw = neovm_value::emacs_char::to_utf8_lossy(ifname_raw.as_bytes());
+    let ifname = ifname_raw.split('\0').next().unwrap_or_default();
 
     if let Some(host_entries) = sys::interface_snapshot() {
         let mut first_match: Option<HostInterfaceEntry> = None;
@@ -836,7 +803,7 @@ pub(crate) fn builtin_network_interface_info_impl(args: Vec<Value>) -> EvalResul
 
 /// (network-lookup-address-info NAME &optional FAMILY HINTS) -> address-list
 #[doc(hidden)]
-pub fn builtin_network_lookup_address_info(
+pub(crate) fn builtin_network_lookup_address_info(
     _eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -881,7 +848,7 @@ pub(crate) fn builtin_network_lookup_address_info_impl(args: Vec<Value>) -> Eval
 
 /// (signal-names) -> list-of-signal-name-strings
 #[doc(hidden)]
-pub fn builtin_signal_names(
+pub(crate) fn builtin_signal_names(
     _eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -906,7 +873,7 @@ pub(crate) fn builtin_signal_names_impl(args: Vec<Value>) -> EvalResult {
 
 /// (list-system-processes) -> process-id-list
 #[doc(hidden)]
-pub fn builtin_list_system_processes(
+pub(crate) fn builtin_list_system_processes(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -935,7 +902,7 @@ pub(crate) fn builtin_list_system_processes_impl(args: Vec<Value>) -> EvalResult
 
 /// (num-processors &optional QUERY) -> integer
 #[doc(hidden)]
-pub fn builtin_num_processors(
+pub(crate) fn builtin_num_processors(
     _eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -2560,7 +2527,8 @@ pub(super) fn connect_local_socket_process(
 }
 
 #[doc(hidden)]
-pub fn builtin_make_network_process(
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn builtin_make_network_process(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -3018,7 +2986,7 @@ fn initialize_created_process_output(
 
 /// (make-pipe-process &rest ARGS) -> process-or-nil
 #[doc(hidden)]
-pub fn builtin_make_pipe_process(
+pub(crate) fn builtin_make_pipe_process(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -3187,7 +3155,7 @@ pub(crate) fn builtin_make_pipe_process_impl(
 
 /// (make-serial-process &rest ARGS) -> process-or-nil
 #[doc(hidden)]
-pub fn builtin_make_serial_process(
+pub(crate) fn builtin_make_serial_process(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -3362,7 +3330,7 @@ pub(crate) fn builtin_make_serial_process_impl(
 
 /// (serial-process-configure &rest ARGS) -> nil
 #[doc(hidden)]
-pub fn builtin_serial_process_configure(
+pub(crate) fn builtin_serial_process_configure(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -3420,7 +3388,7 @@ pub(crate) fn builtin_serial_process_configure_impl(
 
 /// (set-network-process-option PROCESS OPTION VALUE &optional NO-ERROR) -> t-or-nil
 #[doc(hidden)]
-pub fn builtin_set_network_process_option(
+pub(crate) fn builtin_set_network_process_option(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -3510,7 +3478,8 @@ pub(crate) fn builtin_set_network_process_option_impl(
 /// Runs the command synchronously using `std::process::Command`, captures
 /// output.  Returns the exit code as an integer.
 #[doc(hidden)]
-pub fn builtin_call_process(
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn builtin_call_process(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -3577,7 +3546,8 @@ pub(crate) fn builtin_process_lines_handling_status(
 ///
 /// Pipes buffer region from START to END through PROGRAM.
 #[doc(hidden)]
-pub fn builtin_call_process_region(
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn builtin_call_process_region(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -3586,7 +3556,8 @@ pub fn builtin_call_process_region(
 
 /// (delete-process PROCESS) -> nil
 #[doc(hidden)]
-pub fn builtin_delete_process(
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn builtin_delete_process(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -3714,11 +3685,15 @@ pub(crate) fn builtin_continue_process_impl(
     // rejects it at :7087-7089.
     let is_live = processes.get(id).is_some();
     let mut continued = false;
+    let mut resumed_reading = None;
     if let Some(proc) = processes.get_any_mut(id) {
         if matches!(
             proc.kind,
             ProcessKind::Network | ProcessKind::Pipe | ProcessKind::Serial
         ) {
+            if proc.command == Value::T {
+                resumed_reading = Some(process_filter_accepts_output(proc));
+            }
             proc.command = Value::NIL;
             if proc.kind == ProcessKind::Serial {
                 proc.status = ProcessStatusSymbol::Open.value();
@@ -3736,6 +3711,11 @@ pub(crate) fn builtin_continue_process_impl(
             continued = true;
         }
     }
+    if let Some(accepts_output) = resumed_reading {
+        // GNU's `add_process_read_fd (p->infd)` for a stopped connection
+        // (:7301-7305).
+        processes.set_process_output_read_interest(id, accepts_output);
+    }
     if continued {
         // GNU's `p->tick = ++process_tick;` at src/process.c:7178, between the
         // `pset_status (p, Qrun)` above and the `status_notify (NULL, NULL)`
@@ -3748,7 +3728,7 @@ pub(crate) fn builtin_continue_process_impl(
 
 /// (interrupt-process &optional PROCESS CURRENT-GROUP) -> process-or-nil
 #[doc(hidden)]
-pub fn builtin_interrupt_process(
+pub(crate) fn builtin_interrupt_process(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -3773,7 +3753,7 @@ pub fn builtin_interrupt_process(
 
 /// (kill-process &optional PROCESS CURRENT-GROUP) -> process-or-nil
 #[doc(hidden)]
-pub fn builtin_kill_process(
+pub(crate) fn builtin_kill_process(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -3806,7 +3786,7 @@ pub(crate) fn builtin_kill_process_impl(
 
 /// (signal-process PROCESS SIGNAL &optional CURRENT-GROUP) -> int-or-nil
 #[doc(hidden)]
-pub fn builtin_signal_process(
+pub(crate) fn builtin_signal_process(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -3862,6 +3842,9 @@ pub(crate) fn builtin_signal_process_impl(
     let signal_num = parse_signal_number(&args[1])?;
     match resolve_signal_process_target_in_state(processes, buffers, args.first())? {
         SignalProcessTarget::Process(id) => {
+            // Early child status, as in `internal-default-signal-process`:
+            // GNU's async handler has already reaped an exited child.
+            processes.reap_observed_child(id);
             // `get_any_mut`, matching `internal-default-signal-process` above:
             // GNU's `CHECK_PROCESS` + `XPROCESS (process)->pid`
             // (src/process.c:7379-7382) asks the object, not the alist.  This
@@ -3881,15 +3864,23 @@ pub(crate) fn builtin_signal_process_impl(
             Ok(Value::fixnum(-1))
         }
         SignalProcessTarget::MissingNamedProcess => Ok(Value::NIL),
-        SignalProcessTarget::Pid(pid) => Ok(Value::fixnum(
-            sys::send_signal(pid, signal_num.into()) as i64,
-        )),
+        SignalProcessTarget::Pid(pid) => {
+            // A numeric pid that names one of this World's live children is
+            // reaped first, matching the handler: after the reap `kill` sees
+            // no process and returns -1, as GNU does.
+            if let Some(id) = processes.process_with_os_pid(pid) {
+                processes.reap_observed_child(id);
+            }
+            Ok(Value::fixnum(
+                sys::send_signal(pid, signal_num.into()) as i64
+            ))
+        }
     }
 }
 
 /// (stop-process &optional PROCESS CURRENT-GROUP) -> process-or-nil
 #[doc(hidden)]
-pub fn builtin_stop_process(
+pub(crate) fn builtin_stop_process(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -3919,23 +3910,31 @@ pub(crate) fn builtin_stop_process_impl(
     // `p->command' to t and returns the process, with no liveness test at all.
     let is_live = processes.get(id).is_some();
     let recipient = process_signal_recipient(&args);
+    let mut stopped_reading = false;
     if let Some(proc) = processes.get_any_mut(id) {
         if matches!(
             proc.kind,
             ProcessKind::Network | ProcessKind::Pipe | ProcessKind::Serial
         ) {
+            stopped_reading = proc.command != Value::T;
             proc.command = Value::T;
         } else if is_live {
             #[cfg(unix)]
             let _ = deliver_process_signal(proc, libc::SIGTSTP, recipient);
         }
     }
+    if stopped_reading {
+        // GNU's `delete_read_fd (p->infd)` (:7273-7275).  A level-triggered
+        // descriptor left registered with unread input wakes every wait with
+        // nothing the stopped connection may read.
+        processes.set_process_output_read_interest(id, false);
+    }
     Ok(ret)
 }
 
 /// (quit-process &optional PROCESS CURRENT-GROUP) -> process-or-nil
 #[doc(hidden)]
-pub fn builtin_quit_process(
+pub(crate) fn builtin_quit_process(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -3972,7 +3971,7 @@ pub(crate) fn builtin_quit_process_impl(
 
 /// (process-attributes PID) -> alist-or-nil
 #[doc(hidden)]
-pub fn builtin_process_attributes(
+pub(crate) fn builtin_process_attributes(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -3987,6 +3986,13 @@ pub fn builtin_process_attributes(
         if !handler.is_nil() {
             return eval.funcall_general(handler, vec![operation, args[0]]);
         }
+    }
+    // Early child status: GNU's SIGCHLD handler has already reaped its own
+    // child before /proc is read, so a reaped child reports nil. Reap the
+    // matching live child at this observation; a foreign zombie keeps "Z".
+    let pid = cons_to_os_pid(args[0])?;
+    if let Some(id) = eval.processes().process_with_os_pid(pid) {
+        eval.processes_mut().reap_observed_child(id);
     }
     builtin_process_attributes_impl(args)
 }
@@ -4206,7 +4212,8 @@ pub(super) fn process_id_max() -> i64 {
 
 /// (make-process &rest ARGS) -> process-or-nil
 #[doc(hidden)]
-pub fn builtin_make_process(
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn builtin_make_process(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -4821,7 +4828,7 @@ fn encode_process_send_input_in_context(
 
 /// (process-send-string PROCESS STRING) -> nil
 #[doc(hidden)]
-pub fn builtin_process_send_string(
+pub(crate) fn builtin_process_send_string(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -4904,7 +4911,7 @@ pub(crate) fn builtin_process_send_string_impl(
 
 /// (process-status PROCESS) -> symbol
 #[doc(hidden)]
-pub fn builtin_process_status(
+pub(crate) fn builtin_process_status(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -4937,7 +4944,7 @@ pub(crate) fn builtin_process_status_impl(
 
 /// (process-exit-status PROCESS) -> integer
 #[doc(hidden)]
-pub fn builtin_process_exit_status(
+pub(crate) fn builtin_process_exit_status(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -4981,7 +4988,7 @@ pub(crate) fn builtin_process_exit_status_impl(
 
 /// (process-list) -> list of process ids
 #[doc(hidden)]
-pub fn builtin_process_list(
+pub(crate) fn builtin_process_list(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -5000,7 +5007,7 @@ pub(crate) fn builtin_process_list_impl(
 
 /// (process-name PROCESS) -> string
 #[doc(hidden)]
-pub fn builtin_process_name(
+pub(crate) fn builtin_process_name(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -5022,7 +5029,7 @@ pub(crate) fn builtin_process_name_impl(
 
 /// (process-buffer PROCESS) -> buffer or nil
 #[doc(hidden)]
-pub fn builtin_process_buffer(
+pub(crate) fn builtin_process_buffer(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -5044,7 +5051,7 @@ pub(crate) fn builtin_process_buffer_impl(
 
 /// (process-coding-system PROCESS) -> (decode . encode)
 #[doc(hidden)]
-pub fn builtin_process_coding_system(
+pub(crate) fn builtin_process_coding_system(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -5068,7 +5075,7 @@ pub(crate) fn builtin_process_coding_system_impl(
 
 /// (process-datagram-address PROCESS) -> address-or-nil
 #[doc(hidden)]
-pub fn builtin_process_datagram_address(
+pub(crate) fn builtin_process_datagram_address(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -5101,7 +5108,7 @@ pub(crate) fn builtin_process_datagram_address_impl(
 
 /// (process-inherit-coding-system-flag PROCESS) -> bool
 #[doc(hidden)]
-pub fn builtin_process_inherit_coding_system_flag(
+pub(crate) fn builtin_process_inherit_coding_system_flag(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -5125,7 +5132,7 @@ pub(crate) fn builtin_process_inherit_coding_system_flag_impl(
 
 /// (set-process-buffer PROCESS BUFFER) -> BUFFER
 #[doc(hidden)]
-pub fn builtin_set_process_buffer(
+pub(crate) fn builtin_set_process_buffer(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -5181,7 +5188,7 @@ pub(crate) fn builtin_set_process_buffer_impl(
 
 /// (set-process-coding-system PROCESS &optional DECODING ENCODING) -> nil
 #[doc(hidden)]
-pub fn builtin_set_process_coding_system(
+pub(crate) fn builtin_set_process_coding_system(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -5258,7 +5265,7 @@ pub(crate) fn builtin_set_process_coding_system_impl(
 
 /// (set-process-datagram-address PROCESS ADDRESS) -> nil
 #[doc(hidden)]
-pub fn builtin_set_process_datagram_address(
+pub(crate) fn builtin_set_process_datagram_address(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -5318,7 +5325,7 @@ pub(crate) fn builtin_set_process_datagram_address_impl(
 
 /// (set-process-inherit-coding-system-flag PROCESS FLAG) -> FLAG
 #[doc(hidden)]
-pub fn builtin_set_process_inherit_coding_system_flag(
+pub(crate) fn builtin_set_process_inherit_coding_system_flag(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -5343,7 +5350,7 @@ pub(crate) fn builtin_set_process_inherit_coding_system_flag_impl(
 
 /// (set-process-thread PROCESS THREAD) -> thread-or-nil
 #[doc(hidden)]
-pub fn builtin_set_process_thread(
+pub(crate) fn builtin_set_process_thread(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -5377,7 +5384,7 @@ pub(crate) fn builtin_set_process_thread_impl(
 
 /// (set-process-window-size PROCESS HEIGHT WIDTH) -> t-or-nil
 #[doc(hidden)]
-pub fn builtin_set_process_window_size(
+pub(crate) fn builtin_set_process_window_size(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -5422,7 +5429,7 @@ pub(crate) fn builtin_set_process_window_size_impl(
 /// (process-menu-visit-buffer LINE) -> nil
 /// (process-tty-name PROCESS &optional STREAM) -> string-or-nil
 #[doc(hidden)]
-pub fn builtin_process_tty_name(
+pub(crate) fn builtin_process_tty_name(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -5486,7 +5493,7 @@ pub(crate) fn builtin_process_tty_name_impl(
 
 /// (process-mark PROCESS) -> marker
 #[doc(hidden)]
-pub fn builtin_process_mark(
+pub(crate) fn builtin_process_mark(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -5512,7 +5519,7 @@ pub(crate) fn builtin_process_mark_impl(
 
 /// (process-type PROCESS) -> symbol
 #[doc(hidden)]
-pub fn builtin_process_type(
+pub(crate) fn builtin_process_type(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -5538,7 +5545,7 @@ pub(crate) fn builtin_process_type_impl(
 
 /// (process-thread PROCESS) -> object-or-nil
 #[doc(hidden)]
-pub fn builtin_process_thread(
+pub(crate) fn builtin_process_thread(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -5562,7 +5569,7 @@ pub(crate) fn builtin_process_thread_impl(
 
 /// (process-send-region PROCESS START END) -> nil
 #[doc(hidden)]
-pub fn builtin_process_send_region(
+pub(crate) fn builtin_process_send_region(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -5666,7 +5673,7 @@ pub(crate) fn builtin_process_send_region_impl(
 
 /// (process-send-eof &optional PROCESS) -> process-or-nil
 #[doc(hidden)]
-pub fn builtin_process_send_eof(
+pub(crate) fn builtin_process_send_eof(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -5835,7 +5842,7 @@ pub(super) fn process_send_eof_liveness_gate(
 
 /// (process-running-child-p &optional PROCESS) -> bool
 #[doc(hidden)]
-pub fn builtin_process_running_child_p(
+pub(crate) fn builtin_process_running_child_p(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -5932,7 +5939,8 @@ pub(crate) fn builtin_process_running_child_p_impl(
 
 /// (accept-process-output &optional PROCESS SECONDS MILLISECS JUST-THIS-ONE) -> bool
 #[doc(hidden)]
-pub fn builtin_accept_process_output(
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn builtin_accept_process_output(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -5948,7 +5956,7 @@ pub fn builtin_accept_process_output(
 
 /// (get-process NAME) -> process-or-nil
 #[doc(hidden)]
-pub fn builtin_get_process(
+pub(crate) fn builtin_get_process(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -5971,7 +5979,7 @@ pub(crate) fn builtin_get_process_impl(processes: &ProcessManager, args: Vec<Val
 
 /// (get-buffer-process BUFFER-OR-NAME) -> process-or-nil
 #[doc(hidden)]
-pub fn builtin_get_buffer_process(
+pub(crate) fn builtin_get_buffer_process(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -5995,7 +6003,7 @@ pub(crate) fn builtin_get_buffer_process_impl(
 
 /// (processp OBJECT) -> bool
 #[doc(hidden)]
-pub fn builtin_processp(
+pub(crate) fn builtin_processp(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -6035,7 +6043,7 @@ pub(crate) fn builtin_process_live_p_impl(
 
 /// (process-id PROCESS) -> integer
 #[doc(hidden)]
-pub fn builtin_process_id(
+pub(crate) fn builtin_process_id(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -6064,7 +6072,7 @@ pub(crate) fn builtin_process_id_impl(processes: &ProcessManager, args: Vec<Valu
 
 /// (process-query-on-exit-flag PROCESS) -> bool
 #[doc(hidden)]
-pub fn builtin_process_query_on_exit_flag(
+pub(crate) fn builtin_process_query_on_exit_flag(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -6088,7 +6096,7 @@ pub(crate) fn builtin_process_query_on_exit_flag_impl(
 
 /// (set-process-query-on-exit-flag PROCESS FLAG) -> FLAG
 #[doc(hidden)]
-pub fn builtin_set_process_query_on_exit_flag(
+pub(crate) fn builtin_set_process_query_on_exit_flag(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -6114,7 +6122,7 @@ pub(crate) fn builtin_set_process_query_on_exit_flag_impl(
 
 /// (process-command PROCESS) -> list
 #[doc(hidden)]
-pub fn builtin_process_command(
+pub(crate) fn builtin_process_command(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -6139,7 +6147,8 @@ pub(crate) fn builtin_process_command_impl(
 
 /// (process-contact PROCESS &optional KEY NO-BLOCK) -> value
 #[doc(hidden)]
-pub fn builtin_process_contact(
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn builtin_process_contact(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -6228,7 +6237,8 @@ pub(crate) fn builtin_process_contact_impl(
 
 /// (process-filter PROCESS) -> function
 #[doc(hidden)]
-pub fn builtin_process_filter(
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn builtin_process_filter(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -6252,7 +6262,8 @@ pub(crate) fn builtin_process_filter_impl(
 
 /// (set-process-filter PROCESS FILTER) -> FILTER
 #[doc(hidden)]
-pub fn builtin_set_process_filter(
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn builtin_set_process_filter(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -6304,7 +6315,7 @@ pub(crate) fn builtin_set_process_filter_impl(
 
 /// (process-sentinel PROCESS) -> function
 #[doc(hidden)]
-pub fn builtin_process_sentinel(
+pub(crate) fn builtin_process_sentinel(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -6328,7 +6339,8 @@ pub(crate) fn builtin_process_sentinel_impl(
 
 /// (set-process-sentinel PROCESS SENTINEL) -> SENTINEL
 #[doc(hidden)]
-pub fn builtin_set_process_sentinel(
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn builtin_set_process_sentinel(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -6363,7 +6375,7 @@ pub(crate) fn builtin_set_process_sentinel_impl(
 
 /// (process-plist PROCESS) -> plist
 #[doc(hidden)]
-pub fn builtin_process_plist(
+pub(crate) fn builtin_process_plist(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -6387,7 +6399,7 @@ pub(crate) fn builtin_process_plist_impl(
 
 /// (set-process-plist PROCESS PLIST) -> plist
 #[doc(hidden)]
-pub fn builtin_set_process_plist(
+pub(crate) fn builtin_set_process_plist(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -6422,7 +6434,8 @@ pub(crate) fn builtin_set_process_plist_impl(
 
 /// (getenv-internal VARIABLE &optional ENV) -> string or nil
 #[doc(hidden)]
-pub fn builtin_getenv_internal(
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn builtin_getenv_internal(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -6452,7 +6465,7 @@ pub fn builtin_getenv_internal(
 ///
 /// Batch/runtime compatibility path. Accepts stdin/stdout/stderr symbols.
 #[doc(hidden)]
-pub fn builtin_set_binary_mode(args: Vec<Value>) -> EvalResult {
+pub(crate) fn builtin_set_binary_mode(args: Vec<Value>) -> EvalResult {
     expect_args("set-binary-mode", &args, 2)?;
     let stream = args[0].as_bare_symbol_name().ok_or_else(|| {
         signal(

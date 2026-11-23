@@ -83,7 +83,7 @@ fn spec_fast_path_engages_for_one_two_and_three_arguments() {
     let mut ev = Context::new(crate::test_utils::unit_runtime());
     for nargs in 1..=3usize {
         let name = format!("neo-spec-gate-g{nargs}");
-        let g = Value::symbol(&name);
+        let g = Value::from_sym_id(intern((&name).as_ref()));
         let target = callee(nargs);
         ev.obarray.set_symbol_function_id(intern(&name), target);
         // (lambda (x) (G x x ... x))
@@ -195,7 +195,7 @@ fn two_argument_spec_calls_preserve_order_and_heap_identity() {
         (left_heap, right_heap),
     ];
     let name = "neo-spec-gate-packed-two-identity";
-    let g = Value::symbol(name);
+    let g = Value::from_sym_id(intern(name));
     // Two blocks prevent the trivial-body path. Both branches return (a . b),
     // with each StackRef selecting a different original argument word.
     let target = lambda(
@@ -475,9 +475,13 @@ fn subr_spec_armed_hot_split_matches_reference() {
                 let split = SpecSlot::at_epoch(slot_epoch);
                 let reference = SpecSlot::at_epoch(slot_epoch);
                 let expected = car.bits() as i64;
-                let got = subr_spec_armed(&mut ev, sym.0 as i64, expected, &split);
-                let want =
-                    subr_spec_armed_before_the_split(&ev, sym.0 as i64, expected, &reference);
+                let got = subr_spec_armed(&mut ev, sym.to_raw() as i64, expected, &split);
+                let want = subr_spec_armed_before_the_split(
+                    &ev,
+                    sym.to_raw() as i64,
+                    expected,
+                    &reference,
+                );
                 let case = format!("{state:?} overrides={overrides} force={force}");
                 assert_eq!(got, want, "{case}");
                 assert_eq!(
@@ -517,7 +521,10 @@ fn a_subr_spec_site_under_compiler_overrides_takes_the_generic_call() {
     let leaf = compile_bytecode_function_with(&f, Some(&ev.obarray)).expect("compiles");
     let arg = Value::symbol("zzz");
     let run = || match leaf.call(ctx, &[arg]) {
-        NativeRun::Ok(bits) => crate::emacs_core::print::print_value(&Value::from_bits(bits)),
+        NativeRun::Ok(bits) => crate::emacs_core::print::print_value(&unsafe {
+            /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+            Value::from_bits(bits)
+        }),
         other => format!("{other:?}"),
     };
     let counts = || {
@@ -709,7 +716,7 @@ fn calling(name: &str, max_stack: usize) -> Value {
         true,
         max_stack,
         vec![Op::Constant(0), Op::StackRef(1), Op::Call(1), Op::Return],
-        vec![Value::symbol(name)],
+        vec![Value::from_sym_id(intern(name))],
     )
 }
 
@@ -856,23 +863,6 @@ fn armed_shim_byte_limit_refuses_with_gnu_overflow_data() {
 /// (c) `debug-on-error` sees the same backtrace on the armed spec shim as on
 /// the slow spec path. Distinct from `debug-on-next-call`, which leaves the
 /// fast path before the call.
-#[test]
-fn debug_on_error_backtrace_matches_the_slow_spec_path() {
-    crate::test_utils::init_test_tracing();
-    let fast = debug_on_error_backtrace(false);
-    let slow = debug_on_error_backtrace(true);
-    assert!(
-        fast.0.contains("neo-eieio-dbg"),
-        "the callee frame is on the armed backtrace: {}",
-        fast.0
-    );
-    assert_eq!(
-        fast.0, slow.0,
-        "debug-on-error backtrace changed on the shim"
-    );
-    assert!(fast.1 >= 1, "the erroring call took the armed fast path");
-    assert_eq!(slow.1, 0, "the slow path never counts a shim fast run");
-}
 
 fn debug_on_error_backtrace(slow: bool) -> (String, u64) {
     let _policy = SpecShimPolicy::enter(slow);

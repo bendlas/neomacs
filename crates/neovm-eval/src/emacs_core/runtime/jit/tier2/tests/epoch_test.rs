@@ -41,7 +41,7 @@ fn tier2_inline_epoch_moved_does_not_count_as_feedback_failure() {
     force_inline_for_test(Some(true));
     force_profit_gate_for_test(false);
     force_deopt_for_test(false);
-    let mut ctx = Context::new();
+    let mut ctx = Context::new(crate::test_utils::unit_runtime());
     let sq = Value::symbol("neovm--t2-epoch-sq");
     builtin_fset_2(
         &mut ctx,
@@ -83,12 +83,15 @@ fn tier2_inline_epoch_moved_does_not_count_as_feedback_failure() {
     let value = Value::make_bytecode(f.clone());
     crate::emacs_core::eval::push_scratch_gc_root(value);
     let run = |ctx: &mut Context| {
-        Value::from_bits(
-            // SAFETY: `ctx` is the live `Context` this test owns; the call runs in this thread under the dormant-Context contract.
-            unsafe { cache::try_run_compiled(ctx, &f, value, &[Value::make_int(4)]) }
-                .expect("no signal")
-                .expect("precise: resumed, not rerun"),
-        )
+        // SAFETY: the compiled-call Ok word is a real Value's tagged bits.
+        unsafe {
+            Value::from_bits(
+                // SAFETY: `ctx` is the live `Context` this test owns; the call runs in this thread under the dormant-Context contract.
+                unsafe { cache::try_run_compiled(ctx, &f, value, &[Value::make_int(4)]) }
+                    .expect("no signal")
+                    .expect("precise: resumed, not rerun"),
+            )
+        }
     };
     // Numeric/call-target feedback can move in the initial profiling window.
     // Wait for the real policy to install a Feedback upgrade.
@@ -109,10 +112,10 @@ fn tier2_inline_epoch_moved_does_not_count_as_feedback_failure() {
         t2.tier1_fallback.borrow().is_some(),
         "T2 retained its profiling T1"
     );
-    assert_eq!(f.jit_runtime().t2_reopts.load(Ordering::Relaxed), 0);
+    assert_eq!(f.jit_runtime().t2_reopts_ref().load(Ordering::Relaxed), 0);
     assert!(
         !f.jit_runtime()
-            .site_retreat
+            .site_retreat()
             .has(CALL_PC, RetreatBit::Invalidated)
     );
     let id = f.jit_runtime().compiled_id().unwrap();
@@ -141,13 +144,13 @@ fn tier2_inline_epoch_moved_does_not_count_as_feedback_failure() {
         "the real inline epoch guard deopted",
     );
     assert_eq!(
-        f.jit_runtime().t2_reopts.load(Ordering::Relaxed),
+        f.jit_runtime().t2_reopts_ref().load(Ordering::Relaxed),
         0,
         "an unrelated function write teaches the source no new feedback",
     );
     assert!(
         !f.jit_runtime()
-            .site_retreat
+            .site_retreat()
             .has(CALL_PC, RetreatBit::Invalidated)
     );
     assert!(t2.retired.get());

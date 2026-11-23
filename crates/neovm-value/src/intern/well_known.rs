@@ -571,4 +571,18 @@ well_known_table! {
     // retarget the role. `Qmargin` is the earlier `WellKnown::Margin`.
     TabLineInactive = "tab-line-inactive",
     TabLineActive = "tab-line-active",
+
+    // emacs.c:3483: Fkill_emacs retains this original DEFSYM after unintern.
+    KillEmacsHook = "kill-emacs-hook",
+
+    // emacs.c:3484: interactive shutdown calls the original function symbol.
+    RunHookQueryErrorWithTimeout = "run-hook-query-error-with-timeout",
+
+    // GNU Vauto_save_list_file_name retains its original DEFVAR identity.
+    // Append only: unintern/reintern must not retarget this native role.
+    AutoSaveListFileName = "auto-save-list-file-name",
+
+    // Native NS power-off events retain the symbol registered by ns-win.el's
+    // system-key-alist (ns-win.el:177), even after unintern/reintern.
+    NsPowerOff = "ns-power-off",
 }

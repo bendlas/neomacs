@@ -1,5 +1,9 @@
 //! Value printing (Lisp representation).
 
+mod preprocess_entry;
+#[doc(hidden)]
+pub use preprocess_entry::builtin_print_preprocess;
+
 mod float_output;
 #[cfg_attr(feature = "test-support", visibility::make(pub))]
 pub(crate) use float_output::FloatNotation;
@@ -29,7 +33,7 @@ pub use error_format::{
 };
 pub use error_format::{
     format_eval_result, format_eval_result_bytes_with_eval, format_eval_result_with_eval, map_flow,
-    print_value_bytes_escaped_with_eval, print_value_bytes_with_eval, print_value_with_eval,
+    print_value_bytes_with_eval, print_value_with_eval,
 };
 
 pub(crate) mod string_format;
@@ -73,13 +77,6 @@ struct StatefulPrintOutput {
 
 impl StatefulPrintOutput {
     #[doc(hidden)]
-    pub fn from_str(value: &str) -> Self {
-        Self {
-            bytes: value.as_bytes().to_vec(),
-        }
-    }
-
-    #[doc(hidden)]
     pub fn push(&mut self, character: char) {
         let mut encoded = [0; 4];
         self.bytes
@@ -97,11 +94,6 @@ impl StatefulPrintOutput {
     }
 
     #[doc(hidden)]
-    pub fn append(&mut self, other: Self) {
-        self.bytes.extend(other.bytes);
-    }
-
-    #[doc(hidden)]
     pub fn into_bytes(self) -> Vec<u8> {
         self.bytes
     }
@@ -109,11 +101,6 @@ impl StatefulPrintOutput {
     #[doc(hidden)]
     pub fn len(&self) -> usize {
         self.bytes.len()
-    }
-
-    #[doc(hidden)]
-    pub fn is_empty(&self) -> bool {
-        self.bytes.is_empty()
     }
 
     #[doc(hidden)]
@@ -131,23 +118,23 @@ impl std::fmt::Write for StatefulPrintOutput {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PrintOptions {
-    pub print_gensym: bool,
+    pub(crate) print_gensym: bool,
     pub print_circle: bool,
-    pub print_quoted: bool,
-    pub print_symbols_bare: bool,
+    pub(crate) print_quoted: bool,
+    pub(crate) print_symbols_bare: bool,
     pub print_escape_newlines: bool,
     pub print_escape_nonascii: bool,
-    pub print_escape_multibyte: bool,
-    pub print_escape_control_characters: bool,
-    pub print_integers_as_characters: bool,
-    pub print_level: Option<i64>,
-    pub print_length: Option<i64>,
-    pub print_continuous_numbering: bool,
-    pub print_number_table: Option<Value>,
-    pub float_output_format: Option<Value>,
+    pub(crate) print_escape_multibyte: bool,
+    pub(crate) print_escape_control_characters: bool,
+    pub(crate) print_integers_as_characters: bool,
+    pub(crate) print_level: Option<i64>,
+    pub(crate) print_length: Option<i64>,
+    pub(crate) print_continuous_numbering: bool,
+    pub(crate) print_number_table: Option<Value>,
+    pub(crate) float_output_format: Option<Value>,
     pub print_noescape: bool,
-    pub charset_text_property: CharsetTextProperty,
-    pub unreadable_function: Option<Value>,
+    pub(crate) charset_text_property: CharsetTextProperty,
+    pub(crate) unreadable_function: Option<Value>,
     pub(crate) print_string_destination: PrincStringDestination,
     backquote_output_level: usize,
 }
@@ -161,7 +148,7 @@ impl Default for PrintOptions {
 /// Policy for charset annotations (GNU print.c:1586-1610).
 /// This is a per-call value; it holds no mutator-local global state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CharsetTextProperty {
+pub(crate) enum CharsetTextProperty {
     Never,
     Guessable,
     Always,
@@ -378,7 +365,8 @@ impl PrintOptions {
         }
     }
 
-    pub const fn with_print_gensym(print_gensym: bool) -> Self {
+    #[cfg(test)]
+    pub(crate) const fn with_print_gensym(print_gensym: bool) -> Self {
         Self {
             print_gensym,
             print_circle: false,
@@ -461,7 +449,8 @@ impl PrintOptions {
 /// State for the print-circle two-pass algorithm.
 /// Keys are object identity values (SymId).
 #[derive(Debug)]
-pub struct PrintCircleState {
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) struct PrintCircleState {
     /// Maps object identity -> label status:
     /// 0 = seen once (removed after pass 1)
     /// negative = assigned label, not yet printed
@@ -759,7 +748,8 @@ impl Drop for PrintEvaluationGuard<'_> {
 
 /// Owns roots while exclusively borrowing the caller's per-print state.
 /// The context cannot change until Drop restores the saved scope. Rooting is
-/// needed only on the evaluator path capable of invoking Lisp callbacks.
+/// needed on every evaluator path: quit polling can run Lisp signal/shutdown
+/// hooks even when no unreadable-object callback is installed.
 #[must_use = "dropping the guard releases temporary printer roots"]
 struct PrintValueRootsGuard<'s, 'a> {
     state: &'s mut PrintState<'a>,
@@ -776,19 +766,15 @@ impl std::fmt::Debug for PrintValueRootsGuard<'_, '_> {
 impl<'s, 'a> PrintValueRootsGuard<'s, 'a> {
     #[doc(hidden)]
     pub fn new(state: &'s mut PrintState<'a>, values: impl IntoIterator<Item = Value>) -> Self {
-        let scope = if state.options.unreadable_function.is_some() {
-            match &mut state.context {
-                PrinterContext::Standalone(_) => None,
-                PrinterContext::Evaluator(context) => {
-                    let scope = context.save_specpdl_roots();
-                    for value in values {
-                        context.push_specpdl_root(value);
-                    }
-                    Some(scope)
+        let scope = match &mut state.context {
+            PrinterContext::Standalone(_) => None,
+            PrinterContext::Evaluator(context) => {
+                let scope = context.save_specpdl_roots();
+                for value in values {
+                    context.push_specpdl_root(value);
                 }
+                Some(scope)
             }
-        } else {
-            None
         };
         Self { state, scope }
     }
@@ -871,6 +857,7 @@ fn unreadable_object(value: Value) -> bool {
             | VecLikeType::Obarray
             | VecLikeType::Terminal
             | VecLikeType::WindowConfiguration
+            | VecLikeType::TsNode
             | VecLikeType::Subr
             | VecLikeType::Xwidget
             | VecLikeType::XwidgetView
@@ -1220,7 +1207,11 @@ fn is_print_circle_candidate(value: &Value, print_gensym: bool) -> bool {
         }
         ValueKind::Veclike(VecLikeType::Record) => true,
         ValueKind::Veclike(VecLikeType::HashTable) => true,
-        ValueKind::Veclike(VecLikeType::Obarray) => true,
+        // GNU print.c:1337-1345 lists CLOSUREP, CHAR_TABLE_P,
+        // SUB_CHAR_TABLE_P, HASH_TABLE_P, FONTP and RECORDP. Obarrays are
+        // PVEC_OBARRAY (not VECTORP) and are absent from that list, so a
+        // repeated obarray is never labelled; font objects are candidates.
+        ValueKind::Veclike(VecLikeType::Font) => true,
         ValueKind::Veclike(VecLikeType::CharTable) => true,
         ValueKind::Veclike(VecLikeType::SubCharTable) => true,
         ValueKind::Veclike(VecLikeType::Lambda) => true,
@@ -1264,7 +1255,8 @@ fn object_identity_key(value: &Value) -> Option<u64> {
         | ValueKind::String
         | ValueKind::Veclike(VecLikeType::Lambda)
         | ValueKind::Veclike(VecLikeType::Macro)
-        | ValueKind::Veclike(VecLikeType::ByteCode) => Some(value.bits() as u64),
+        | ValueKind::Veclike(VecLikeType::ByteCode)
+        | ValueKind::Veclike(VecLikeType::Font) => Some(value.bits() as u64),
         ValueKind::Symbol(id) => {
             // Use a distinct namespace to avoid collisions with heap pointer keys.
             // Set the high bit to separate from pointer keys.
@@ -1467,13 +1459,6 @@ fn print_preprocess(
                     stack.push(entry.key);
                 }
             }
-            ValueKind::Veclike(VecLikeType::Obarray) => {
-                if let Some(obarray) = obj.as_obarray_obj() {
-                    for item in obarray.buckets.iter().rev() {
-                        stack.push(*item);
-                    }
-                }
-            }
             ValueKind::Veclike(VecLikeType::Lambda) => {
                 if let Some(slots) = obj.closure_slots() {
                     stack.extend(slots.iter().rev().copied());
@@ -1585,13 +1570,6 @@ fn print_preprocess_external_with_t_removal(
                 for (_, entry) in table.data.keyed_entries_in_slot_order().into_iter().rev() {
                     stack.push(entry.value);
                     stack.push(entry.key);
-                }
-            }
-            ValueKind::Veclike(VecLikeType::Obarray) => {
-                if let Some(obarray) = obj.as_obarray_obj() {
-                    for item in obarray.buckets.iter().rev() {
-                        stack.push(*item);
-                    }
                 }
             }
             ValueKind::Veclike(VecLikeType::Lambda) => {
@@ -1823,7 +1801,8 @@ pub(crate) fn default_cycle_candidate_key(value: &Value) -> Option<u64> {
         | ValueKind::Veclike(VecLikeType::HashTable)
         | ValueKind::Veclike(VecLikeType::Lambda)
         | ValueKind::Veclike(VecLikeType::Macro)
-        | ValueKind::Veclike(VecLikeType::ByteCode) => object_identity_key(value),
+        | ValueKind::Veclike(VecLikeType::ByteCode)
+        | ValueKind::Veclike(VecLikeType::Font) => object_identity_key(value),
         ValueKind::String if string_print_circle_candidate(value) => object_identity_key(value),
         _ => None,
     }
@@ -1944,6 +1923,36 @@ fn write_value_stateful_rooted(
     state: &mut PrintState,
 ) {
     if state.failure.is_some() {
+        return;
+    }
+    // GNU print.c checks maybe_quit before visiting each object. Keep control
+    // flow in the evaluator so inhibit-quit and pending shutdown retain their
+    // normal semantics, including after a Lisp printer callback. The slow path
+    // can run Lisp (shutdown hooks, `throw-on-input` handlers), and GNU has
+    // already written the rendered prefix to `print_buffer` when it polls, so
+    // an accumulating sink is flushed before the poll.
+    let attention = match &mut state.context {
+        PrinterContext::Standalone(_) => Ok(()),
+        PrinterContext::Evaluator(context) => {
+            // One hot check, one slow poll: attention that arrives after the
+            // check must not reach `maybe_quit_slow` before the flush, because
+            // its Lisp hooks would then print behind a missing prefix.
+            if context.maybe_quit_hot_ok() {
+                Ok(())
+            } else {
+                flush_print_output_to_accumulator(
+                    context,
+                    out,
+                    &mut state.world_sink_flushed,
+                    &mut state.world_sink_touched,
+                    state.world_active,
+                );
+                context.maybe_quit_slow()
+            }
+        }
+    };
+    if let Err(flow) = attention {
+        state.failure = Some(flow);
         return;
     }
     if let Err(error) = validate_live_number_table(value, state) {
@@ -2300,6 +2309,9 @@ fn write_value_stateful_inner(
             let wid = value.as_window_id().unwrap();
             write!(out, "#<window {}>", wid).unwrap();
         }
+        ValueKind::Veclike(VecLikeType::TsNode) => {
+            out.push_str("#<treesit-node>");
+        }
         ValueKind::Veclike(VecLikeType::WindowConfiguration) => {
             out.push_str("#<window-configuration>");
         }
@@ -2424,6 +2436,17 @@ impl Drop for PrintScratchRootsGuard {
 fn with_bytecode_literal_slots<R>(value: &Value, f: impl FnOnce(&[Value]) -> R) -> Option<R> {
     let bc = value.get_bytecode_data()?.clone();
     let _roots = PrintScratchRootsGuard::new();
+
+    // A reader substitution stores slots into the function's GNU slot
+    // vector; GNU prints the closure's own slot array, so print that vector
+    // once it exists instead of the pre-substitution fields.
+    if let Some(neovm_value::tagged::header::ClosureSlotSource::Materialized(slots)) =
+        value.bytecode_slot_source()
+        && let Some(items) = slots.as_vector_data()
+    {
+        crate::emacs_core::eval::push_scratch_gc_root(slots);
+        return Some(f(items));
+    }
 
     let arglist = bc.arglist;
     crate::emacs_core::eval::push_scratch_gc_root(arglist);
@@ -2570,7 +2593,7 @@ static_assertions::assert_not_impl_any!(PrintDepthGuard<'static, 'static>: Send,
 
 impl<'scope, 'context> PrintDepthGuard<'scope, 'context> {
     #[doc(hidden)]
-    pub fn enter(state: &'scope mut PrintState<'context>) -> Self {
+    pub(crate) fn enter(state: &'scope mut PrintState<'context>) -> Self {
         let saved_depth = state.depth;
         state.depth += 1;
         Self {
@@ -2581,7 +2604,7 @@ impl<'scope, 'context> PrintDepthGuard<'scope, 'context> {
     }
 
     #[doc(hidden)]
-    pub fn state(&mut self) -> &mut PrintState<'context> {
+    pub(crate) fn state(&mut self) -> &mut PrintState<'context> {
         self.state
     }
 }
@@ -2648,6 +2671,7 @@ impl<'value> LiteralSlots<'value> {
                 | VecLikeType::Obarray
                 | VecLikeType::Terminal
                 | VecLikeType::WindowConfiguration
+                | VecLikeType::TsNode
                 | VecLikeType::Subr
                 | VecLikeType::Xwidget
                 | VecLikeType::XwidgetView
@@ -2889,7 +2913,7 @@ static_assertions::assert_not_impl_any!(PrintShorthandGuard<'static, 'static>: S
 
 impl<'scope, 'context> PrintShorthandGuard<'scope, 'context> {
     #[doc(hidden)]
-    pub fn enter(
+    fn enter(
         state: &'scope mut PrintState<'context>,
         options: PrintOptions,
         shorthand: SymbolShorthand,
@@ -2910,7 +2934,7 @@ impl<'scope, 'context> PrintShorthandGuard<'scope, 'context> {
     }
 
     #[doc(hidden)]
-    pub fn state(&mut self) -> &mut PrintState<'context> {
+    pub(crate) fn state(&mut self) -> &mut PrintState<'context> {
         self.state
     }
 }
@@ -3478,7 +3502,7 @@ pub fn print_value_with_buffers(
     print_value_with_buffers_and_options(value, buffers, options)
 }
 
-pub fn print_value_with_buffers_and_options(
+pub(crate) fn print_value_with_buffers_and_options(
     value: &Value,
     buffers: &neovm_edit::buffer::BufferManager,
     options: PrintOptions,
@@ -3571,7 +3595,8 @@ pub fn print_value_bytes(value: &Value) -> Vec<u8> {
     print_value_bytes_with_options(value, PrintOptions::default())
 }
 
-pub fn print_value_bytes_with_options(value: &Value, options: PrintOptions) -> Vec<u8> {
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn print_value_bytes_with_options(value: &Value, options: PrintOptions) -> Vec<u8> {
     let _print_guard = enter_print_call(&options);
     // Delegate to the stateful printer when circle/level/length are active.
     if options.print_circle || options.print_level.is_some() || options.print_length.is_some() {
@@ -3786,6 +3811,9 @@ fn append_print_value_bytes(value: &Value, out: &mut Vec<u8>, options: PrintOpti
             out.extend_from_slice(
                 format!("#<window {}>", value.as_window_id().unwrap()).as_bytes(),
             );
+        }
+        ValueKind::Veclike(VecLikeType::TsNode) => {
+            out.extend_from_slice(b"#<treesit-node>");
         }
         ValueKind::Veclike(VecLikeType::WindowConfiguration) => {
             out.extend_from_slice(b"#<window-configuration>");

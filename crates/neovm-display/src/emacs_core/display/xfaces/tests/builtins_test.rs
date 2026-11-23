@@ -4,6 +4,16 @@ use super::*;
 use crate::emacs_core::display_host::FontResolveRequest;
 use crate::emacs_core::font::*;
 use crate::face::{Color, FaceAttrValue, FaceHeight};
+
+/// Test view of the live family capture, matching the removed production
+/// wrapper's infallible shape. The registry is always readable in tests.
+fn alternative_font_families(family: &str) -> Vec<String> {
+    capture_alternative_font_families(family)
+        .expect("alternative family registry")
+        .iter()
+        .map(|name| name.to_string())
+        .collect()
+}
 use crate::test_utils::xfaces_upper_layer_helpers::LiveFrameFontDisplayHost;
 use crate::test_utils::xfaces_upper_layer_helpers::{
     ensure_selected_gui_frame, resolved_frame_font,
@@ -1413,9 +1423,21 @@ fn unresolved_live_default_font_request_preserves_opened_font_and_geometry() {
         frame.char_width = 8.0;
         frame.char_height = 19.0;
     }
+    let vector = ensure_frame_lisp_face_vector_by_symbol(
+        &mut eval,
+        frame_id,
+        Value::symbol("default"),
+        "default",
+        FrameFaceInitial::SelectedBase,
+    )
+    .expect("default face vector");
+    let before = vector.as_vector_data().unwrap().as_slice().to_vec();
     eval.set_display_host(Box::new(LiveFrameFontDisplayHost { realized: None }));
 
-    builtin_internal_set_lisp_face_attribute(
+    // Attested GNU31.1 linux-gtk3: font_load_for_lface retries this string as
+    // family "Missing Font-17", size nil, then signals without changing the
+    // face or frame. See tmp/dispgh/b60-f1 and font.c:3444-3481/xfaces.c:3691.
+    let error = builtin_internal_set_lisp_face_attribute(
         &mut eval,
         vec![
             Value::symbol("default"),
@@ -1424,10 +1446,44 @@ fn unresolved_live_default_font_request_preserves_opened_font_and_geometry() {
             Value::make_frame(frame_id.0),
         ],
     )
-    .expect("an unresolved public selector remains representable");
+    .expect_err("an unavailable explicit GUI font must signal");
+    let FlowKind::Signal(signal) = error.into_kind() else {
+        panic!("expected Font not available signal");
+    };
+    assert_eq!(signal.symbol_name(), "error");
+    assert_eq!(signal.data[0].as_utf8_str(), Some("Font not available"));
+    assert!(is_font_spec(&signal.data[1]));
+    assert_eq!(
+        font_get(vec![signal.data[1], Value::keyword("family")])
+            .unwrap()
+            .as_bare_symbol_name(),
+        Some("Missing Font-17")
+    );
+    assert!(
+        font_get(vec![signal.data[1], Value::keyword("size")])
+            .unwrap()
+            .is_nil()
+    );
+    assert_eq!(
+        font_get(vec![signal.data[1], Value::keyword("user-spec")])
+            .unwrap()
+            .as_utf8_str(),
+        Some("Missing Font-17")
+    );
+    assert_eq!(
+        vector.as_vector_data().unwrap().as_slice(),
+        before.as_slice()
+    );
 
     let frame = eval.frame_manager().get(frame_id).expect("selected frame");
     assert_eq!(frame.parameter("font-parameter"), Some(old_font));
+    assert_eq!(
+        frame
+            .known_parameter(FrameParam::Font)
+            .unwrap()
+            .as_utf8_str(),
+        Some("Old Mono-11")
+    );
     assert_eq!(frame.font_pixel_size, 15.0);
     assert_eq!(frame.char_width, 8.0);
     assert_eq!(frame.char_height, 19.0);
@@ -1697,7 +1753,7 @@ fn internal_lisp_face_empty_p_rejects_non_nil_non_t_frame_designator() {
     assert!(result.is_err());
     let frame_result = call_font_builtin!(
         builtin_internal_lisp_face_empty_p,
-        vec![Value::symbol("default"), Value::make_frame(1)]
+        vec![Value::symbol("default"), Value::mint_frame(1)]
     );
     assert!(frame_result.is_err());
 }
@@ -1705,7 +1761,7 @@ fn internal_lisp_face_empty_p_rejects_non_nil_non_t_frame_designator() {
 #[test]
 fn internal_lisp_face_comparators_accept_frame_handles() {
     crate::test_utils::init_test_tracing();
-    let frame = Value::make_frame(FRAME_ID_BASE);
+    let frame = Value::mint_frame(FRAME_ID_BASE);
     let empty_result = call_font_builtin!(
         builtin_internal_lisp_face_empty_p,
         vec![Value::symbol("default"), frame]
@@ -1768,7 +1824,7 @@ fn internal_merge_in_global_face_rejects_non_frame_designator() {
     assert!(result.is_err());
     let frame_handle_result = call_font_builtin!(
         builtin_internal_merge_in_global_face,
-        vec![Value::symbol("default"), Value::make_frame(1)]
+        vec![Value::symbol("default"), Value::mint_frame(1)]
     );
     assert!(frame_handle_result.is_err());
 }
@@ -2379,17 +2435,17 @@ fn color_queries_validate_optional_device_arg() {
     assert!(builtin_color_defined_p(vec![Value::string("red"), Value::fixnum(1)]).is_err());
     assert!(builtin_color_values(vec![Value::string("red"), Value::fixnum(1)]).is_err());
     assert!(builtin_defined_colors(vec![Value::fixnum(1)]).is_err());
-    assert!(builtin_color_defined_p(vec![Value::string("red"), Value::make_frame(1)]).is_err());
-    assert!(builtin_color_values(vec![Value::string("red"), Value::make_frame(1)]).is_err());
-    assert!(builtin_defined_colors(vec![Value::make_frame(1)]).is_err());
+    assert!(builtin_color_defined_p(vec![Value::string("red"), Value::mint_frame(1)]).is_err());
+    assert!(builtin_color_values(vec![Value::string("red"), Value::mint_frame(1)]).is_err());
+    assert!(builtin_defined_colors(vec![Value::mint_frame(1)]).is_err());
     assert!(
-        builtin_color_defined_p(vec![Value::string("red"), Value::make_frame(FRAME_ID_BASE)])
+        builtin_color_defined_p(vec![Value::string("red"), Value::mint_frame(FRAME_ID_BASE)])
             .is_ok()
     );
     assert!(
-        builtin_color_values(vec![Value::string("red"), Value::make_frame(FRAME_ID_BASE)]).is_ok()
+        builtin_color_values(vec![Value::string("red"), Value::mint_frame(FRAME_ID_BASE)]).is_ok()
     );
-    assert!(builtin_defined_colors(vec![Value::make_frame(FRAME_ID_BASE)]).is_ok());
+    assert!(builtin_defined_colors(vec![Value::mint_frame(FRAME_ID_BASE)]).is_ok());
 }
 
 #[test]
@@ -2864,7 +2920,9 @@ fn internal_set_font_selection_order_rejects_invalid_order() {
 #[test]
 fn internal_set_alternative_font_family_alist_returns_converted_list() {
     crate::test_utils::init_test_tracing();
-    let result = builtin_internal_set_alternative_font_family_alist(vec![Value::NIL]).unwrap();
+    let mut eval = neovm_eval::emacs_core::eval::Context::new(crate::test_utils::unit_runtime());
+    let result =
+        builtin_internal_set_alternative_font_family_alist(&mut eval, vec![Value::NIL]).unwrap();
     assert!(result.is_nil());
 }
 
@@ -2875,7 +2933,11 @@ fn internal_set_alternative_font_family_alist_converts_strings_to_symbols() {
         Value::string("Foo"),
         Value::string("Bar"),
     ])]);
-    let result = builtin_internal_set_alternative_font_family_alist(vec![input]).unwrap();
+    let result = builtin_internal_set_alternative_font_family_alist(
+        &mut neovm_eval::emacs_core::eval::Context::new(crate::test_utils::unit_runtime()),
+        vec![input],
+    )
+    .unwrap();
     let outer = list_to_vec(&result).expect("outer list");
     let inner = list_to_vec(&outer[0]).expect("inner list");
     assert_eq!(inner[0].as_bare_symbol_name(), Some("Foo"));
@@ -2890,7 +2952,11 @@ fn internal_set_alternative_font_family_alist_accepts_raw_unibyte_strings() {
     ]));
     let expected = neovm_eval::emacs_core::builtins::lisp_string_to_runtime_string(raw);
     let input = Value::list(vec![Value::list(vec![raw])]);
-    let result = builtin_internal_set_alternative_font_family_alist(vec![input]).unwrap();
+    let result = builtin_internal_set_alternative_font_family_alist(
+        &mut neovm_eval::emacs_core::eval::Context::new(crate::test_utils::unit_runtime()),
+        vec![input],
+    )
+    .unwrap();
     let outer = list_to_vec(&result).expect("outer list");
     let inner = list_to_vec(&outer[0]).expect("inner list");
     // Issue #131: the family is interned faithfully, so its symbol name keeps the
@@ -2913,7 +2979,11 @@ fn internal_set_alternative_font_family_alist_updates_family_lookup_order() {
         Value::string("Noto Sans Mono CJK SC"),
         Value::string("Sarasa Gothic CL"),
     ])]);
-    builtin_internal_set_alternative_font_family_alist(vec![input]).unwrap();
+    builtin_internal_set_alternative_font_family_alist(
+        &mut neovm_eval::emacs_core::eval::Context::new(crate::test_utils::unit_runtime()),
+        vec![input],
+    )
+    .unwrap();
 
     assert_eq!(
         alternative_font_families("noto sans mono"),
@@ -2958,8 +3028,22 @@ fn internal_set_alternative_font_registry_alist_downcases_values() {
         inner[1].as_runtime_string_owned().as_deref(),
         Some("gb18030.2000-1")
     );
+    // B15-1: assert the production store the builtin wrote, not the deleted
+    // test-only lookup model.
+    let state = crate::emacs_core::font::alternative_font_registry_alist_snapshot_for_test();
+    assert_eq!(state.len(), 1, "one registry entry is stored");
     assert_eq!(
-        alternative_font_registries("ISO10646-1"),
+        neovm_value::emacs_char::to_utf8_lossy(state[0].0.as_bytes()),
+        "iso10646-1"
+    );
+    let aliases: Vec<String> = state[0]
+        .1
+        .iter()
+        .map(|alias| neovm_value::emacs_char::to_utf8_lossy(alias.as_bytes()))
+        .collect();
+    // The production store keeps the primary spelling beside the aliases.
+    assert_eq!(
+        aliases,
         vec!["iso10646-1".to_string(), "gb18030.2000-1".to_string()]
     );
 }
@@ -2985,7 +3069,11 @@ fn internal_set_alternative_font_registry_alist_accepts_raw_unibyte_strings() {
             0xFF, b'a'
         ]))
     );
-    assert_eq!(alternative_font_registries(&expected), vec![expected]);
+    // B15-1: the stored raw bytes are the production write's result.
+    let _ = expected;
+    let state = crate::emacs_core::font::alternative_font_registry_alist_snapshot_for_test();
+    assert_eq!(state.len(), 1, "one registry entry is stored");
+    assert_eq!(state[0].0.as_bytes(), &[0xFF, b'a']);
 }
 
 #[test]

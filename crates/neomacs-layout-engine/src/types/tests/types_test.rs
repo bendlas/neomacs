@@ -67,6 +67,9 @@ fn window_params_construction() {
         char_width: 8.0,
         char_height: 16.0,
         window_system: true,
+        glyph_matrix_row_scale: std::num::NonZeroU32::MIN,
+        glyph_matrix_rows: None,
+        smallest_opened_font_height: Some(16),
         font_pixel_size: 14.0,
         image_scale_environment: Default::default(),
         font_ascent: 12.0,
@@ -105,6 +108,7 @@ fn window_params_construction() {
         horizontal_scroll_bar: false,
         scroll_bar_pixel_width: 0.0,
         scroll_bar_pixel_height: 0.0,
+        bidi_paragraph_directions: Default::default(),
     };
     assert_eq!(params.window_id, 12345);
     assert_eq!(params.buffer_id, 67890);
@@ -172,6 +176,9 @@ fn window_params_minibuffer() {
         char_width: 8.0,
         char_height: 16.0,
         window_system: true,
+        glyph_matrix_row_scale: std::num::NonZeroU32::MIN,
+        glyph_matrix_rows: None,
+        smallest_opened_font_height: Some(16),
         font_pixel_size: 14.0,
         image_scale_environment: Default::default(),
         font_ascent: 12.0,
@@ -210,6 +217,7 @@ fn window_params_minibuffer() {
         horizontal_scroll_bar: false,
         scroll_bar_pixel_width: 0.0,
         scroll_bar_pixel_height: 0.0,
+        bidi_paragraph_directions: Default::default(),
     };
     assert!(params.is_minibuffer());
     assert_eq!(params.mode_line_height, 0.0);
@@ -259,6 +267,9 @@ fn window_params_clone() {
         char_width: 8.0,
         char_height: 16.0,
         window_system: true,
+        glyph_matrix_row_scale: std::num::NonZeroU32::MIN,
+        glyph_matrix_rows: None,
+        smallest_opened_font_height: Some(16),
         font_pixel_size: 14.0,
         image_scale_environment: Default::default(),
         font_ascent: 12.0,
@@ -297,6 +308,7 @@ fn window_params_clone() {
         horizontal_scroll_bar: false,
         scroll_bar_pixel_width: 0.0,
         scroll_bar_pixel_height: 0.0,
+        bidi_paragraph_directions: Default::default(),
     };
     let cloned = params.clone();
     assert_eq!(cloned.window_id, params.window_id);

@@ -14,6 +14,7 @@
 
 use neomacs_display_protocol::face::TtySpaceIdentity;
 use neovm_core::emacs_core::eval::VariableView;
+use neovm_core::emacs_core::intern::intern;
 use neovm_core::emacs_core::xfaces::realization::XfacesRealizationContextExt;
 use neovm_core::face::realization::BasicFace;
 use neovm_core::window::DisplayFrameExt;
@@ -182,6 +183,13 @@ pub(crate) trait LayoutBufferView {
     fn layout_point_min_emacs_byte_pos(&self) -> EmacsBytePos;
     fn layout_point_max_emacs_byte_pos(&self) -> EmacsBytePos;
     fn layout_point_max_char_pos(&self) -> CharPos0;
+    /// GNU `long_line_optimizations_p` for the displayed buffer
+    /// (`src/xdisp.c:20646`): redisplay found a line above
+    /// `long-line-threshold`, enabling its long-line shortcuts. A view that
+    /// cannot prove the flag keeps the exact (unoptimized) walk.
+    fn layout_long_line_optimizations_p(&self) -> bool {
+        false
+    }
     /// Readable context for complete display elements. A measurement stop can
     /// fall inside a composition; actual buffer narrowing still bounds it.
     fn layout_measurement_context_end(&self) -> Option<CharPos0> {
@@ -202,6 +210,22 @@ pub(crate) trait LayoutBufferView {
     fn layout_indexed_newline_count(&self, _range: EmacsByteRange) -> Option<usize> {
         None
     }
+    /// Position just past the `n`th `\n` in `[from, limit)`, and how many
+    /// were crossed (fewer than `n` when `limit` came first). The buffer's
+    /// `nth_newline_emacs_byte`: one `memchr` pass, or its text line index.
+    fn layout_nth_newline_emacs_byte(
+        &self,
+        from: EmacsBytePos,
+        limit: EmacsBytePos,
+        n: usize,
+    ) -> (EmacsBytePos, usize);
+    /// Last `\n` in `[floor, from)`. The buffer's `prev_newline_emacs_byte`:
+    /// `memrchr` over windows that widen back from `from`.
+    fn layout_prev_newline_emacs_byte(
+        &self,
+        from: EmacsBytePos,
+        floor: EmacsBytePos,
+    ) -> Option<EmacsBytePos>;
     /// Prove the complete source has no text properties, including categories
     /// and aliases. Projected/unknown views must conservatively return false.
     fn layout_text_props_is_empty(&self) -> bool {
@@ -268,6 +292,18 @@ pub(crate) trait LayoutBufferView {
     /// are constant in presence and value (backward companion).
     fn layout_previous_syntax_prop_state_run_start_char_pos(&self, pos: CharPos0) -> CharPos0;
     fn layout_overlays(&self) -> &OverlayList;
+    /// Exclusive character end of a window-range overlay view, or `None` for
+    /// a whole-buffer view. A walk that consumes at or past it was answered
+    /// from a subset and must be retried with the whole buffer.
+    fn layout_overlay_view_end_char(&self) -> Option<neovm_core::buffer::CharPos0> {
+        None
+    }
+    /// True when this attempt queried the overlay view below its captured
+    /// start. Such an answer may be missing overlays from before the view, so
+    /// the walk must be retried with the whole-buffer view.
+    fn layout_overlay_view_start_underflow(&self) -> bool {
+        false
+    }
     /// Automatic-composition span whose first character is `pos`.
     ///
     /// These spans are compiled from the live Lisp rule table when the
@@ -281,6 +317,14 @@ pub(crate) trait LayoutBufferView {
         _pos: CharPos0,
         _limit: CharPos0,
     ) -> Option<CharPos0> {
+        None
+    }
+    /// GNU `composition_gstring_width` of the automatic composition whose
+    /// first character is `pos`, when the snapshot resolved it through the
+    /// evaluator's rule machinery.  A live-buffer adapter has no evaluator
+    /// environment, and a snapshot taken without one stores no advance, so
+    /// the row writer falls back to measuring the composed text.
+    fn layout_automatic_composition_advance_px(&self, _pos: CharPos0) -> Option<f32> {
         None
     }
 }
@@ -404,6 +448,7 @@ fn layout_var_info(var: LayoutVar) -> &'static LayoutVarInfo {
                             | LayoutVar::DisplayLineNumbersWidth
                             | LayoutVar::FaceRemappingAlist
                             | LayoutVar::GlyphlessCharDisplay
+                            | LayoutVar::LargeHscrollThreshold
                             | LayoutVar::LinePrefix
                             | LayoutVar::NeomacsCursorEffect
                             | LayoutVar::NeomacsVisualCursors
@@ -440,6 +485,10 @@ impl LayoutBufferView for Buffer {
         self.point_max_char_pos()
     }
 
+    fn layout_long_line_optimizations_p(&self) -> bool {
+        Buffer::long_line_optimizations_p(self)
+    }
+
     fn layout_total_emacs_byte_len(&self) -> EmacsByteLen {
         self.total_emacs_byte_len()
     }
@@ -472,6 +521,23 @@ impl LayoutBufferView for Buffer {
         // The layout's counts are the line-number gutter's, repeated for
         // every redisplay: large enough ranges may build the index.
         self.indexed_newline_count(range, neovm_core::buffer::LineIndexBuild::IfLarge)
+    }
+
+    fn layout_nth_newline_emacs_byte(
+        &self,
+        from: EmacsBytePos,
+        limit: EmacsBytePos,
+        n: usize,
+    ) -> (EmacsBytePos, usize) {
+        self.nth_newline_emacs_byte(from, limit, n)
+    }
+
+    fn layout_prev_newline_emacs_byte(
+        &self,
+        from: EmacsBytePos,
+        floor: EmacsBytePos,
+    ) -> Option<EmacsBytePos> {
+        self.prev_newline_emacs_byte(from, floor)
     }
 
     fn layout_text_props_is_empty(&self) -> bool {
@@ -577,6 +643,48 @@ pub(crate) fn visible_value(
     id: neovm_core::emacs_core::SymId,
 ) -> Option<Value> {
     evaluator.builtin_var_value(id)
+}
+
+/// GNU's paragraph directions for one window.
+///
+/// Buffer text follows the displayed buffer's BVARs (`src/xdisp.c:3600-3611`):
+/// a nil `bidi-display-reordering` turns bidi off entirely, a
+/// `bidi-paragraph-direction` of `left-to-right`/`right-to-left` pins the base
+/// level, and every other value (including nil) selects UAX#9 P2/P3.  The read
+/// goes through `effective_buffer_value`, GNU's `find_symbol_value` with this
+/// buffer current, so a live `let` of the variable is visible just like the
+/// buffer slot.
+///
+/// Chrome rows are display strings: `display_mode_line` (mode, header and tab
+/// lines, `src/xdisp.c:28165`) and `display_tab_bar` (`src/xdisp.c:14727`) set
+/// `it->paragraph_embedding = L2R` unconditionally, and `reseat_to_string`
+/// gates string reordering on the DEFAULT `bidi-display-reordering`
+/// (`buffer_defaults`), not the buffer's.
+fn layout_paragraph_directions(
+    buffer: &Buffer,
+    vars: VariableView<'_>,
+) -> crate::bidi::ParagraphDirections {
+    use crate::bidi::{ParagraphDirection, ParagraphDirections};
+    let text = if effective_buffer_value(buffer, vars, LayoutVar::BidiDisplayReordering)
+        .is_none_or(|value| value.is_nil())
+    {
+        ParagraphDirection::Off
+    } else {
+        match effective_buffer_value(buffer, vars, LayoutVar::BidiParagraphDirection) {
+            Some(value) if value == Value::symbol("left-to-right") => {
+                ParagraphDirection::LeftToRight
+            }
+            Some(value) if value == Value::symbol("right-to-left") => {
+                ParagraphDirection::RightToLeft
+            }
+            _ => ParagraphDirection::Auto,
+        }
+    };
+    let chrome = match vars.default_value(LayoutVar::BidiDisplayReordering.sym_id()) {
+        Some(value) if !value.is_nil() => ParagraphDirection::LeftToRight,
+        _ => ParagraphDirection::Off,
+    };
+    ParagraphDirections { text, chrome }
 }
 
 pub(crate) fn buffer_local_value<B: LayoutBufferView + ?Sized>(
@@ -1908,6 +2016,8 @@ pub fn window_params_from_neovm_with_font_sizing(
     // (issue #556).
     let frame_foreground = face_resolver.default_face().fg;
 
+    let bidi_paragraph_directions = layout_paragraph_directions(buffer, vars);
+    let glyph_matrix_input = window.display()?.glyph_matrix_row_scale.snapshot();
     Some(WindowParams {
         // Filled in by `resolve_window_display_source_params`, the one place
         // every window's params pass through that also holds the evaluator.
@@ -1976,6 +2086,7 @@ pub fn window_params_from_neovm_with_font_sizing(
         wrap_mode,
         word_wrap,
         word_wrap_policy,
+        bidi_paragraph_directions,
         tab_width,
         scroll_conservatively,
         scroll_step,
@@ -1991,6 +2102,9 @@ pub fn window_params_from_neovm_with_font_sizing(
         char_width,
         char_height,
         window_system: is_window_system,
+        glyph_matrix_row_scale: glyph_matrix_input.row_scale(),
+        glyph_matrix_rows: glyph_matrix_input.allocated_rows(),
+        smallest_opened_font_height: frame.layout_inputs().smallest_opened_font_height,
         font_pixel_size: frame.font_pixel_size,
         image_scale_environment: image_scale_environment(frame, vars),
         font_ascent: if is_window_system {
@@ -2550,6 +2664,39 @@ impl<'a, B: LayoutBufferView> RustBufferAccess<'a, B> {
     /// Get the buffer's narrowed end (zv) as byte position.
     pub fn zv(&self) -> i64 {
         self.buffer.layout_point_max_emacs_byte_pos().get() as i64
+    }
+}
+
+impl<B: LayoutBufferView> crate::scroll_policy::LineText for RustBufferAccess<'_, B> {
+    fn charpos_to_bytepos(&self, charpos: i64) -> i64 {
+        RustBufferAccess::charpos_to_bytepos(self, charpos)
+    }
+
+    fn bytepos_to_charpos(&self, bytepos: i64) -> i64 {
+        layout_emacs_byte_pos_from_i64(bytepos).map_or(0, |pos| {
+            buffer_emacs_byte_pos_to_charpos(self.buffer, pos) as i64
+        })
+    }
+
+    fn after_nth_newline(&self, from: i64, to: i64, n: usize) -> (i64, usize) {
+        let (Some(from_pos), Some(to_pos)) = (
+            layout_emacs_byte_pos_from_i64(from),
+            layout_emacs_byte_pos_from_i64(to),
+        ) else {
+            return (from, 0);
+        };
+        let (after, crossed) = self
+            .buffer
+            .layout_nth_newline_emacs_byte(from_pos, to_pos, n);
+        (after.get() as i64, crossed)
+    }
+
+    fn last_newline_before(&self, from: i64, to: i64) -> Option<i64> {
+        let floor = layout_emacs_byte_pos_from_i64(from)?;
+        let before = layout_emacs_byte_pos_from_i64(to)?;
+        self.buffer
+            .layout_prev_newline_emacs_byte(before, floor)
+            .map(|newline| newline.get() as i64)
     }
 }
 
@@ -3598,7 +3745,7 @@ impl<'a, B: LayoutBufferView + ?Sized> RustTextPropAccess<'a, B> {
         let value = self
             .buffer
             .layout_overlays()
-            .overlay_get_named(overlay_id, Value::symbol(property))?;
+            .overlay_get_named(overlay_id, Value::from_sym_id(intern(property)))?;
         let string = value.as_lisp_string()?;
         if string.as_bytes().is_empty() {
             return None;
@@ -3683,11 +3830,19 @@ impl<'a, B: LayoutBufferView + ?Sized> RustTextPropAccess<'a, B> {
             .unwrap_or_else(|| self.buffer.layout_point_max_char_pos().get()) as i64
     }
 
-    /// Get a specific text property at a position.
+    /// Get a character property (overlay first, then text) at a position.
+    ///
+    /// Mirrors GNU `get_it_property`, which calls `Fget_char_property` with the
+    /// window as OBJECT: a non-nil overlay value that applies to this window
+    /// wins over the text property. Its callers read `line-prefix` and
+    /// `wrap-prefix`.
     pub fn get_property(&self, charpos: i64, name: Value) -> Option<Value> {
         let bytepos = buffer_i64_charpos_to_emacs_byte_pos(self.buffer, charpos);
-        self.buffer
-            .layout_text_prop_at_emacs_byte_pos(bytepos, name)
+        LayoutCharPropertyLookup::new(self.buffer, name).overlay_or_text_value_at(
+            self.buffer,
+            bytepos,
+            self.window_id,
+        )
     }
 }
 
@@ -6505,7 +6660,7 @@ impl FaceResolver {
 
         let base = (*self.default_face).clone();
         let mut resolved = self
-            .resolve_remapped_face_value_over(remapping, &base, &Value::symbol(name))
+            .resolve_remapped_face_value_over(remapping, &base, &Value::from_sym_id(intern(name)))
             .unwrap_or(base);
         resolved.face_id = BasicFaceId::SENTINEL;
         resolved.canonical_tty_role = None;

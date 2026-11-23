@@ -75,20 +75,6 @@ fn register_platform_bootstrap_vars(obarray: &mut crate::emacs_core::symbol::Oba
 #[cfg(not(windows))]
 fn register_platform_bootstrap_vars(_obarray: &mut crate::emacs_core::symbol::Obarray) {}
 
-/// Core-side char-property window lookup (the lookup body itself lives with
-/// the window state in eval data; eval receives a plain fn pointer).
-fn char_property_window_lookup(
-    frames: Option<&crate::window::FrameManager>,
-    window: neovm_edit::emacs_core::display_metrics::WindowId,
-) -> crate::emacs_core::textprop::WindowBufferLookup {
-    match frames {
-        Some(frames) => {
-            crate::emacs_core::eval::data::window_state::char_property_window_buffer(frames, window)
-        }
-        None => crate::emacs_core::textprop::WindowBufferLookup::NotAvailable,
-    }
-}
-
 /// Configure the terminal runtime for a graphical display identity.
 fn configure_window_system_runtime(identity: neomacs_display_protocol::GraphicalDisplayIdentity) {
     use crate::emacs_core::terminal::pure::{TerminalRuntimeConfig, configure_terminal_runtime};
@@ -136,7 +122,6 @@ static CANONICAL_LIFECYCLE_HOOKS: LifecycleHooks = LifecycleHooks::new(
     DynamicModuleHooks::new(
         crate::emacs_core::dynamic_module::reset_carrier_tls,
         DYNAMIC_MODULE_FINGERPRINT,
-        crate::emacs_core::dynamic_module::panic_message,
         crate::emacs_core::dynamic_module::load_module,
         crate::emacs_core::dynamic_module::apply_module_function,
         crate::emacs_core::dynamic_module::module_call_active,
@@ -182,9 +167,9 @@ static CANONICAL_LIFECYCLE_HOOKS: LifecycleHooks = LifecycleHooks::new(
     FileIoHooks::new(
         crate::emacs_core::fileio::builtin_expand_file_name,
         crate::emacs_core::fileio::dispatch_file_handler,
-        crate::emacs_core::fileio::resolve_filename_lisp_for_eval,
         crate::emacs_core::filelock::lock_file,
         crate::emacs_core::filelock::unlock_file,
+        crate::emacs_core::fileio::unlink_file_path,
     ),
     TerminalHooks::new(
         crate::emacs_core::terminal::pure::terminal_handle_value,
@@ -202,6 +187,7 @@ static CANONICAL_LIFECYCLE_HOOKS: LifecycleHooks = LifecycleHooks::new(
         crate::emacs_core::terminal::pure::current_terminal_registry_handle,
         crate::emacs_core::terminal::pure::install_terminal_registry_handle,
         crate::emacs_core::terminal::pure::install_owner_terminal_registry_handle,
+        Some(crate::emacs_core::terminal::pure::detach_terminal_registry),
     ),
     FontsetHooks::new(
         crate::emacs_core::fontset::fontset_alias_alist_startup_value,
@@ -225,9 +211,7 @@ static CANONICAL_LIFECYCLE_HOOKS: LifecycleHooks = LifecycleHooks::new(
         crate::emacs_core::interactive::builtin_where_is_internal,
     ),
     WindowTreeHooks::new(
-        char_property_window_lookup,
         crate::window::window_resize_check,
-        crate::window::window_resize_apply,
         apply_mini_window_resize,
         crate::window::resize_pixelwise_with_buffer_constraints,
         frame_parameter_entry,
@@ -237,6 +221,7 @@ static CANONICAL_LIFECYCLE_HOOKS: LifecycleHooks = LifecycleHooks::new(
         XFACES_TLS_FINGERPRINT,
         crate::emacs_core::xfaces::current_font_registry_handle,
         crate::emacs_core::xfaces::install_font_registry_handle,
+        Some(crate::emacs_core::xfaces::detach_font_registry),
     ),
     crate::emacs_core::timefns::reset_timefns_thread_locals,
     crate::emacs_core::sqlite::reset_sqlite_thread_locals,

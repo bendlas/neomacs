@@ -11,7 +11,8 @@ use std::cell::{Cell, RefCell};
 ///
 /// Every variant means "stay on the Tier-0 interpreter"; none is fatal.
 #[derive(Debug)]
-pub enum CompileError {
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) enum CompileError {
     /// The function's parameter list is unsupported: `&optional`/`&rest`, or
     /// required params that are dynamically bound (not on the operand stack).
     TakesArguments,
@@ -207,7 +208,7 @@ impl LoadedUnit {
 
     /// The unit's leaf index, resolved by `init` on first use.
     #[doc(hidden)]
-    pub fn index_or_init(
+    pub(crate) fn index_or_init(
         &self,
         init: impl FnOnce(&libloading::Library) -> Option<AotUnitIndex>,
     ) -> Option<AotUnitIndex> {
@@ -240,10 +241,10 @@ impl core::fmt::Debug for LoadedUnit {
 pub(crate) struct AotLeafMeta {
     pub arity: usize,
     pub required: usize,
-    pub has_rest: bool,
+    pub(crate) has_rest: bool,
     pub has_binds: bool,
-    pub has_handlers: bool,
-    pub has_side_effects: bool,
+    pub(crate) has_handlers: bool,
+    pub(crate) has_side_effects: bool,
     /// Deepest pre-op operand stack (the framestate a precise guard spills);
     /// sizes `deopt_spill` when `has_precise_deopt`.
     pub max_depth: usize,
@@ -251,7 +252,7 @@ pub(crate) struct AotLeafMeta {
     /// deopt-buffer addresses, so those buffers must be sized + their bases
     /// load-resolved. The R1c-5 pure subset is always `false` (rerun-from-start
     /// deopt only); call-bearing AOT is a later increment.
-    pub has_precise_deopt: bool,
+    pub(crate) has_precise_deopt: bool,
 }
 
 /// Which code producer a [`CompiledLeaf`]'s `entry` pointer lives in — and what
@@ -826,6 +827,16 @@ pub struct CompiledLeaf {
 
 static_assertions::assert_not_impl_any!(CompiledLeaf: Send, Sync);
 
+/// Owner observer for the live-frame pin. Records a last-owner drop while
+/// native code is still on this thread. The counter is the assertion; this
+/// destructor does not catch or raise a panic.
+#[cfg(test)]
+impl Drop for CompiledLeaf {
+    fn drop(&mut self) {
+        super::super::cache::note_compiled_leaf_drop_for_test();
+    }
+}
+
 /// How a native-to-native caller that owns the frame bookkeeping (the spec
 /// shim, `cache::run_resolved_leaf_native`) enters a leaf: one byte decided
 /// when the leaf is built, so the hot memory-ABI entry is one compare, and
@@ -899,7 +910,8 @@ impl core::fmt::Debug for CompiledLeaf {
 
 /// Outcome of executing a compiled function.
 #[derive(Debug, PartialEq, Eq)]
-pub enum NativeRun {
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) enum NativeRun {
     /// Native code produced a result (the raw tagged [`Value`] bits).
     Ok(usize),
     /// A speculation guard failed. The poisoning analysis guarantees no side
@@ -931,7 +943,7 @@ pub struct DeoptResume {
     pub handlers: usize,
     pub binds: Vec<usize>,
     pub spec_base: usize,
-    pub cond_base: usize,
+    pub(crate) cond_base: usize,
     /// The cause the cold block stored in [`DeoptCells::reason`], if any
     /// (the deopt hook classifies from the op otherwise).
     pub(crate) cause: Option<crate::emacs_core::jit::reopt::DeoptCause>,
@@ -956,7 +968,7 @@ impl CompiledLeaf {
 
     /// The tier that produced this leaf (see [`LeafTier`]).
     #[doc(hidden)]
-    pub fn tier(&self) -> LeafTier {
+    pub(crate) fn tier(&self) -> LeafTier {
         self.tier
     }
 
@@ -1002,7 +1014,7 @@ impl CompiledLeaf {
     /// exactly like a fresh JIT compile. A `None` obarray (test/testkit load) leaves
     /// every site DISARMED.
     #[doc(hidden)]
-    pub unsafe fn from_aot(
+    pub(crate) unsafe fn from_aot(
         entry: *const u8,
         backing: std::sync::Arc<LoadedUnit>,
         meta: AotLeafMeta,
@@ -1233,7 +1245,13 @@ impl CompiledLeaf {
     /// (`callee.constants.as_ptr()`), REQUIRED when `dynamic_prefix > 0`:
     /// the leaf loads the `make-closure`-patched slots through it. Null is
     /// accepted only for an unpatched leaf (the JIT ignores the param then).
-    pub fn call_consts(&self, vmctx: *mut u8, consts: *const Value, args: &[Value]) -> NativeRun {
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    pub(crate) fn call_consts(
+        &self,
+        vmctx: *mut u8,
+        consts: *const Value,
+        args: &[Value],
+    ) -> NativeRun {
         debug_assert!(self.accepts(args.len()), "compiled call arity mismatch");
         // Copy the argument bits into a contiguous i64 buffer for the native
         // ABI (no heap alloc for the common <= 8 args). A `Value` is an opaque
@@ -1283,7 +1301,9 @@ impl CompiledLeaf {
     /// ([`EntryShape::RawMemory`]): no bases snapshot, no
     /// `CURRENT_LEAF_BASES` publish, no bind/handler frame bookkeeping — the
     /// caller owns all of that (its own `invoke_native` published its bases;
-    /// this callee runs inside that extent). The caller must route non-OK
+    /// this callee runs inside that extent). An outermost call through
+    /// `run_armed_leaf` publishes the live tag around this entry when the
+    /// cell is outside; this entry still does not. The caller must route non-OK
     /// statuses through the same machinery `invoke_native` would (see
     /// `run_resolved_leaf_native`). `consts` is the executing callee's
     /// constant base (see [`call_consts`](Self::call_consts)).
@@ -1308,8 +1328,12 @@ impl CompiledLeaf {
     ) -> i64 {
         debug_assert_eq!(self.entry_shape, EntryShape::RawMemory);
         // Raw entries bypass invoke_native_frame. Test witnesses still need
-        // their exact native extent, including optimized test binaries.
-        #[cfg(test)]
+        // their exact native extent, including optimized test binaries: a
+        // release workspace test build compiles this LIB without `cfg(test)`
+        // but with `test-support`, so that feature must keep the guard (the
+        // cache-side counter and its reader use the same gate; see the CFG
+        // CONTRACT at `jit::cache::NATIVE_DEPTH`).
+        #[cfg(any(test, debug_assertions, feature = "test-support"))]
         let _native_depth = super::super::cache::NativeDepthGuard::enter();
         debug_assert!(
             self.dynamic_prefix == 0 || !consts.is_null(),
@@ -1340,7 +1364,7 @@ impl CompiledLeaf {
     /// SAFETY: as [`Self::entry_call_raw_memory`].
     #[inline(always)]
     #[doc(hidden)]
-    pub unsafe fn entry_call_raw_register(
+    pub(crate) unsafe fn entry_call_raw_register(
         &self,
         vmctx: *mut u8,
         consts: *const Value,
@@ -1348,8 +1372,12 @@ impl CompiledLeaf {
     ) -> super::reg_abi::NativeRet {
         debug_assert_eq!(self.entry_shape, EntryShape::RawRegister);
         // Raw entries bypass invoke_native_frame. Test witnesses still need
-        // their exact native extent, including optimized test binaries.
-        #[cfg(test)]
+        // their exact native extent, including optimized test binaries: a
+        // release workspace test build compiles this LIB without `cfg(test)`
+        // but with `test-support`, so that feature must keep the guard (the
+        // cache-side counter and its reader use the same gate; see the CFG
+        // CONTRACT at `jit::cache::NATIVE_DEPTH`).
+        #[cfg(any(test, debug_assertions, feature = "test-support"))]
         let _native_depth = super::super::cache::NativeDepthGuard::enter();
         // SAFETY: the thunk of the entry's arity, and `args_ptr` addresses
         // that many words (the contract above).
@@ -1361,9 +1389,11 @@ impl CompiledLeaf {
     /// through `out`, the status returned.
     ///
     /// SAFETY: as [`Self::entry_call_raw_memory`].
-    #[cfg(test)]
+    /// Crate-private under test-support so a core build can reach it through
+    /// the authority fence. `EntryShape` stays pub(crate).
+    #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
-    pub unsafe fn entry_call_raw_consts(
+    pub(crate) unsafe fn entry_call_raw_consts(
         &self,
         vmctx: *mut u8,
         consts: *const Value,
@@ -1558,14 +1588,16 @@ impl CompiledLeaf {
             None
         };
         // Leaf-entry bases for contained-shim-panic healing: recorded once
-        // per native call (length/scalar reads) and published for the
-        // duration of the call, so the healing points — the match shim and
-        // the exit path below — restore against THIS leaf's entry. Nested
-        // dispatch (a callee leaf run from inside one of our shims) replaces
-        // and restores the slot, and a callee's contained panic never
-        // reaches us as a panic (its dispatcher materializes it into an
-        // ordinary `Err(Flow)`), so the innermost-leaf value is always the
-        // right one. Null vmctx (shim-free test bodies) records nothing.
+        // per native call (length/scalar reads) and published until this
+        // function returns, including the cold tail and unwind. The healing
+        // points — the match shim and the exit path below — restore against
+        // THIS leaf's entry. Nested dispatch replaces the word through its
+        // own `invoke_native_frame` and that guard restores this frame. A
+        // Lisp unwind form that calls another leaf takes that path. A
+        // callee's contained panic never reaches us as a panic (its
+        // dispatcher materializes it into an ordinary `Err(Flow)`).
+        // A null vmctx has no snapshot; the publish below records the live
+        // tag, not outside.
         let bases = if vmctx.is_null() {
             None
         } else {
@@ -1574,11 +1606,27 @@ impl CompiledLeaf {
                 snap: unsafe { (*(vmctx as *const Context)).module_boundary_snapshot() },
             })
         };
-        // Publish a POINTER to the frame-resident bases (see the thread_local
-        // doc): `bases` stays alive in this frame across the whole native
-        // call, and the Cell is restored below before it dies.
+        // `bases` is declared first so this guard drops while the
+        // frame-resident snapshot is still alive. Only this site maps a
+        // missing pointer to the live tag. `NativeExtent::bases` still
+        // returns `None` for that tag.
+        struct PublishedExtent {
+            outer: NativeExtent,
+        }
+        impl Drop for PublishedExtent {
+            fn drop(&mut self) {
+                CURRENT_LEAF_BASES.with(|b| b.set(self.outer));
+            }
+        }
         let bases_ptr = bases.as_ref().map(std::ptr::NonNull::from);
-        let outer_bases = CURRENT_LEAF_BASES.with(|b| b.replace(bases_ptr));
+        let _published = PublishedExtent {
+            outer: CURRENT_LEAF_BASES.with(|b| {
+                b.replace(match bases_ptr {
+                    Some(ptr) => NativeExtent::framed(ptr),
+                    None => NativeExtent::LIVE_NO_BASES,
+                })
+            }),
+        };
         // R1c-sidecar: the unified 4-param entry ABI. AOT code reads its
         // per-thread bases from `sidecar`; JIT code declares the param but never
         // reads it (its bases are baked `iconst`s), so `null` is safe for JIT.
@@ -1594,9 +1642,9 @@ impl CompiledLeaf {
             }
             None => consts as *const LeafSidecar,
         };
-        // Debug-only: mark this thread as inside native code for the whole
-        // execution (including the cold exit tail below, which can run Lisp
-        // unwind forms), so a `cache::clear()` under a live leaf asserts.
+        // Test/debug counter. A production release reads the cell in
+        // `native_depth` and does not emit this symbol.
+        #[cfg(any(test, debug_assertions, feature = "test-support"))]
         let _native_depth = super::super::cache::NativeDepthGuard::enter();
         let mut status = if REGISTER {
             // SAFETY: a JIT leaf (no sidecar), so `sidecar` is the callee
@@ -1612,7 +1660,6 @@ impl CompiledLeaf {
                 f(vmctx, args_ptr, &mut out as *mut i64, sidecar)
             }
         };
-        CURRENT_LEAF_BASES.with(|b| b.set(outer_bases));
         // Sentinel discipline: a contained panic always routes the generated
         // code to its signal path, so the marker can only be live here on a
         // STATUS_SIGNAL exit (on the match path the take already consumed it).
@@ -1624,13 +1671,19 @@ impl CompiledLeaf {
         // whose extent held it exits (any exit — a leaf-locally caught panic
         // leaves via STATUS_OK much later). A floor below our entry is an
         // outer leaf's residue: leave it set for that leaf's own exit.
-        if let Some(b) = &bases
-            && let Some(floor) = PENDING_ROOT_SWEEP_FLOOR.with(|f| f.get())
-            && floor >= b.roots()
-        {
-            restore_scratch_gc_roots(b.roots());
-            PENDING_ROOT_SWEEP_FLOOR.with(|f| f.set(None));
+        // The early sweep stays. The cold tail and `deopt_at_outcome` can
+        // raise a new floor, so the same condition runs again before those
+        // returns.
+        fn sweep_pending_root_floor(bases: &Option<JitLeafBases>) {
+            if let Some(b) = bases
+                && let Some(floor) = PENDING_ROOT_SWEEP_FLOOR.with(|f| f.get())
+                && floor >= b.roots()
+            {
+                restore_scratch_gc_roots(b.roots());
+                PENDING_ROOT_SWEEP_FLOOR.with(|f| f.set(None));
+            }
         }
+        sweep_pending_root_floor(&bases);
         if status == STATUS_DEOPT_AT {
             let outcome = self.deopt_at_outcome(vmctx, bind_frame, cond_base);
             if matches!(outcome, NativeRun::Signal)
@@ -1644,6 +1697,7 @@ impl CompiledLeaf {
                         .restore_jit_shim_boundary(&bases.snap, bases.snap.condition_len());
                 }
             }
+            sweep_pending_root_floor(&bases);
             return outcome;
         }
         // A body that made dynamic bindings has normally unbound every one
@@ -1682,6 +1736,7 @@ impl CompiledLeaf {
             status =
                 self.cold_frame_exit(vmctx, status, out, bind_frame, cond_base, bases.as_ref());
         }
+        sweep_pending_root_floor(&bases);
         match status {
             STATUS_OK => NativeRun::Ok(out as usize),
             STATUS_SIGNAL => NativeRun::Signal,
@@ -1868,7 +1923,7 @@ impl CompiledLeaf {
     #[inline(never)]
     #[allow(clippy::too_many_arguments)] // mirrors invoke_native's locals
     #[doc(hidden)]
-    pub fn cold_frame_exit(
+    pub(crate) fn cold_frame_exit(
         &self,
         vmctx: *mut u8,
         status: i64,

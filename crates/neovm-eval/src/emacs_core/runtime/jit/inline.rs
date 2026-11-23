@@ -798,6 +798,7 @@ impl Drop for FusedScope {
 /// Splice constant-bytecode callees into their caller before lowering. On by
 /// default; `NEOVM_JIT_INLINE=off` (or `0`/`false`/`no`) disables it, which is
 /// the A/B switch the measurements use.
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
 pub(crate) fn jit_inline_on() -> bool {
     // Same rule as the override's own gate: the re-homed tests set this
     // through the test-support surface, so the read must exist there too.
@@ -826,6 +827,12 @@ pub(crate) fn force_inline_for_test(on: Option<bool>) {
     FORCE_INLINE.with(|f| f.set(on));
 }
 
+/// Save and replace the thread's inline override for a scoped fixture.
+#[cfg(feature = "test-support")]
+pub(crate) fn replace_inline_override_for_test(on: Option<bool>) -> Option<bool> {
+    FORCE_INLINE.with(|slot| slot.replace(on))
+}
+
 #[cfg(test)]
 #[path = "tests/inline_v2_test.rs"]
 mod v2_tests;
@@ -837,10 +844,6 @@ mod v2_closure_tests;
 #[cfg(test)]
 #[path = "tests/inline_v2_hof_test.rs"]
 mod v2_hof_tests;
-
-#[cfg(test)]
-#[path = "tests/inline_closure_test.rs"]
-mod closure_tests;
 
 #[cfg(test)]
 #[path = "tests/inline_entry_cache_test.rs"]
@@ -860,3 +863,24 @@ pub(crate) fn reset_carrier_tls() {
 pub(crate) fn carrier_tls_fingerprint(h: &mut u64) {
     neovm_value::tls_fingerprint::mix(h, ACTIVE_FUSED.with(|slot| slot.borrow().is_some() as u64));
 }
+
+/// Cold source check. Cloning a fused body would retain its managed constants.
+#[cold]
+pub(crate) fn validate_source_compile_scope()
+-> Result<(), super::source_suspension::SourceScopeRefusal> {
+    use super::source_suspension::{SourceScopeRefusal, SourceScopeSlot};
+    ACTIVE_FUSED.with(|slot| {
+        let body = slot
+            .try_borrow_mut()
+            .map_err(|_| SourceScopeRefusal::Borrowed(SourceScopeSlot::FusedBody))?;
+        if body.is_some() {
+            Err(SourceScopeRefusal::FusedBody)
+        } else {
+            Ok(())
+        }
+    })
+}
+
+#[cfg(test)]
+#[path = "tests/inline_source_suspension_test.rs"]
+mod source_suspension_tests;

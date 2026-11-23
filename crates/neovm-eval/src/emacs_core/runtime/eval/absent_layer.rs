@@ -4,6 +4,10 @@
 //! `unit_runtime` module to the per-slot refusal functions every upper-layer
 //! slot needs. The macro is the only cross-crate surface: one VIS row of
 //! kind macro at this definition, and the generated functions need none.
+//!
+//! `ABSENT-LAYER-SLOTS.md`, next to this file, classifies every generated
+//! slot by whether eval's unit runtime can reach it (documentation only; the
+//! table records no behaviour change).
 
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
@@ -23,16 +27,11 @@ macro_rules! eval_absent_layer_slots {
             use $crate::emacs_core::eval::keyboard::{FrontendWebViewEvent, IdleTransitionPolicy, InputEvent};
             use $crate::emacs_core::eval::input_hooks::CommandInputWaitOutcome;
             use $crate::emacs_core::eval::call_interactively::CallInteractivelyPlan;
-            use $crate::emacs_core::eval::process_hooks::{
-                MainWaitPreparation, NativeWaitToken, SelectArm, SelectArmToken, SelectHandleToken,
-            };
             use $crate::emacs_core::eval::data::process_state::{ChildOwnership, WaitNotifier};
-            use $crate::emacs_core::eval::MainNativeHandoff;
             use $crate::emacs_core::eval::perf::PerfOp;
             use $crate::emacs_core::eval::lifecycle::WindowConfigurationRestoreOptions;
             use $crate::emacs_core::reader::{MinibufferBufferUnwind, MinibufferSessionUnwind};
             use $crate::emacs_core::eval::data::layout_input::BufferLayoutInputState;
-            use $crate::host_effect::wake::{ControlDestination, ControlNudge, ControlWake, ControlWakeOutcome};
             use neovm_edit::buffer::{BufferId, BufferManager};
             use neovm_edit::emacs_core::display_metrics::{
                 InvisibleRunContext, LineWrap, MeasuredMotion, MotionEngine, MotionRequest, WindowBodyCellSize, WindowId,
@@ -42,14 +41,8 @@ macro_rules! eval_absent_layer_slots {
             use neovm_value::error::{EvalResult, Flow};
             use neovm_value::heap_types::{LispString, ProcessId};
             use neovm_value::value::Value;
+            use std::any::Any;
             use std::sync::{Mutex, OnceLock};
-
-            /// Honest absent value for `case_tables_sync`: an eval-only
-            /// runtime has no case-table registry, so there is nothing to
-            /// sync and the operation succeeds. A const path keeps the
-            /// signed H2 two-statement slot shape (the guard's honest-value
-            /// classifier rejects a constructor call).
-            pub(crate) const CASE_TABLES_SYNC_OK: Result<(), Flow> = Ok(());
 
             /// The two hit classes (C2): a refused service call is a real
             /// incompatibility for this build; an unlinked slot is an expected
@@ -222,16 +215,23 @@ macro_rules! eval_absent_layer_slots {
                 }
             }
 
+            /// Only system's module-call guards write ACTIVE_ENVS and MODULE_CTX;
+            /// load/apply refuse here. Lower GLOBAL_REFS has its own real park and
+            /// Context restore path and must not be reset by this absent hook.
             pub(crate) fn dynamic_module_reset() {
-                absent_layer_panic("ABSENT-LAYER system::dynamic_module.reset");
+                absent_layer_unlinked("ABSENT-LAYER system::dynamic_module.reset");
             }
 
+            /// Match the system fingerprint's order: absent ACTIVE_ENVS length,
+            /// the REAL lower registry identity, then absent MODULE_CTX pointer.
+            #[cfg(debug_assertions)]
             pub(crate) fn dynamic_module_fingerprint(acc: &mut u64) {
-                absent_layer_panic("ABSENT-LAYER system::dynamic_module.fingerprint");
-            }
-
-            pub(crate) fn dynamic_module_panic_message(err: &(dyn std::any::Any + Send)) -> String {
-                absent_layer_panic("ABSENT-LAYER system::dynamic_module.panic_message");
+                neovm_value::tls_fingerprint::mix(acc, 0);
+                neovm_value::tls_fingerprint::mix(
+                    acc,
+                    $crate::emacs_core::eval::data::dynamic_module_registry::dynamic_module_registry_heap_identity().unwrap_or(0) as u64,
+                );
+                neovm_value::tls_fingerprint::mix(acc, 0);
             }
 
             pub(crate) fn dynamic_module_load_module(ctx: &mut Context, path: std::path::PathBuf) -> EvalResult {
@@ -239,11 +239,13 @@ macro_rules! eval_absent_layer_slots {
             }
 
             pub(crate) fn dynamic_module_apply_module_function(ctx: &mut Context, function: Value, args: Vec<Value>) -> EvalResult {
-                absent_layer_panic("ABSENT-LAYER system::dynamic_module.apply_module_function");
+                absent_layer_panic("ABSENT-LAYER system::dynamic_module.apply_module_function (no unit path: a ValueKind::ModuleFunction cannot exist without the system loader (apply.rs:4070))");
             }
 
+            /// ASSERT-EMPTY: only system's module-call guard writes ACTIVE_ENVS.
+            /// Module load/apply stay ABSENT here, so no environment can be active.
             pub(crate) fn dynamic_module_module_call_active() -> bool {
-                absent_layer_panic("ABSENT-LAYER system::dynamic_module.module_call_active");
+                false
             }
 
             pub(crate) fn dynamic_module_collect_gc_roots(roots: &mut Vec<Value>, _heap_identity: usize) {
@@ -254,28 +256,52 @@ macro_rules! eval_absent_layer_slots {
                 absent_layer_assert_empty("ABSENT-LAYER system::dynamic_module.collect_gc_roots", roots.len() == before);
             }
 
+            /// Empty carried World state for an unlinked upper layer.
+            ///
+            /// This runtime has no `neovm-system` or `neovm-display` dependency,
+            /// so it cannot observe those layers' thread-locals. The carried slot is this
+            /// marker. A slot from any other registrar fails ASSERT-EMPTY.
+            struct AbsentLayerWorldState;
+
+            fn empty_world_state_placeholder() -> Box<dyn std::any::Any> {
+                Box::new(AbsentLayerWorldState)
+            }
+
+            fn empty_world_state_swap(marker: &'static str, slot: &mut dyn std::any::Any) {
+                absent_layer_assert_empty(marker, slot.is::<AbsentLayerWorldState>());
+            }
+
             pub(crate) fn sqlite_world_state_placeholder() -> Box<dyn std::any::Any> {
-                absent_layer_panic("ABSENT-LAYER system::sqlite.world_state_placeholder");
+                empty_world_state_placeholder()
             }
 
             pub(crate) fn sqlite_world_state_swap(slot: &mut dyn std::any::Any) {
-                absent_layer_panic("ABSENT-LAYER system::sqlite.world_state_swap");
+                empty_world_state_swap(
+                    "ABSENT-LAYER system::sqlite.world_state_swap (non-empty slot)",
+                    slot,
+                );
             }
 
             pub(crate) fn dbusbind_world_state_placeholder() -> Box<dyn std::any::Any> {
-                absent_layer_panic("ABSENT-LAYER system::dbusbind.world_state_placeholder");
+                empty_world_state_placeholder()
             }
 
             pub(crate) fn dbusbind_world_state_swap(slot: &mut dyn std::any::Any) {
-                absent_layer_panic("ABSENT-LAYER system::dbusbind.world_state_swap");
+                empty_world_state_swap(
+                    "ABSENT-LAYER system::dbusbind.world_state_swap (non-empty slot)",
+                    slot,
+                );
             }
 
             pub(crate) fn timefns_world_state_placeholder() -> Box<dyn std::any::Any> {
-                absent_layer_panic("ABSENT-LAYER system::timefns.world_state_placeholder");
+                empty_world_state_placeholder()
             }
 
             pub(crate) fn timefns_world_state_swap(slot: &mut dyn std::any::Any) {
-                absent_layer_panic("ABSENT-LAYER system::timefns.world_state_swap");
+                empty_world_state_swap(
+                    "ABSENT-LAYER system::timefns.world_state_swap (non-empty slot)",
+                    slot,
+                );
             }
 
             pub(crate) fn dbusbind_drain_events(ctx: &mut Context) -> Result<usize, Flow> {
@@ -291,43 +317,43 @@ macro_rules! eval_absent_layer_slots {
             }
 
             pub(crate) fn boot_ensure_startup_compat_variables(ctx: &mut Context) {
-                absent_layer_panic("ABSENT-LAYER core::boot.ensure_startup_compat_variables");
+                absent_layer_panic("ABSENT-LAYER core::boot.ensure_startup_compat_variables (no unit path: eval load/pdump bootstrap wrapper only)");
             }
 
             pub(crate) fn boot_clear_created_lisp_face(name: &str) {
-                absent_layer_panic("ABSENT-LAYER display::boot.clear_created_lisp_face");
+                absent_layer_panic("ABSENT-LAYER display::boot.clear_created_lisp_face (no unit path: bootstrap/pdump surface normalization only)");
             }
 
             pub(crate) fn boot_remove_face_new_frame_defaults_entry(ctx: &Context, name: &str) {
-                absent_layer_panic("ABSENT-LAYER display::boot.remove_face_new_frame_defaults_entry");
+                absent_layer_panic("ABSENT-LAYER display::boot.remove_face_new_frame_defaults_entry (no unit path: bootstrap/pdump surface normalization only)");
             }
 
             pub(crate) fn boot_restore_created_faces_from_table(rows: &[String]) {
-                absent_layer_panic("ABSENT-LAYER display::boot.restore_created_faces_from_table");
+                absent_layer_panic("ABSENT-LAYER display::boot.restore_created_faces_from_table (no unit path: clear_runtime_loader_state dump restore only)");
             }
 
             pub(crate) fn boot_gui_window_system_symbol() -> &'static str {
-                absent_layer_panic("ABSENT-LAYER display::boot.gui_window_system_symbol");
+                absent_layer_panic("ABSENT-LAYER display::boot.gui_window_system_symbol (no unit path: bootstrap restore/GUI keyboard forwarding only)");
             }
 
             pub(crate) fn boot_apply_post_image_init(ctx: &mut Context) {
-                absent_layer_panic("ABSENT-LAYER system::boot.apply_post_image_init");
+                absent_layer_panic("ABSENT-LAYER system::boot.apply_post_image_init (no unit path: finalize_cached_bootstrap_eval only)");
             }
 
             pub(crate) fn boot_apply_lread_constants(ctx: &mut Context) {
-                absent_layer_panic("ABSENT-LAYER core::boot.apply_lread_constants");
+                absent_layer_panic("ABSENT-LAYER core::boot.apply_lread_constants (no unit path: clear_runtime_loader_state bootstrap/pdump only)");
             }
 
             pub(crate) fn boot_install_host_environment_snapshot(ctx: &mut Context) {
-                absent_layer_panic("ABSENT-LAYER system::boot.install_host_environment_snapshot");
+                absent_layer_panic("ABSENT-LAYER system::boot.install_host_environment_snapshot (no unit path: post-pdump/loadup bootstrap only)");
             }
 
             pub(crate) fn boot_shell_file_name_install(ctx: &mut Context) {
-                absent_layer_panic("ABSENT-LAYER core::boot.shell_file_name_install");
+                absent_layer_panic("ABSENT-LAYER core::boot.shell_file_name_install (no unit path: loadup PreloadOnly bootstrap only)");
             }
 
             pub(crate) fn boot_shell_file_name_install_dump_default(ctx: &mut Context) {
-                absent_layer_panic("ABSENT-LAYER core::boot.shell_file_name_install_dump_default");
+                absent_layer_panic("ABSENT-LAYER core::boot.shell_file_name_install_dump_default (no unit path: loadup Dump bootstrap only)");
             }
 
             pub(crate) fn boot_seed_batch_startup_frame(ctx: &mut Context) -> FrameId {
@@ -335,19 +361,19 @@ macro_rules! eval_absent_layer_slots {
             }
 
             pub(crate) fn boot_init_frame_lisp_faces(frame: &mut Frame) {
-                absent_layer_panic("ABSENT-LAYER display::boot.init_frame_lisp_faces");
+                absent_layer_panic("ABSENT-LAYER display::boot.init_frame_lisp_faces (no unit path: display Frame constructor only)");
             }
 
             pub(crate) fn boot_prepare_runtime_faces(ctx: &mut Context, frame: FrameId) -> bool {
-                absent_layer_panic("ABSENT-LAYER display::boot.prepare_runtime_faces");
+                absent_layer_panic("ABSENT-LAYER display::boot.prepare_runtime_faces (no unit path: sync_runtime_faces_for_frame from display/layout)");
             }
 
             pub(crate) fn boot_sync_runtime_face_table(ctx: &mut Context, frame: FrameId) {
-                absent_layer_panic("ABSENT-LAYER display::boot.sync_runtime_face_table");
+                absent_layer_panic("ABSENT-LAYER display::boot.sync_runtime_face_table (no unit path: sync_runtime_faces_for_frame from display/layout)");
             }
 
             pub(crate) fn boot_ensure_lisp_face_id_property(ctx: &mut Context, name: &str) -> Result<(), Flow> {
-                absent_layer_panic("ABSENT-LAYER display::boot.ensure_lisp_face_id_property");
+                absent_layer_panic("ABSENT-LAYER display::boot.ensure_lisp_face_id_property (no unit path: Context::set_face_attribute from GUI startup only)");
             }
 
             pub(crate) fn boot_clear_font_cache_state() {
@@ -362,20 +388,20 @@ macro_rules! eval_absent_layer_slots {
                 absent_layer_panic("ABSENT-LAYER system::fileio.dispatch_file_handler");
             }
 
-            pub(crate) fn fileio_resolve_filename(ctx: &Context, name: &LispString) -> LispString {
-                absent_layer_panic("ABSENT-LAYER system::fileio.resolve_filename");
-            }
-
-            pub(crate) fn fileio_lock_file(ctx: &mut Context, file: &LispString) -> Result<Value, Flow> {
+            pub(crate) fn fileio_lock_file(ctx: &mut Context, file: Value) -> Result<Value, Flow> {
                 absent_layer_panic("ABSENT-LAYER system::fileio.lock_file");
             }
 
-            pub(crate) fn fileio_unlock_file(ctx: &mut Context, file: &LispString) -> Result<Value, Flow> {
+            pub(crate) fn fileio_unlock_file(ctx: &mut Context, file: Value) -> Result<Value, Flow> {
                 absent_layer_panic("ABSENT-LAYER system::fileio.unlock_file");
             }
 
+            pub(crate) fn fileio_unlink_file_path(path: &std::path::Path) -> std::io::Result<()> {
+                absent_layer_panic("ABSENT-LAYER system::fileio.unlink_file_path");
+            }
+
             pub(crate) fn terminal_handle_value() -> Value {
-                absent_layer_panic("ABSENT-LAYER display::terminal.handle_value");
+                absent_layer_panic("ABSENT-LAYER display::terminal.handle_value (no unit path: GUI MonitorsChanged input events only)");
             }
 
             pub(crate) fn terminal_delete_noelisp(ctx: &mut Context, id: u64) -> EvalResult {
@@ -387,20 +413,33 @@ macro_rules! eval_absent_layer_slots {
             }
 
             pub(crate) fn terminal_print_handle(_value: &Value) -> Option<String> {
+                // F-2: None is the exact answer only while the terminal
+                // registry is empty; a record can exist (ensure_terminal(7)),
+                // so assert the premise instead of documenting it.
+                let handle = terminal_current_registry_handle();
+                let empty = handle.borrow().terminals.is_empty();
+                absent_layer_assert_empty(
+                    "ABSENT-LAYER display::terminal.print_handle (non-empty terminal registry)",
+                    empty,
+                );
                 absent_layer_unlinked("ABSENT-LAYER display::terminal.print_handle");
                 None
             }
 
             pub(crate) fn terminal_configure_window_system_runtime(identity: neomacs_display_protocol::GraphicalDisplayIdentity) {
-                absent_layer_panic("ABSENT-LAYER display::terminal.configure_window_system_runtime");
+                absent_layer_panic("ABSENT-LAYER display::terminal.configure_window_system_runtime (no unit path: GUI keyboard-forwarding config only)");
             }
 
+            /// The unlinked display layer has no installed terminal TLS handle to forget.
             pub(crate) fn terminal_park_carrier_tls() {
-                absent_layer_panic("ABSENT-LAYER display::terminal.park_carrier_tls");
+                absent_layer_unlinked("ABSENT-LAYER display::terminal.park_carrier_tls");
             }
 
+            /// Display's fingerprint folds its installed registry heap identity, or
+            /// zero when no handle is installed. No display TLS can exist here, so
+            /// the absent identity is exactly zero; the fold itself is still required.
             pub(crate) fn terminal_carrier_tls_fingerprint(acc: &mut u64) {
-                absent_layer_panic("ABSENT-LAYER display::terminal.carrier_tls_fingerprint");
+                neovm_value::tls_fingerprint::mix(acc, 0);
             }
 
             pub(crate) fn terminal_reset_thread_locals() {
@@ -412,11 +451,14 @@ macro_rules! eval_absent_layer_slots {
             }
 
             pub(crate) fn terminal_world_state_placeholder() -> Box<dyn std::any::Any> {
-                absent_layer_panic("ABSENT-LAYER display::terminal.world_state_placeholder");
+                empty_world_state_placeholder()
             }
 
             pub(crate) fn terminal_swap_world_state(slot: &mut dyn std::any::Any) {
-                absent_layer_panic("ABSENT-LAYER display::terminal.swap_world_state");
+                empty_world_state_swap(
+                    "ABSENT-LAYER display::terminal.world_state_swap (non-empty slot)",
+                    slot,
+                );
             }
 
             pub(crate) fn terminal_live_terminal_ids() -> Vec<u64> {
@@ -435,8 +477,37 @@ macro_rules! eval_absent_layer_slots {
                 absent_layer_unlinked("ABSENT-LAYER display::terminal.install_registry_handle");
             }
 
+            /// Only display's TLS clone and native records change in the linked
+            /// implementation. The incoming lower registry is not mutated and
+            /// need not be empty; neither display destination can exist here.
             pub(crate) fn terminal_install_owner_registry_handle(handle: &TerminalRegistryHandle) {
-                absent_layer_panic("ABSENT-LAYER display::terminal.install_owner_registry_handle");
+                absent_layer_unlinked("ABSENT-LAYER display::terminal.install_owner_registry_handle");
+            }
+
+            /// Display's terminal slot is not linked. The local slot is never
+            /// installed, so the receipt is AlreadyInactive and retains the handle.
+            pub(crate) fn terminal_detach_registry(
+                handle: &TerminalRegistryHandle,
+            ) -> Result<
+                neovm_value::heap_registry::detachment::DetachedRegistry<
+                    $crate::emacs_core::eval::data::terminal_state::TerminalLispRegistry,
+                >,
+                neovm_value::heap_registry::detachment::RegistryDetachFailure<
+                    $crate::emacs_core::eval::data::terminal_state::TerminalLispRegistry,
+                >,
+            > {
+                // A local slot is never installed. No thread-local is added:
+                // the receipt is AlreadyInactive and retains the handle.
+                let slot = neovm_value::heap_registry::HeapRegistrySlot::new(
+                    $crate::emacs_core::eval::data::terminal_state::TerminalLispRegistry::default(),
+                );
+                // SAFETY: no display slot exists in this runtime.
+                unsafe {
+                    slot.detach(
+                        handle,
+                        $crate::emacs_core::eval::data::terminal_state::TerminalLispRegistry::default(),
+                    )
+                }
             }
 
             pub(crate) fn fontset_alias_alist_startup_value() -> Value {
@@ -455,12 +526,24 @@ macro_rules! eval_absent_layer_slots {
                 absent_layer_unlinked("ABSENT-LAYER display::fontset.reset");
             }
 
+            /// ASSERT-EMPTY: the unlinked display registry has no names or entries.
             pub(crate) fn fontset_snapshot() -> FontsetRegistrySnapshot {
-                absent_layer_panic("ABSENT-LAYER display::fontset.snapshot");
+                FontsetRegistrySnapshot {
+                    ordered_names: Vec::new(),
+                    alias_to_name: Vec::new(),
+                    fontsets: Vec::new(),
+                    generation: 0,
+                }
             }
 
             pub(crate) fn fontset_restore(snapshot: FontsetRegistrySnapshot) {
-                absent_layer_panic("ABSENT-LAYER display::fontset.restore");
+                absent_layer_assert_empty(
+                    "ABSENT-LAYER display::fontset.restore (non-empty registry)",
+                    snapshot.ordered_names.is_empty()
+                        && snapshot.alias_to_name.is_empty()
+                        && snapshot.fontsets.is_empty()
+                        && snapshot.generation == 0,
+                );
             }
 
             pub(crate) fn command_window_configuration_capture(ctx: &mut Context, args: Vec<Value>) -> EvalResult {
@@ -472,75 +555,60 @@ macro_rules! eval_absent_layer_slots {
             }
 
             pub(crate) fn command_run_redisplay_window_change_hooks(ctx: &mut Context) -> EvalResult {
-                absent_layer_panic("ABSENT-LAYER core::command.run_redisplay_window_change_hooks");
+                absent_layer_panic("ABSENT-LAYER core::command.run_redisplay_window_change_hooks (no unit path: command-loop redisplay and RedisplayHookOwnership::run)");
             }
 
             pub(crate) fn command_unwind_minibuffer_session(ctx: &mut Context, session: MinibufferSessionUnwind) -> EvalResult {
-                absent_layer_panic("ABSENT-LAYER core::command.unwind_minibuffer_session");
+                absent_layer_panic("ABSENT-LAYER core::command.unwind_minibuffer_session (no unit path: NativeUnwindAction::run from core read_minibuf)");
             }
 
             pub(crate) fn command_unwind_minibuffer_buffer(ctx: &mut Context, buffer: MinibufferBufferUnwind) -> EvalResult {
-                absent_layer_panic("ABSENT-LAYER core::command.unwind_minibuffer_buffer");
+                absent_layer_panic("ABSENT-LAYER core::command.unwind_minibuffer_buffer (no unit path: NativeUnwindAction::run from core read_minibuf)");
             }
 
             pub(crate) fn command_get_char_property(ctx: &mut Context, args: Vec<Value>) -> EvalResult {
-                absent_layer_panic("ABSENT-LAYER core::command.get_char_property");
-            }
-
-            pub(crate) fn command_try_completion(ctx: &mut Context, args: Vec<Value>) -> EvalResult {
-                absent_layer_panic("ABSENT-LAYER core::command.try_completion");
-            }
-
-            pub(crate) fn command_all_completions(ctx: &mut Context, args: Vec<Value>) -> EvalResult {
-                absent_layer_panic("ABSENT-LAYER core::command.all_completions");
-            }
-
-            pub(crate) fn command_test_completion(ctx: &mut Context, args: Vec<Value>) -> EvalResult {
-                absent_layer_panic("ABSENT-LAYER core::command.test_completion");
+                absent_layer_panic("ABSENT-LAYER core::command.get_char_property (no unit path: adjust_point_for_property from core command_loop_1)");
             }
 
             pub(crate) fn command_menu_bar_top_level_items(ctx: &Context) -> Vec<(Value, String)> {
-                absent_layer_panic("ABSENT-LAYER core::command.menu_bar_top_level_items");
+                absent_layer_panic("ABSENT-LAYER core::command.menu_bar_top_level_items (no unit path: display menu-bar navigation only)");
             }
 
             pub(crate) fn command_key_binding(ctx: &mut Context, args: Vec<Value>) -> EvalResult {
-                absent_layer_panic("ABSENT-LAYER core::command.key_binding");
+                absent_layer_panic("ABSENT-LAYER core::command.key_binding (no unit path: display menu shortcut resolver only)");
             }
 
             pub(crate) fn command_where_is_internal(ctx: &mut Context, args: Vec<Value>) -> EvalResult {
-                absent_layer_panic("ABSENT-LAYER core::command.where_is_internal");
-            }
-
-            pub(crate) fn window_tree_char_property_window_lookup(frames: Option<&FrameManager>, window: WindowId) -> WindowBufferLookup {
-                absent_layer_panic("ABSENT-LAYER display::window_tree.char_property_window_lookup");
+                absent_layer_panic("ABSENT-LAYER core::command.where_is_internal (no unit path: display menu shortcut resolver only)");
             }
 
             pub(crate) fn window_tree_window_resize_check(tree: &WindowTree, window: WindowId, direction: SplitDirection, size: WindowBodyCellSize) -> bool {
-                absent_layer_panic("ABSENT-LAYER display::window_tree.window_resize_check");
-            }
-
-            pub(crate) fn window_tree_window_resize_apply(tree: &mut WindowTree, window: WindowId, horizontal: bool, width: f32, height: f32) {
-                absent_layer_panic("ABSENT-LAYER display::window_tree.window_resize_apply");
+                absent_layer_panic("ABSENT-LAYER display::window_tree.window_resize_check (no unit path: redisplay mini-window staging only)");
             }
 
             pub(crate) fn window_tree_apply_mini_window_resize(frame: &mut Frame, resize: MiniWindowResize) {
-                absent_layer_panic("ABSENT-LAYER display::window_tree.apply_mini_window_resize");
+                absent_layer_panic("ABSENT-LAYER display::window_tree.apply_mini_window_resize (no unit path: redisplay mini-window preparation only)");
             }
 
             pub(crate) fn window_tree_frame_resize_pixelwise(frame: &mut Frame, buffers: &BufferManager, width: u32, height: u32) {
-                absent_layer_panic("ABSENT-LAYER display::window_tree.frame_resize_pixelwise");
+                absent_layer_panic("ABSENT-LAYER display::window_tree.frame_resize_pixelwise (no unit path: native GUI resize/open-frame sync only)");
             }
 
             pub(crate) fn window_tree_frame_parameter_entry(ctx: &mut Context, frame: Value, parameter: Value) -> EvalResult {
                 absent_layer_panic("ABSENT-LAYER display::window_tree.frame_parameter_entry");
             }
 
+            /// Display's FACE_ATTR_STATE slot cannot exist in this runtime;
+            /// parking only forgets that TLS clone, never the lower registry.
             pub(crate) fn xfaces_park_carrier_tls() {
-                absent_layer_panic("ABSENT-LAYER display::xfaces.park_carrier_tls");
+                absent_layer_unlinked("ABSENT-LAYER display::xfaces.park_carrier_tls");
             }
 
+            /// Display folds installed_heap_identity().unwrap_or(0). Its TLS
+            /// cannot exist here, so fold zero exactly once, without skipping it.
+            #[cfg(any(test, debug_assertions, feature = "test-support"))]
             pub(crate) fn xfaces_carrier_tls_fingerprint(acc: &mut u64) {
-                absent_layer_panic("ABSENT-LAYER display::xfaces.carrier_tls_fingerprint");
+                neovm_value::tls_fingerprint::mix(acc, 0);
             }
 
             pub(crate) fn xfaces_current_registry_handle() -> FontRegistryHandle {
@@ -555,6 +623,32 @@ macro_rules! eval_absent_layer_slots {
                 absent_layer_unlinked("ABSENT-LAYER display::xfaces.install_registry_handle");
             }
 
+            /// Display's face slot is not linked. The local slot is never
+            /// installed, so the receipt is AlreadyInactive and retains the handle.
+            pub(crate) fn xfaces_detach_registry(
+                handle: &FontRegistryHandle,
+            ) -> Result<
+                neovm_value::heap_registry::detachment::DetachedRegistry<
+                    $crate::emacs_core::eval::data::face_registry::FaceAttrState,
+                >,
+                neovm_value::heap_registry::detachment::RegistryDetachFailure<
+                    $crate::emacs_core::eval::data::face_registry::FaceAttrState,
+                >,
+            > {
+                // A local slot is never installed. No thread-local is added:
+                // the receipt is AlreadyInactive and retains the handle.
+                let slot = neovm_value::heap_registry::HeapRegistrySlot::new(
+                    $crate::emacs_core::eval::data::face_registry::FaceAttrState::default(),
+                );
+                // SAFETY: no display slot exists in this runtime.
+                unsafe {
+                    slot.detach(
+                        handle,
+                        $crate::emacs_core::eval::data::face_registry::FaceAttrState::default(),
+                    )
+                }
+            }
+
             pub(crate) fn timefns_reset() {
                 absent_layer_unlinked("ABSENT-LAYER system::timefns.reset");
             }
@@ -563,16 +657,8 @@ macro_rules! eval_absent_layer_slots {
                 absent_layer_unlinked("ABSENT-LAYER system::sqlite.reset");
             }
 
-            pub(crate) fn process_unlink(ctx: &mut Context, id: ProcessId) {
-                absent_layer_panic("ABSENT-LAYER system::process.unlink");
-            }
-
-            pub(crate) fn process_delete(ctx: &mut Context, id: ProcessId) -> bool {
-                absent_layer_panic("ABSENT-LAYER system::process.delete");
-            }
-
             pub(crate) fn process_open_channel(ctx: &mut Context, process: Value) -> Result<std::ffi::c_int, Flow> {
-                absent_layer_panic("ABSENT-LAYER system::process.open_channel");
+                absent_layer_panic("ABSENT-LAYER system::process.open_channel (no unit path: system dynamic-module loader only)");
             }
 
             pub(crate) fn process_print_handle(value: &Value) -> Option<String> {
@@ -584,67 +670,16 @@ macro_rules! eval_absent_layer_slots {
             }
 
             pub(crate) fn process_terminate_and_defer_reaping(ownership: &mut ChildOwnership, signal: i32) {
-                absent_layer_panic("ABSENT-LAYER system::process.terminate_and_defer_reaping");
-            }
-
-            pub(crate) fn select_handle(ctx: &mut Context) -> Option<SelectHandleToken> {
-                absent_layer_panic("ABSENT-LAYER system::process.select.handle");
-            }
-
-            pub(crate) fn select_notify(token: SelectHandleToken) {
-                absent_layer_panic("ABSENT-LAYER system::process.select.notify");
-            }
-
-            pub(crate) fn select_nudge(token: SelectHandleToken, destination: ControlDestination, nudge: ControlNudge) {
-                absent_layer_panic("ABSENT-LAYER system::process.select.nudge");
-            }
-
-            pub(crate) fn select_control_source(token: SelectHandleToken) -> Option<std::sync::Arc<ControlWake>> {
-                absent_layer_panic("ABSENT-LAYER system::process.select.control_source");
-            }
-
-            pub(crate) fn select_wait_until(token: SelectHandleToken, deadline: std::time::Instant) -> bool {
-                absent_layer_panic("ABSENT-LAYER system::process.select.wait_until");
-            }
-
-            pub(crate) fn select_arm(token: SelectHandleToken) -> SelectArm {
-                absent_layer_panic("ABSENT-LAYER system::process.select.arm");
-            }
-
-            pub(crate) fn select_wait_registered(token: SelectHandleToken, arm: SelectArmToken, deadline: std::time::Instant) -> bool {
-                absent_layer_panic("ABSENT-LAYER system::process.select.wait_registered");
-            }
-
-            pub(crate) fn select_cancel_arm(arm: SelectArmToken) {
-                absent_layer_panic("ABSENT-LAYER system::process.select.cancel_arm");
-            }
-
-            pub(crate) fn main_wait_prepare(ctx: &mut Context, deadline: std::time::Instant) -> MainWaitPreparation {
-                absent_layer_panic("ABSENT-LAYER system::process.main_wait.prepare");
-            }
-
-            pub(crate) fn main_wait_wait(token: NativeWaitToken, handoff: &mut MainNativeHandoff<'_>) -> std::io::Result<ControlWakeOutcome> {
-                absent_layer_panic("ABSENT-LAYER system::process.main_wait.wait");
-            }
-
-            pub(crate) fn main_wait_cancel(token: NativeWaitToken) {
-                absent_layer_panic("ABSENT-LAYER system::process.main_wait.cancel");
+                absent_layer_panic("ABSENT-LAYER system::process.terminate_and_defer_reaping (no unit path: ChildOwnership::Unreaped needs a system-spawned child)");
             }
 
             pub(crate) fn input_interrupt_for_input_event_if_requested(ctx: &mut Context, event: InputEvent) -> Result<bool, Flow> {
                 absent_layer_panic("ABSENT-LAYER system::input.interrupt_for_input_event_if_requested");
             }
 
-            pub(crate) fn input_os_signal_pending() -> bool {
-                absent_layer_panic("ABSENT-LAYER system::input.os_signal_pending");
-            }
-
+            /// ASSERT-EMPTY: only system's absent OS handler writes TERMINATION_SIGNAL.
             pub(crate) fn input_take_termination_signal() -> Option<i32> {
-                absent_layer_panic("ABSENT-LAYER system::input.take_termination_signal");
-            }
-
-            pub(crate) fn input_drain_pending_os_signals(ctx: &mut Context) -> Result<(), Flow> {
-                absent_layer_panic("ABSENT-LAYER system::input.drain_pending_os_signals");
+                None
             }
 
             /// UNLINKED: plain unit-runtime construction reaches this through
@@ -656,36 +691,15 @@ macro_rules! eval_absent_layer_slots {
             }
 
             pub(crate) fn input_drain_signal_wake_pipe(fd: i32) {
-                absent_layer_panic("ABSENT-LAYER system::input.drain_signal_wake_pipe");
+                absent_layer_panic("ABSENT-LAYER system::input.drain_signal_wake_pipe (no unit path: self-pipe read_fd is None, so the key cannot occur)");
             }
 
             pub(crate) fn call_interactively_resolve(ctx: &mut Context, plan: &mut CallInteractivelyPlan) -> Result<(Value, Vec<Value>), Flow> {
                 absent_layer_panic("ABSENT-LAYER core::call_interactively.resolve");
             }
 
-            pub(crate) fn case_tables_canon(ctx: &mut Context) -> Result<Value, Flow> {
-                absent_layer_panic("ABSENT-LAYER core::case_tables.canon");
-            }
-
-            pub(crate) fn case_tables_upcase(ctx: &mut Context) -> Result<Value, Flow> {
-                absent_layer_panic("ABSENT-LAYER core::case_tables.upcase");
-            }
-
-            pub(crate) fn case_tables_sync(_ctx: &mut Context) -> Result<(), Flow> {
-                absent_layer_unlinked("ABSENT-LAYER core::case_tables.sync");
-                CASE_TABLES_SYNC_OK
-            }
-
-            pub(crate) fn case_tables_standard(ctx: &mut Context) -> Result<Value, Flow> {
-                absent_layer_panic("ABSENT-LAYER core::case_tables.standard");
-            }
-
-            pub(crate) fn case_tables_override_for_current_buffer(ctx: &mut Context) -> Result<neovm_text::emacs_core::casetab::CaseTableOverride, Flow> {
-                absent_layer_panic("ABSENT-LAYER core::case_tables.override_for_current_buffer");
-            }
-
             pub(crate) fn buffer_kill_before(ctx: &mut Context, killed: neovm_edit::buffer::BufferId, killed_value: Value) -> Result<Option<neovm_edit::buffer::BufferId>, Flow> {
-                absent_layer_panic("ABSENT-LAYER core::buffer_kill.before");
+                absent_layer_panic("ABSENT-LAYER core::buffer_kill.before (no unit path: green_before_buffer_killed from core kill-buffer needs a parked green thread)");
             }
 
             pub(crate) fn kmacro_start(ctx: &mut Context, args: Vec<Value>) -> EvalResult {
@@ -709,19 +723,19 @@ macro_rules! eval_absent_layer_slots {
             }
 
             pub(crate) fn display_query_redisplay_idle_skip() -> bool {
-                absent_layer_panic("ABSENT-LAYER display::display_query.redisplay_idle_skip");
+                absent_layer_panic("ABSENT-LAYER display::display_query.redisplay_idle_skip (no unit path: command-loop redisplay only)");
             }
 
             pub(crate) fn display_query_mode_line_flow() -> bool {
-                absent_layer_panic("ABSENT-LAYER display::display_query.mode_line_flow");
+                absent_layer_panic("ABSENT-LAYER display::display_query.mode_line_flow (no unit path: command-loop mode-line policy only)");
             }
 
             pub(crate) fn display_query_face_realization() -> bool {
-                absent_layer_panic("ABSENT-LAYER display::display_query.face_realization");
+                absent_layer_panic("ABSENT-LAYER display::display_query.face_realization (no unit path: redisplay/command-loop face policy only)");
             }
 
             pub(crate) fn display_query_frame_tty_target(frame: &Frame) -> bool {
-                absent_layer_panic("ABSENT-LAYER display::display_query.frame_tty_target");
+                absent_layer_panic("ABSENT-LAYER display::display_query.frame_tty_target (no unit path: RowsObservation TTY admission only)");
             }
 
             pub(crate) fn display_window_ensure_selected_frame_id(frames: &mut FrameManager, buffers: &mut BufferManager) -> FrameId {
@@ -733,7 +747,7 @@ macro_rules! eval_absent_layer_slots {
             }
 
             pub(crate) fn display_window_window_body_dimensions(frames: &FrameManager, buffers: &BufferManager, frame: FrameId, window: WindowId) -> Result<(i64, i64), Flow> {
-                absent_layer_panic("ABSENT-LAYER display::display_window.window_body_dimensions");
+                absent_layer_panic("ABSENT-LAYER display::display_window.window_body_dimensions (no unit path: redisplay glyph-matrix adjustment only)");
             }
 
             pub(crate) fn display_window_resize_mini_window(ctx: &mut Context, args: Vec<Value>) -> EvalResult {
@@ -741,11 +755,15 @@ macro_rules! eval_absent_layer_slots {
             }
 
             pub(crate) fn display_window_update_auto_hscroll(ctx: &mut Context) {
-                absent_layer_panic("ABSENT-LAYER display::display_window.update_auto_hscroll");
+                absent_layer_panic("ABSENT-LAYER display::display_window.update_auto_hscroll (no unit path: redisplay/command-loop auto-hscroll only)");
             }
 
+            /// ASSERT-EMPTY (peer 5719): no display dependency means no fontset
+            /// registry can be observed or changed here. Fontset subrs still
+            /// refuse; fontset_snapshot() therefore has the same generation 0.
+            /// The linked registry's initial generation 1 is not an absent state.
             pub(crate) fn display_window_fontset_generation() -> u64 {
-                absent_layer_panic("ABSENT-LAYER display::display_window.fontset_generation");
+                0
             }
 
             pub(crate) fn display_window_window_domain_frame_of(domain: WindowDomain, frames: &FrameManager, window: WindowId) -> Option<FrameId> {
@@ -753,7 +771,7 @@ macro_rules! eval_absent_layer_slots {
             }
 
             pub(crate) fn display_window_window_regions_at(geometry: &PresentationGeometry, presentation: PresentationId, window: WindowId) -> Option<WindowRegions> {
-                absent_layer_panic("ABSENT-LAYER display::display_window.window_regions_at");
+                absent_layer_panic("ABSENT-LAYER display::display_window.window_regions_at (no unit path: GUI mouse-position descriptor only)");
             }
 
             pub(crate) fn display_window_motion_resolve(ctx: &mut Context, request: MotionRequest) -> Result<Option<MeasuredMotion>, Flow> {
@@ -781,15 +799,20 @@ macro_rules! eval_absent_layer_slots {
             }
 
             pub(crate) fn perf_record(op: PerfOp, elapsed: std::time::Duration) {
-                absent_layer_panic("ABSENT-LAYER system::perf.record");
+                absent_layer_panic("ABSENT-LAYER system::perf.record (no unit path: the unit SET has perf_enabled=false)");
             }
 
+            /// HOTPATH_STATE belongs only to the unlinked system layer; no
+            /// tracing state exists here to replace. The record hook still refuses.
             pub(crate) fn perf_reset() {
-                absent_layer_panic("ABSENT-LAYER system::perf.reset");
+                absent_layer_unlinked("ABSENT-LAYER system::perf.reset");
             }
 
+            /// The system folds op_events and twelve default-zero counters.
+            /// Its Instant is excluded, so absent state contributes exactly zero.
+            #[cfg(debug_assertions)]
             pub(crate) fn perf_fingerprint(acc: &mut u64) {
-                absent_layer_panic("ABSENT-LAYER system::perf.fingerprint");
+                neovm_value::tls_fingerprint::mix(acc, 0);
             }
 
             pub(crate) fn wait_service_input_pending_with_timers(ctx: &mut Context) -> Result<(), Flow> {
@@ -812,6 +835,10 @@ macro_rules! eval_absent_layer_slots {
                 absent_layer_panic("ABSENT-LAYER core::wait.wait_for_resize_ack_until");
             }
 
+            pub(crate) fn wait_for_duration_until_timer_deadline(ctx: &mut Context, duration: std::time::Duration, timer_deadline: $crate::emacs_core::eval::GnuTimerTimestamp) -> Result<(), Flow> {
+                absent_layer_panic("ABSENT-LAYER core::wait.wait_for_duration_until_timer_deadline");
+            }
+
             pub(crate) fn timer_next_ordinary_gnu_timer_timeout_before(ctx: &Context) -> Option<std::time::Duration> {
                 absent_layer_panic("ABSENT-LAYER core::timer.next_ordinary_gnu_timer_timeout_before");
             }
@@ -821,19 +848,19 @@ macro_rules! eval_absent_layer_slots {
             }
 
             pub(crate) fn frontend_apply_xwidget_frontend_event(ctx: &mut Context, event: &FrontendWebViewEvent) -> Result<bool, Flow> {
-                absent_layer_panic("ABSENT-LAYER system::frontend.apply_xwidget_frontend_event");
+                absent_layer_panic("ABSENT-LAYER system::frontend.apply_xwidget_frontend_event (no unit path: InputEvent::WebView needs a display frontend)");
             }
 
             pub(crate) fn display_service_compositor_scrolling_enabled(ctx: &Context, window: WindowId) -> bool {
-                absent_layer_panic("ABSENT-LAYER display::display_service.compositor_scrolling_enabled");
+                absent_layer_panic("ABSENT-LAYER display::display_service.compositor_scrolling_enabled (no unit path: command-loop redisplay_signature only)");
             }
 
             pub(crate) fn display_service_permits_compositor_pixel_scroll(ctx: &Context, window: WindowId) -> bool {
-                absent_layer_panic("ABSENT-LAYER display::display_service.permits_compositor_pixel_scroll");
+                absent_layer_panic("ABSENT-LAYER display::display_service.permits_compositor_pixel_scroll (no unit path: command-loop redisplay_signature only)");
             }
 
             pub(crate) fn display_service_redisplay_buffer_layout_inputs(ctx: &Context, buffer: BufferId) -> Option<BufferLayoutInputState> {
-                absent_layer_panic("ABSENT-LAYER display::display_service.redisplay_buffer_layout_inputs");
+                absent_layer_panic("ABSENT-LAYER display::display_service.redisplay_buffer_layout_inputs (no unit path: redisplay/command-loop signature only)");
             }
 
             pub(crate) fn file_notify_expand_file_name(ctx: &mut Context, args: Vec<Value>) -> EvalResult {

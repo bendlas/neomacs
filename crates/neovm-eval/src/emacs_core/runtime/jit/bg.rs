@@ -144,9 +144,13 @@ pub(crate) fn mode() -> BgMode {
     static MODE: OnceLock<BgMode> = OnceLock::new();
     *MODE.get_or_init(|| {
         let value = std::env::var("NEOVM_JIT_BG").ok();
-        // Unit tests assert what a tier-up installed by the call that
-        // triggered it, so unset they take the deterministic split
-        // (`sync`); `NEOVM_JIT_BG=on` runs them against the worker.
+        // Eval's own unit tests (`cfg(test)`) assert what a tier-up installed
+        // by the call that triggered it, so unset they take the deterministic
+        // split (`sync`); `NEOVM_JIT_BG=on` runs them against the worker.
+        // This injection stays `cfg(test)`. Core tests compile this crate with
+        // `test-support` and without `cfg(test)`, so an unarmed read there
+        // takes `parse_mode` (the production default). Widening the injection
+        // onto `test-support` would hide that default.
         #[cfg(test)]
         let value = value.or_else(|| Some("sync".to_owned()));
         let mode = parse_mode(value.as_deref());
@@ -730,6 +734,20 @@ pub(crate) enum Discard {
     Stale(DiscardReason),
 }
 
+/// A ready job that did not install. The unpublished leaf stays owned so a
+/// nested probe can retire it instead of dropping it under a live frame.
+pub(crate) struct DiscardedLeaf {
+    pub reason: Discard,
+    pub leaf: CompiledLeaf,
+}
+
+fn take_unpublished(job: &mut PendingJob, reason: Discard) -> DiscardedLeaf {
+    DiscardedLeaf {
+        reason,
+        leaf: job.leaf.take().expect("a pending job holds its leaf"),
+    }
+}
+
 /// Install a ready job: its leaf with the backend's entry, or why not.
 /// `rt` (the function's runtime, when the caller has it) gets its tier-up
 /// deferral back, so the dispatcher enters the leaf from the next call; a
@@ -744,7 +762,7 @@ pub(crate) fn install(
     mut job: Box<PendingJob>,
     rt: Option<&RuntimeState>,
     ctx: Option<&Context>,
-) -> Result<CompiledLeaf, Discard> {
+) -> Result<CompiledLeaf, DiscardedLeaf> {
     let out = job.cell.take_out().expect("install only a ready job");
     // An entry's own parked runtime stands in when the caller has none (an
     // idle drain): its hold is restored either way.
@@ -763,7 +781,10 @@ pub(crate) fn install(
             rt.defer_tier_up(heat.saturating_mul(2).max(heat.saturating_add(1)));
         }
         job.settle(Settled::Discarded(DiscardReason::Dropped));
-        return Err(Discard::Stale(DiscardReason::Dropped));
+        return Err(take_unpublished(
+            &mut job,
+            Discard::Stale(DiscardReason::Dropped),
+        ));
     }
     let calls = rt.map(|rt| {
         rt.defer_tier_up(job.saved_hold);
@@ -798,12 +819,15 @@ pub(crate) fn install(
         Err(err) => {
             tracing::debug!(target: "neovm_jit::bg", %err, "background backend failed");
             job.settle(Settled::Discarded(DiscardReason::Failed));
-            return Err(Discard::Rejected);
+            return Err(take_unpublished(&mut job, Discard::Rejected));
         }
     };
     if job.heap != neovm_value::tagged::gc::current_tagged_heap_identity() {
         job.settle(Settled::Discarded(DiscardReason::HeapChanged));
-        return Err(Discard::Stale(DiscardReason::HeapChanged));
+        return Err(take_unpublished(
+            &mut job,
+            Discard::Stale(DiscardReason::HeapChanged),
+        ));
     }
     if let Some(ctx) = ctx {
         let epoch = ctx.obarray.function_epoch();
@@ -818,7 +842,10 @@ pub(crate) fn install(
             let id = job.id;
             EPOCH_DISCARDS.with(|m| *m.borrow_mut().entry(id).or_default() += 1);
             job.settle(Settled::Discarded(DiscardReason::EpochMoved));
-            return Err(Discard::Stale(DiscardReason::EpochMoved));
+            return Err(take_unpublished(
+                &mut job,
+                Discard::Stale(DiscardReason::EpochMoved),
+            ));
         }
         // The proven-fresh re-arm: a slot the front armed at an older epoch
         // whose binding still is the one it speculated on is current. The
@@ -1175,14 +1202,16 @@ fn backend_in_line(class: JobClass, insts: u64) -> bool {
 /// `NEOVM_JIT_BG_INLINE_INSTS`: the largest function (CLIF instructions)
 /// whose OSR, first-sight or entry backend runs in line under
 /// `NEOVM_JIT_BG=on` (default [`INLINE_INSTS`]; `0` defers every backend).
-/// Unit tests read it as `0` unless they pin it: a test that forces the
-/// worker exercises the deferred route whatever its function's size.
+/// An unarmed test read returns that production knob. A test that needs the
+/// deferred route pins `Some(0)`.
 fn in_line_insts() -> u64 {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     {
-        INLINE_INSTS_TEST.with(Cell::get).unwrap_or(0)
+        INLINE_INSTS_TEST
+            .with(Cell::get)
+            .unwrap_or_else(in_line_insts_knob)
     }
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-support")))]
     {
         in_line_insts_knob()
     }
@@ -1321,16 +1350,16 @@ pub(crate) fn quiesce_for_test(timeout: std::time::Duration) -> bool {
 
 /// Keep the workers from taking jobs until the guard drops (tests): jobs
 /// queue up, so a test can act while they are known not to have started.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn hold_workers_for_test() -> WorkerHold {
     queue::pool().set_held(true);
     WorkerHold(())
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) struct WorkerHold(());
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl Drop for WorkerHold {
     fn drop(&mut self) {
         queue::pool().set_held(false);
@@ -1466,7 +1495,7 @@ pub(crate) fn stress_enabled() -> bool {
 static STRESS_TEST: AtomicU8 = AtomicU8::new(0);
 
 /// Force the stress soak on or off for the whole process (tests).
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn force_stress_for_test(on: Option<bool>) {
     STRESS_TEST.store(
         match on {
@@ -1492,6 +1521,13 @@ pub(crate) fn stress_mix(seq: u64) -> u64 {
 /// that must out-probe a late install derives its bound from this one
 /// definition.
 const STRESS_PROBE_SKIP_MAX: NonZeroU8 = NonZeroU8::new(4).unwrap();
+
+/// The skip bound the re-homed soak derives its install-probe count from.
+/// The const stays private.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn stress_probe_skip_max_for_test() -> NonZeroU8 {
+    STRESS_PROBE_SKIP_MAX
+}
 
 /// Probes a finished job of `seq` still reads as running under stress.
 fn stress_probe_skips(seq: u64) -> u8 {
@@ -1532,10 +1568,23 @@ pub(crate) fn take_served_for_test() -> Vec<(JobClass, u64, bool)> {
 }
 
 /// Pin [`in_line_insts`] for this thread (tests only); `None` returns to
-/// the tests' `0`.
-#[cfg(test)]
+/// the production knob ([`in_line_insts_knob`], default [`INLINE_INSTS`]).
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn force_inline_insts_for_test(limit: Option<u64>) {
     INLINE_INSTS_TEST.with(|c| c.set(limit));
+}
+
+/// Effective [`mode`] name (`legacy`, `sync`, or `on`). Tests only.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn bg_mode_name_for_test() -> &'static str {
+    let name: &'static str = mode().into();
+    name
+}
+
+/// Effective [`in_line_insts`]. An unarmed thread reads the production knob.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn in_line_insts_for_test() -> u64 {
+    in_line_insts()
 }
 
 /// Cap the queue at `cap` jobs for pushes and admissions from this thread
@@ -1574,7 +1623,7 @@ pub(crate) fn publish_held_for_test() -> usize {
 /// to the environment's. A forced mode also pins `NEOVM_JIT_BG_STRESS` off
 /// (unless a test forced it itself), so a test's installs happen where it
 /// expects them whatever soak the environment runs.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn force_mode_for_test(mode: Option<BgMode>) {
     MODE_TEST_OVERRIDE.with(|c| c.set(mode));
     let (from, to) = if mode.is_some() { (0, 1) } else { (1, 0) };
@@ -1650,10 +1699,6 @@ mod soak_tests;
 mod mutator_tests;
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
-#[path = "bg/tests/hof_credit_test.rs"]
-mod hof_credit_tests;
-
-#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 #[path = "bg/tests/inline_size_test.rs"]
 mod inline_size_tests;
 
@@ -1708,3 +1753,6 @@ pub(crate) fn carrier_tls_fingerprint(h: &mut u64) {
     neovm_value::tls_fingerprint::mix(h, PENDING_IDS.with(|slot| slot.borrow().len() as u64));
     neovm_value::tls_fingerprint::mix_debug(h, STATS.with(|slot| slot.get()));
 }
+
+/// Cold source-only background metadata retention.
+pub(crate) mod source_suspension;

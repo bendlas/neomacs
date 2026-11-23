@@ -53,7 +53,7 @@ fn done() {
 #[test]
 fn jit_bg_pending_osr_transfers_at_a_later_wrap() {
     deferred_install();
-    let mut ctx = Context::new();
+    let mut ctx = Context::new(crate::test_utils::unit_runtime());
     let f = counting_loop();
     let (before, enqueued) = (
         transfers(),
@@ -75,7 +75,7 @@ fn jit_bg_pending_osr_transfers_at_a_later_wrap() {
 fn jit_bg_pending_osr_never_latches_the_frame() {
     deferred_install();
     hold_publish_for_test(true);
-    let mut ctx = Context::new();
+    let mut ctx = Context::new(crate::test_utils::unit_runtime());
     let f = counting_loop();
     let (before, waits) = (transfers(), stats_snapshot().osr_waits);
     assert_eq!(count(&mut ctx, &f, 100_000), Value::make_int(100_000));
@@ -97,7 +97,7 @@ fn jit_bg_pending_osr_never_latches_the_frame() {
 fn jit_bg_pending_osr_is_rooted_and_evicted_with_its_source() {
     deferred_install();
     hold_publish_for_test(true);
-    let mut ctx = Context::new();
+    let mut ctx = Context::new(crate::test_utils::unit_runtime());
     let f = counting_loop();
     assert_eq!(count(&mut ctx, &f, 1_000), Value::make_int(1_000));
     let id = f.jit_runtime().compiled_id().expect("id");
@@ -119,52 +119,13 @@ fn jit_bg_worker_osr_transfers_while_the_loop_runs() {
     force_inline_insts_for_test(Some(0));
     force_osr_for_test(true);
     force_deopt_for_test(false);
-    let mut ctx = Context::new();
+    let mut ctx = Context::new(crate::test_utils::unit_runtime());
     let f = counting_loop();
     let before = transfers();
     assert_eq!(count(&mut ctx, &f, 20_000_000), Value::make_int(20_000_000));
     assert_eq!(transfers() - before, 1, "the loop moved to native code");
     assert!(stats_snapshot().installed[JobClass::Osr as usize] >= 1);
     force_inline_insts_for_test(None);
-    force_osr_for_test(false);
-    force_mode_for_test(None);
-}
-
-/// T-O2: a hot loop that calls a frame-watching callee shows the same
-/// frames before its OSR leaf is installed (interpreted) and after (native).
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-#[test]
-fn jit_bg_osr_install_keeps_the_frames() {
-    crate::test_utils::init_test_tracing();
-    let mut ev = crate::test_utils::runtime_startup_context();
-    ev.eval_str(
-        r#"(progn
-  (defvar neovm--bgo-seen nil)
-  (defun neovm--bgo-probe (i)
-    (when (memq i '(3 1999997))
-      (push (list i (backtrace-frame 1 'neovm--bgo-probe)) neovm--bgo-seen))
-    1)
-  (defun neovm--bgo-loop (n)
-    (let ((i 0) (s 0))
-      (while (< i n) (setq s (+ s (neovm--bgo-probe i))) (setq i (1+ i)))
-      s))
-  (byte-compile 'neovm--bgo-probe)
-  (byte-compile 'neovm--bgo-loop))"#,
-    )
-    .expect("defined");
-    force_mode_for_test(Some(BgMode::Threaded));
-    force_osr_for_test(true);
-    force_deopt_for_test(false);
-    let before = transfers();
-    let got = ev.eval_str("(neovm--bgo-loop 2000000)").expect("runs");
-    assert_eq!(got, Value::make_int(2_000_000));
-    assert_eq!(transfers() - before, 1, "the loop moved to native code");
-    let seen = ev.eval_str("(reverse neovm--bgo-seen)").expect("seen");
-    assert_eq!(
-        crate::emacs_core::print::print_value(&seen),
-        "((3 (t neovm--bgo-loop 2000000)) (1999997 (t neovm--bgo-loop 2000000)))",
-        "the same caller frame interpreted and native"
-    );
     force_osr_for_test(false);
     force_mode_for_test(None);
 }

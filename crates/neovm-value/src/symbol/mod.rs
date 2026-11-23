@@ -57,9 +57,7 @@ pub enum CanonicalWrite {
     /// The cell is a thread projection: the owner-aware caller routes it.
     Projected,
 }
-#[cfg(any(test, feature = "test-support"))]
 pub(crate) use cell::plist_epoch;
-pub(crate) use cell::store_plist_head;
 use cell::{ArmMut, CellWrite, MarkGate, RevealedCell, read_symbol_children};
 #[doc(hidden)]
 pub use cell::{
@@ -67,6 +65,9 @@ pub use cell::{
     LISP_SYMBOL_INTERNED_GLOBAL_OFFSET, LISP_SYMBOL_SIZE, LISP_SYMBOL_VAL_OFFSET, ValueCell,
 };
 pub use cell::{LispSymbol, SymbolFlags};
+pub(crate) use cell::{
+    PlistStore, store_construction_plist_head, store_plist_head, store_runtime_plist_head,
+};
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) use fn_stamps::force_fn_stamps_for_test;
 pub use function_cell_observer::FunctionCellObserver;
@@ -338,15 +339,6 @@ impl BufferlessValue {
         match self {
             Self::Global(value) | Self::DefaultOfLocalized(value) => Some(value),
             Self::PerBufferSlot | Self::Void => None,
-        }
-    }
-
-    /// Only the arm that agrees with GNU unconditionally.
-    #[must_use]
-    pub fn global_only(self) -> Option<Value> {
-        match self {
-            Self::Global(value) => Some(value),
-            Self::DefaultOfLocalized(_) | Self::PerBufferSlot | Self::Void => None,
         }
     }
 }
@@ -649,17 +641,6 @@ impl SetInternalBind {
     }
 }
 
-/// Stub for GNU `let_shadows_buffer_binding_p`
-/// (`src/eval.c:3559-3577`). Returns `true` if the symbol is
-/// currently `let`-bound to a buffer-local binding shadowing the
-/// per-buffer slot.
-///
-/// Phase 5 stub: always `false`. Phase 7 wires this against the
-/// specpdl `LET_LOCAL` records.
-pub fn let_shadows_buffer_binding_p(_sym_id: SymId) -> bool {
-    false
-}
-
 /// Reasons [`Obarray::make_variable_alias`] can fail. Mirrors the
 /// `xsignal` callsites in GNU `Fdefvaralias` (`src/eval.c:631-726`).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -918,8 +899,7 @@ impl CanonicalDispatchCells {
     }
 
     #[inline(always)]
-    #[cfg_attr(feature = "test-support", visibility::make(pub))]
-    pub(crate) fn function_epoch(&self) -> u64 {
+    pub fn function_epoch(&self) -> u64 {
         self.function_epoch.load(Ordering::Acquire)
     }
 
@@ -937,15 +917,8 @@ impl CanonicalDispatchCells {
         DebuggerDescriptor(self.debug_on_next_call_cell_ref())
     }
 
-    #[cfg(feature = "jit")]
     #[inline(always)]
-    pub(crate) fn function_epoch_exclusive(&mut self) -> u64 {
-        *self.function_epoch.get_mut()
-    }
-
-    #[inline(always)]
-    #[cfg_attr(feature = "test-support", visibility::make(pub))]
-    pub(crate) fn debug_on_next_call_armed_fast(&self) -> bool {
+    pub fn debug_on_next_call_armed_fast(&self) -> bool {
         self.debug_on_next_call_cell_ref().get()
     }
 
@@ -1005,6 +978,13 @@ pub struct Obarray {
     /// Bumped whenever global-obarray MEMBERSHIP changes (mark/clear);
     /// keys the completion bucket-order cache below.
     members_epoch: u64,
+    /// Global members in the order they entered this obarray, i.e. GNU's
+    /// `intern_sym` call order. GNU's bucket chains are LIFO pushes, so
+    /// completion order is this order reversed within a hash bucket; slot
+    /// order (creation order) agrees with it only when every symbol is marked
+    /// at creation, which the boot sequence does not guarantee. Append-only in
+    /// steady state; `unintern` is the only removal.
+    member_order: Vec<SymId>,
     /// Memoized GNU-bucket-order symbol list for completion over the
     /// global obarray: try-completion/all-completions re-derive the same
     /// ~30k-symbol hash+sort per call (a bootstrap hotspot). Completion owns
@@ -1080,6 +1060,31 @@ pub enum FunctionCellSnapshot {
 pub enum SymbolPlistSnapshot {
     NoEntries,
     Entries(Value),
+}
+
+/// Iterator behind [`Obarray::global_member_ids`]: the recorded membership
+/// order when it is complete, otherwise the reconciled copy.
+enum GlobalMemberIds<'a> {
+    Recorded(std::iter::Copied<std::slice::Iter<'a, SymId>>),
+    Reconciled(std::vec::IntoIter<SymId>),
+}
+
+impl Iterator for GlobalMemberIds<'_> {
+    type Item = SymId;
+
+    fn next(&mut self) -> Option<SymId> {
+        match self {
+            Self::Recorded(iter) => iter.next(),
+            Self::Reconciled(iter) => iter.next(),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Recorded(iter) => iter.size_hint(),
+            Self::Reconciled(iter) => iter.size_hint(),
+        }
+    }
 }
 
 /// See [`Obarray::completion_order_cache`].
@@ -1400,14 +1405,6 @@ impl SymbolChunks {
         }
     }
 
-    /// Whether slot `idx`'s chunk holds a stamp array (tests).
-    #[cfg(any(test, feature = "test-support"))]
-    fn chunk_has_fn_stamps(&self, idx: usize) -> bool {
-        self.sides
-            .get(idx >> 12)
-            .is_some_and(|side| side.has_stamps())
-    }
-
     /// Capture the start-of-cycle scan parts for the Stage 1b concurrent obarray
     /// scan: per existing chunk, its slots-array base pointer + its seqlock pointer,
     /// plus the logical live-slot count. The chunk arrays and seq boxes never move
@@ -1708,6 +1705,7 @@ impl Clone for Obarray {
             // starts unresolved rather than pointing at the source's cell.
             dispatch_cells: CanonicalDispatchCells::new(FunctionEpoch(self.function_epoch())),
             members_epoch: self.members_epoch,
+            member_order: self.member_order.clone(),
             completion_order_cache: std::sync::Mutex::new(None),
             blvs,
             value_fwds,
@@ -1926,6 +1924,8 @@ impl Obarray {
         }
         self.global_member_count += 1;
         self.members_epoch += 1;
+        // GNU's `intern_sym` push order; completion reverses it per bucket.
+        self.member_order.push(id);
     }
 
     fn clear_global_member(&mut self, id: SymId) -> bool {
@@ -1939,6 +1939,10 @@ impl Obarray {
         sym.set_interned(SymbolInterned::Uninterned);
         self.global_member_count = self.global_member_count.saturating_sub(1);
         self.members_epoch += 1;
+        // Membership order is an append-only history in steady state; only
+        // `unintern` removes an entry, and the remaining relative order is
+        // GNU's (the chain keeps the order of the surviving pushes).
+        self.member_order.retain(|member| *member != id);
         true
     }
 
@@ -2014,6 +2018,7 @@ impl Obarray {
             global_member_count: 0,
             dispatch_cells: CanonicalDispatchCells::new(FunctionEpoch(0)),
             members_epoch: 0,
+            member_order: Vec::new(),
             completion_order_cache: std::sync::Mutex::new(None),
             blvs: Vec::new(),
             value_fwds: Vec::new(),
@@ -2036,32 +2041,81 @@ impl Obarray {
         ob
     }
 
-    /// Give this obarray GNU's initial DEFSYM membership: `init_obarray`
-    /// interns every well-known spelling at startup, so `intern-soft` and
-    /// `mapatoms` see them before Lisp names them (GNU 31.1 oracle:
-    /// tmp/jitcall15/gnu-obarray-probe.el). The predicate re-checks
-    /// canonicality, so a table spelling uninterned before this obarray was
-    /// created is not resurrected. Callers that model a pre-GNU image (the
-    /// legacy dump fixture) deliberately skip it.
+    /// Give this obarray GNU's initial obarray membership. Two tables, in
+    /// GNU's order:
+    ///
+    /// 1. `init_obarray_once` (`src/lread.c:5193-5203`) interns every spelling
+    ///    a build compiles into `defsym_name[]`, in make-docfile order (in
+    ///    31.1 `DEFSYM` is only a marker for the generated table,
+    ///    `src/lisp.h:2395`), with no function cell, no value and an empty
+    ///    plist. That table for this platform is `gnu_defsyms.generated.rs`.
+    ///    It comes first because the obarray's chain order - and therefore
+    ///    completion order - is this insertion order.
+    /// 2. The fixed-spelling `WellKnown` table, whose ids are compile-time
+    ///    constants used by the rest of the port; it adds only the spellings
+    ///    the first table does not already carry.
+    ///
+    /// `intern-soft` and `mapatoms` see all of them before Lisp names them
+    /// (GNU 31.1 oracle: tmp/jitcall15/gnu-obarray-probe.el). The predicate
+    /// re-checks canonicality, so a table spelling uninterned before this
+    /// obarray was created is not resurrected. Callers that model a pre-GNU
+    /// image (the legacy dump fixture) deliberately skip it.
     #[doc(hidden)]
     pub fn seed_well_known_members(&mut self) {
+        for (name, gate) in crate::intern::gnu_defsyms_generated::GNU_DEFSYMS {
+            if gate.is_active() {
+                let id = crate::intern::intern(name);
+                self.ensure_global_member_if_canonical(id);
+            }
+        }
+        // Then the literal `intern_c_string`/`intern` spellings GNU's
+        // `syms_of_*` code interns directly (font tables, Fprovide names,
+        // menu and DND tables, ...), in the generated source order.
+        for (name, gate) in crate::intern::gnu_defsyms_generated::GNU_C_INTERNS {
+            if gate.is_active() {
+                let id = crate::intern::intern(name);
+                self.ensure_global_member_if_canonical(id);
+            }
+        }
+        // Then the DEFUN subr names every compiled GNU object interns through
+        // `defsubr`; the port declines a few of those subrs, and GNU's
+        // obarray still carries their names (members with no function).
+        for (name, gate) in crate::intern::gnu_defsyms_generated::GNU_C_DEFUNS {
+            if gate.is_active() {
+                let id = crate::intern::intern(name);
+                self.ensure_global_member_if_canonical(id);
+            }
+        }
         for symbol in crate::intern::WellKnown::VARIANTS {
+            // A fixed id is not membership: GNU's build only interns the
+            // spellings its compiled `defsym_name[]` carries, so a spelling
+            // whose sources this profile does not compile (`fontsize` on
+            // Linux) keeps its id but stays out of the obarray.
+            if crate::intern::is_gnu_defsym_spelling_absent_for_this_profile(symbol.name()) {
+                continue;
+            }
             self.ensure_global_member_if_canonical(symbol.id());
         }
     }
 
-    /// Intern a symbol: look up by name, creating if absent.
-    /// Returns the symbol name (which is the key for identity).
-    pub fn intern(&mut self, name: &str) -> String {
+    /// GNU `intern`: the symbol named NAME as a member of this obarray,
+    /// created if absent.
+    ///
+    /// This is the member-producing funnel. The free
+    /// [`crate::intern::intern`] resolves a canonical name id without
+    /// touching any obarray; a symbol created only that way is not
+    /// Lisp-visible and must come through here (or
+    /// `make_uninterned_symbol` where GNU uses `make-symbol`).
+    pub fn intern_member(&mut self, name: &str) -> SymId {
         let id = intern(name);
         self.ensure_symbol_id(id);
         self.mark_global_member(id);
-        name.to_string()
+        id
     }
 
     /// Intern a symbol from an exact Lisp-string name, preserving raw
     /// unibyte and multibyte storage.
-    pub fn intern_lisp_string(&mut self, name: &LispString) -> SymId {
+    pub fn intern_member_lisp_string(&mut self, name: &LispString) -> SymId {
         let id = intern_lisp_string(name);
         self.ensure_symbol_id(id);
         self.mark_global_member(id);
@@ -2070,9 +2124,13 @@ impl Obarray {
 
     /// Intern a symbol from a Lisp string OBJECT, which becomes the symbol's
     /// name when this call creates it -- GNU `intern`. Use this rather than
-    /// [`Self::intern_lisp_string`] whenever the name came from Lisp, so
+    /// [`Self::intern_member_lisp_string`] whenever the name came from Lisp,
+    /// so
     /// `symbol-name` gives that object back with its text properties.
-    pub fn intern_lisp_value(&mut self, name_value: crate::tagged::value::TaggedValue) -> SymId {
+    pub fn intern_member_lisp_value(
+        &mut self,
+        name_value: crate::tagged::value::TaggedValue,
+    ) -> SymId {
         let id = crate::intern::intern_lisp_value(name_value);
         self.ensure_symbol_id(id);
         self.mark_global_member(id);
@@ -2127,14 +2185,6 @@ impl Obarray {
         self.slot(id).filter(|sym| sym.interned_global)
     }
 
-    /// Get symbol data (mutable). Crate-private: cross-crate mutation goes
-    /// through the signed narrow routes (AUTHORITY-ITEMS), never a raw
-    /// borrow of the symbol cell.
-    pub(crate) fn get_mut(&mut self, name: &str) -> Option<&mut LispSymbol> {
-        let id = lookup_interned(name)?;
-        self.slot_mut(id).filter(|sym| sym.interned_global)
-    }
-
     /// Ensure symbol storage exists for an arbitrary symbol id.
     pub fn ensure_symbol_id(&mut self, id: SymId) -> &mut LispSymbol {
         self.ensure_slot(id)
@@ -2160,8 +2210,8 @@ impl Obarray {
     }
 
     /// Restore the dump-carried per-symbol flags without handing out the
-    /// symbol cell. This is the ONE cross-crate route for pdump restore
-    /// (`PROMOTION-LEDGER.tsv`), and it can only set the three flags the image
+    /// symbol cell. This is the ONE cross-crate route for pdump restore, and
+    /// it can only set the three flags the image
     /// carries; the raw by-id accessor stays crate-private.
     #[doc(hidden)]
     pub fn restore_dumped_symbol_flags(
@@ -2191,57 +2241,6 @@ impl Obarray {
     #[inline]
     pub fn canonical_value_by_name(&self, access: CanonicalAccess, name: &str) -> Option<Value> {
         self.canonical_value(access, intern(name))
-    }
-
-    /// GNU's `Vfoo` / `foo` / `BVAR (current_buffer, foo)` -- the one spelling
-    /// for "what the C code reads here", given the buffer that is current.
-    ///
-    /// GNU needs no such helper because it has no choice to make: the swap-in
-    /// has already put `current_buffer`'s binding in the cell the C code
-    /// dereferences (`src/data.c:1573-1603`), and a `DEFVAR_PER_BUFFER` name
-    /// is only ever spelled `BVAR (current_buffer, ...)`. This port keeps the
-    /// two places apart, so a Rust site has to name the buffer -- and the
-    /// sites that could not were ledger 191's class.
-    ///
-    /// A `struct buffer` slot wins over the obarray unconditionally: for an
-    /// always-local slot it *is* the value, and for a conditional slot GNU's
-    /// `set-default` propagation leaves the live default in that same slot, so
-    /// reading it is right in both cases. `set_default_internal`'s
-    /// `BUFFER_OBJFWDP` arm calls `set_per_buffer_default` (`src/buffer.h:1627`)
-    /// and then walks `FOR_EACH_LIVE_BUFFER` writing the new default into every
-    /// buffer whose `PER_BUFFER_VALUE_P` is clear (`src/data.c:2087-2114`).
-    ///
-    /// `indent::dynamic_buffer_or_global_symbol_value` is the older, identical
-    /// reader; it lives in a file ledger 195 owns, so collapsing the two is
-    /// owed rather than done here (ledger 196).
-    pub fn canonical_value_in_buffer<B: BufferLocalView>(
-        &self,
-        access: CanonicalAccess,
-        buf: Option<&B>,
-        name: &str,
-    ) -> Option<Value> {
-        self.canonical_value_in_buffer_id(access, buf, intern(name))
-    }
-
-    /// [`Self::canonical_value_in_buffer`] by identity.
-    ///
-    /// The `local_var_alist` lookup is gated on [`Self::is_localized`]: a
-    /// symbol no buffer has ever localised can have no alist entry (every
-    /// insertion path marks it `Localized` first), so the walk would only ever
-    /// answer `None`. That keeps this reader roughly the cost of
-    /// [`Self::symbol_value_copied`] on the overwhelmingly common global path, which
-    /// matters where a caller reads a dozen names at once -- the `print-*`
-    /// family, for one.
-    pub fn canonical_value_in_buffer_id<B: BufferLocalView>(
-        &self,
-        _access: CanonicalAccess,
-        buf: Option<&B>,
-        id: SymId,
-    ) -> Option<Value> {
-        match self.buffer_value(buf, id) {
-            Some(value) => Some(value),
-            None => self.canonical_value(CanonicalAccess::STORAGE, id),
-        }
     }
 
     /// [`Self::canonical_value_in_buffer_id`]'s read, with PROJECTED
@@ -2277,18 +2276,6 @@ impl Obarray {
             return Some(value);
         }
         self.value_with(id, projected)
-    }
-
-    /// BUF's slot or local binding of ID, if it has one. A plain match, not
-    /// a closure for the global read: LLVM outlined that closure, storing
-    /// its captures on every call.
-    #[inline(always)]
-    fn buffer_value<B: BufferLocalView>(&self, buf: Option<&B>, id: SymId) -> Option<Value> {
-        let buf = buf?;
-        if let Some(value) = Self::buffer_slot_value(buf, id) {
-            return Some(value);
-        }
-        buf.local_binding(id, self.is_localized(id))
     }
 
     /// BUF's `struct buffer` slot of ID, when ID names one.
@@ -2828,7 +2815,8 @@ impl Obarray {
     /// (`src/data.c:2112-2140`).  In the localized case GNU's swap-in leaves
     /// the current buffer's value in that same cell, so the cell is still the
     /// right thing to read.
-    pub fn bool_forwarder(&self, id: SymId) -> Option<&'static crate::forward::LispBoolFwd> {
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    pub(crate) fn bool_forwarder(&self, id: SymId) -> Option<&'static crate::forward::LispBoolFwd> {
         match self.slot(id)?.value_cell() {
             ValueCell::Forwarded(fwd) => fwd.as_bool_fwd(),
             ValueCell::Localized(_) => self.blv(id)?.fwd?.as_bool_fwd(),
@@ -2909,8 +2897,7 @@ impl Obarray {
     /// cell is unresolved (the stand-in reads armed), which only sends the
     /// caller to the reference path that resolves it; see the field.
     #[inline(always)]
-    #[cfg_attr(feature = "test-support", visibility::make(pub))]
-    pub(crate) fn debug_on_next_call_armed_fast(&self) -> bool {
+    pub fn debug_on_next_call_armed_fast(&self) -> bool {
         self.debug_on_next_call_cell_ref().get()
     }
 
@@ -4080,12 +4067,6 @@ impl Obarray {
             && self.symbols.fn_unchanged_since(Self::slot_index(id), since)
     }
 
-    /// Test hook: whether `id`'s chunk has allocated its stamp array.
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn chunk_has_fn_stamps_for_test(&self, id: SymId) -> bool {
-        self.symbols.chunk_has_fn_stamps(Self::slot_index(id))
-    }
-
     /// A specific function `id` was redefined (cell write / fmakunbound): bump the
     /// epoch (the coarse "any binding may have changed" signal JIT call
     /// speculation re-arms on). When JIT is enabled, also evict the JIT cache
@@ -4254,53 +4235,6 @@ impl Obarray {
         }
     }
 
-    /// [`Self::makunbound_canonical`] for the owner-aware API: a thread
-    /// projection answers [`CanonicalWrite::Projected`] from the forwarded
-    /// arm, which leaves every forwarder as it is.
-    #[inline(always)]
-    #[doc(hidden)]
-    pub fn makunbound_canonical_routed(&mut self, id: SymId) -> CanonicalWrite {
-        self.ensure_global_member_if_canonical(id);
-        let target = self.resolve_alias_for_write(id);
-        if self
-            .slot(target)
-            .is_none_or(|sym| sym.trapped_write() == SymbolTrappedWrite::NoWrite)
-        {
-            return CanonicalWrite::Done;
-        }
-        let blv = match self.cell_write_ensure(target).arm() {
-            ArmMut::Plain(plain) => {
-                plain.store(Value::UNBOUND);
-                return CanonicalWrite::Done;
-            }
-            // `resolve_alias_for_write` stops on an alias only when the chain
-            // does not end; GNU `Fmakunbound` on an alias undoes it
-            // (`src/data.c:781-784`).
-            ArmMut::Alias(alias) => {
-                alias.unalias(Value::UNBOUND);
-                return CanonicalWrite::Done;
-            }
-            ArmMut::Forwarded(forwarded) => {
-                return if forwarded.descriptor().thread_projection().is_some() {
-                    CanonicalWrite::Projected
-                } else {
-                    CanonicalWrite::Done
-                };
-            }
-            ArmMut::Localized(local) => local.blv(),
-        };
-        // Safety: a `Localized` cell names a record self.blvs owns.
-        let blv = unsafe { &mut *blv.as_ptr() };
-        if blv.fwd.is_some() {
-            return CanonicalWrite::Done;
-        }
-        blv.defcell.get().set_cdr(Value::UNBOUND);
-        if crate::value::eq_value(&blv.valcell.get(), &blv.defcell.get()) {
-            blv.valcell.get().set_cdr(Value::UNBOUND);
-        }
-        CanonicalWrite::Done
-    }
-
     /// Check if a symbol is bound (has a value cell).
     pub fn canonical_boundp(&self, access: CanonicalAccess, name: &str) -> bool {
         self.canonical_boundp_id(access, intern(name))
@@ -4417,9 +4351,7 @@ impl Obarray {
             Value::list(flat)
         };
         let sym = self.ensure_symbol_id(symbol);
-        // SATB: retain the plist cell's pre-image during a concurrent mark.
-        crate::tagged::gc::note_root_overwrite(sym.plist.get());
-        store_plist_head(sym, new_plist);
+        store_runtime_plist_head(sym, new_plist);
         SymbolPropertyRevision::changed(symbol);
     }
 
@@ -4429,15 +4361,8 @@ impl Obarray {
     pub fn set_symbol_plist_id(&mut self, symbol: SymId, plist: Value) {
         self.ensure_global_member_if_canonical(symbol);
         let sym = self.ensure_symbol_id(symbol);
-        // SATB: retain the plist cell's pre-image during a concurrent mark.
-        crate::tagged::gc::note_root_overwrite(sym.plist.get());
-        store_plist_head(sym, plist);
+        store_runtime_plist_head(sym, plist);
         SymbolPropertyRevision::changed(symbol);
-    }
-
-    /// Get the symbol's full plist as a flat list.
-    pub fn symbol_plist(&self, name: &str) -> Value {
-        self.symbol_plist_id(intern(name))
     }
 
     /// Get the symbol's full plist as a flat list by identity.
@@ -4634,7 +4559,9 @@ impl Obarray {
     }
 
     /// Check whether a symbol is a buffer-local variable in the obarray.
-    pub fn is_buffer_local(&self, name: &str) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    pub(crate) fn is_buffer_local(&self, name: &str) -> bool {
         self.is_buffer_local_id(intern(name))
     }
 
@@ -4861,10 +4788,6 @@ impl Obarray {
         self.global_member_count
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.global_member_count == 0
-    }
-
     /// All interned symbol names.
     pub fn all_symbols(&self) -> Vec<&str> {
         self.symbols
@@ -4969,18 +4892,6 @@ impl Obarray {
         std::ptr::from_ref(&self.dispatch_cells).addr()
     }
 
-    /// Read the publication clock while this obarray is exclusively owned.
-    /// The mutable borrow excludes concurrent clock readers as well as writers;
-    /// independent mutators may own separate obarrays (clones have fresh clocks).
-    /// Shared readers must use `function_epoch` and its Acquire ordering instead.
-    /// Return a copy so no clock borrow survives native re-entry. Keeping this
-    /// load ordinary lets the warmed JIT guard fold it into its comparison.
-    #[cfg(feature = "jit")]
-    #[inline]
-    pub(crate) fn function_epoch_exclusive(&mut self) -> u64 {
-        *self.dispatch_cells.function_epoch.get_mut()
-    }
-
     /// Test-only: set `function_epoch` (the wrap-skip tests). Re-gated to
     /// the test-support build; reached only through the typed exhaustion
     /// fence `test_support::authority::exhaust_function_epoch_for_test`.
@@ -5034,12 +4945,48 @@ impl Obarray {
         })
     }
 
-    /// Iterate over ids interned in the global obarray.
+    /// Iterate over ids interned in the global obarray, in GNU's `intern_sym`
+    /// order: the order in which they entered this obarray.
+    ///
+    /// GNU's bucket chains are LIFO pushes, so `mapatoms` and completion order
+    /// are this order reversed within a hash bucket; slot order is creation
+    /// order and can differ once a symbol is marked for membership later than
+    /// it was interned. `member_order` records the real push order. A path
+    /// that publishes membership under a raw slot pointer (the parallel-era
+    /// admission commits membership without recording it) is reconciled here
+    /// by appending its members in slot order, which is their (newest)
+    /// admission order; the completion cache makes that scan one-time per
+    /// membership change.
     #[doc(hidden)]
     pub fn global_member_ids(&self) -> impl Iterator<Item = SymId> + '_ {
-        self.iter_symbols()
-            .filter(|(_, sym)| sym.interned_global)
-            .map(|(id, _)| id)
+        if self.member_order.len() == self.global_member_count {
+            GlobalMemberIds::Recorded(self.member_order.iter().copied())
+        } else {
+            GlobalMemberIds::Reconciled(self.reconciled_member_order().into_iter())
+        }
+    }
+
+    /// Reconcile the recorded membership order with the live membership bits:
+    /// drop entries that were uninterned, then append members no path
+    /// recorded, in slot (= admission) order.
+    fn reconciled_member_order(&self) -> Vec<SymId> {
+        let mut seen = vec![false; self.symbols.len];
+        let mut ordered = Vec::with_capacity(self.global_member_count);
+        for &id in &self.member_order {
+            let index = Self::slot_index(id);
+            if index < seen.len() && !seen[index] && self.is_global_member(id) {
+                seen[index] = true;
+                ordered.push(id);
+            }
+        }
+        for (id, sym) in self.iter_symbols() {
+            let index = Self::slot_index(id);
+            if sym.interned_global && !seen[index] {
+                seen[index] = true;
+                ordered.push(id);
+            }
+        }
+        ordered
     }
 
     /// Return the memoized completion bucket order for the current
@@ -5109,6 +5056,7 @@ impl Obarray {
             global_member_count: 0,
             dispatch_cells: CanonicalDispatchCells::new(FunctionEpoch(function_epoch)),
             members_epoch: 0,
+            member_order: Vec::new(),
             completion_order_cache: std::sync::Mutex::new(None),
             blvs: Vec::new(),
             value_fwds: Vec::new(),
@@ -5133,6 +5081,9 @@ impl Obarray {
             if !sym.interned_global {
                 sym.interned_global = true;
                 ob.global_member_count += 1;
+                // The dumped member list is GNU's `intern_sym` order, so
+                // completion order survives a dump round trip.
+                ob.member_order.push(id);
             }
         }
         for id in function_unbound {
@@ -5245,6 +5196,16 @@ mod copied_value_tests;
 #[path = "tests/plist_epoch_test.rs"]
 mod plist_epoch_tests;
 
+#[cfg(test)]
+#[path = "tests/member_funnel_test.rs"]
+mod member_funnel_tests;
+
+#[cfg(any(test, feature = "test-support"))]
+mod membership_audit;
+
+#[cfg(any(test, feature = "test-support"))]
+pub use membership_audit::VisibilityViolation;
+
 /// The pre-`CanonicalAccess` spellings, for tests, which set up and inspect
 /// canonical storage. Production code names its reason
 /// ([`CanonicalAccess`]) or reads through the owner-aware `Context` API.
@@ -5356,5 +5317,27 @@ impl BlvDefaultCells {
     #[doc(hidden)]
     pub fn fwd(&self) -> Option<crate::forward::FwdRef> {
         self.fwd
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod b13_test_hooks {
+    use super::*;
+    impl Obarray {
+        pub(crate) fn function_epoch_exclusive(&mut self) -> u64 {
+            *self.dispatch_cells.function_epoch.get_mut()
+        }
+
+        pub(crate) fn chunk_has_fn_stamps_for_test(&self, id: SymId) -> bool {
+            self.symbols.chunk_has_fn_stamps(Self::slot_index(id))
+        }
+    }
+    impl CanonicalDispatchCells {}
+    impl SymbolChunks {
+        pub(crate) fn chunk_has_fn_stamps(&self, idx: usize) -> bool {
+            self.sides
+                .get(idx >> 12)
+                .is_some_and(|side| side.has_stamps())
+        }
     }
 }

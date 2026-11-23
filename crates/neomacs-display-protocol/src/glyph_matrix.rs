@@ -35,7 +35,7 @@ use num_enum::{IntoPrimitive, TryFromPrimitive};
 use rustc_hash::FxHashMap as HashMap;
 
 mod text_geometry;
-pub use text_geometry::{TextRowGeometry, TextSlotColumn, VisualTextGlyphIndex};
+pub use text_geometry::{TextGeometryUnits, TextRowGeometry, TextSlotColumn, VisualTextGlyphIndex};
 
 mod clone_row;
 
@@ -997,7 +997,150 @@ impl Glyph {
             }
         }
     }
+}
 
+/// GNU `CHARACTER_WIDTH`, injected by the layer that owns the char-width table.
+///
+/// The display protocol deliberately does not link the VM's width table, so
+/// both terminal consumers (the TTY rasterizer and [`TextRowGeometry`]) take
+/// the same function pointer. Keeping one value for both guarantees the
+/// right-aligned origin the cursor uses is the origin the rasterizer paints.
+#[derive(Clone, Copy)]
+pub struct TerminalCharWidths(fn(char) -> usize);
+
+impl TerminalCharWidths {
+    pub const fn new(char_width: fn(char) -> usize) -> Self {
+        Self(char_width)
+    }
+
+    /// GNU `CHARACTER_WIDTH` of `ch`, in terminal cells.
+    pub fn cells(self, ch: char) -> usize {
+        (self.0)(ch)
+    }
+}
+
+impl std::fmt::Debug for TerminalCharWidths {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TerminalCharWidths")
+    }
+}
+
+/// Terminal cells written for one TEXT_AREA glyph, plus the run-member padding
+/// glyphs the rasterizer consumes as part of it.
+///
+/// This is the shared per-glyph rule behind both the TTY rasterizer's
+/// `text_area_terminal_cells` and the cursor geometry, so the right-aligned
+/// origin and the painted cells cannot disagree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TerminalGlyphCells {
+    /// Cells the rasterizer writes for the glyph itself.
+    pub cells: u16,
+    /// Following glyphs consumed by this one (their cells are already counted).
+    pub consumed_paddings: usize,
+}
+
+/// Whether `glyph` is a padding cell that belongs to the preceding composite
+/// run rather than a standalone wide-character second cell.
+pub fn is_run_member_padding_cell(glyph: &Glyph) -> bool {
+    glyph.padding
+        && match &glyph.glyph_type {
+            GlyphType::Char { ch } => *ch != ' ',
+            GlyphType::Composite { .. } | GlyphType::AutomaticComposite { .. } => true,
+            _ => false,
+        }
+}
+
+/// Cell accounting for the TEXT_AREA glyph at `index`.
+///
+/// Mirrors the TTY rasterizer's consumption rules without touching a grid:
+/// run-member paddings after a Composite/AutomaticComposite are owned by it,
+/// a standalone padding is one blank cell, a zero-width character advances
+/// nothing, and a wide base without an explicit padding cell writes two.
+pub fn terminal_glyph_cells(
+    glyphs: &[Glyph],
+    index: usize,
+    widths: TerminalCharWidths,
+) -> Option<TerminalGlyphCells> {
+    let glyph = glyphs.get(index)?;
+    let following = &glyphs[index + 1..];
+    if glyph.padding {
+        return Some(TerminalGlyphCells {
+            cells: 1,
+            consumed_paddings: 0,
+        });
+    }
+    let cells = match &glyph.glyph_type {
+        GlyphType::AutomaticComposite { text, terminal } => {
+            let cells = terminal.cells.iter().fold(0u16, |cells, cell| {
+                cells.saturating_add(u16::from(cell.width_cols.max(1)))
+            });
+            let source_paddings = text.chars().count().saturating_sub(1);
+            let consumed = following
+                .iter()
+                .take(source_paddings)
+                .take_while(|next| is_run_member_padding_cell(next))
+                .count();
+            return Some(TerminalGlyphCells {
+                cells,
+                consumed_paddings: consumed,
+            });
+        }
+        GlyphType::Composite { .. } => {
+            let run_paddings = following
+                .iter()
+                .take_while(|next| is_run_member_padding_cell(next))
+                .count();
+            // The run members are painted as part of this glyph's cells, so
+            // the row walk must skip them; returning them here keeps the
+            // rasterizer's consumption identical to the painted span.
+            let cells = if run_paddings == 0 {
+                1
+            } else {
+                u16::try_from(run_paddings)
+                    .unwrap_or(u16::MAX)
+                    .saturating_add(1)
+            };
+            return Some(TerminalGlyphCells {
+                cells,
+                consumed_paddings: run_paddings,
+            });
+        }
+        GlyphType::Stretch { width_cols } => (*width_cols).max(1),
+        GlyphType::Surface { width_cols, .. } => (*width_cols).max(1),
+        GlyphType::Glyphless { .. } => 1,
+        GlyphType::Char { ch } if widths.cells(*ch) == 0 => 0,
+        _ => {
+            let next_is_explicit_padding =
+                glyph.wide && following.first().is_some_and(|next| next.padding);
+            if glyph.wide && !next_is_explicit_padding {
+                2
+            } else {
+                1
+            }
+        }
+    };
+    Some(TerminalGlyphCells {
+        cells,
+        consumed_paddings: 0,
+    })
+}
+
+/// Terminal cells the TTY rasterizer writes for a TEXT_AREA glyph vector.
+///
+/// The single authority for the terminal row width: right-aligned terminal
+/// rows and the TTY cursor geometry both call this, so a zero-width RLM/LRM or
+/// a composite's padding cells shift both by the same amount.
+pub fn terminal_text_area_cells(glyphs: &[Glyph], widths: TerminalCharWidths) -> u16 {
+    let mut cells = 0u16;
+    let mut index = 0usize;
+    while let Some(glyph_cells) = terminal_glyph_cells(glyphs, index, widths) {
+        cells = cells.saturating_add(glyph_cells.cells);
+        index += 1 + glyph_cells.consumed_paddings;
+    }
+    cells
+}
+
+impl Glyph {
     /// Pointer-paint primitive produced when this glyph is materialized.
     ///
     /// Keep this exhaustive beside [`GlyphType`]: a pointer run may only name
@@ -1947,7 +2090,7 @@ pub struct CursorItem {
 }
 
 /// A scroll bar.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ScrollBarItem {
     pub window_id: DisplayWindowId,
     pub row_role: GlyphRowRole,
@@ -1973,6 +2116,14 @@ pub struct FrameDisplayState {
     /// Bounded body coverage, separate from authoritative query geometry.
     #[serde(default)]
     pub scroll_coverage: Vec<std::sync::Arc<crate::scroll_coverage::ScrollCoverage>>,
+    /// Reuse admission outcomes only for the same coverage identity and
+    /// still-matching frame inputs. Rejected inputs can recover after mutation.
+    #[serde(skip)]
+    prepared_scroll_admissions: Vec<crate::scroll_coverage::ScrollCoverageAdmission>,
+    /// Epochs whose certified coverage this publish re-asserts without
+    /// re-exporting a surface (see [`crate::scroll_coverage::ScrollCoverageRenewal`]).
+    #[serde(default)]
+    pub scroll_coverage_renewals: Vec<crate::scroll_coverage::ScrollCoverageRenewal>,
     /// Completed native commands reflected in this immutable frame.
     #[serde(default)]
     pub input_checkpoint: Vec<crate::input_progress::InputCheckpoint>,
@@ -2011,6 +2162,9 @@ pub struct FrameDisplayState {
     /// this immutable presentation.
     #[serde(default)]
     pub font_catalog_generation: crate::font::FontCatalogGeneration,
+    /// PGTK options used to open the exact fonts carrying this frame's metrics.
+    #[serde(default, rename = "pgtk_font_options")]
+    pub desktop_font_render_options: Option<crate::DesktopFontRenderOptions>,
     /// Resolved font table for this frame. `Face::default_resolved_font_id`
     /// and (eventually) shaped glyph runs reference entries here; the render
     /// thread rasterizes these exact fonts instead of re-selecting by
@@ -2533,6 +2687,8 @@ impl FrameDisplayState {
         Self {
             scroll_input_policy: crate::ScrollInputPolicy::default(),
             scroll_coverage: Vec::new(),
+            prepared_scroll_admissions: Vec::new(),
+            scroll_coverage_renewals: Vec::new(),
             input_checkpoint: Vec::new(),
             presentation_id: PresentationId::default(),
             origin: crate::presentation_origin::PresentationOrigin::Ordinary,
@@ -2556,6 +2712,7 @@ impl FrameDisplayState {
             },
             faces: HashMap::default(),
             font_catalog_generation: crate::font::FontCatalogGeneration::default(),
+            desktop_font_render_options: None,
             fonts: crate::font::ResolvedFontTable::default(),
             char_fonts: crate::font::CharFontTable::default(),
             shaped_clusters: crate::font::ShapedClusterTable::default(),
@@ -2653,6 +2810,7 @@ impl FrameDisplayState {
         state.no_accept_focus = buf.no_accept_focus;
         state.faces = buf.faces.clone();
         state.font_catalog_generation = buf.font_catalog_generation;
+        state.desktop_font_render_options = buf.desktop_font_render_options;
         state.fonts = buf.fonts.clone();
         state.char_fonts = buf.char_fonts.clone();
         state.shaped_clusters = buf.shaped_clusters.clone();
@@ -2774,6 +2932,38 @@ impl FrameDisplayState {
         state
     }
 
+    /// Admit coverage once for this publication's inputs, retaining one
+    /// outcome per window and retiring older publications. Mutating coverage
+    /// or frame resources causes admission to run again, including recovery
+    /// from a previously rejected surface.
+    pub fn prepare_scroll_coverage(
+        &mut self,
+        coverage: std::sync::Arc<crate::scroll_coverage::ScrollCoverage>,
+    ) -> Option<std::sync::Arc<crate::scroll_coverage::ScrollSurface>> {
+        let presentation = self.presentation_id;
+        self.prepared_scroll_admissions
+            .retain(|cached| cached.presentation() == presentation);
+        if let Some(cached) = self
+            .prepared_scroll_admissions
+            .iter()
+            .find(|cached| cached.matches(&coverage, self))
+        {
+            return cached.surface();
+        }
+        let window = coverage.content.window_id;
+        let admission = crate::scroll_coverage::ScrollCoverageAdmission::prepare(coverage, self);
+        let surface = admission.surface();
+        self.prepared_scroll_admissions
+            .retain(|cached| cached.window() != window);
+        self.prepared_scroll_admissions.push(admission);
+        surface
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prepared_scroll_admission_count(&self) -> usize {
+        self.prepared_scroll_admissions.len()
+    }
+
     /// Convert this `FrameDisplayState` into a `FrameGlyphBuffer`.
     ///
     /// Materializes the `GlyphMatrix` grid into pixel-positioned
@@ -2789,8 +2979,18 @@ impl FrameDisplayState {
         buf.scroll_surfaces = self
             .scroll_coverage
             .iter()
-            .filter_map(|coverage| coverage.materialize(self))
+            .filter_map(|coverage| {
+                match self
+                    .prepared_scroll_admissions
+                    .iter()
+                    .find(|cached| cached.matches(coverage, self))
+                {
+                    Some(admission) => admission.surface(),
+                    None => coverage.materialize(self),
+                }
+            })
             .collect();
+        buf.scroll_coverage_renewals = self.scroll_coverage_renewals.clone();
         buf.frame_placement = self.frame_placement;
         buf.origin = self.origin;
         buf.char_width = self.char_width;
@@ -2812,6 +3012,7 @@ impl FrameDisplayState {
         }
 
         buf.font_catalog_generation = self.font_catalog_generation;
+        buf.desktop_font_render_options = self.desktop_font_render_options;
         // Copy resolved fonts
         for (id, font) in &self.fonts {
             buf.fonts.insert(*id, font.clone());

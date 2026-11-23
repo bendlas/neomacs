@@ -11,6 +11,8 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::rc::Rc;
 
+use rustc_hash::FxHashMap;
+
 use crate::buffer::BufferId;
 use neovm_value::error::Flow;
 use neovm_value::gc_trace::GcTrace;
@@ -23,8 +25,8 @@ use neovm_value::value::{Value, ValueKind, eq_value};
 
 pub use super::overlay_index::OverlayPropertyFilter;
 use super::overlay_index::{
-    EndpointKind, OverlayBatchOrder, OverlayEditEffect, OverlayEndpoint, OverlayEndpointRecords,
-    OverlayIdentity, OverlayIndex, OverlayTextEdit,
+    EndpointKind, OverlayBatchOrder, OverlayEditEffect, OverlayEditOrder, OverlayEndpoint,
+    OverlayEndpointRecords, OverlayIdentity, OverlayIndex, OverlayTextEdit,
 };
 use super::position::{CharPos0, EmacsByteLen, EmacsBytePos, EmacsByteRange};
 use super::text::{TextEditRange, TextInsertion, TextReplacement};
@@ -207,23 +209,120 @@ pub(crate) use neovm_value::heap_types::overlay_storage::instrumentation::{
 #[cfg(test)]
 pub(crate) use neovm_value::test_support::authority::reset_overlay_full_enumeration_visit_count;
 
+#[cfg(test)]
+static OVERLAY_SNAPSHOT_COPIES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn reset_overlay_snapshot_copy_count() {
+    OVERLAY_SNAPSHOT_COPIES.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub(crate) fn overlay_snapshot_copy_count() -> usize {
+    OVERLAY_SNAPSHOT_COPIES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+static OVERLAY_CONTENT_COMPONENT_SCANS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn reset_overlay_content_component_scan_count() {
+    OVERLAY_CONTENT_COMPONENT_SCANS.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub(crate) fn overlay_content_component_scan_count() -> usize {
+    OVERLAY_CONTENT_COMPONENT_SCANS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+static OVERLAY_MIRROR_CANDIDATES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn reset_overlay_mirror_candidate_count() {
+    OVERLAY_MIRROR_CANDIDATES.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub(crate) fn overlay_mirror_candidate_count() -> usize {
+    OVERLAY_MIRROR_CANDIDATES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// How many range-view copy HEADERS (each with its copied plist spine) one
+/// buffer's memo may retain. This is a count of current copies, not a byte
+/// budget: payload sizes vary. The revision map is separately bounded by the
+/// live captured serials, and the eviction queue is compacted well below any
+/// unbounded growth. Retention follows the cap and the live overlay count --
+/// never the window size or the number of redisplay captures/versions. The
+/// working window (tens of overlays) stays far below the cap, while a long
+/// scroll evicts the oldest copies in insertion order.
+pub(crate) const SNAPSHOT_COPY_MEMO_CAP: usize = 4_096;
+
+/// One read-only overlay copy handed to a layout range view.
+///
+/// Valid only while its `revision` matches the list's current snapshot-copy
+/// revision: every write that can change what a copy would contain bumps that
+/// ONE overlay's revision, so an unrelated write (hl-line moving between
+/// lines, one overlay-put) does not invalidate the other copies. Observers
+/// keep an old copy alive after a bump; range views never mutate it.
+struct SnapshotCopyEntry {
+    revision: u64,
+    /// Insertion stamp; the eviction order deque carries a matching pair, so
+    /// a stale queue entry (from a superseded copy) is skipped.
+    stamp: u64,
+    range: EmacsByteRange,
+    front_advance: bool,
+    rear_advance: bool,
+    buffer: Option<BufferId>,
+    copy: Value,
+}
+
 #[cfg(not(any(test, feature = "test-support")))]
 pub struct OverlayList {
     index: OverlayIndex,
     snapshot: RefCell<Option<OverlaySnapshot>>,
-    // Permanent symbol identities only: no additional Lisp roots. A small
-    // negative cache prevents Bloom collisions from causing full scans on
-    // every redisplay. Membership and property writes clear it with snapshots.
-    absent_properties: Cell<[Option<neovm_value::intern::SymId>; 8]>,
+    // Commutative multiset hash of the rendered overlay content: positions and
+    // rendered plist properties. A membership, position or plist write adds or
+    // subtracts one overlay's component, so the whole-buffer digest redisplay
+    // compares every frame is O(1). Bulk changes (a text edit shifting many
+    // overlays, a remap) mark it dirty and rebuild once on demand.
+    content_component_sum: Cell<u64>,
+    content_unhashable: Cell<usize>,
+    content_dirty: Cell<bool>,
+    // A window-range view captured by `snapshot_in_range` answers completely
+    // only for positions at or after the capture floor. A layout query below
+    // that floor sees a subset of the overlays, so redisplay must discard the
+    // attempt and retry with the whole-buffer view. None on a whole-buffer
+    // list, which makes the start-side check a no-op there.
+    view_query_floor: Option<EmacsBytePos>,
+    view_query_underflow: Cell<bool>,
+    // Range-view copies keyed by the source overlay's creation serial, with
+    // the per-overlay revision each copy was made at. Writes bump only the
+    // written overlay's revision; a deletion forgets its entry. The copies are
+    // read only, so several range views can share one (see `GcTrace`).
+    snapshot_copy_revisions: RefCell<FxHashMap<u64, u64>>,
+    snapshot_copies: RefCell<FxHashMap<u64, SnapshotCopyEntry>>,
+    snapshot_copy_stamp: Cell<u64>,
+    snapshot_copy_insert_order: RefCell<std::collections::VecDeque<(u64, u64)>>,
 }
 #[cfg(any(test, feature = "test-support"))]
 pub struct OverlayList {
     pub(crate) index: OverlayIndex,
     snapshot: RefCell<Option<OverlaySnapshot>>,
-    // Permanent symbol identities only: no additional Lisp roots. A small
-    // negative cache prevents Bloom collisions from causing full scans on
-    // every redisplay. Membership and property writes clear it with snapshots.
-    absent_properties: Cell<[Option<neovm_value::intern::SymId>; 8]>,
+    // See the production struct's comment.
+    content_component_sum: Cell<u64>,
+    content_unhashable: Cell<usize>,
+    content_dirty: Cell<bool>,
+    view_query_floor: Option<EmacsBytePos>,
+    view_query_underflow: Cell<bool>,
+    // See the production struct's comment.
+    snapshot_copy_revisions: RefCell<FxHashMap<u64, u64>>,
+    snapshot_copies: RefCell<FxHashMap<u64, SnapshotCopyEntry>>,
+    snapshot_copy_stamp: Cell<u64>,
+    snapshot_copy_insert_order: RefCell<std::collections::VecDeque<(u64, u64)>>,
 }
 
 /// An evaluator-owned immutable overlay index. Like overlay plist values,
@@ -237,6 +336,14 @@ impl std::ops::Deref for OverlaySnapshot {
     fn deref(&self) -> &Self::Target {
         &self.0
     }
+}
+
+/// One overlay's contribution to the commutative content hash. A category
+/// indirection cannot be hashed from the overlay alone.
+#[derive(Clone, Copy)]
+enum OverlayContentComponent {
+    Hashable(u64),
+    CategoryIndirection,
 }
 
 #[derive(Clone, Copy)]
@@ -262,6 +369,13 @@ impl OverlayList {
     /// The live buffer roots the cached Lisp objects; callers never receive a
     /// mutable handle to the cached index. Mutation drops the cache without
     /// changing an observer already using the previous snapshot.
+    ///
+    /// Text edits and `overlay-put` are the exception while no observer holds
+    /// the cache: they apply the same write to the cached copy, so typing in a
+    /// buffer with many overlays does not re-create every overlay object. A
+    /// copy kept this way keeps its object identity, as the live overlay it
+    /// mirrors does, so `bits()` of a snapshot copy no longer changes on every
+    /// edit or plist write.
     pub fn snapshot(&self) -> OverlaySnapshot {
         if let Some(snapshot) = self.snapshot.borrow().as_ref() {
             return snapshot.clone();
@@ -271,9 +385,206 @@ impl OverlayList {
         snapshot
     }
 
+    /// Immutable view of the overlays a layout walk can observe inside
+    /// `range`. Unlike [`Self::snapshot`] it copies only the in-range entries,
+    /// so its cost follows the window, not the buffer's overlay count.
+    pub(crate) fn snapshot_in_range(&self, range: EmacsByteRange) -> OverlaySnapshot {
+        let mut view = self.snapshot_clone_in_range(range);
+        // The captured view is complete from this floor up: the index query
+        // above starts one position before the span so that an overlay ending
+        // exactly at `range.start` is still present for its after-string.
+        view.view_query_floor = Some(Self::view_query_range(range).start());
+        OverlaySnapshot(Rc::new(view))
+    }
+
     fn invalidate_snapshot(&mut self) {
-        self.absent_properties.set([None; 8]);
         self.snapshot.get_mut().take();
+    }
+
+    /// The copy revision of one live overlay. A range-view copy made at a
+    /// different revision is stale. Writes bump only the written overlay, so
+    /// an unrelated write (hl-line moving between lines) still reuses the
+    /// other overlays' copies.
+    fn snapshot_copy_revision(&self, serial: u64) -> u64 {
+        self.snapshot_copy_revisions
+            .borrow()
+            .get(&serial)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Invalidate one overlay's range-view copy. Called by every write that
+    /// can change what a copy of it would contain: plist writes, position and
+    /// advance-flag changes, retargets, and text-edit effects.
+    ///
+    /// With no memo copy there is nothing reusable to invalidate, so a write
+    /// to an overlay this list never captured records no revision. That keeps
+    /// the map bounded by captured live overlays: `overlay-put` on an overlay
+    /// before it is inserted, or on a detached one, allocates no state here.
+    /// A later capture always makes a fresh copy and records the revision it
+    /// was made at, so skipping the bump cannot let a stale entry survive.
+    fn bump_snapshot_copy_revision(&mut self, overlay: Value) {
+        let Some(serial) = overlay.as_overlay_data().map(|data| data.serial.get()) else {
+            return;
+        };
+        // The superseded copy stays alive for any observer that already holds
+        // it; dropping the entry lets a later capture replace it.
+        if self.snapshot_copies.get_mut().remove(&serial).is_none() {
+            return;
+        }
+        let mut revisions = self.snapshot_copy_revisions.get_mut();
+        let revision = revisions.entry(serial).or_insert(0);
+        *revision = revision.wrapping_add(1);
+    }
+
+    /// An overlay left this list: it can never be captured here again, so its
+    /// revision and copy would only retain storage.
+    fn forget_snapshot_copy(&mut self, overlay: Value) {
+        let Some(serial) = overlay.as_overlay_data().map(|data| data.serial.get()) else {
+            return;
+        };
+        self.snapshot_copy_revisions.get_mut().remove(&serial);
+        self.snapshot_copies.get_mut().remove(&serial);
+    }
+
+    fn clear_snapshot_copies(&mut self) {
+        self.snapshot_copy_revisions.get_mut().clear();
+        self.snapshot_copies.get_mut().clear();
+        self.snapshot_copy_insert_order.get_mut().clear();
+    }
+
+    /// Bound the range-view memo: evict the oldest inserted copies until it
+    /// is back under [`SNAPSHOT_COPY_MEMO_CAP`]. Stale order entries (a copy
+    /// superseded by a bump, or forgotten) are skipped, and a long-lived map
+    /// under the cap periodically compacts its queue.
+    fn trim_snapshot_copy_memo(&self) {
+        let mut order = self.snapshot_copy_insert_order.borrow_mut();
+        loop {
+            if self.snapshot_copies.borrow().len() > SNAPSHOT_COPY_MEMO_CAP {
+                let Some((serial, stamp)) = order.pop_front() else {
+                    break;
+                };
+                let mut copies = self.snapshot_copies.borrow_mut();
+                if copies
+                    .get(&serial)
+                    .is_some_and(|entry| entry.stamp == stamp)
+                {
+                    copies.remove(&serial);
+                }
+                continue;
+            }
+            if order.len() > SNAPSHOT_COPY_MEMO_CAP * 4 {
+                let copies = self.snapshot_copies.borrow();
+                order.retain(|(serial, stamp)| {
+                    copies
+                        .get(serial)
+                        .is_some_and(|entry| entry.stamp == *stamp)
+                });
+            }
+            break;
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    pub(crate) fn snapshot_copy_memo_len_for_test(&self) -> usize {
+        self.snapshot_copies.borrow().len()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    pub(crate) fn snapshot_copy_revision_len_for_test(&self) -> usize {
+        self.snapshot_copy_revisions.borrow().len()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    pub(crate) fn snapshot_copy_memo_contains_for_test(&self, serial: u64) -> bool {
+        self.snapshot_copies.borrow().contains_key(&serial)
+    }
+
+    /// Keep the cached snapshot only if no observer shares it and `update`
+    /// brought it to the live state; otherwise drop it. A shared snapshot
+    /// belongs to a walk whose Lisp callback is mutating this buffer, and
+    /// that walk must keep seeing what it captured. `update` receives the
+    /// live index and runs only when there is an unshared cache to update.
+    fn retain_snapshot_if(&mut self, update: impl FnOnce(&OverlayIndex, &mut OverlayList) -> bool) {
+        let Self {
+            index, snapshot, ..
+        } = self;
+        let cache = snapshot.get_mut();
+        let retained = cache
+            .as_mut()
+            .and_then(|snapshot| Rc::get_mut(&mut snapshot.0))
+            .is_some_and(|snapshot| update(index, snapshot));
+        if !retained {
+            cache.take();
+        }
+    }
+
+    /// Mirror a plist write on `source` onto this snapshot's copy of it: the
+    /// indexed overlay carrying the source's precedence serial, which shares
+    /// the source's start because every position write reaches both lists.
+    /// The search examines at most `MIRROR_CANDIDATE_LIMIT` overlays touching
+    /// that start. Past it the cache is dropped, so a write never costs more
+    /// than a bounded search, as the next snapshot's rebuild is paid anyway.
+    fn mirror_plist_write(&mut self, source: Value, start: EmacsBytePos) -> bool {
+        const MIRROR_CANDIDATE_LIMIT: usize = 32;
+        let source = source
+            .as_overlay_data()
+            .expect("overlay_put received a non-overlay value");
+        let serial = source.serial;
+        let mut candidates = self.index.overlays_touching_iter(start);
+        let mut found = None;
+        for candidate in candidates.by_ref().take(MIRROR_CANDIDATE_LIMIT) {
+            #[cfg(test)]
+            OVERLAY_MIRROR_CANDIDATES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if overlay_identity_key(candidate) == serial && found.replace(candidate).is_some() {
+                return false;
+            }
+        }
+        let (Some(copy), None) = (found, candidates.next()) else {
+            return false;
+        };
+        drop(candidates);
+        let Ok(plist) = neovm_value::sequence_copy::copy_sequence_with_symbols(
+            source.plist,
+            neovm_value::tagged::SymbolMode::Bare,
+        ) else {
+            return false;
+        };
+        let previous_keys = self.index.property_keys_before_write(copy);
+        let _ = copy.with_overlay_data_mut(|data| {
+            data.plist = plist;
+        });
+        self.content_dirty.set(true);
+        self.invalidate_snapshot();
+        self.index.overlay_properties_changed(copy, previous_keys);
+        true
+    }
+
+    /// Apply a text edit to this list's index and overlay objects.
+    fn apply_text_edit(&mut self, edit: OverlayTextEdit) -> OverlayEditOrder {
+        // A text edit shifts or evaporates an unbounded number of overlays;
+        // rebuild the commutative component sum once on the next digest.
+        self.content_dirty.set(true);
+        let outcome = self.index.adjust_for_text_edit(edit);
+        self.apply_edit_effects(outcome.effects);
+        outcome.order
+    }
+
+    /// GNU adjusts overlays in place on every insertion and deletion. The
+    /// cached snapshot holds the same ranges, advance flags and plists in the
+    /// same query order, so an order-preserving edit gives it the live result
+    /// without re-creating its overlays. A front-advance reinsertion consults
+    /// the live tree's topology, which the batch-built copy does not share.
+    fn adjust_for_text_edit(&mut self, edit: OverlayTextEdit) {
+        let order = self.apply_text_edit(edit);
+        self.retain_snapshot_if(|_, snapshot| {
+            snapshot.invalidate_snapshot();
+            order == OverlayEditOrder::Preserved
+                && snapshot.apply_text_edit(edit) == OverlayEditOrder::Preserved
+        });
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -311,49 +622,148 @@ impl OverlayList {
     /// share the live Lisp objects. They do preserve each source object's
     /// precedence serial: changing that serial would change GNU's final
     /// `compare_overlays` tiebreak merely because redisplay took a snapshot.
-    pub fn snapshot_clone(&self) -> Self {
-        self.clone_with_identity(OverlayCloneIdentity::PreservePrecedence)
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    pub(crate) fn snapshot_clone(&self) -> Self {
+        self.clone_selected_with_identity(
+            self.index.all_ascending(),
+            OverlayCloneIdentity::PreservePrecedence,
+            false,
+        )
+    }
+
+    /// Copy only the overlays an observer can read inside `range`.
+    ///
+    /// A layout walk reads overlays through a window-bounded view, so copying
+    /// the whole buffer's overlay set makes redisplay O(total overlays). The
+    /// query includes overlays that start before the range and overlap it and
+    /// empty overlays inside it, exactly the set a query at an in-range
+    /// position can observe.
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    pub(crate) fn snapshot_clone_in_range(&self, range: EmacsByteRange) -> Self {
+        self.clone_selected_with_identity(
+            self.index
+                .overlays_in_region(Self::view_query_range(range), range.end()),
+            OverlayCloneIdentity::PreservePrecedence,
+            true,
+        )
+    }
+
+    /// Include overlays that end exactly at `range.start`: a query at that
+    /// position can still read their after-string. The end is kept exclusive
+    /// through `accessible_end = range.end()` in the index query.
+    fn view_query_range(range: EmacsByteRange) -> EmacsByteRange {
+        EmacsByteRange::new(
+            EmacsBytePos::new(range.start().get().saturating_sub(1)),
+            range.end(),
+        )
     }
 
     fn clone_with_identity(&self, identity: OverlayCloneIdentity) -> Self {
+        self.clone_selected_with_identity(self.index.all_ascending(), identity, false)
+    }
+
+    fn clone_selected_with_identity(
+        &self,
+        selected: Vec<Value>,
+        identity: OverlayCloneIdentity,
+        memoize: bool,
+    ) -> Self {
+        let memoize = memoize && matches!(identity, OverlayCloneIdentity::PreservePrecedence);
         let saved_roots = save_scratch_gc_roots();
-        let entries: Vec<_> = self
-            .index
-            .all_ascending()
+        let entries: Vec<_> = selected
             .into_iter()
             .map(|overlay| {
                 let data = overlay
                     .as_overlay_data()
                     .expect("overlay index contains a non-overlay value");
                 let range = overlay_data_range(data);
-                // `copy-sequence`'s body with its arity check proven by the
-                // single argument: the value-core copy in bare-symbol mode.
-                let plist = neovm_value::sequence_copy::copy_sequence_with_symbols(
-                    data.plist,
-                    neovm_value::tagged::SymbolMode::Bare,
-                )
-                .expect("a live overlay must carry a copyable plist");
-                push_scratch_gc_root(plist);
-                // GNU `copy_overlays` publishes distinct objects; redisplay
-                // observer copies must preserve the source's precedence
-                // identity or taking a snapshot could change a tie's winner.
-                let copy = Value::make_overlay(neovm_value::heap_types::OverlayDataInit {
-                    serial: match identity {
-                        OverlayCloneIdentity::Fresh => {
-                            neovm_value::heap_types::OverlaySerialSource::Mint
-                        }
-                        OverlayCloneIdentity::PreservePrecedence => {
-                            neovm_value::heap_types::OverlaySerialSource::Preserved(data.serial)
-                        }
-                    },
-                    plist,
-                    buffer: data.buffer,
-                    start: range.start().get(),
-                    end: range.end().get(),
-                    front_advance: data.front_advance,
-                    rear_advance: data.rear_advance,
-                });
-                push_scratch_gc_root(copy);
+                let serial = data.serial.get();
+                // An unchanged overlay reuses its read-only range-view copy:
+                // same revision, position, advance flags and buffer. Only a
+                // write to this overlay bumps its revision, so an unrelated
+                // write does not force a re-copy here.
+                let revision = self.snapshot_copy_revision(serial);
+                let reusable = if memoize {
+                    self.snapshot_copies
+                        .borrow()
+                        .get(&serial)
+                        .filter(|entry| {
+                            entry.revision == revision
+                                && entry.range == range
+                                && entry.front_advance == data.front_advance
+                                && entry.rear_advance == data.rear_advance
+                                && entry.buffer == data.buffer
+                        })
+                        .map(|entry| entry.copy)
+                } else {
+                    None
+                };
+                let copy = if let Some(copy) = reusable {
+                    push_scratch_gc_root(copy);
+                    copy
+                } else {
+                    // `copy-sequence`'s body with its arity check proven by the
+                    // single argument: the value-core copy in bare-symbol mode.
+                    let plist = neovm_value::sequence_copy::copy_sequence_with_symbols(
+                        data.plist,
+                        neovm_value::tagged::SymbolMode::Bare,
+                    )
+                    .expect("a live overlay must carry a copyable plist");
+                    push_scratch_gc_root(plist);
+                    // GNU `copy_overlays` publishes distinct objects; redisplay
+                    // observer copies must preserve the source's precedence
+                    // identity or taking a snapshot could change a tie's winner.
+                    let copy = Value::make_overlay(neovm_value::heap_types::OverlayDataInit {
+                        serial: match identity {
+                            OverlayCloneIdentity::Fresh => {
+                                neovm_value::heap_types::OverlaySerialSource::Mint
+                            }
+                            OverlayCloneIdentity::PreservePrecedence => {
+                                neovm_value::heap_types::OverlaySerialSource::Preserved(data.serial)
+                            }
+                        },
+                        plist,
+                        buffer: data.buffer,
+                        start: range.start().get(),
+                        end: range.end().get(),
+                        front_advance: data.front_advance,
+                        rear_advance: data.rear_advance,
+                    });
+                    push_scratch_gc_root(copy);
+                    // Several range views may share this one copy. Attaching
+                    // a view re-points the copy's Weak position handle at that
+                    // view's interval tree, but every observer answers range
+                    // queries from its OWN index, and the memo only reuses an
+                    // entry while its range, advance flags and buffer are
+                    // identical. Whichever tree the handle names therefore
+                    // reports the same range for this identity; a changed
+                    // live range makes a fresh copy instead.
+                    if memoize {
+                        let stamp = self.snapshot_copy_stamp.get().wrapping_add(1);
+                        self.snapshot_copy_stamp.set(stamp);
+                        self.snapshot_copy_insert_order
+                            .borrow_mut()
+                            .push_back((serial, stamp));
+                        self.snapshot_copies.borrow_mut().insert(
+                            serial,
+                            SnapshotCopyEntry {
+                                revision,
+                                stamp,
+                                range,
+                                front_advance: data.front_advance,
+                                rear_advance: data.rear_advance,
+                                buffer: data.buffer,
+                                copy,
+                            },
+                        );
+                        self.trim_snapshot_copy_memo();
+                    }
+                    #[cfg(test)]
+                    if matches!(identity, OverlayCloneIdentity::PreservePrecedence) {
+                        OVERLAY_SNAPSHOT_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    copy
+                };
                 (copy, range)
             })
             .collect();
@@ -369,6 +779,7 @@ impl OverlayList {
         };
         let attached = cloned.index.attach_batch(&entries, batch_order);
         debug_assert!(attached, "fresh overlay clone index rejected its batch");
+        cloned.content_dirty.set(true);
         restore_scratch_gc_roots(saved_roots);
         cloned
     }
@@ -883,7 +1294,15 @@ impl OverlayList {
         Self {
             index: OverlayIndex::new(),
             snapshot: RefCell::new(None),
-            absent_properties: Cell::new([None; 8]),
+            content_component_sum: Cell::new(0),
+            content_unhashable: Cell::new(0),
+            content_dirty: Cell::new(false),
+            view_query_floor: None,
+            view_query_underflow: Cell::new(false),
+            snapshot_copy_revisions: RefCell::new(FxHashMap::default()),
+            snapshot_copies: RefCell::new(FxHashMap::default()),
+            snapshot_copy_stamp: Cell::new(0),
+            snapshot_copy_insert_order: RefCell::new(std::collections::VecDeque::new()),
         }
     }
 
@@ -893,20 +1312,36 @@ impl OverlayList {
         self.index.interval_height()
     }
 
-    pub fn insert_overlay(&mut self, overlay: Value) {
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    pub(crate) fn insert_overlay(&mut self, overlay: Value) {
         let data = overlay.as_overlay_data().unwrap();
         // Attach consumes the object's materialized coordinates. A live
         // overlay already owned by this index is rejected, while cross-buffer
         // moves materialize and rewrite the coordinates before reattaching.
         let range = EmacsByteRange::from_usize(data.start, data.end);
-        self.index_mut().attach(overlay, range);
+        if self.index_mut().attach(overlay, range) {
+            // A cross-buffer move or reattach rewrote the object's coordinates
+            // and buffer before this call; make any copy made in a previous
+            // list unreusable here.
+            self.bump_snapshot_copy_revision(overlay);
+            self.add_overlay_content_component(overlay);
+        }
     }
 
-    pub fn detach_overlay(&mut self, overlay: Value) -> bool {
-        self.index_mut().detach(overlay).is_some()
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    pub(crate) fn detach_overlay(&mut self, overlay: Value) -> bool {
+        let component = self.overlay_content_component(overlay);
+        if self.index_mut().detach(overlay).is_some() {
+            self.forget_snapshot_copy(overlay);
+            self.subtract_overlay_content_component(component);
+            true
+        } else {
+            false
+        }
     }
 
-    pub fn delete_overlay(&mut self, overlay: Value) -> bool {
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    pub(crate) fn delete_overlay(&mut self, overlay: Value) -> bool {
         if !self.detach_overlay(overlay) {
             return false;
         }
@@ -918,6 +1353,7 @@ impl OverlayList {
 
     pub fn delete_all_overlays(&mut self) {
         self.invalidate_snapshot();
+        self.clear_snapshot_copies();
         let live: Vec<Value> = self.index.values().collect();
         for overlay in live {
             let _ = overlay.with_overlay_data_mut(|data| {
@@ -925,10 +1361,16 @@ impl OverlayList {
             });
         }
         self.index.clear();
+        self.content_component_sum.set(0);
+        self.content_unhashable.set(0);
+        self.content_dirty.set(false);
     }
 
     pub(crate) fn retarget_buffer(&mut self, from: BufferId, to: BufferId) {
         self.invalidate_snapshot();
+        // A whole-list retarget is rare and can affect any subset; dropping
+        // the copies costs one re-copy per overlay on the next capture.
+        self.clear_snapshot_copies();
         for overlay in self.index.values() {
             let _ = overlay.with_overlay_data_mut(|data| {
                 if data.buffer == Some(from) {
@@ -938,8 +1380,21 @@ impl OverlayList {
         }
     }
 
-    pub fn overlay_put(&mut self, overlay: Value, prop: Value, value: Value) -> Result<bool, Flow> {
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    pub(crate) fn overlay_put(
+        &mut self,
+        overlay: Value,
+        prop: Value,
+        value: Value,
+    ) -> Result<bool, Flow> {
         neovm_value::symbol::SymbolPropertyRevision::observe_category_property(prop, value);
+        // This inner plist step runs no Lisp and only changes the plist.
+        // builtin_overlay_put_in_buffers performs any evaporate deletion
+        // after we return, through the ordinary owner deletion path.
+        // Membership and positions stay fixed through hashing, key accounting
+        // and snapshot mirroring; resolve them once for the whole write.
+        let range = self.index.range(overlay);
+        let previous_component = Self::overlay_content_component_at_range(overlay, range);
         let (changed, plist_replaced) = overlay
             .with_overlay_data_mut(|data| {
                 let (plist, changed) = overlay_plist_put(data.plist, prop, value);
@@ -948,17 +1403,38 @@ impl OverlayList {
                 Ok::<_, Flow>((changed, plist_replaced))
             })
             .unwrap()?;
-        if changed {
-            self.index_mut().overlay_properties_changed(overlay);
-        } else if plist_replaced {
-            // Adding a previously absent nil property changes the plist even
-            // though GNU's display-change flag remains false.
-            self.index_mut().overlay_properties_changed(overlay);
+        // Adding a previously absent nil property changes the plist even
+        // though GNU's display-change flag remains false.
+        if changed || plist_replaced {
+            self.bump_snapshot_copy_revision(overlay);
+            if plist_replaced && range.is_some() {
+                self.index
+                    .overlay_property_key_added_to_member(overlay, prop);
+            }
+            self.subtract_overlay_content_component(previous_component);
+            if !self.content_dirty.get() {
+                self.add_computed_overlay_content_component(
+                    Self::overlay_content_component_at_range(overlay, range),
+                );
+            }
+            self.retain_snapshot_if(|_live, snapshot| {
+                range.is_some_and(|range| snapshot.mirror_plist_write(overlay, range.start()))
+            });
         }
         Ok(changed)
     }
 
-    pub fn overlay_get(&self, overlay: Value, prop: &Value) -> Option<Value> {
+    #[cfg(test)]
+    pub(crate) fn start_owner_query_count_for_test(&self) {
+        super::overlay_index::start_owner_query_count_for_test(&self.index);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn finish_owner_query_count_for_test(&self) -> usize {
+        super::overlay_index::finish_owner_query_count_for_test(&self.index)
+    }
+
+    pub(crate) fn overlay_get(&self, overlay: Value, prop: &Value) -> Option<Value> {
         plist::plist_get(overlay.as_overlay_data().unwrap().plist, prop)
     }
 
@@ -979,6 +1455,12 @@ impl OverlayList {
         overlay_applies_to_window(overlay, window_id)
     }
 
+    /// Creation serial that orders fully equal overlays (GNU's arbitrary
+    /// XLI tie-break, made deterministic: later creation sorts later).
+    pub fn overlay_creation_serial(&self, overlay: Value) -> Option<u64> {
+        overlay.as_overlay_data().map(|data| data.serial.get())
+    }
+
     pub fn overlay_plist(&self, overlay: Value) -> Option<Value> {
         if self.index.contains(overlay) || overlay_live_buffer(overlay).is_none() {
             return Some(overlay.as_overlay_data().unwrap().plist);
@@ -996,7 +1478,13 @@ impl OverlayList {
         self.index.range(overlay).map(EmacsByteRange::end)
     }
 
-    pub fn move_overlay_to_emacs_byte_range(&mut self, overlay: Value, range: EmacsByteRange) {
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    pub(crate) fn move_overlay_to_emacs_byte_range(
+        &mut self,
+        overlay: Value,
+        range: EmacsByteRange,
+    ) {
+        let previous_component = self.overlay_content_component(overlay);
         if self.index_mut().move_to(overlay, range).is_none() {
             return;
         }
@@ -1004,6 +1492,8 @@ impl OverlayList {
             data.start = range.start().get();
             data.end = range.end().get();
         });
+        self.bump_snapshot_copy_revision(overlay);
+        self.replace_overlay_content_component(previous_component, overlay);
         // GNU Emacs drops empty overlays created by move-overlay when
         // `evaporate' is non-nil. Minibuffer shadow overlays depend on this
         // to avoid leaking stale before/after-strings into later prompts.
@@ -1038,10 +1528,27 @@ impl OverlayList {
                 data.start = remap.range.start().get();
                 data.end = remap.range.end().get();
             });
+            self.bump_snapshot_copy_revision(remap.overlay);
+        }
+        self.content_dirty.set(true);
+    }
+
+    /// Note that a layout query starts at `pos`. A window-range view is
+    /// complete only at or above its capture floor.
+    fn note_overlay_view_query(&self, pos: EmacsBytePos) {
+        if self.view_query_floor.is_some_and(|floor| pos < floor) {
+            self.view_query_underflow.set(true);
         }
     }
 
+    /// Whether a window-range view was queried below its capture floor.
+    /// Always false for a whole-buffer list.
+    pub fn overlay_view_query_underflowed(&self) -> bool {
+        self.view_query_underflow.get()
+    }
+
     pub fn overlays_at_emacs_byte_pos(&self, pos: EmacsBytePos) -> Vec<Value> {
+        self.note_overlay_view_query(pos);
         self.index.overlays_at(pos)
     }
 
@@ -1050,6 +1557,7 @@ impl OverlayList {
         &self,
         pos: EmacsBytePos,
     ) -> impl Iterator<Item = Value> + '_ {
+        self.note_overlay_view_query(pos);
         self.index.overlays_at_iter(pos)
     }
 
@@ -1061,6 +1569,7 @@ impl OverlayList {
     /// of narrowing (buffer.c:4012; itree.c:1200-1205). Empty intervals at Z
     /// are therefore omitted when BEG differs from Z.
     pub(crate) fn overlays_in_gnu_full_region(&self, range: EmacsByteRange) -> Vec<Value> {
+        self.note_overlay_view_query(range.start());
         self.index.overlays_intersecting(range)
     }
 
@@ -1071,32 +1580,11 @@ impl OverlayList {
         self.index.all_ascending()
     }
 
-    /// Conservative test of direct plist keys across all live overlays.
-    /// False proves absence. A Bloom-signature collision for a symbol key is
-    /// checked once and its absence cached until the next overlay mutation.
-    /// Category inheritance is intentionally not followed here.
+    /// Exact direct-key presence, including nil-valued and duplicate keys.
+    /// Owner mutations maintain numeric refcounts; category inheritance and
+    /// alias selection remain the caller's separate property semantics.
     pub fn may_contain_property(&self, property: Value) -> bool {
-        if !self.index.may_contain_property(property) {
-            return false;
-        }
-        let Some(symbol) = property.as_bare_symbol_id() else {
-            return true;
-        };
-        let mut absent = self.absent_properties.get();
-        if absent.contains(&Some(symbol)) {
-            return false;
-        }
-        if self
-            .index
-            .values()
-            .any(|overlay| self.overlay_get_named(overlay, property).is_some())
-        {
-            return true;
-        }
-        absent.rotate_right(1);
-        absent[0] = Some(symbol);
-        self.absent_properties.set(absent);
-        false
+        self.index.may_contain_property(property)
     }
 
     /// A content digest of every live overlay: its span and its whole
@@ -1122,49 +1610,151 @@ impl OverlayList {
     /// often -- over-invalidating costs a redisplay, under-invalidating
     /// leaves a stale frame on screen.
     pub fn content_digest(&self) -> Option<u64> {
+        self.ensure_content_components();
+        if self.content_unhashable.get() > 0 {
+            None
+        } else {
+            Some(self.content_component_sum.get())
+        }
+    }
+
+    /// Recompute the commutative component sum without the incremental
+    /// update paths. Test-only: it is the oracle those paths are checked
+    /// against.
+    #[cfg(test)]
+    pub(crate) fn content_digest_from_scratch_for_test(&self) -> Option<u64> {
+        let mut sum = 0u64;
+        let mut unhashable = 0usize;
+        for overlay in self.index.all_ascending() {
+            match self.overlay_content_component(overlay) {
+                OverlayContentComponent::Hashable(hash) => sum = sum.wrapping_add(hash),
+                OverlayContentComponent::CategoryIndirection => unhashable += 1,
+            }
+        }
+        (unhashable == 0).then_some(sum)
+    }
+
+    fn ensure_content_components(&self) {
+        if !self.content_dirty.get() {
+            return;
+        }
+        let mut sum = 0u64;
+        let mut unhashable = 0usize;
+        for overlay in self.index.all_ascending() {
+            #[cfg(test)]
+            OVERLAY_CONTENT_COMPONENT_SCANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            match self.overlay_content_component(overlay) {
+                OverlayContentComponent::Hashable(hash) => sum = sum.wrapping_add(hash),
+                OverlayContentComponent::CategoryIndirection => unhashable += 1,
+            }
+        }
+        self.content_component_sum.set(sum);
+        self.content_unhashable.set(unhashable);
+        self.content_dirty.set(false);
+    }
+
+    fn add_overlay_content_component(&self, overlay: Value) {
+        // Dirty totals are not authoritative. The next digest rebuilds from
+        // the current owner set, including this insertion or replacement.
+        if self.content_dirty.get() {
+            return;
+        }
+        self.add_computed_overlay_content_component(self.overlay_content_component(overlay));
+    }
+
+    fn add_computed_overlay_content_component(&self, component: OverlayContentComponent) {
+        match component {
+            OverlayContentComponent::Hashable(hash) => self
+                .content_component_sum
+                .set(self.content_component_sum.get().wrapping_add(hash)),
+            OverlayContentComponent::CategoryIndirection => {
+                self.content_unhashable
+                    .set(self.content_unhashable.get() + 1);
+            }
+        }
+    }
+
+    fn subtract_overlay_content_component(&self, component: OverlayContentComponent) {
+        // A bulk edit or restore may have invalidated every cached component.
+        // Do not subtract from stale totals; keep them dirty until rebuilt.
+        if self.content_dirty.get() {
+            return;
+        }
+        match component {
+            OverlayContentComponent::Hashable(hash) => self
+                .content_component_sum
+                .set(self.content_component_sum.get().wrapping_sub(hash)),
+            OverlayContentComponent::CategoryIndirection => {
+                let count = self.content_unhashable.get();
+                debug_assert!(count > 0, "category component removed without an owner");
+                self.content_unhashable.set(count.saturating_sub(1));
+            }
+        }
+    }
+
+    fn replace_overlay_content_component(&self, previous: OverlayContentComponent, overlay: Value) {
+        self.subtract_overlay_content_component(previous);
+        self.add_overlay_content_component(overlay);
+    }
+
+    /// One overlay's contribution to the commutative content hash: its
+    /// positions plus every rendered plist property. A category indirection is
+    /// unhashable because the real properties live on a symbol plist nothing
+    /// here can watch, matching [`Self::content_digest_of`]'s refusal.
+    fn overlay_content_component(&self, overlay: Value) -> OverlayContentComponent {
+        Self::overlay_content_component_at_range(overlay, self.index.range(overlay))
+    }
+
+    /// `range` is the membership/position result for this owner. Ordinary
+    /// overlay-put reuses it while its exclusive, callback-free write keeps
+    /// attachment and geometry unchanged.
+    fn overlay_content_component_at_range(
+        overlay: Value,
+        range: Option<EmacsByteRange>,
+    ) -> OverlayContentComponent {
         use std::hash::Hasher;
 
         let properties = DisplayOverlayProperties::intern();
         let mut hasher = rustc_hash::FxHasher::default();
-        for overlay in self.index.all_ascending() {
-            hasher.write_u64(
-                self.overlay_start_emacs_byte_pos(overlay)
-                    .map_or(u64::MAX, |p| p.get() as u64),
-            );
-            hasher.write_u64(
-                self.overlay_end_emacs_byte_pos(overlay)
-                    .map_or(u64::MAX, |p| p.get() as u64),
-            );
-            let Some(plist) = self.overlay_plist(overlay) else {
-                hasher.write_u8(0xff);
-                continue;
-            };
-            let mut cursor = plist;
-            while cursor.is_cons() {
-                let key = cursor.cons_car();
-                let rest = cursor.cons_cdr();
-                if !rest.is_cons() {
-                    break;
-                }
-                match properties.classify(key) {
-                    OverlayPropertyRelevance::CategoryIndirection => return None,
-                    OverlayPropertyRelevance::Rendered => {
-                        hash_value_content(key, 0, &mut hasher);
-                        hash_value_content(rest.cons_car(), 0, &mut hasher);
-                    }
-                    OverlayPropertyRelevance::Unrendered => {}
-                }
-                cursor = rest.cons_cdr();
+        hasher.write_u64(range.map_or(u64::MAX, |range| range.start().get() as u64));
+        hasher.write_u64(range.map_or(u64::MAX, |range| range.end().get() as u64));
+        // Preserve overlay_plist's member-or-detached visibility rule without
+        // repeating a membership query already answered by `range`.
+        let plist = (range.is_some() || overlay_live_buffer(overlay).is_none())
+            .then(|| overlay.as_overlay_data().unwrap().plist);
+        let Some(plist) = plist else {
+            hasher.write_u8(0xff);
+            return OverlayContentComponent::Hashable(hasher.finish());
+        };
+        let mut cursor = plist;
+        while cursor.is_cons() {
+            let key = cursor.cons_car();
+            let rest = cursor.cons_cdr();
+            if !rest.is_cons() {
+                break;
             }
+            match properties.classify(key) {
+                OverlayPropertyRelevance::CategoryIndirection => {
+                    return OverlayContentComponent::CategoryIndirection;
+                }
+                OverlayPropertyRelevance::Rendered => {
+                    hash_value_content(key, 0, &mut hasher);
+                    hash_value_content(rest.cons_car(), 0, &mut hasher);
+                }
+                OverlayPropertyRelevance::Unrendered => {}
+            }
+            cursor = rest.cons_cdr();
         }
-        Some(hasher.finish())
+        OverlayContentComponent::Hashable(hasher.finish())
     }
 
-    pub fn overlays_in_accessible_emacs_byte_range(
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    pub(crate) fn overlays_in_accessible_emacs_byte_range(
         &self,
         range: EmacsByteRange,
         accessible_end: EmacsBytePos,
     ) -> Vec<Value> {
+        self.note_overlay_view_query(range.start());
         self.index.overlays_in_region(range, accessible_end)
     }
 
@@ -1174,6 +1764,7 @@ impl OverlayList {
         range: EmacsByteRange,
         accessible_end: EmacsBytePos,
     ) -> impl Iterator<Item = Value> + '_ {
+        self.note_overlay_view_query(range.start());
         self.index.overlays_in_region_iter(range, accessible_end)
     }
 
@@ -1217,7 +1808,9 @@ impl OverlayList {
         best.map(|(winner, _)| winner)
     }
 
-    pub fn highest_priority_overlay_at_emacs_byte_pos(
+    #[cfg(any(test, feature = "test-support"))]
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    pub(crate) fn highest_priority_overlay_at_emacs_byte_pos(
         &self,
         pos: EmacsBytePos,
         property: Value,
@@ -1329,24 +1922,7 @@ impl OverlayList {
         }
     }
 
-    /// Single-winner overlay lookup with GNU `overlay-get` alias semantics.
-    /// The canonical property is first in `property_lookup_order`, followed by
-    /// its `char-property-alias-alist` fallbacks. Property lookup happens per
-    /// overlay before the highest-precedence carrier is selected.
-    pub fn highest_priority_overlay_effective_property_value_at_emacs_byte_pos(
-        &self,
-        pos: EmacsBytePos,
-        property_lookup_order: &[Value],
-        window_id: Option<u64>,
-    ) -> Option<Value> {
-        match self.resolve_overlay_property_at_emacs_byte_pos(pos, window_id, |overlay| {
-            overlay_property_in_lookup_order(overlay, property_lookup_order)
-        }) {
-            OverlayPropertyAtPoint::Present(resolution) => Some(resolution.value()),
-            OverlayPropertyAtPoint::Vacant(_) => None,
-        }
-    }
-
+    #[cfg(test)]
     /// The overlay half of GNU `face_at_buffer_position` (src/xfaces.c): every
     /// window-visible overlay's PROPERTY value at POS in ASCENDING precedence
     /// (`sort_overlays` order), for the one policy where overlay values MERGE
@@ -1357,7 +1933,7 @@ impl OverlayList {
     /// value, then a stable tiebreak. A bare `priority`-integer comparison is not
     /// equivalent -- it silently reads a cons `priority` as 0 and drops the
     /// containment rule.
-    pub fn overlay_property_values_ascending_at_emacs_byte_pos(
+    pub(crate) fn overlay_property_values_ascending_at_emacs_byte_pos(
         &self,
         pos: EmacsBytePos,
         property: Value,
@@ -1370,6 +1946,7 @@ impl OverlayList {
         )
     }
 
+    #[cfg(test)]
     /// GNU `overlay-get` property lookup composed with the ascending overlay
     /// merge order used by `face_at_buffer_position`.
     ///
@@ -1379,7 +1956,7 @@ impl OverlayList {
     /// overlay carrying an alias must still merge after a lower-priority
     /// overlay carrying the canonical name.  Querying each name across all
     /// overlays separately would reverse that GNU ordering.
-    pub fn overlay_effective_property_values_ascending_at_emacs_byte_pos(
+    pub(crate) fn overlay_effective_property_values_ascending_at_emacs_byte_pos(
         &self,
         pos: EmacsBytePos,
         property_lookup_order: &[Value],
@@ -1518,7 +2095,8 @@ impl OverlayList {
         Some(start)
     }
 
-    pub fn highest_priority_overlay_for_inserted_emacs_byte_pos(
+    #[cfg(test)]
+    pub(crate) fn highest_priority_overlay_for_inserted_emacs_byte_pos(
         &self,
         pos: EmacsBytePos,
         property: &Value,
@@ -1532,7 +2110,7 @@ impl OverlayList {
 
     /// [`Self::highest_priority_overlay_for_inserted_emacs_byte_pos`] reading
     /// `priority' the way the caller says (see [`OverlayPriorityLookup`]).
-    pub fn highest_priority_overlay_for_inserted_emacs_byte_pos_with(
+    pub(crate) fn highest_priority_overlay_for_inserted_emacs_byte_pos_with(
         &self,
         pos: EmacsBytePos,
         property: &Value,
@@ -1585,7 +2163,8 @@ impl OverlayList {
         }
     }
 
-    pub fn adjust_for_insert_at_emacs_byte_pos(
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    pub(crate) fn adjust_for_insert_at_emacs_byte_pos(
         &mut self,
         pos: EmacsBytePos,
         len: EmacsByteLen,
@@ -1594,17 +2173,18 @@ impl OverlayList {
         if len.is_empty() {
             return;
         }
-        let effects = self
-            .index_mut()
-            .adjust_for_text_edit(OverlayTextEdit::Insert {
-                position: pos,
-                length: len,
-                before_markers,
-            });
-        self.apply_edit_effects(effects);
+        self.adjust_for_text_edit(OverlayTextEdit::Insert {
+            position: pos,
+            length: len,
+            before_markers,
+        });
     }
 
-    pub fn adjust_for_inserted_text(&mut self, insertion: TextInsertion, before_markers: bool) {
+    pub(crate) fn adjust_for_inserted_text(
+        &mut self,
+        insertion: TextInsertion,
+        before_markers: bool,
+    ) {
         self.adjust_for_insert_at_emacs_byte_pos(
             insertion.byte_pos(),
             insertion.extent().emacs_bytes(),
@@ -1612,14 +2192,12 @@ impl OverlayList {
         );
     }
 
-    pub fn adjust_for_delete_emacs_byte_range(&mut self, range: EmacsByteRange) {
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    pub(crate) fn adjust_for_delete_emacs_byte_range(&mut self, range: EmacsByteRange) {
         if range.is_empty() {
             return;
         }
-        let effects = self
-            .index_mut()
-            .adjust_for_text_edit(OverlayTextEdit::Delete { range });
-        self.apply_edit_effects(effects);
+        self.adjust_for_text_edit(OverlayTextEdit::Delete { range });
     }
 
     fn apply_edit_effects(&mut self, effects: Vec<OverlayEditEffect>) {
@@ -1630,6 +2208,7 @@ impl OverlayList {
                         object.start = range.start().get();
                         object.end = range.end().get();
                     });
+                    self.bump_snapshot_copy_revision(overlay);
                 }
                 OverlayEditEffect::Evaporated {
                     overlay,
@@ -1640,16 +2219,19 @@ impl OverlayList {
                         object.end = collapsed_at.get();
                         object.buffer = None;
                     });
+                    // The edit removed it from this list; no later capture can
+                    // see it here.
+                    self.forget_snapshot_copy(overlay);
                 }
             }
         }
     }
 
-    pub fn adjust_for_deleted_text(&mut self, range: TextEditRange) {
+    pub(crate) fn adjust_for_deleted_text(&mut self, range: TextEditRange) {
         self.adjust_for_delete_emacs_byte_range(range.byte_range());
     }
 
-    pub fn adjust_for_replace_at_emacs_byte_pos(
+    pub(crate) fn adjust_for_replace_at_emacs_byte_pos(
         &mut self,
         start: EmacsBytePos,
         old_len: EmacsByteLen,
@@ -1664,7 +2246,7 @@ impl OverlayList {
         self.adjust_for_delete_emacs_byte_range(EmacsByteRange::from_start_len(start, old_len));
     }
 
-    pub fn adjust_for_replaced_text(&mut self, replacement: TextReplacement) {
+    pub(crate) fn adjust_for_replaced_text(&mut self, replacement: TextReplacement) {
         self.adjust_for_replace_at_emacs_byte_pos(
             replacement.byte_start(),
             replacement.old_byte_len(),
@@ -1672,18 +2254,24 @@ impl OverlayList {
         );
     }
 
-    pub fn set_front_advance(&mut self, overlay: Value, advance: bool) {
+    #[cfg(any(test, feature = "test-support"))]
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    pub(crate) fn set_front_advance(&mut self, overlay: Value, advance: bool) {
         self.invalidate_snapshot();
         let _ = overlay.with_overlay_data_mut(|data| {
             data.front_advance = advance;
         });
+        self.bump_snapshot_copy_revision(overlay);
     }
 
-    pub fn set_rear_advance(&mut self, overlay: Value, advance: bool) {
+    #[cfg(any(test, feature = "test-support"))]
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    pub(crate) fn set_rear_advance(&mut self, overlay: Value, advance: bool) {
         self.invalidate_snapshot();
         let _ = overlay.with_overlay_data_mut(|data| {
             data.rear_advance = advance;
         });
+        self.bump_snapshot_copy_revision(overlay);
     }
 
     pub fn get(&self, overlay: Value) -> Option<Overlay> {
@@ -1704,38 +2292,42 @@ impl OverlayList {
         self.next_boundary_after_until_emacs_byte_pos(pos, EmacsBytePos::new(usize::MAX))
     }
 
-    pub fn next_boundary_after_until_emacs_byte_pos(
+    pub(crate) fn next_boundary_after_until_emacs_byte_pos(
         &self,
         pos: EmacsBytePos,
         limit: EmacsBytePos,
     ) -> Option<EmacsBytePos> {
+        self.note_overlay_view_query(pos);
         self.index.next_boundary_after(pos, limit)
     }
 
     /// Return the next endpoint without allocating or publishing a lazy index.
-    /// Until the endpoint index exists, this borrows and scans interval records
-    /// in O(overlays); subsequent queries reuse the existing endpoint tree.
+    /// Until the endpoint index exists, this combines the next interval start
+    /// with ends of intervals containing `pos`; later queries reuse the tree.
     #[doc(hidden)]
     pub fn next_boundary_after_until_emacs_byte_pos_no_alloc(
         &self,
         pos: EmacsBytePos,
         limit: EmacsBytePos,
     ) -> Option<EmacsBytePos> {
+        self.note_overlay_view_query(pos);
         self.index.next_boundary_after_no_alloc(pos, limit)
     }
 
-    pub fn previous_boundary_before_emacs_byte_pos(
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    pub(crate) fn previous_boundary_before_emacs_byte_pos(
         &self,
         pos: EmacsBytePos,
     ) -> Option<EmacsBytePos> {
         self.previous_boundary_before_since_emacs_byte_pos(pos, EmacsBytePos::ZERO)
     }
 
-    pub fn previous_boundary_before_since_emacs_byte_pos(
+    pub(crate) fn previous_boundary_before_since_emacs_byte_pos(
         &self,
         pos: EmacsBytePos,
         limit: EmacsBytePos,
     ) -> Option<EmacsBytePos> {
+        self.note_overlay_view_query(pos);
         self.index.previous_boundary_before(pos, limit)
     }
 
@@ -1762,6 +2354,8 @@ impl OverlayList {
             .index
             .attach_batch(&entries, OverlayBatchOrder::AscendingQueryOrder);
         debug_assert!(attached, "fresh overlay list rejected its dump batch");
+        // Batch attachment bypasses the incremental component updates.
+        list.content_dirty.set(true);
         list
     }
 
@@ -1825,6 +2419,7 @@ fn overlay_range(overlay: Value) -> Option<EmacsByteRange> {
     data.buffer.map(|_| overlay_data_range(data))
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn overlay_covers_pos(overlay: Value, pos: EmacsBytePos) -> bool {
     let Some(data) = overlay.as_overlay_data() else {
         return false;
@@ -1849,6 +2444,7 @@ fn overlay_property_named(overlay: Value, prop_name: Value) -> Option<Value> {
     plist::plist_get(plist, &prop_name)
 }
 
+#[cfg(test)]
 fn overlay_property_in_lookup_order(
     overlay: Value,
     property_lookup_order: &[Value],
@@ -1912,6 +2508,7 @@ fn overlay_precedence(
     })
 }
 
+#[cfg(test)]
 /// Order `overlays` by ascending precedence, reading each overlay's key once.
 fn sort_overlays_by_precedence_ascending(overlays: &mut [Value]) {
     let mut keyed: Vec<(Value, Option<OverlayPrecedence>)> = overlays
@@ -2052,13 +2649,14 @@ fn winner_window_symbol_id() -> neovm_value::intern::SymId {
 /// fallback needs an obarray, which this layer has none of, so a caller that
 /// has one passes the lookup in; callers without one read the overlay's own
 /// plist, which is what this layer did for everyone before.
-pub type OverlayPriorityLookup<'a> = &'a dyn Fn(Value) -> Option<Value>;
+pub(crate) type OverlayPriorityLookup<'a> = &'a dyn Fn(Value) -> Option<Value>;
 
 /// How a caller reads any property of an overlay -- `Foverlay_get' when the
 /// caller has an obarray (so `category' is followed), the overlay's own plist
 /// otherwise.
-pub type OverlayPropertyLookup<'a> = &'a dyn Fn(Value, Value) -> Option<Value>;
+pub(crate) type OverlayPropertyLookup<'a> = &'a dyn Fn(Value, Value) -> Option<Value>;
 
+#[cfg(any(test, feature = "test-support"))]
 fn overlay_plist_property(overlay: Value, property: Value) -> Option<Value> {
     overlay_property_named(overlay, property)
 }
@@ -2147,6 +2745,9 @@ impl GcTrace for OverlayList {
     fn trace_roots_with(&self, visit: &mut dyn FnMut(Value)) {
         for overlay in self.index.values() {
             visit(overlay);
+        }
+        for entry in self.snapshot_copies.borrow().values() {
+            visit(entry.copy);
         }
         if let Some(snapshot) = self.snapshot.borrow().as_ref() {
             snapshot.trace_roots_with(visit);

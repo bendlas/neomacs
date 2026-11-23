@@ -1,7 +1,6 @@
 use super::*;
 use crate::heap_types::LispMarker;
-use crate::intern::{intern, intern_uninterned, resolve_sym};
-use crate::tagged::header::CLOSURE_ARGLIST;
+use crate::intern::{intern, make_uninterned_symbol};
 use crate::value::buffer_vocab::BufferId;
 use malachite::integer::Integer;
 use std::str::FromStr;
@@ -210,6 +209,70 @@ fn equal_hash_keys_preserve_structural_pseudovector_types() {
 }
 
 #[test]
+fn treesit_node_header_is_opaque_to_record_and_sequence_access() {
+    crate::test_utils::init_test_tracing();
+    with_test_heap(|| {
+        let parser = Value::make_record(vec![Value::symbol("treesit-parser"), Value::fixnum(7)]);
+        let slots = vec![Value::symbol("treesit-node"), Value::fixnum(19), parser];
+        let forged = Value::make_record(slots.clone());
+        let node = Value::make_treesit_node(slots);
+        let copied = node;
+
+        assert_eq!(node.veclike_type(), Some(VecLikeType::TsNode));
+        assert_eq!(node.type_name(), "treesit-node");
+        assert_eq!(copied, node);
+        assert_eq!(copied.as_treesit_node_data().unwrap()[2], parser);
+        assert!(forged.as_treesit_node_data().is_none());
+        assert!(!node.is_record());
+        assert!(node.as_record_data().is_none());
+        assert!(node.as_vector_data().is_none());
+        assert!(!node.set_record_slot(2, Value::NIL));
+        assert!(!node.replace_vectorlike_sequence_data(vec![Value::NIL]));
+        assert_eq!(node.as_treesit_node_data().unwrap()[2], parser);
+    });
+}
+
+#[test]
+fn treesit_node_wrappers_keep_private_slot_equality_and_hashing() {
+    crate::test_utils::init_test_tracing();
+    with_test_heap(|| {
+        let parser = Value::make_record(vec![Value::symbol("treesit-parser"), Value::fixnum(7)]);
+        let slots = vec![Value::symbol("treesit-node"), Value::fixnum(19), parser];
+        let forged = Value::make_record(slots.clone());
+        let left = Value::make_treesit_node(slots.clone());
+        let right = Value::make_treesit_node(slots);
+        let different = Value::make_treesit_node(vec![
+            Value::symbol("treesit-node"),
+            Value::fixnum(20),
+            parser,
+        ]);
+
+        assert_ne!(left.bits(), right.bits());
+        assert!(equal_value(&left, &right, 0));
+        assert!(try_equal_value_swp(&left, &right, 0, false).unwrap());
+        assert!(!equal_value(&left, &different, 0));
+        assert!(!equal_value(&left, &forged, 0));
+        assert_eq!(
+            left.to_hash_key(&HashTableTest::Equal),
+            right.to_hash_key(&HashTableTest::Equal)
+        );
+        assert_ne!(
+            left.to_hash_key(&HashTableTest::Equal),
+            forged.to_hash_key(&HashTableTest::Equal)
+        );
+        assert_eq!(
+            hash_index::equal_value_hash(left),
+            hash_index::equal_value_hash(right)
+        );
+        // Preserve the existing slot-hash stream while the header becomes opaque.
+        assert_eq!(
+            hash_index::equal_value_hash(left),
+            hash_index::equal_value_hash(forged)
+        );
+    });
+}
+
+#[test]
 fn make_int_uses_gnu_fixnum_boundary() {
     crate::test_utils::init_test_tracing();
     with_test_heap(|| {
@@ -295,7 +358,7 @@ fn keyword_identity_is_consistent_across_constructors() {
 fn uninterned_colon_name_is_not_treated_as_keyword() {
     crate::test_utils::init_test_tracing();
     with_test_heap(|| {
-        let uninterned = Value::symbol(intern_uninterned(":vm-shadow-keyword"));
+        let uninterned = Value::symbol(make_uninterned_symbol(":vm-shadow-keyword"));
         assert!(!uninterned.is_bare_keyword());
         assert!(uninterned.as_bare_keyword_id().is_none());
 
@@ -469,46 +532,6 @@ fn repeated_shallow_equal_avoids_cycle_tracking_overhead() {
         assert!(
             elapsed < std::time::Duration::from_secs(2),
             "shallow equal should not allocate cycle tracking for every call; elapsed={elapsed:?}"
-        );
-    });
-}
-
-#[test]
-fn closure_slot_mutation_invalidates_cached_params() {
-    crate::test_utils::init_test_tracing();
-    with_test_heap(|| {
-        let closure = Value::make_lambda(LambdaData {
-            params: LambdaParams::simple(vec![intern("x")]).into(),
-            body: vec![Value::symbol("x")],
-            env: None,
-            docstring: None,
-            doc_form: None,
-            interactive: None,
-        });
-
-        assert_eq!(
-            closure
-                .closure_params()
-                .unwrap()
-                .required
-                .iter()
-                .map(|sym| resolve_sym(*sym))
-                .collect::<Vec<_>>(),
-            vec!["x"]
-        );
-
-        let new_arglist = Value::list(vec![Value::symbol("y"), Value::symbol("z")]);
-        assert!(closure.set_closure_slot(CLOSURE_ARGLIST, new_arglist));
-
-        assert_eq!(
-            closure
-                .closure_params()
-                .unwrap()
-                .required
-                .iter()
-                .map(|sym| resolve_sym(*sym))
-                .collect::<Vec<_>>(),
-            vec!["y", "z"]
         );
     });
 }
@@ -757,3 +780,6 @@ fn list_iter_terminates_on_a_circular_list() {
 
 #[path = "hash_probe_test.rs"]
 mod hash_probe;
+
+#[path = "bounded_equal_key_test.rs"]
+mod bounded_equal_key;

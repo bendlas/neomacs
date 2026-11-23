@@ -5,20 +5,23 @@ mod resources_test;
 use super::*;
 use crate::emacs_core::dispnew::pure::{
     builtin_internal_show_cursor, builtin_internal_show_cursor_p, builtin_open_termscript,
-    builtin_redraw_frame, builtin_send_string_to_terminal, reset_dispnew_thread_locals,
+    builtin_redraw_frame, builtin_send_string_to_terminal,
 };
 use crate::emacs_core::terminal::pure::{
-    builtin_controlling_tty_p, builtin_frame_terminal, builtin_resume_tty,
+    TerminalOutputMethod, builtin_controlling_tty_p, builtin_frame_terminal, builtin_resume_tty,
     builtin_selected_terminal, builtin_set_terminal_parameter, builtin_suspend_tty,
     builtin_terminal_list, builtin_terminal_live_p, builtin_terminal_name,
     builtin_terminal_parameter, builtin_terminal_parameters, builtin_tty_top_frame,
-    builtin_tty_type, reset_terminal_thread_locals, terminal_handle_value,
+    builtin_tty_type, live_terminal_output_method_for_id, reset_terminal_thread_locals,
+    terminal_handle_value,
 };
-use neomacs_display_protocol::SelectionOwner;
+use neomacs_display_protocol::{GraphicalBackend, GraphicalDisplayIdentity, SelectionOwner};
 use neovm_eval::emacs_core::eval::{DisplayHost, GuiFrameHostRequest, PopupMenuRequest};
 use neovm_value::error::EvalError;
 use neovm_value::intern::resolve_sym;
+use std::cell::RefCell;
 use std::fs;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 struct ImageCapableDisplayHost;
@@ -805,7 +808,6 @@ fn eval_send_string_to_terminal_accepts_live_frame_designator() {
 #[test]
 fn internal_show_cursor_tracks_visibility_state() {
     crate::test_utils::init_test_tracing();
-    reset_dispnew_thread_locals();
     let mut eval = neovm_eval::emacs_core::eval::Context::new(crate::test_utils::unit_runtime());
     let default_visible = builtin_internal_show_cursor_p(&mut eval, vec![]).unwrap();
     assert_eq!(default_visible, Value::T);
@@ -852,7 +854,6 @@ fn eval_internal_show_cursor_p_accepts_live_window_designator() {
 #[test]
 fn eval_internal_show_cursor_tracks_per_window_state() {
     crate::test_utils::init_test_tracing();
-    reset_dispnew_thread_locals();
     let mut eval = neovm_eval::emacs_core::eval::Context::new(crate::test_utils::unit_runtime());
     let _ = crate::emacs_core::window_cmds::ensure_selected_frame_id(&mut eval);
     let selected =
@@ -999,6 +1000,129 @@ fn resume_tty_signals_non_text_terminal_error() {
     }
 }
 
+// This models only the existing display-host admission seam. It does not open
+// a native connection or establish actual GUI startup coverage.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum XOpenConnectionHostEvent {
+    Admission(Option<String>),
+    Resources(String),
+    RealizeFrame,
+    ResizeFrame,
+}
+
+#[derive(Debug)]
+struct XOpenConnectionHostState {
+    events: Vec<XOpenConnectionHostEvent>,
+    resources: String,
+}
+
+struct XOpenConnectionDisplayHost {
+    identity: Option<GraphicalDisplayIdentity>,
+    state: Arc<Mutex<XOpenConnectionHostState>>,
+}
+
+impl DisplayHost for XOpenConnectionDisplayHost {
+    fn graphical_connection_identity(
+        &self,
+        display: Option<&str>,
+    ) -> Result<Option<GraphicalDisplayIdentity>, String> {
+        self.state
+            .lock()
+            .unwrap()
+            .events
+            .push(XOpenConnectionHostEvent::Admission(
+                display.map(str::to_owned),
+            ));
+        let Some(identity) = &self.identity else {
+            return Ok(None);
+        };
+        if display.is_some_and(|display| display != identity.terminal_name()) {
+            return Err("private native connection refusal; do not expose to Lisp".to_owned());
+        }
+        Ok(Some(identity.clone()))
+    }
+
+    fn set_gui_resource_database(&mut self, resources: &str) {
+        let mut state = self.state.lock().unwrap();
+        state.resources = resources.to_owned();
+        state
+            .events
+            .push(XOpenConnectionHostEvent::Resources(resources.to_owned()));
+    }
+
+    fn realize_gui_frame(&mut self, _request: GuiFrameHostRequest) -> Result<(), String> {
+        self.state
+            .lock()
+            .unwrap()
+            .events
+            .push(XOpenConnectionHostEvent::RealizeFrame);
+        Ok(())
+    }
+
+    fn resize_gui_frame(&mut self, _request: GuiFrameHostRequest) -> Result<(), String> {
+        self.state
+            .lock()
+            .unwrap()
+            .events
+            .push(XOpenConnectionHostEvent::ResizeFrame);
+        Ok(())
+    }
+}
+
+fn x_open_connection_test_context() -> neovm_eval::emacs_core::eval::Context {
+    reset_terminal_thread_locals();
+    let mut eval = neovm_eval::emacs_core::eval::Context::new(crate::test_utils::unit_runtime());
+    eval.set_variable("initial-window-system", Value::symbol("neo"));
+    assert!(eval.daemon().is_none());
+    assert!(x_window_system_active(&eval));
+    eval
+}
+
+fn install_x_open_connection_host(
+    eval: &mut neovm_eval::emacs_core::eval::Context,
+    identity: Option<GraphicalDisplayIdentity>,
+) -> Arc<Mutex<XOpenConnectionHostState>> {
+    let state = Arc::new(Mutex::new(XOpenConnectionHostState {
+        events: Vec::new(),
+        resources: "original resources".to_owned(),
+    }));
+    eval.set_display_host(Box::new(XOpenConnectionDisplayHost {
+        identity,
+        state: Arc::clone(&state),
+    }));
+    state
+}
+
+fn x_open_connection_registry_counts(
+    eval: &neovm_eval::emacs_core::eval::Context,
+) -> (usize, usize) {
+    let terminals = builtin_terminal_list(vec![]).unwrap();
+    (
+        neovm_value::value::list_to_vec(&terminals).unwrap().len(),
+        eval.frame_manager().frame_list().len(),
+    )
+}
+
+fn assert_x_open_connection_error(
+    eval: &mut neovm_eval::emacs_core::eval::Context,
+    args: Vec<Value>,
+    expected: &str,
+) {
+    match builtin_x_open_connection(eval, args).kinded() {
+        Err(FlowKind::Signal(sig)) => {
+            assert_eq!(sig.symbol_name(), "error");
+            // Exact data also rejects leaking the host's private refusal reason
+            // or changing U+2019 to an ASCII apostrophe.
+            assert_eq!(sig.data, vec![Value::string(expected)]);
+            assert_eq!(
+                sig.data[0].as_utf8_str().unwrap().as_bytes(),
+                expected.as_bytes()
+            );
+        }
+        other => panic!("expected exact x-open-connection error, got {other:?}"),
+    }
+}
+
 fn assert_x_open_connection_stringp(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
@@ -1047,15 +1171,627 @@ fn x_open_connection_active_arm_rejects_non_string_display() {
 }
 
 #[test]
-fn x_open_connection_active_arm_returns_nil_for_string_display() {
+fn x_open_connection_reuses_owned_x11_and_wayland_connections_before_setting_resources() {
     crate::test_utils::init_test_tracing();
-    let mut eval = neovm_eval::emacs_core::eval::Context::new(crate::test_utils::unit_runtime());
-    eval.set_variable("initial-window-system", Value::symbol("x"));
-    assert!(
-        builtin_x_open_connection(&mut eval, vec![Value::string(":987")])
-            .unwrap()
-            .is_nil()
+    for identity in [
+        GraphicalDisplayIdentity::named(GraphicalBackend::X11, ":42").unwrap(),
+        GraphicalDisplayIdentity::named(GraphicalBackend::Wayland, "wayland-7").unwrap(),
+        GraphicalDisplayIdentity::anonymous_connection(GraphicalBackend::Wayland),
+    ] {
+        for resources in [None, Some("new resources")] {
+            for must_succeed in [Value::NIL, Value::T] {
+                let mut eval = x_open_connection_test_context();
+                let display = identity.terminal_name().to_owned();
+                let state = install_x_open_connection_host(&mut eval, Some(identity.clone()));
+                let before = x_open_connection_registry_counts(&eval);
+                let mut args = vec![Value::string(&display)];
+                // Cover the one-argument startup call and explicit nil XRM.
+                if resources.is_some() || !must_succeed.is_nil() {
+                    args.push(resources.map(Value::string).unwrap_or(Value::NIL));
+                    args.push(must_succeed);
+                }
+                assert!(builtin_x_open_connection(&mut eval, args).unwrap().is_nil());
+                assert_eq!(x_open_connection_registry_counts(&eval), before);
+                let state = state.lock().unwrap();
+                assert_eq!(state.resources, resources.unwrap_or("original resources"));
+                let mut expected = vec![XOpenConnectionHostEvent::Admission(Some(display))];
+                if let Some(resources) = resources {
+                    expected.push(XOpenConnectionHostEvent::Resources(resources.to_owned()));
+                }
+                assert_eq!(state.events, expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn x_open_connection_refuses_missing_host_for_nil_and_true_must_succeed() {
+    crate::test_utils::init_test_tracing();
+    for must_succeed in [Value::NIL, Value::T] {
+        let mut eval = x_open_connection_test_context();
+        let before = x_open_connection_registry_counts(&eval);
+        assert_x_open_connection_error(
+            &mut eval,
+            vec![
+                Value::string(":987"),
+                Value::string("unadmitted resources"),
+                must_succeed,
+            ],
+            "Display :987 can’t be opened",
+        );
+        assert_eq!(x_open_connection_registry_counts(&eval), before);
+    }
+}
+
+#[test]
+fn x_open_connection_refuses_unavailable_host_without_resource_or_terminal_changes() {
+    crate::test_utils::init_test_tracing();
+    for must_succeed in [Value::NIL, Value::T] {
+        let mut eval = x_open_connection_test_context();
+        let state = install_x_open_connection_host(&mut eval, None);
+        let before = x_open_connection_registry_counts(&eval);
+        assert_x_open_connection_error(
+            &mut eval,
+            vec![
+                Value::string(":42"),
+                Value::string("unadmitted resources"),
+                must_succeed,
+            ],
+            "Display :42 can’t be opened",
+        );
+        assert_eq!(x_open_connection_registry_counts(&eval), before);
+        let state = state.lock().unwrap();
+        assert_eq!(state.resources, "original resources");
+        assert_eq!(
+            state.events,
+            [XOpenConnectionHostEvent::Admission(Some(":42".to_owned()))]
+        );
+    }
+}
+
+#[test]
+fn x_open_connection_masks_foreign_host_reason_for_nil_and_true_must_succeed() {
+    crate::test_utils::init_test_tracing();
+    for (display, expected) in [
+        (":987", "Display :987 can’t be opened"),
+        // Neo's empty name selects the hosted default, like GNU pgtk.
+        // Explicit X11 empty-name refusal has its own regression below.
+        ("bad\0display", "Display bad\0display can’t be opened"),
+        (
+            "initial_terminal",
+            "Display initial_terminal can’t be opened",
+        ),
+    ] {
+        for must_succeed in [Value::NIL, Value::T] {
+            let mut eval = x_open_connection_test_context();
+            let state = install_x_open_connection_host(
+                &mut eval,
+                Some(GraphicalDisplayIdentity::named(GraphicalBackend::X11, ":42").unwrap()),
+            );
+            let before = x_open_connection_registry_counts(&eval);
+            assert_x_open_connection_error(
+                &mut eval,
+                vec![
+                    Value::string(display),
+                    Value::string("unadmitted resources"),
+                    must_succeed,
+                ],
+                expected,
+            );
+            assert_eq!(x_open_connection_registry_counts(&eval), before);
+            let state = state.lock().unwrap();
+            assert_eq!(state.resources, "original resources");
+            assert_eq!(
+                state.events,
+                [XOpenConnectionHostEvent::Admission(Some(
+                    display.to_owned()
+                ))]
+            );
+        }
+    }
+}
+
+#[test]
+fn x_open_connection_checks_display_then_xrm_before_requesting_host_admission() {
+    crate::test_utils::init_test_tracing();
+    let mut eval = x_open_connection_test_context();
+    let state = install_x_open_connection_host(
+        &mut eval,
+        Some(GraphicalDisplayIdentity::named(GraphicalBackend::X11, ":42").unwrap()),
     );
+    let before = x_open_connection_registry_counts(&eval);
+    for (display, resources, invalid) in [
+        // GNU pgtk maps nil DISPLAY to empty before checking its type
+        // (src/pgtkfns.c:2140-2143), so XRM is the invalid argument here.
+        (Value::NIL, Value::fixnum(42), Value::fixnum(42)),
+        (Value::fixnum(41), Value::fixnum(42), Value::fixnum(41)),
+        (Value::string(":42"), Value::fixnum(42), Value::fixnum(42)),
+    ] {
+        assert_x_open_connection_stringp(&mut eval, vec![display, resources, Value::T], invalid);
+        assert_eq!(x_open_connection_registry_counts(&eval), before);
+        let state = state.lock().unwrap();
+        assert!(state.events.is_empty());
+        assert_eq!(state.resources, "original resources");
+    }
+}
+
+#[test]
+fn x_open_connection_rejects_xwayland_name_despite_native_display_seed() {
+    crate::test_utils::init_test_tracing();
+    for must_succeed in [Value::NIL, Value::T] {
+        let mut eval = x_open_connection_test_context();
+        let state = install_x_open_connection_host(
+            &mut eval,
+            Some(GraphicalDisplayIdentity::named(GraphicalBackend::Wayland, "wayland-7").unwrap()),
+        );
+        // Model conflicting Lisp startup inputs without changing process env.
+        // This checks primitive admission, not neo-win's fallback selection.
+        eval.set_variable("x-display-name", Value::string("wayland-7"));
+        eval.set_variable(
+            "process-environment",
+            Value::list(vec![Value::string("DISPLAY=:987")]),
+        );
+        let before = x_open_connection_registry_counts(&eval);
+        assert_x_open_connection_error(
+            &mut eval,
+            vec![Value::string(":987"), Value::NIL, must_succeed],
+            "Display :987 can’t be opened",
+        );
+        assert_eq!(x_open_connection_registry_counts(&eval), before);
+        let state = state.lock().unwrap();
+        assert_eq!(state.resources, "original resources");
+        assert_eq!(
+            state.events,
+            [XOpenConnectionHostEvent::Admission(Some(":987".to_owned()))]
+        );
+    }
+}
+
+/// A native Wayland launch has no DISPLAY, so the `neo` frontend passes nil
+/// to `x-open-connection`. GNU's pgtk arm replaces nil with the empty string
+/// (`src/pgtkfns.c:2140-2143`), unlike the X11 arm, which rejects it
+/// (`src/xfns.c:7645-7647`).
+#[test]
+fn x_open_connection_accepts_nil_display_for_the_neo_frontend() {
+    crate::test_utils::init_test_tracing();
+    for identity in [
+        GraphicalDisplayIdentity::named(GraphicalBackend::X11, ":42").unwrap(),
+        GraphicalDisplayIdentity::named(GraphicalBackend::Wayland, "wayland-7").unwrap(),
+        GraphicalDisplayIdentity::anonymous_connection(GraphicalBackend::Wayland),
+    ] {
+        for nil_display in [true, false] {
+            for resources in [None, Some("new resources")] {
+                for must_succeed in [Value::NIL, Value::T] {
+                    let mut eval = x_open_connection_test_context();
+                    let state = install_x_open_connection_host(&mut eval, Some(identity.clone()));
+                    let before = x_open_connection_registry_counts(&eval);
+                    let display = if nil_display {
+                        Value::NIL
+                    } else {
+                        Value::string("")
+                    };
+                    let mut args = vec![display];
+                    if resources.is_some() || !must_succeed.is_nil() {
+                        args.push(resources.map(Value::string).unwrap_or(Value::NIL));
+                        args.push(must_succeed);
+                    }
+                    assert!(builtin_x_open_connection(&mut eval, args).unwrap().is_nil());
+                    assert_eq!(x_open_connection_registry_counts(&eval), before);
+                    let state = state.lock().unwrap();
+                    assert_eq!(state.resources, resources.unwrap_or("original resources"));
+                    // GNU pgtk opens its empty name as the default display
+                    // (src/gtkutil.c:246-250). The host protocol names that
+                    // request None; explicit foreign names remain strict.
+                    let mut expected = vec![XOpenConnectionHostEvent::Admission(None)];
+                    if let Some(resources) = resources {
+                        expected.push(XOpenConnectionHostEvent::Resources(resources.to_owned()));
+                    }
+                    assert_eq!(state.events, expected);
+                }
+            }
+        }
+    }
+    // Only nil inherits the pgtk empty-name rule; other non-strings stay
+    // invalid before admission, even when XRM is also invalid.
+    let mut eval = x_open_connection_test_context();
+    let state = install_x_open_connection_host(
+        &mut eval,
+        Some(GraphicalDisplayIdentity::named(GraphicalBackend::Wayland, "wayland-7").unwrap()),
+    );
+    let before = x_open_connection_registry_counts(&eval);
+    for invalid in [Value::fixnum(42), Value::symbol("not-a-string")] {
+        assert_x_open_connection_stringp(&mut eval, vec![invalid, Value::fixnum(43)], invalid);
+        assert_eq!(x_open_connection_registry_counts(&eval), before);
+    }
+    let state = state.lock().unwrap();
+    assert!(state.events.is_empty());
+    assert_eq!(state.resources, "original resources");
+}
+
+#[test]
+fn x_open_connection_neo_default_requires_an_owned_host_before_mutation() {
+    crate::test_utils::init_test_tracing();
+    for nil_display in [true, false] {
+        for unavailable_host in [false, true] {
+            for must_succeed in [Value::NIL, Value::T] {
+                let mut eval = x_open_connection_test_context();
+                let state =
+                    unavailable_host.then(|| install_x_open_connection_host(&mut eval, None));
+                let before = x_open_connection_registry_counts(&eval);
+                let display = if nil_display {
+                    Value::NIL
+                } else {
+                    Value::string("")
+                };
+                assert_x_open_connection_error(
+                    &mut eval,
+                    vec![display, Value::string("unadmitted resources"), must_succeed],
+                    "Display  can’t be opened",
+                );
+                assert_eq!(x_open_connection_registry_counts(&eval), before);
+                if let Some(state) = state {
+                    let state = state.lock().unwrap();
+                    assert_eq!(state.resources, "original resources");
+                    assert_eq!(state.events, [XOpenConnectionHostEvent::Admission(None)]);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn x_open_connection_x11_empty_name_is_not_host_default() {
+    crate::test_utils::init_test_tracing();
+    for must_succeed in [Value::NIL, Value::T] {
+        let mut eval = x_open_connection_test_context();
+        eval.set_variable("initial-window-system", Value::symbol("x"));
+        let state = install_x_open_connection_host(
+            &mut eval,
+            Some(GraphicalDisplayIdentity::named(GraphicalBackend::X11, ":42").unwrap()),
+        );
+        let before = x_open_connection_registry_counts(&eval);
+        assert_x_open_connection_error(
+            &mut eval,
+            vec![
+                Value::string(""),
+                Value::string("unadmitted resources"),
+                must_succeed,
+            ],
+            "Display  can’t be opened",
+        );
+        assert_eq!(x_open_connection_registry_counts(&eval), before);
+        let state = state.lock().unwrap();
+        assert_eq!(state.resources, "original resources");
+        assert_eq!(
+            state.events,
+            [XOpenConnectionHostEvent::Admission(Some(String::new()))]
+        );
+    }
+}
+
+// Daemon identity is host-owned. These fixtures exercise only the unit host
+// seam, never a native display connection or daemon process startup.
+fn x_open_connection_daemon_test_context() -> Context {
+    reset_terminal_thread_locals();
+    let mut eval = Context::new(crate::test_utils::unit_runtime());
+    eval.configure_daemon(None, None);
+    assert!(eval.daemon().is_some());
+    assert_eq!(
+        live_terminal_output_method_for_id(TERMINAL_ID),
+        Some(TerminalOutputMethod::Initial)
+    );
+    eval.set_variable("baud-rate", Value::fixnum(73));
+    eval
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct XOpenConnectionDaemonTerminalState {
+    terminals: Value,
+    selected_terminal: Value,
+    name: Value,
+    parameters: Value,
+    output_method: Option<TerminalOutputMethod>,
+    frames: Vec<Value>,
+    baud_rate: Option<Value>,
+    window_system: Option<Value>,
+}
+
+fn x_open_connection_daemon_terminal_state(
+    eval: &mut Context,
+) -> XOpenConnectionDaemonTerminalState {
+    XOpenConnectionDaemonTerminalState {
+        terminals: builtin_terminal_list(vec![]).unwrap(),
+        selected_terminal: builtin_selected_terminal(vec![]).unwrap(),
+        name: builtin_terminal_name(eval, vec![terminal_handle_value()]).unwrap(),
+        parameters: builtin_terminal_parameters(eval, vec![terminal_handle_value()]).unwrap(),
+        output_method: live_terminal_output_method_for_id(TERMINAL_ID),
+        frames: eval
+            .frame_manager()
+            .frame_list()
+            .into_iter()
+            .map(|frame| Value::make_frame(frame.0))
+            .collect(),
+        baud_rate: eval
+            .eval_symbol_by_id(neovm_value::intern::intern("baud-rate"))
+            .ok(),
+        window_system: eval
+            .eval_symbol_by_id(neovm_value::intern::intern("window-system"))
+            .ok(),
+    }
+}
+
+#[test]
+fn x_open_connection_daemon_empty_name_is_not_host_default() {
+    crate::test_utils::init_test_tracing();
+    for must_succeed in [Value::NIL, Value::T] {
+        let mut eval = x_open_connection_daemon_test_context();
+        let state = install_x_open_connection_host(
+            &mut eval,
+            Some(GraphicalDisplayIdentity::named(GraphicalBackend::X11, ":42").unwrap()),
+        );
+        let before = x_open_connection_daemon_terminal_state(&mut eval);
+        assert_x_open_connection_error(
+            &mut eval,
+            vec![
+                Value::string(""),
+                Value::string("unadmitted daemon resources"),
+                must_succeed,
+            ],
+            "Display  can’t be opened",
+        );
+        assert_eq!(x_open_connection_daemon_terminal_state(&mut eval), before);
+        let state = state.lock().unwrap();
+        assert_eq!(state.resources, "original resources");
+        assert_eq!(
+            state.events,
+            [XOpenConnectionHostEvent::Admission(Some(String::new()))]
+        );
+    }
+}
+
+#[test]
+fn x_open_connection_daemon_refuses_missing_host_for_nil_and_true_must_succeed() {
+    crate::test_utils::init_test_tracing();
+    for must_succeed in [Value::NIL, Value::T] {
+        let mut eval = x_open_connection_daemon_test_context();
+        let before = x_open_connection_daemon_terminal_state(&mut eval);
+        assert_x_open_connection_error(
+            &mut eval,
+            vec![
+                Value::string(":987"),
+                Value::string("unadmitted daemon resources"),
+                must_succeed,
+            ],
+            "Display :987 can’t be opened",
+        );
+        assert_eq!(x_open_connection_daemon_terminal_state(&mut eval), before);
+    }
+}
+
+#[test]
+fn x_open_connection_daemon_refuses_unavailable_host_without_mutation() {
+    crate::test_utils::init_test_tracing();
+    for must_succeed in [Value::NIL, Value::T] {
+        let mut eval = x_open_connection_daemon_test_context();
+        let state = install_x_open_connection_host(&mut eval, None);
+        let before = x_open_connection_daemon_terminal_state(&mut eval);
+        assert_x_open_connection_error(
+            &mut eval,
+            vec![
+                Value::string(":42"),
+                Value::string("unadmitted daemon resources"),
+                must_succeed,
+            ],
+            "Display :42 can’t be opened",
+        );
+        assert_eq!(x_open_connection_daemon_terminal_state(&mut eval), before);
+        let state = state.lock().unwrap();
+        assert_eq!(state.resources, "original resources");
+        assert_eq!(
+            state.events,
+            [XOpenConnectionHostEvent::Admission(Some(":42".to_owned()))]
+        );
+    }
+}
+
+#[test]
+fn x_open_connection_daemon_masks_foreign_reason_without_mutating_live_terminal() {
+    crate::test_utils::init_test_tracing();
+    for must_succeed in [Value::NIL, Value::T] {
+        let mut eval = x_open_connection_daemon_test_context();
+        let state = install_x_open_connection_host(
+            &mut eval,
+            Some(GraphicalDisplayIdentity::named(GraphicalBackend::X11, ":42").unwrap()),
+        );
+        // Establish a model-owned graphical terminal before refusing another
+        // name, so this also detects accidental reinitialization of a live one.
+        assert!(
+            builtin_x_open_connection(&mut eval, vec![Value::string(":42")])
+                .unwrap()
+                .is_nil()
+        );
+        assert_eq!(
+            live_terminal_output_method_for_id(TERMINAL_ID),
+            Some(TerminalOutputMethod::WindowSystem)
+        );
+        eval.set_variable("baud-rate", Value::fixnum(73));
+        builtin_set_terminal_parameter(
+            &mut eval,
+            vec![
+                terminal_handle_value(),
+                Value::symbol("x-open-daemon-sentinel"),
+                Value::fixnum(91),
+            ],
+        )
+        .unwrap();
+        state.lock().unwrap().events.clear();
+        let before = x_open_connection_daemon_terminal_state(&mut eval);
+        assert_x_open_connection_error(
+            &mut eval,
+            vec![
+                Value::string(":987"),
+                Value::string("unadmitted daemon resources"),
+                must_succeed,
+            ],
+            "Display :987 can’t be opened",
+        );
+        assert_eq!(x_open_connection_daemon_terminal_state(&mut eval), before);
+        let state = state.lock().unwrap();
+        assert_eq!(state.resources, "original resources");
+        assert_eq!(
+            state.events,
+            [XOpenConnectionHostEvent::Admission(Some(":987".to_owned()))]
+        );
+    }
+}
+
+#[test]
+fn x_open_connection_daemon_checks_display_then_xrm_before_admission() {
+    crate::test_utils::init_test_tracing();
+    for must_succeed in [Value::NIL, Value::T] {
+        let mut eval = x_open_connection_daemon_test_context();
+        let state = install_x_open_connection_host(
+            &mut eval,
+            Some(GraphicalDisplayIdentity::named(GraphicalBackend::X11, ":42").unwrap()),
+        );
+        let before = x_open_connection_daemon_terminal_state(&mut eval);
+        for (display, resources, invalid) in [
+            (Value::NIL, Value::fixnum(42), Value::NIL),
+            (Value::fixnum(41), Value::fixnum(42), Value::fixnum(41)),
+            (Value::string(":987"), Value::fixnum(42), Value::fixnum(42)),
+        ] {
+            assert_x_open_connection_stringp(
+                &mut eval,
+                vec![display, resources, must_succeed],
+                invalid,
+            );
+            assert_eq!(x_open_connection_daemon_terminal_state(&mut eval), before);
+            let state = state.lock().unwrap();
+            assert!(state.events.is_empty());
+            assert_eq!(state.resources, "original resources");
+        }
+    }
+}
+
+#[test]
+fn x_open_connection_daemon_admits_owner_before_resources_and_preserves_reopen_state() {
+    crate::test_utils::init_test_tracing();
+    for identity in [
+        GraphicalDisplayIdentity::named(GraphicalBackend::X11, ":42").unwrap(),
+        GraphicalDisplayIdentity::anonymous_connection(GraphicalBackend::Wayland),
+    ] {
+        for resources in [None, Some("new daemon resources")] {
+            for must_succeed in [Value::NIL, Value::T] {
+                let mut eval = x_open_connection_daemon_test_context();
+                let display = identity.terminal_name().to_owned();
+                let state = install_x_open_connection_host(&mut eval, Some(identity.clone()));
+                let before_counts = x_open_connection_registry_counts(&eval);
+                let mut args = vec![Value::string(&display)];
+                if resources.is_some() || !must_succeed.is_nil() {
+                    args.push(resources.map(Value::string).unwrap_or(Value::NIL));
+                    args.push(must_succeed);
+                }
+                assert!(builtin_x_open_connection(&mut eval, args).unwrap().is_nil());
+                assert_eq!(x_open_connection_registry_counts(&eval), before_counts);
+                assert_eq!(
+                    live_terminal_output_method_for_id(TERMINAL_ID),
+                    Some(TerminalOutputMethod::WindowSystem)
+                );
+                assert_eq!(
+                    builtin_terminal_name(&mut eval, vec![terminal_handle_value()]).unwrap(),
+                    Value::string(&display)
+                );
+                {
+                    let state = state.lock().unwrap();
+                    assert_eq!(state.resources, resources.unwrap_or("original resources"));
+                    let mut expected =
+                        vec![XOpenConnectionHostEvent::Admission(Some(display.clone()))];
+                    if let Some(resources) = resources {
+                        expected.push(XOpenConnectionHostEvent::Resources(resources.to_owned()));
+                    }
+                    assert_eq!(state.events, expected);
+                }
+                eval.set_variable("baud-rate", Value::fixnum(73));
+                builtin_set_terminal_parameter(
+                    &mut eval,
+                    vec![
+                        terminal_handle_value(),
+                        Value::symbol("x-open-daemon-sentinel"),
+                        Value::fixnum(91),
+                    ],
+                )
+                .unwrap();
+                state.lock().unwrap().events.clear();
+                let before_reopen = x_open_connection_daemon_terminal_state(&mut eval);
+                assert!(
+                    builtin_x_open_connection(
+                        &mut eval,
+                        vec![Value::string(&display), Value::NIL, must_succeed],
+                    )
+                    .unwrap()
+                    .is_nil()
+                );
+                assert_eq!(
+                    x_open_connection_daemon_terminal_state(&mut eval),
+                    before_reopen
+                );
+                let state = state.lock().unwrap();
+                assert_eq!(state.resources, resources.unwrap_or("original resources"));
+                assert_eq!(
+                    state.events,
+                    [XOpenConnectionHostEvent::Admission(Some(display))]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn x_open_connection_daemon_preserves_general_helper_errors() {
+    crate::test_utils::init_test_tracing();
+    for case in 0..3 {
+        let mut eval = x_open_connection_daemon_test_context();
+        let state = match case {
+            0 => None,
+            1 => Some(install_x_open_connection_host(&mut eval, None)),
+            _ => Some(install_x_open_connection_host(
+                &mut eval,
+                Some(GraphicalDisplayIdentity::named(GraphicalBackend::X11, ":42").unwrap()),
+            )),
+        };
+        let before = x_open_connection_daemon_terminal_state(&mut eval);
+        match ensure_daemon_graphical_connection(&mut eval, Some(Value::string(":987"))).kinded() {
+            Err(FlowKind::Signal(sig)) => {
+                assert_eq!(sig.symbol_name(), "error");
+                let expected = if case == 2 {
+                    "private native connection refusal; do not expose to Lisp"
+                } else {
+                    "Graphical frames require a display-connected Neomacs daemon; use a TTY client"
+                };
+                assert_eq!(sig.data, vec![Value::string(expected)]);
+            }
+            other => panic!("expected unchanged daemon helper error, got {other:?}"),
+        }
+        assert_eq!(x_open_connection_daemon_terminal_state(&mut eval), before);
+        if let Some(state) = state {
+            let state = state.lock().unwrap();
+            assert_eq!(state.resources, "original resources");
+            assert_eq!(
+                state.events,
+                [XOpenConnectionHostEvent::Admission(Some(":987".to_owned()))]
+            );
+        }
+    }
+    let mut eval = x_open_connection_daemon_test_context();
+    let state = install_x_open_connection_host(&mut eval, None);
+    match ensure_daemon_graphical_connection(&mut eval, Some(Value::fixnum(42))).kinded() {
+        Err(FlowKind::Signal(sig)) => {
+            assert_eq!(sig.symbol_name(), "wrong-type-argument");
+            assert_eq!(sig.data, vec![Value::symbol("stringp"), Value::fixnum(42)]);
+        }
+        other => panic!("expected unchanged helper stringp error, got {other:?}"),
+    }
+    assert!(state.lock().unwrap().events.is_empty());
 }
 
 #[test]
@@ -1746,7 +2482,7 @@ fn x_geometry_fonts_and_resource_batch_semantics() {
 #[test]
 fn x_property_and_frame_arg_batch_semantics() {
     crate::test_utils::init_test_tracing();
-    for args in [vec![], vec![Value::NIL], vec![Value::make_frame(1)]] {
+    for args in [vec![], vec![Value::NIL], vec![Value::mint_frame(1)]] {
         match builtin_x_backspace_delete_keys_p(args).kinded() {
             Err(FlowKind::Signal(sig)) => {
                 assert_eq!(sig.symbol_name(), "error");
@@ -1868,7 +2604,7 @@ fn x_coordinate_sync_and_message_batch_semantics() {
     for args in [
         vec![Value::NIL],
         vec![Value::NIL, Value::NIL],
-        vec![Value::make_frame(1)],
+        vec![Value::mint_frame(1)],
         vec![Value::fixnum(1), Value::NIL],
         vec![Value::string("x"), Value::NIL],
         vec![term, Value::NIL],
@@ -1899,7 +2635,7 @@ fn x_coordinate_sync_and_message_batch_semantics() {
         }
         other => panic!("expected error signal, got {other:?}"),
     }
-    match builtin_x_translate_coordinates(vec![Value::make_frame(1)]).kinded() {
+    match builtin_x_translate_coordinates(vec![Value::mint_frame(1)]).kinded() {
         Err(FlowKind::Signal(sig)) => {
             assert_eq!(sig.symbol_name(), "error");
             assert_eq!(
@@ -1965,7 +2701,7 @@ fn x_coordinate_sync_and_message_batch_semantics() {
         }
         other => panic!("expected error signal, got {other:?}"),
     }
-    match builtin_x_frame_list_z_order(vec![Value::make_frame(1)]).kinded() {
+    match builtin_x_frame_list_z_order(vec![Value::mint_frame(1)]).kinded() {
         Err(FlowKind::Signal(sig)) => {
             assert_eq!(sig.symbol_name(), "error");
             assert_eq!(
@@ -2027,7 +2763,7 @@ fn x_coordinate_sync_and_message_batch_semantics() {
         other => panic!("expected error signal, got {other:?}"),
     }
     match builtin_x_send_client_message(vec![
-        Value::make_frame(1),
+        Value::mint_frame(1),
         Value::NIL,
         Value::NIL,
         Value::NIL,
@@ -2128,7 +2864,7 @@ fn x_popup_dialog_and_menu_batch_semantics() {
         }
         other => panic!("expected wrong-type-argument signal, got {other:?}"),
     }
-    match builtin_x_popup_dialog_batch(vec![Value::make_frame(1), Value::NIL]).kinded() {
+    match builtin_x_popup_dialog_batch(vec![Value::mint_frame(1), Value::NIL]).kinded() {
         Err(FlowKind::Signal(sig)) => {
             assert_eq!(sig.symbol_name(), "wrong-type-argument");
             assert_eq!(sig.data, vec![Value::symbol("stringp"), Value::NIL]);
@@ -2136,7 +2872,7 @@ fn x_popup_dialog_and_menu_batch_semantics() {
         other => panic!("expected wrong-type-argument signal, got {other:?}"),
     }
     match builtin_x_popup_dialog_batch(vec![
-        Value::make_frame(1),
+        Value::mint_frame(1),
         Value::list(vec![Value::string("A")]),
     ])
     .kinded()
@@ -2149,7 +2885,7 @@ fn x_popup_dialog_and_menu_batch_semantics() {
     }
     assert!(
         builtin_x_popup_dialog_batch(vec![
-            Value::make_frame(1),
+            Value::mint_frame(1),
             Value::list(vec![
                 Value::string("Title"),
                 Value::cons(Value::string("Yes"), Value::T),
@@ -2171,7 +2907,7 @@ fn x_popup_dialog_and_menu_batch_semantics() {
     );
     assert!(
         builtin_x_popup_dialog_batch(vec![
-            Value::make_frame(1),
+            Value::mint_frame(1),
             Value::list(vec![Value::string("A"), Value::fixnum(1)]),
         ])
         .unwrap()
@@ -2201,7 +2937,7 @@ fn x_popup_dialog_and_menu_batch_semantics() {
         other => panic!("expected wrong-number-of-arguments signal, got {other:?}"),
     }
 
-    let assert_wta = |result: EvalResult, pred: &str, arg: Value| match result.kinded() {
+    let assert_wta = |result: EvalResult, pred: &'static str, arg: Value| match result.kinded() {
         Err(FlowKind::Signal(sig)) => {
             assert_eq!(sig.symbol_name(), "wrong-type-argument");
             assert_eq!(sig.data, vec![Value::symbol(pred), arg]);
@@ -2224,7 +2960,7 @@ fn x_popup_dialog_and_menu_batch_semantics() {
             .is_nil()
     );
     for pos in [
-        Value::make_frame(1),
+        Value::mint_frame(1),
         Value::string("x"),
         Value::fixnum(1),
         term,
@@ -2634,19 +3370,190 @@ fn x_popup_menu_accepts_keymap_menus_like_gnu() {
     );
 }
 
+/// GNU's old-fashioned `(TITLE PANE...)` menu (src/menu.c:1354-1364 ->
+/// `list_of_panes` :496-515 -> `list_of_items` :459-484): the title and
+/// pane names are labels, a string item is a disabled line, a
+/// `(LABEL . VALUE)` item returns VALUE, and a non-cons item is a
+/// left/right boundary.  The interactive `x-popup-menu` path displayed
+/// none of this before: it resolved only a single keymap and sent the
+/// list form to the batch validator, which returned nil.
+#[test]
+fn x_popup_menu_old_fashioned_list_decodes_panes_and_values() {
+    crate::test_utils::init_test_tracing();
+    let mut eval = Context::new(crate::test_utils::unit_runtime());
+    let menu = eval
+        .eval_str(
+            r#"'("Repro Title"
+                 ("Pane" "plain line" ("Choose Item" . choose) 42
+                  ("Other Item" . (nested value))))"#,
+        )
+        .expect("menu literal");
+    let resolved = crate::emacs_core::menu::resolve_popup(&mut eval, menu, false, true).unwrap();
+    let rows: Vec<_> = resolved
+        .entries()
+        .iter()
+        .map(|entry| (entry.label.clone(), entry.kind))
+        .collect();
+    assert_eq!(rows.len(), 6);
+    assert_eq!(rows[0].0, "Repro Title");
+    assert!(matches!(
+        rows[0].1,
+        neomacs_display_protocol::menu::MenuItemKind::Label
+    ));
+    assert_eq!(rows[1].0, "Pane");
+    assert!(matches!(
+        rows[1].1,
+        neomacs_display_protocol::menu::MenuItemKind::Label
+    ));
+    assert_eq!(rows[2].0, "plain line");
+    assert!(matches!(
+        rows[2].1,
+        neomacs_display_protocol::menu::MenuItemKind::Label
+    ));
+    assert_eq!(rows[3].0, "Choose Item");
+    assert!(matches!(
+        rows[3].1,
+        neomacs_display_protocol::menu::MenuItemKind::Command { .. }
+    ));
+    assert!(matches!(
+        rows[4].1,
+        neomacs_display_protocol::menu::MenuItemKind::Separator
+    ));
+    assert_eq!(rows[5].0, "Other Item");
+    let print = neovm_eval::emacs_core::print::print_value;
+    assert_eq!(print(&resolved.events()[0]), "nil");
+    assert_eq!(print(&resolved.events()[1]), "nil");
+    assert_eq!(print(&resolved.events()[2]), "nil");
+    assert_eq!(print(&resolved.events()[3]), "choose");
+    assert_eq!(print(&resolved.events()[4]), "nil");
+    assert_eq!(print(&resolved.events()[5]), "(nested value)");
+}
+
+/// GNU's list-of-keymaps branch (src/menu.c:1322-1350): every element is
+/// resolved with the erroring `get_keymap`, the first prompt becomes the
+/// menu title AND the first pane's name, and every keymap makes one pane.
+#[test]
+fn x_popup_menu_keymap_list_decodes_one_pane_per_keymap() {
+    crate::test_utils::init_test_tracing();
+    let mut eval = Context::new(crate::test_utils::unit_runtime());
+    // Submenu bindings keep the shortcut resolver -- an ABSENT-LAYER in
+    // this display-only runtime -- out of the walk; the pane structure and
+    // event paths are what this test pins.
+    let menu = eval
+        .eval_str(
+            r#"(let ((context (make-sparse-keymap "Context"))
+                     (context-child (make-sparse-keymap))
+                     (other (make-sparse-keymap "Other"))
+                     (other-child (make-sparse-keymap)))
+                 (define-key context-child [action] '(menu-item "Context Action"))
+                 (define-key other-child [action] '(menu-item "Other Action"))
+                 (define-key context [choose] (list 'menu-item "Repro Choose" context-child))
+                 (define-key other [other] (list 'menu-item "Other Choose" other-child))
+                 (list context other))"#,
+        )
+        .expect("keymap list");
+    let resolved = crate::emacs_core::menu::resolve_popup(&mut eval, menu, false, true).unwrap();
+    let labels: Vec<_> = resolved
+        .entries()
+        .iter()
+        .map(|entry| entry.label.clone())
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            "Context",
+            "Repro Choose",
+            "Context Action",
+            "Other",
+            "Other Choose",
+            "Other Action"
+        ]
+    );
+    let print = neovm_eval::emacs_core::print::print_value;
+    assert_eq!(print(&resolved.events()[1]), "(choose)");
+    assert_eq!(print(&resolved.events()[2]), "(choose action)");
+    assert_eq!(print(&resolved.events()[4]), "(other)");
+    assert_eq!(print(&resolved.events()[5]), "(other action)");
+
+    // `get_keymap (XCAR (tem), 1, 0)` signals on a non-keymap element.
+    let bad = eval.eval_str("(list (make-sparse-keymap) 42)").unwrap();
+    let error = crate::emacs_core::menu::resolve_popup(&mut eval, bad, false, true).kinded();
+    match error {
+        Err(FlowKind::Signal(signal)) => {
+            assert_eq!(signal.symbol_name(), "wrong-type-argument");
+            assert_eq!(
+                signal.data,
+                vec![Value::symbol("keymapp"), Value::fixnum(42)]
+            );
+        }
+        Err(other) => panic!("expected keymapp signal, got {other:?}"),
+        Ok(_) => panic!("expected keymapp signal, got a resolved menu"),
+    }
+}
+
+/// POSITION `t` is GNU's `get_current_pos_p`: x-popup-menu uses the mouse's
+/// current position (src/menu.c:1145-1148, 1182-1235), starting from (0, 0)
+/// when no position was recorded.  Neomacs fell back to (0, 0) for every
+/// non-list position, so a `t` popup opened at the frame origin instead of
+/// at the pointer.
+#[test]
+fn x_popup_menu_t_position_uses_the_recorded_mouse_position() {
+    crate::test_utils::init_test_tracing();
+    let mut eval = Context::new(crate::test_utils::unit_runtime());
+    eval.record_mouse_pixel_position(None, 60, 120);
+    let origin = super::popup_menu_position(&mut eval, Value::T).estimated_origin();
+    assert_eq!(origin, neomacs_display_protocol::Point::new(60.0, 120.0));
+
+    let mut fresh = Context::new(crate::test_utils::unit_runtime());
+    let origin = super::popup_menu_position(&mut fresh, Value::T).estimated_origin();
+    assert_eq!(origin, neomacs_display_protocol::Point::ZERO);
+}
+
+/// A keymap pane's synthesized name is a title row only for a true popup.
+/// GNU's TTY Help menu starts directly with its first item (the active
+/// heading is marked in the menu-bar row), and a toolkit menu-bar dropdown
+/// has no in-menu title either; the GUI `x-popup-menu` popup does render
+/// the pane name.
+#[test]
+fn x_popup_menu_keymap_pane_title_is_suppressed_for_tty_and_menu_bar() {
+    crate::test_utils::init_test_tracing();
+    let mut eval = Context::new(crate::test_utils::unit_runtime());
+    let menu = eval
+        .eval_str(
+            r#"(let ((map (make-sparse-keymap "Context")))
+                 (define-key map [choose] '(menu-item "Choose"))
+                 map)"#,
+        )
+        .expect("keymap");
+    let with_title = crate::emacs_core::menu::resolve_popup(&mut eval, menu, true, true).unwrap();
+    assert_eq!(with_title.entries()[0].label, "Context");
+    assert_eq!(with_title.entries()[1].label, "Choose");
+
+    let without_title =
+        crate::emacs_core::menu::resolve_popup(&mut eval, menu, true, false).unwrap();
+    assert_eq!(without_title.entries().len(), 1);
+    assert_eq!(without_title.entries()[0].label, "Choose");
+    assert_eq!(
+        without_title.events(),
+        &with_title.events()[1..],
+        "suppressing the title must not change the item events"
+    );
+}
+
 #[test]
 fn x_clipboard_input_context_batch_semantics() {
     crate::test_utils::init_test_tracing();
     let term = terminal_handle_value();
-    let frame = Value::make_frame(1);
+    let frame = Value::mint_frame(1);
 
-    let assert_wrong_type = |result: EvalResult, pred: &str, arg: Value| match result.kinded() {
-        Err(FlowKind::Signal(sig)) => {
-            assert_eq!(sig.symbol_name(), "wrong-type-argument");
-            assert_eq!(sig.data, vec![Value::symbol(pred), arg]);
-        }
-        other => panic!("expected wrong-type-argument signal, got {other:?}"),
-    };
+    let assert_wrong_type =
+        |result: EvalResult, pred: &'static str, arg: Value| match result.kinded() {
+            Err(FlowKind::Signal(sig)) => {
+                assert_eq!(sig.symbol_name(), "wrong-type-argument");
+                assert_eq!(sig.data, vec![Value::symbol(pred), arg]);
+            }
+            other => panic!("expected wrong-type-argument signal, got {other:?}"),
+        };
     let assert_error = |result: EvalResult, msg: &str| match result.kinded() {
         Err(FlowKind::Signal(sig)) => {
             assert_eq!(sig.symbol_name(), "error");
@@ -2744,13 +3651,14 @@ fn x_clipboard_input_context_batch_semantics() {
 #[test]
 fn x_selection_property_tip_batch_semantics() {
     crate::test_utils::init_test_tracing();
-    let assert_wrong_type = |result: EvalResult, pred: &str, arg: Value| match result.kinded() {
-        Err(FlowKind::Signal(sig)) => {
-            assert_eq!(sig.symbol_name(), "wrong-type-argument");
-            assert_eq!(sig.data, vec![Value::symbol(pred), arg]);
-        }
-        other => panic!("expected wrong-type-argument signal, got {other:?}"),
-    };
+    let assert_wrong_type =
+        |result: EvalResult, pred: &'static str, arg: Value| match result.kinded() {
+            Err(FlowKind::Signal(sig)) => {
+                assert_eq!(sig.symbol_name(), "wrong-type-argument");
+                assert_eq!(sig.data, vec![Value::symbol(pred), arg]);
+            }
+            other => panic!("expected wrong-type-argument signal, got {other:?}"),
+        };
     let assert_error = |result: EvalResult, msg: &str| match result.kinded() {
         Err(FlowKind::Signal(sig)) => {
             assert_eq!(sig.symbol_name(), "error");
@@ -3035,7 +3943,7 @@ fn x_frame_mouse_and_dnd_batch_semantics() {
     for args in [
         vec![],
         vec![Value::NIL],
-        vec![Value::make_frame(1)],
+        vec![Value::mint_frame(1)],
         vec![Value::NIL, Value::NIL],
     ] {
         match builtin_x_export_frames(args).kinded() {
@@ -3096,19 +4004,37 @@ fn x_frame_mouse_and_dnd_batch_semantics() {
         other => panic!("expected wrong-number-of-arguments signal, got {other:?}"),
     }
 
-    assert!(builtin_x_frame_edges(vec![]).unwrap().is_nil());
-    assert!(builtin_x_frame_edges(vec![Value::NIL]).unwrap().is_nil());
+    // A terminal frame has no window-system rectangle; nil FRAME selects it.
     assert!(
-        builtin_x_frame_edges(vec![Value::make_frame(1)])
+        builtin_x_frame_edges(&mut focus_eval, vec![])
             .unwrap()
             .is_nil()
     );
     assert!(
-        builtin_x_frame_edges(vec![Value::NIL, Value::NIL])
+        builtin_x_frame_edges(&mut focus_eval, vec![Value::NIL])
             .unwrap()
             .is_nil()
     );
-    match builtin_x_frame_edges(vec![Value::fixnum(1)]).kinded() {
+    assert!(
+        builtin_x_frame_edges(&mut focus_eval, vec![Value::NIL, Value::NIL])
+            .unwrap()
+            .is_nil()
+    );
+    // GNU `frame_geometry` starts with `decode_live_frame (frame)`
+    // (src/xfns.c:6783): a frame value whose id was never registered is dead,
+    // so it signals instead of reporting no edges.  The pre-edges stub
+    // answered nil here.
+    match builtin_x_frame_edges(&mut focus_eval, vec![Value::mint_frame(1)]).kinded() {
+        Err(FlowKind::Signal(sig)) => {
+            assert_eq!(sig.symbol_name(), "wrong-type-argument");
+            assert_eq!(
+                sig.data,
+                vec![Value::symbol("frame-live-p"), Value::mint_frame(1)]
+            );
+        }
+        other => panic!("expected wrong-type-argument signal, got {other:?}"),
+    }
+    match builtin_x_frame_edges(&mut focus_eval, vec![Value::fixnum(1)]).kinded() {
         Err(FlowKind::Signal(sig)) => {
             assert_eq!(sig.symbol_name(), "wrong-type-argument");
             assert_eq!(
@@ -3118,7 +4044,7 @@ fn x_frame_mouse_and_dnd_batch_semantics() {
         }
         other => panic!("expected wrong-type-argument signal, got {other:?}"),
     }
-    match builtin_x_frame_edges(vec![Value::string("x")]).kinded() {
+    match builtin_x_frame_edges(&mut focus_eval, vec![Value::string("x")]).kinded() {
         Err(FlowKind::Signal(sig)) => {
             assert_eq!(sig.symbol_name(), "wrong-type-argument");
             assert_eq!(
@@ -3128,19 +4054,37 @@ fn x_frame_mouse_and_dnd_batch_semantics() {
         }
         other => panic!("expected wrong-type-argument signal, got {other:?}"),
     }
-    match builtin_x_frame_edges(vec![Value::NIL, Value::NIL, Value::NIL]).kinded() {
+    match builtin_x_frame_edges(&mut focus_eval, vec![Value::NIL, Value::NIL, Value::NIL]).kinded()
+    {
         Err(FlowKind::Signal(sig)) => assert_eq!(sig.symbol_name(), "wrong-number-of-arguments"),
         other => panic!("expected wrong-number-of-arguments signal, got {other:?}"),
     }
 
-    assert!(builtin_x_frame_geometry(vec![]).unwrap().is_nil());
-    assert!(builtin_x_frame_geometry(vec![Value::NIL]).unwrap().is_nil());
     assert!(
-        builtin_x_frame_geometry(vec![Value::make_frame(1)])
+        builtin_x_frame_geometry(&mut focus_eval, vec![])
             .unwrap()
             .is_nil()
     );
-    match builtin_x_frame_geometry(vec![Value::fixnum(1)]).kinded() {
+    assert!(
+        builtin_x_frame_geometry(&mut focus_eval, vec![Value::NIL])
+            .unwrap()
+            .is_nil()
+    );
+    // GNU `frame_geometry` starts with `decode_live_frame (frame)`
+    // (src/xfns.c:6783): a frame value whose id was never registered is dead,
+    // so it signals instead of reporting no geometry.  The pre-geometry stub
+    // answered nil here.
+    match builtin_x_frame_geometry(&mut focus_eval, vec![Value::mint_frame(1)]).kinded() {
+        Err(FlowKind::Signal(sig)) => {
+            assert_eq!(sig.symbol_name(), "wrong-type-argument");
+            assert_eq!(
+                sig.data,
+                vec![Value::symbol("frame-live-p"), Value::mint_frame(1)]
+            );
+        }
+        other => panic!("expected wrong-type-argument signal, got {other:?}"),
+    }
+    match builtin_x_frame_geometry(&mut focus_eval, vec![Value::fixnum(1)]).kinded() {
         Err(FlowKind::Signal(sig)) => {
             assert_eq!(sig.symbol_name(), "wrong-type-argument");
             assert_eq!(
@@ -3150,7 +4094,7 @@ fn x_frame_mouse_and_dnd_batch_semantics() {
         }
         other => panic!("expected wrong-type-argument signal, got {other:?}"),
     }
-    match builtin_x_frame_geometry(vec![Value::string("x")]).kinded() {
+    match builtin_x_frame_geometry(&mut focus_eval, vec![Value::string("x")]).kinded() {
         Err(FlowKind::Signal(sig)) => {
             assert_eq!(sig.symbol_name(), "wrong-type-argument");
             assert_eq!(
@@ -3160,7 +4104,7 @@ fn x_frame_mouse_and_dnd_batch_semantics() {
         }
         other => panic!("expected wrong-type-argument signal, got {other:?}"),
     }
-    match builtin_x_frame_geometry(vec![Value::NIL, Value::NIL]).kinded() {
+    match builtin_x_frame_geometry(&mut focus_eval, vec![Value::NIL, Value::NIL]).kinded() {
         Err(FlowKind::Signal(sig)) => assert_eq!(sig.symbol_name(), "wrong-number-of-arguments"),
         other => panic!("expected wrong-number-of-arguments signal, got {other:?}"),
     }
@@ -3198,7 +4142,7 @@ fn x_frame_mouse_and_dnd_batch_semantics() {
 
     for args in [
         vec![Value::NIL],
-        vec![Value::make_frame(1)],
+        vec![Value::mint_frame(1)],
         vec![Value::fixnum(1)],
         vec![terminal_handle_value()],
         vec![Value::NIL, Value::NIL],
@@ -3331,6 +4275,56 @@ fn x_focus_frame_accepts_live_neomacs_gui_frame() {
         builtin_x_focus_frame(&mut eval, vec![Value::NIL]).unwrap(),
         Value::NIL
     );
+}
+
+/// Records the host-side activation requests `x-focus-frame` emits.
+#[derive(Default, Clone)]
+struct FocusRecordingDisplayHost {
+    requests: Rc<RefCell<Vec<(crate::window::FrameId, bool)>>>,
+}
+
+impl DisplayHost for FocusRecordingDisplayHost {
+    fn realize_gui_frame(&mut self, _request: GuiFrameHostRequest) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn resize_gui_frame(&mut self, _request: GuiFrameHostRequest) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn focus_gui_frame(
+        &mut self,
+        frame: crate::window::FrameId,
+        no_activate: bool,
+    ) -> Result<(), String> {
+        self.requests.borrow_mut().push((frame, no_activate));
+        Ok(())
+    }
+}
+
+/// GNU `x-focus-frame` calls the terminal's `focus_frame_hook`
+/// (`src/frame.c:3767`); the win32 hook activates the frame window
+/// (`src/w32term.c:7386`). Selection alone must not stand in for that call:
+/// that was #641, where `other-frame` changed the Lisp frame and left the OS
+/// focus on the old window.
+#[test]
+fn x_focus_frame_activates_the_host_window() {
+    crate::test_utils::init_test_tracing();
+    let mut eval = neovm_eval::emacs_core::eval::Context::new(crate::test_utils::unit_runtime());
+    let frame_id = crate::emacs_core::window_cmds::ensure_selected_frame_id(&mut eval);
+    eval.frame_manager_mut()
+        .get_mut(frame_id)
+        .expect("selected frame")
+        .set_window_system(Some(Value::symbol(gui_window_system_symbol())));
+    let requests = Rc::new(RefCell::new(Vec::new()));
+    eval.set_display_host(Box::new(FocusRecordingDisplayHost {
+        requests: Rc::clone(&requests),
+    }));
+
+    builtin_x_focus_frame(&mut eval, vec![Value::make_frame(frame_id.0)]).unwrap();
+    builtin_x_focus_frame(&mut eval, vec![Value::make_frame(frame_id.0), Value::T]).unwrap();
+
+    assert_eq!(&*requests.borrow(), &[(frame_id, false), (frame_id, true)]);
 }
 
 #[test]
@@ -4455,7 +5449,7 @@ fn old_style_menu_help_keeps_the_real_submenu_definition() {
         definition,
         neovm_value::tagged::SymbolMode::Bare,
     );
-    let resolved = crate::emacs_core::menu::resolve(&mut eval, menu, true).unwrap();
+    let resolved = crate::emacs_core::menu::resolve_popup(&mut eval, menu, true, true).unwrap();
     let entry = &resolved.entries()[0];
 
     assert_eq!(entry.help.as_deref(), Some("Open child choices"));
@@ -4511,13 +5505,15 @@ fn tty_frame_uses_terminal_capabilities_even_with_a_frontend_host() {
     // screen-256color: bold, dim, underline and standout, but no `sitm' and no
     // `smxx'.
     crate::emacs_core::terminal::pure::configure_terminal_runtime(
-        crate::emacs_core::terminal::pure::TerminalRuntimeConfig::interactive(Some("screen-256color".to_string()), neomacs_display_protocol::tty_capabilities::TtyAttributeCapabilities::full_with_color_cells(256))
-        .with_attribute_capabilities(TtyAttributeCapabilities {
-            italic_sequence: None,
-            strike_through_sequence: None,
-            styled_underline: None,
-            ..TtyAttributeCapabilities::full()
-        }),
+        crate::emacs_core::terminal::pure::TerminalRuntimeConfig::interactive(
+            Some("screen-256color".to_string()),
+            TtyAttributeCapabilities {
+                italic_sequence: None,
+                strike_through_sequence: None,
+                styled_underline: None,
+                ..TtyAttributeCapabilities::full()
+            },
+        ),
     );
 
     let supported = |eval: &mut neovm_eval::emacs_core::eval::Context, attrs: Vec<Value>| -> bool {

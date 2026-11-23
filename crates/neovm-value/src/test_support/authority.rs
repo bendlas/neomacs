@@ -2,8 +2,7 @@
 //!
 //! This module may be named only from `crates/neovm-core/core_tests/**`; the
 //! architecture TA2 guard rejects every `src/**` or `tests/**` reference.
-//! Each FENCE item here is one row of `AUTHORITY-ITEMS.tsv`, signed before
-//! code. The fence re-exports existing drivers and hooks with their bodies and
+//! The fence re-exports existing drivers and hooks with their bodies and
 //! contracts unchanged, and never widens an original path, so a compile-fail
 //! fixture that names the original item keeps failing. This module also
 //! carries VIS re-exports (the catalog-waits observer fn and its snapshot
@@ -66,8 +65,8 @@ thread_local! {
 /// identities with `RegistrationError::WrongHeap`. A foreign word is safe to
 /// carry, but it never roots the foreign object in this heap.
 ///
-/// The TLS store is the fence's authority: AUTHORITY-ITEMS row
-/// `TestHeapScope::install`. `set_tagged_heap` itself gains no new row.
+/// The TLS store is the fence's authority: `TestHeapScope::install`.
+/// `set_tagged_heap` itself gains no new route.
 pub struct TestHeapScope {
     /// The slot value before this scope installed; `None` means the thread had
     /// no heap (the common case in a re-homed test).
@@ -198,9 +197,86 @@ pub fn reset_bytecode_data_access_count_for_test() {
 /// `cfg(any(test, feature = "test-support"))` + `pub(crate)`.
 pub type ProofEra<'heap, K> = crate::tagged::gc::ProofEra<'heap, K>;
 
+#[cfg(all(
+    any(test, feature = "test-support"),
+    not(feature = "gc-memory-telemetry")
+))]
+pub type CollectionCase = crate::tagged::gc::mutator_registration::CollectionCase;
+#[cfg(all(
+    any(test, feature = "test-support"),
+    not(feature = "gc-memory-telemetry")
+))]
+pub type ConsAllocationCase = crate::tagged::gc::mutator_registration::ConsAllocationCase;
+
+/// Case selectors for the three singleton families. The variants are value
+/// items; the core shells only name them.
+#[cfg(all(
+    any(test, feature = "test-support"),
+    not(feature = "gc-memory-telemetry")
+))]
+pub type ChartableConcurrentWriteCase = crate::tagged::gc::ChartableConcurrentWriteCase;
+#[cfg(all(
+    any(test, feature = "test-support"),
+    not(feature = "gc-memory-telemetry")
+))]
+pub type ConcurrentLeafClaimCase = crate::tagged::gc::ConcurrentLeafClaimCase;
+#[cfg(all(
+    any(test, feature = "test-support"),
+    not(feature = "gc-memory-telemetry")
+))]
+pub type AdmissionProbeCase = crate::tagged::gc::mutator_registration::AdmissionProbeCase;
+
 /// Finish refusal of [`ProofEra`]; same item as
 /// `tagged::gc::GenericProofEraFinishFailure`.
 pub type ProofEraFinishFailure<'heap, K> = crate::tagged::gc::ProofEraFinishFailure<'heap, K>;
+
+/// Case selector for the rooted-rendezvous family. The variants are value
+/// items; the core shell only names them and never builds a Context in value.
+#[cfg(any(test, feature = "test-support"))]
+pub type RootedRendezvousCase = crate::tagged::gc::mutator_registration::RootedRendezvousCase;
+
+/// Case selector for the symbol-authority family. The variants are value
+/// items; the core shell only names them and owns the obarray setup.
+#[cfg(any(test, feature = "test-support"))]
+pub type SymbolAuthorityCase = crate::tagged::gc::mutator_registration::SymbolAuthorityCase;
+
+/// Case selector for the combined-inputs family. The variants are value
+/// items; the core shell only names them and owns the Context call.
+#[cfg(all(
+    any(test, feature = "test-support"),
+    not(feature = "gc-memory-telemetry")
+))]
+pub type CombinedInputsCase = crate::tagged::gc::mutator_registration::CombinedInputsCase;
+
+/// Case selector for the weak-policy family.
+#[cfg(all(
+    any(test, feature = "test-support"),
+    not(feature = "gc-memory-telemetry")
+))]
+pub type WeakPolicyCase = crate::tagged::gc::mutator_registration::WeakPolicyCase;
+
+/// Host shape for the weak-policy family: the core shell builds it from the
+/// real Context entry points; value never sees a Context.
+#[cfg(all(
+    any(test, feature = "test-support"),
+    not(feature = "gc-memory-telemetry")
+))]
+pub type WeakPolicyHost<'a, 'heap, K> =
+    crate::tagged::gc::mutator_registration::WeakPolicyHost<'a, 'heap, K>;
+
+/// E3 slice 1 stopped-major fixtures: resource handles, explicit-ephemeron
+/// registries, and their post-job drains. The Context, admission, and the
+/// real `AllStopped` job stay in the core shell; these items only prepare the
+/// value-private fixture and assert the stopped major's observable effects.
+#[cfg(all(
+    any(test, feature = "test-support"),
+    not(feature = "gc-memory-telemetry")
+))]
+pub use crate::tagged::gc::mutator_registration::{
+    StoppedAdapterEphemeronFixture, StoppedAdapterResourceFixture,
+    assert_stopped_adapter_ephemerons, assert_stopped_adapter_resources,
+    prepare_stopped_adapter_ephemerons, prepare_stopped_adapter_resources,
+};
 
 /// C5 intern-growth AUTHORITY fence (LEAD 05:3xZ; peer B2 host ruling).
 ///
@@ -290,6 +366,110 @@ pub fn take_legacy_roots_for_test<'heap, K: crate::tagged::gc::EraKeeper>(
     crate::tagged::gc::mutator_registration::test_fences::take_legacy_roots_for_test(era)
 }
 
+/// FENCE (re-homed execution fixtures): construct a HOF singleton on the
+/// calling owner; root/cons allocation is a WRITE, the original stays
+/// `pub(crate)`.
+pub fn hof_singleton_new_for_test<'era>(
+    run: &mut crate::tagged::gc::mutator_registration::RunAccess<'_, 'era>,
+    element: crate::tagged::gc::mutator_registration::ImmediateResult,
+) -> Result<
+    crate::tagged::gc::mutator_registration::HofSingleton<'era>,
+    crate::tagged::gc::mutator_registration::RegistrationError,
+> {
+    crate::tagged::gc::mutator_registration::test_fences::hof_singleton_new_for_test(run, element)
+}
+
+/// FENCE (re-homed execution fixtures): construct the resident HOF scratch
+/// homes; root allocation is a WRITE.
+pub fn hof_scratch_new_for_test<'era>(
+    run: &mut crate::tagged::gc::mutator_registration::RunAccess<'_, 'era>,
+) -> Result<
+    crate::tagged::gc::mutator_registration::HofScratch<'era>,
+    crate::tagged::gc::mutator_registration::HofError,
+> {
+    crate::tagged::gc::mutator_registration::test_fences::hof_scratch_new_for_test(run)
+}
+
+/// FENCE (re-homed execution fixtures): prepare the canonical HOF builtin
+/// under the era's checked function-write authority.
+pub fn era_prepare_hof_builtin_for_test<'heap, K: crate::tagged::gc::EraKeeper>(
+    era: &crate::tagged::gc::ParallelHeapEra<'heap, K>,
+    operation: crate::tagged::gc::HofOperation,
+    key: &crate::tagged::gc::mutator_registration::SymbolHandle,
+) -> Result<
+    crate::tagged::gc::PreparedHofBuiltin,
+    crate::tagged::gc::mutator_registration::FunctionError,
+> {
+    crate::tagged::gc::mutator_registration::test_fences::era_prepare_hof_builtin_for_test(
+        era, operation, key,
+    )
+}
+
+/// FENCE (re-homed execution fixtures): prepare a unary function symbol
+/// under the same checked write authority.
+pub fn era_prepare_unary_function_symbol_for_test<'heap, K: crate::tagged::gc::EraKeeper>(
+    era: &crate::tagged::gc::ParallelHeapEra<'heap, K>,
+    key: &crate::tagged::gc::mutator_registration::SymbolHandle,
+) -> Result<
+    crate::tagged::gc::PreparedUnaryFunction,
+    crate::tagged::gc::mutator_registration::FunctionError,
+> {
+    crate::tagged::gc::mutator_registration::test_fences::era_prepare_unary_function_symbol_for_test(
+        era, key,
+    )
+}
+
+/// FENCE (copied read; peer #1482 condition 3 audit): the retained
+/// registry's published-table shape and statistics for the re-homed
+/// execution fixtures. Delegates to the crate-private `test_fences` seam
+/// because only the `mutator_registration` module tree may name the
+/// Registry sidecar. Only Copy scalars cross.
+pub fn registry_publication_facts_for_test<'heap, K: crate::tagged::gc::EraKeeper>(
+    era: &crate::tagged::gc::ParallelHeapEra<'heap, K>,
+) -> (
+    crate::tagged::gc::symbol_table::SymbolSlotCount,
+    crate::tagged::gc::symbol_table::SymbolChunkCount,
+    crate::tagged::gc::symbol_table::SymbolChunkSlots,
+    crate::tagged::gc::symbol_table::publication::TableStatistics,
+) {
+    crate::tagged::gc::mutator_registration::test_fences::registry_publication_facts_for_test(era)
+}
+
+/// FENCE (copied read; peer #1482 condition 3 audit): the registry-side
+/// address word of the published table's first chunk, captured at prepare
+/// time. The descriptor and backing table stay internal.
+pub fn registry_first_chunk_word_for_test<'heap, K: crate::tagged::gc::EraKeeper>(
+    era: &crate::tagged::gc::ParallelHeapEra<'heap, K>,
+) -> Option<usize> {
+    crate::tagged::gc::mutator_registration::test_fences::registry_first_chunk_word_for_test(era)
+}
+
+/// FENCE (peer-signed A composite; peer #1482 condition 3 audit): run `body`
+/// on a slice admitted by `Mutator::run_access_after_resume_drain`. The
+/// Mutator registry field, park ticket, registry guard, live phase word and
+/// resume wait stay inside that cold API.
+pub fn with_registry_admission_gate_for_test<'era, R>(
+    owner: &mut crate::tagged::gc::mutator_registration::Mutator<'era>,
+    body: impl FnMut(
+        &mut crate::tagged::gc::mutator_registration::RunAccess<'_, 'era>,
+    ) -> Result<R, String>,
+) -> Result<R, String> {
+    crate::tagged::gc::mutator_registration::test_fences::with_registry_admission_gate_for_test(
+        owner, body,
+    )
+}
+
+/// FENCE (copied read; peer #1482 design rubric 7): the retained collector
+/// heap's generational mode. The collector's heap accessor stays
+/// `pub(super)`; only the bool crosses.
+pub fn collector_generational_enabled_for_test(
+    collector: &mut crate::tagged::gc::QuiescentCollector<'_>,
+) -> bool {
+    crate::tagged::gc::mutator_registration::test_fences::collector_generational_enabled_for_test(
+        collector,
+    )
+}
+
 /// Fence-only symbol-authority word occupancy (peer 09:2xZ): the word itself
 /// never leaves value. Callers get a copied u64 reading or an RAII guard whose
 /// Drop restores quiescence; the reader/writer sentinel stays private.
@@ -327,14 +507,24 @@ pub fn global(error: &crate::tagged::gc::mutator_registration::GlobalError) -> R
     crate::tagged::gc::mutator_registration::symbol_functions::retry::global(error)
 }
 
+/// FENCE (peer #1482 condition 3 audit; REGWAIT-GAP sibling): the function
+/// retry classifier the moved execution fixtures pass to the retry driver.
+/// Pure error-to-Retry mapping. `retry::function` is restricted to the
+/// `symbol_functions` module tree, so that module's crate-private seam is
+/// the only path this fence can take; nothing is publicly widened.
+#[doc(hidden)]
+pub fn function(error: &crate::tagged::gc::mutator_registration::FunctionError) -> Retry {
+    crate::tagged::gc::mutator_registration::symbol_functions::function_retry_for_fence(error)
+}
+
 /// Fence delegates for the re-homed root-slot tests (peer-signed rows): the
 /// registry poison hook and the REGWAIT-GAP restore-retry begin. The originals
 /// stay restricted; the module is crate-visible, so this re-export is their
 /// only public path.
 pub use crate::tagged::gc::mutator_registration::test_fences::{
     AdmissionProbeGuard, AdmissionProbeState, AuthorityProbeGuard, AuthorityProbeState,
-    KeeperTableScope, begin_restore_retry_for_test, poison_registry_for_test,
-    reset_catalog_waits_for_test,
+    KeeperTableScope, begin_restore_retry_for_test, install_restore_gate_hook_for_test,
+    poison_registry_for_test, reset_catalog_waits_for_test,
 };
 
 /// Peer-signed MEMQ-TAIL-SHAPES (b): closure-scoped stopped-tables install.
@@ -1129,7 +1319,7 @@ pub fn run_function_handoff_test_for_test<K, W>(
     count: usize,
     world_roots: W,
 ) where
-    K: crate::tagged::gc::mutator_registration::EraKeeper,
+    K: crate::tagged::gc::mutator_registration::EraKeeper + std::fmt::Debug,
     W: Copy
         + for<'k, 's, 'e, 'o> Fn(
             &'k K,
@@ -1161,7 +1351,7 @@ pub fn run_peer_young_collection_test_for_test<K, W>(
     words: [usize; 2],
     world_roots: W,
 ) where
-    K: crate::tagged::gc::mutator_registration::EraKeeper,
+    K: crate::tagged::gc::mutator_registration::EraKeeper + std::fmt::Debug,
     W: Copy
         + for<'k, 's, 'e, 'o> Fn(
             &'k K,
@@ -1208,7 +1398,7 @@ pub fn run_restricted_lisp_test_for_test<K, W>(
     switch_flow: &mut dyn FnMut() -> Option<crate::error::Flow>,
     switch_print: &mut dyn FnMut(&crate::tagged::value::TaggedValue) -> String,
 ) where
-    K: crate::tagged::gc::mutator_registration::EraKeeper,
+    K: crate::tagged::gc::mutator_registration::EraKeeper + std::fmt::Debug,
     W: Copy
         + for<'k, 's, 'e, 'o> Fn(
             &'k K,
@@ -1261,7 +1451,7 @@ pub fn run_intern_executor_test_for_test<K, W>(
     ),
     world_roots: W,
 ) where
-    K: crate::tagged::gc::mutator_registration::EraKeeper,
+    K: crate::tagged::gc::mutator_registration::EraKeeper + std::fmt::Debug,
     W: Copy
         + for<'k, 's, 'e, 'o> Fn(
             &'k K,
@@ -1291,6 +1481,101 @@ pub fn fresh_registry_facts_with_bytes(
     bytes: usize,
 ) -> crate::symbol::parallel::test_facts::FreshRegistryFacts {
     crate::symbol::parallel::test_facts::FreshRegistryFacts { bytes, ..facts }
+}
+
+/// FENCE: the re-homed Tier-H cold-mutation test body. The core shell owns
+/// the #[test] and supplies the four evaluator/text builtin seams; every heap
+/// assertion stays in the value body.
+#[doc(hidden)]
+pub fn run_concurrent_hash_builtin_test_for_test(
+    remhash: &mut dyn FnMut(
+        crate::tagged::value::TaggedValue,
+        crate::tagged::value::TaggedValue,
+        bool,
+    ) -> Result<crate::tagged::value::TaggedValue, String>,
+    puthash: &mut dyn FnMut(
+        Vec<crate::tagged::value::TaggedValue>,
+        bool,
+    ) -> Result<crate::tagged::value::TaggedValue, String>,
+    clrhash: &mut dyn FnMut(
+        Vec<crate::tagged::value::TaggedValue>,
+    ) -> Result<crate::tagged::value::TaggedValue, String>,
+    json_parse: &mut dyn FnMut(
+        Vec<crate::tagged::value::TaggedValue>,
+    ) -> Result<crate::tagged::value::TaggedValue, String>,
+) {
+    let mut builtins =
+        crate::tagged::gc::gc_thread::concurrent_hash_worker_tests::ColdMutationBuiltins {
+            remhash,
+            puthash,
+            clrhash,
+            json_parse,
+        };
+    crate::tagged::gc::gc_thread::concurrent_hash_worker_tests::run_tier_h_builtin_cold_mutation_paths(
+        &mut builtins,
+    );
+}
+
+/// FENCE: thread-local Tier-H claims override for the re-homed user-guard
+/// test. The original stays pub(crate); the trace scope is unchanged.
+#[doc(hidden)]
+pub fn set_concurrent_claims_for_test(on: Option<bool>) {
+    crate::tagged::gc::set_concurrent_claims_for_test(on);
+}
+
+/// FENCE (copied read): the frozen Tier-H scan policy reduced to its
+/// always-clone row, for the re-homed user-guard assertion.
+#[doc(hidden)]
+pub fn concurrent_hash_scan_policy_is_always_clone_for_test() -> bool {
+    crate::tagged::gc::concurrent_hash_scan_policy_is_always_clone_for_test()
+}
+
+/// FENCE (copied read): the snapshot's untouched COW state for the re-homed
+/// user-guard assertion; the constant itself stays private.
+#[doc(hidden)]
+pub fn hash_snapshot_untouched_for_test() -> u8 {
+    crate::tagged::gc::hash_snapshot_untouched_for_test()
+}
+
+/// FENCE (copied read): one snapshot entry's (cow, dirty, poisoned) state
+/// for the re-homed user-guard assertion; entry fields stay private.
+#[doc(hidden)]
+pub fn hash_snapshot_entry_state_for_test(
+    heap: &crate::tagged::gc::TaggedHeap,
+    owner: usize,
+) -> (u8, bool, bool) {
+    crate::tagged::gc::hash_snapshot_entry_state_for_test(heap, owner)
+}
+
+/// FENCE (copied read): whether a Tier-H snapshot is installed.
+#[doc(hidden)]
+pub fn hash_snapshot_present_for_test(heap: &crate::tagged::gc::TaggedHeap) -> bool {
+    crate::tagged::gc::hash_snapshot_present_for_test(heap)
+}
+
+/// FENCE (copied read): the current Tier-H mutator log as (retired buffer
+/// count, written owners) for the re-homed user-guard assertions.
+#[doc(hidden)]
+pub fn concurrent_hash_mutator_state_for_test(
+    heap: &crate::tagged::gc::TaggedHeap,
+) -> (usize, Vec<crate::tagged::value::TaggedValue>) {
+    crate::tagged::gc::concurrent_hash_mutator_state_for_test(heap)
+}
+
+/// FENCE: force the next automatic collection to the major row through the
+/// owning heap's pacing counters; `&mut` heap only, no global state.
+#[doc(hidden)]
+pub fn set_minors_since_major_for_test(heap: &mut crate::tagged::gc::TaggedHeap, value: usize) {
+    crate::tagged::gc::set_minors_since_major_for_test(heap, value);
+}
+
+/// FENCE (copied read): whether the start handshake captured its obarray
+/// slot count; the heap field stays private.
+#[doc(hidden)]
+pub fn concurrent_obarray_start_slots_present_for_test(
+    heap: &crate::tagged::gc::TaggedHeap,
+) -> bool {
+    crate::tagged::gc::concurrent_obarray_start_slots_present_for_test(heap)
 }
 
 /// The fence's own behavioural tests are a DECLARED CHILD of the authority
@@ -1366,7 +1651,7 @@ pub fn run_globals_executor_test_for_test<K, W>(
     ),
     world_roots: W,
 ) where
-    K: crate::tagged::gc::mutator_registration::EraKeeper,
+    K: crate::tagged::gc::mutator_registration::EraKeeper + std::fmt::Debug,
     W: Copy
         + for<'k, 's, 'e, 'o> Fn(
             &'k K,
@@ -1415,7 +1700,7 @@ pub fn run_combined_executor_test_for_test<K, W>(
     ),
     world_roots: W,
 ) where
-    K: crate::tagged::gc::mutator_registration::EraKeeper,
+    K: crate::tagged::gc::mutator_registration::EraKeeper + std::fmt::Debug,
     W: Copy
         + for<'k, 's, 'e, 'o> Fn(
             &'k K,
@@ -1652,4 +1937,384 @@ pub fn with_bytecode_data_mut_for_test<R>(
     f: impl FnOnce(&mut crate::tagged::bytecode::chunk::ByteCodeFunction) -> R,
 ) -> Option<R> {
     value.with_bytecode_data_mut_for_test(f)
+}
+
+/// FENCE: the admission-probe body. The core shell admits the symbol era and
+/// passes it in; the body and its assertions stay in value. The original
+/// dispatcher stays `pub(crate)`.
+#[cfg(not(feature = "gc-memory-telemetry"))]
+#[doc(hidden)]
+pub fn run_admission_probe_test_for_test<K, W>(
+    case: AdmissionProbeCase,
+    era: crate::tagged::gc::ProofEra<'_, K>,
+    world_roots: W,
+) where
+    K: crate::tagged::gc::mutator_registration::EraKeeper + std::fmt::Debug,
+    W: Copy
+        + for<'k, 's, 'e, 'o> Fn(
+            &'k K,
+            &'s mut crate::tagged::gc::mutator_registration::AllStopped<'e>,
+            &'o mut Vec<crate::tagged::value::TaggedValue>,
+        ) -> Result<
+            Vec<*mut *mut crate::tagged::header::MarkerObj>,
+            crate::tagged::gc::mutator_registration::RendezvousError,
+        >,
+{
+    crate::tagged::gc::mutator_registration::run_admission_probe_test(case, era, world_roots);
+}
+
+/// FENCE: install the era-backed admission-probe runner for the legacy 0-arg
+/// control row (rendezvous::mapping_tests' `Option<fn()>`). The runner opens
+/// the real era in core and executes the value body.
+#[cfg(not(feature = "gc-memory-telemetry"))]
+#[doc(hidden)]
+pub fn install_admission_probe_runner_for_test(runner: fn()) {
+    crate::tagged::gc::mutator_registration::install_admission_probe_runner(runner);
+}
+
+/// FENCE: execute the legacy 0-arg admission-probe control row. Panics loudly
+/// at setup if no runner is installed on this thread.
+#[cfg(not(feature = "gc-memory-telemetry"))]
+#[doc(hidden)]
+pub fn run_admission_probe_control_for_test() {
+    crate::tagged::gc::mutator_registration::run_admission_probe_control();
+}
+
+/// FENCE: the chartable concurrent-write bodies. The core shell supplies the
+/// text crate's char-table range builtins; the bodies and their assertions
+/// stay in value. The original dispatcher stays `pub(crate)`.
+#[cfg(not(feature = "gc-memory-telemetry"))]
+#[doc(hidden)]
+pub fn run_chartable_concurrent_write_test_for_test(
+    case: ChartableConcurrentWriteCase,
+    range: fn(Vec<crate::tagged::value::TaggedValue>) -> crate::error::EvalResult,
+    set_range: fn(Vec<crate::tagged::value::TaggedValue>) -> crate::error::EvalResult,
+) {
+    crate::tagged::gc::run_chartable_concurrent_write_test(case, range, set_range);
+}
+
+/// FENCE: the concurrent leaf-claim bodies. The core shell supplies the edit
+/// marker-chain adapters; the bodies and their assertions stay in value. The
+/// original dispatcher stays `pub(crate)`.
+#[cfg(not(feature = "gc-memory-telemetry"))]
+#[doc(hidden)]
+pub fn run_concurrent_leaf_claim_test_for_test(
+    case: ConcurrentLeafClaimCase,
+    new_marker_state: fn() -> *mut (),
+    marker_splice: unsafe fn(*mut (), *mut crate::tagged::header::MarkerObj),
+    marker_head: unsafe fn(*mut ()) -> *mut *mut crate::tagged::header::MarkerObj,
+    marker_walk: unsafe fn(*mut ()) -> Vec<*mut crate::tagged::header::MarkerObj>,
+    marker_drop: unsafe fn(*mut ()),
+) {
+    crate::tagged::gc::run_concurrent_leaf_claim_test(
+        case,
+        new_marker_state,
+        marker_splice,
+        marker_head,
+        marker_walk,
+        marker_drop,
+    );
+}
+
+/// FENCE: the collection-era bodies.
+/// The core shell performs the serial setup, admits each era, and supplies
+/// the baton World walk; the bodies and their assertions stay in value. The
+/// original dispatcher stays `pub(crate)`.
+#[cfg(not(feature = "gc-memory-telemetry"))]
+#[doc(hidden)]
+pub fn run_collection_test_for_test<K, W>(
+    case: CollectionCase,
+    graph_era: &mut dyn FnMut(
+        i64,
+        &mut dyn for<'e> FnMut(
+            crate::tagged::gc::ProofEra<'e, K>,
+            (
+                crate::tagged::transport::SharedRoot,
+                [usize; 2],
+                crate::tagged::value::TaggedValue,
+            ),
+        ),
+    ),
+    graph_pair_era: &mut dyn FnMut(
+        &mut dyn for<'e> FnMut(
+            crate::tagged::gc::ProofEra<'e, K>,
+            (
+                (
+                    crate::tagged::transport::SharedRoot,
+                    [usize; 2],
+                    crate::tagged::value::TaggedValue,
+                ),
+                (
+                    crate::tagged::transport::SharedRoot,
+                    [usize; 2],
+                    crate::tagged::value::TaggedValue,
+                ),
+            ),
+        ),
+    ),
+    requesters_era: &mut dyn FnMut(
+        &mut dyn for<'e> FnMut(
+            crate::tagged::gc::ProofEra<'e, K>,
+            (
+                (
+                    crate::tagged::transport::SharedRoot,
+                    [usize; 2],
+                    crate::tagged::value::TaggedValue,
+                ),
+                (
+                    crate::tagged::transport::SharedRoot,
+                    [usize; 2],
+                    crate::tagged::value::TaggedValue,
+                ),
+                [usize; 2],
+                [usize; 2],
+                [(
+                    crate::tagged::transport::SharedRoot,
+                    [usize; 2],
+                    crate::tagged::value::TaggedValue,
+                ); 3],
+                usize,
+                (
+                    crate::tagged::transport::SharedRoot,
+                    [usize; 2],
+                    crate::tagged::value::TaggedValue,
+                ),
+                usize,
+                bool,
+            ),
+        ),
+    ),
+    empty_outer_era: &mut dyn FnMut(
+        i64,
+        &mut dyn for<'e> FnMut(crate::tagged::gc::ProofEra<'e, K>),
+    ),
+    empty_nested_era: &mut dyn FnMut(
+        i64,
+        &mut dyn for<'e> FnMut(crate::tagged::gc::ProofEra<'e, K>),
+    ),
+    mutator_era: &mut dyn FnMut(i64, &mut dyn for<'e> FnMut(crate::tagged::gc::ProofEra<'e, K>)),
+    graph_era_then: &mut dyn FnMut(
+        &mut dyn for<'e> FnMut(
+            crate::tagged::gc::ProofEra<'e, K>,
+            (
+                (
+                    crate::tagged::transport::SharedRoot,
+                    [usize; 2],
+                    crate::tagged::value::TaggedValue,
+                ),
+                [usize; 2],
+                [usize; 2],
+            ),
+        ) -> (
+            crate::tagged::gc::QuiescentCollector<'e>,
+            K,
+            ([usize; 2], [usize; 2], [usize; 2]),
+        ),
+    ),
+    world_roots: W,
+) where
+    K: crate::tagged::gc::mutator_registration::EraKeeper + std::fmt::Debug,
+    W: Copy
+        + for<'k, 's, 'e, 'o> Fn(
+            &'k K,
+            &'s mut crate::tagged::gc::mutator_registration::AllStopped<'e>,
+            &'o mut Vec<crate::tagged::value::TaggedValue>,
+        ) -> Result<
+            Vec<*mut *mut crate::tagged::header::MarkerObj>,
+            crate::tagged::gc::mutator_registration::RendezvousError,
+        >,
+{
+    crate::tagged::gc::mutator_registration::run_collection_test(
+        case,
+        graph_era,
+        graph_pair_era,
+        requesters_era,
+        empty_outer_era,
+        empty_nested_era,
+        mutator_era,
+        graph_era_then,
+        world_roots,
+    );
+}
+
+/// FENCE: the cons-allocation bodies. The core shell performs the serial
+/// setup, admits each era, and supplies the baton World walk; the bodies and
+/// their assertions stay in value. The original dispatcher stays `pub(crate)`.
+#[cfg(not(feature = "gc-memory-telemetry"))]
+#[doc(hidden)]
+pub fn run_cons_allocation_test_for_test<K, W>(
+    case: ConsAllocationCase,
+    roots_era: &mut dyn FnMut(
+        &mut dyn for<'e> FnMut(
+            crate::tagged::gc::ProofEra<'e, K>,
+            (
+                [crate::tagged::transport::SharedRoot; 2],
+                crate::tagged::transport::SharedRoot,
+            ),
+        ),
+    ),
+    empty_outer_era: &mut dyn FnMut(
+        i64,
+        &mut dyn for<'e> FnMut(crate::tagged::gc::ProofEra<'e, K>),
+    ),
+    roots_nested_era: &mut dyn FnMut(
+        &mut dyn for<'e> FnMut(
+            crate::tagged::gc::ProofEra<'e, K>,
+            (
+                [crate::tagged::transport::SharedRoot; 2],
+                crate::tagged::transport::SharedRoot,
+            ),
+        ),
+    ),
+    roots_era_then_words: &mut dyn FnMut(
+        &mut dyn for<'e> FnMut(
+            crate::tagged::gc::ProofEra<'e, K>,
+            (
+                [crate::tagged::transport::SharedRoot; 2],
+                crate::tagged::transport::SharedRoot,
+            ),
+        )
+            -> (crate::tagged::gc::QuiescentCollector<'e>, K, [usize; 2]),
+    ),
+    partial_era_then: &mut dyn FnMut(
+        &mut dyn for<'e> FnMut(
+            crate::tagged::gc::ProofEra<'e, K>,
+            (
+                (
+                    [crate::tagged::transport::SharedRoot; 2],
+                    crate::tagged::transport::SharedRoot,
+                ),
+                usize,
+                [u64; crate::tagged::gc::MEMORY_USE_COUNT_LEN],
+                u64,
+            ),
+        ) -> (
+            crate::tagged::gc::QuiescentCollector<'e>,
+            K,
+            (usize, [u64; crate::tagged::gc::MEMORY_USE_COUNT_LEN], u64),
+        ),
+    ),
+    world_roots: W,
+) where
+    K: crate::tagged::gc::mutator_registration::EraKeeper + std::fmt::Debug,
+    W: Copy
+        + for<'k, 's, 'e, 'o> Fn(
+            &'k K,
+            &'s mut crate::tagged::gc::mutator_registration::AllStopped<'e>,
+            &'o mut Vec<crate::tagged::value::TaggedValue>,
+        ) -> Result<
+            Vec<*mut *mut crate::tagged::header::MarkerObj>,
+            crate::tagged::gc::mutator_registration::RendezvousError,
+        >,
+{
+    crate::tagged::gc::mutator_registration::run_cons_allocation_test(
+        case,
+        roots_era,
+        empty_outer_era,
+        roots_nested_era,
+        roots_era_then_words,
+        partial_era_then,
+        world_roots,
+    );
+}
+
+/// FENCE: run one rooted-rendezvous row. The core shell opens the real rooted
+/// or plain mutator era; the bodies and their assertions stay in value.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn run_rooted_mutator_test_for_test<K>(
+    case: RootedRendezvousCase,
+    rooted_era: for<'a> fn(
+        &'a mut dyn for<'e> FnMut(
+            crate::tagged::gc::ProofEra<'e, K>,
+            Vec<crate::tagged::transport::SharedRoot>,
+        ),
+    ),
+    mutator_era: for<'a> fn(i64, &'a mut dyn for<'e> FnMut(crate::tagged::gc::ProofEra<'e, K>)),
+) where
+    K: crate::tagged::gc::mutator_registration::EraKeeper + std::fmt::Debug + 'static,
+{
+    crate::tagged::gc::mutator_registration::run_rooted_mutator_case(case, rooted_era, mutator_era);
+}
+
+/// FENCE: install the core mapping shell's row runner for the legacy zero-arg
+/// Control adapters. Without one the adapters fail loudly at setup (#1580).
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn install_rooted_mapping_runner_for_test(runner: fn(&'static str)) {
+    crate::tagged::gc::mutator_registration::install_rooted_mapping_runner(runner)
+}
+
+/// FENCE: run one symbol-authority row. The core shell owns the Context entry
+/// points and the obarray setup; the bodies and assertions stay in value.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn run_symbol_authority_case_for_test<K>(
+    case: SymbolAuthorityCase,
+    symbol_era: for<'a> fn(
+        &'a mut dyn for<'e> FnMut(crate::tagged::gc::ProofEra<'e, K>, crate::intern::SymId),
+    ),
+    seeded_global_era: for<'a> fn(
+        &'a mut dyn for<'e> FnMut(crate::tagged::gc::ProofEra<'e, K>, crate::intern::SymId),
+    ),
+    alias_setup_era: for<'a> fn(
+        &'a mut dyn for<'e> FnMut(crate::tagged::gc::ProofEra<'e, K>, [crate::intern::SymId; 4]),
+    ),
+) where
+    K: crate::tagged::gc::mutator_registration::EraKeeper + std::fmt::Debug + 'static,
+{
+    crate::tagged::gc::mutator_registration::run_symbol_authority_case(
+        case,
+        symbol_era,
+        seeded_global_era,
+        alias_setup_era,
+    );
+}
+
+/// FENCE: run one combined-inputs row. The core shell owns the Context call
+/// and the backing; the init closure, the era body, and the assertions stay
+/// in value.
+#[cfg(all(
+    any(test, feature = "test-support"),
+    not(feature = "gc-memory-telemetry")
+))]
+#[doc(hidden)]
+pub fn run_combined_inputs_case_for_test<K>(
+    case: CombinedInputsCase,
+    symbol_functions_init_era: for<'a> fn(
+        crate::tagged::gc::mutator_registration::PlainSymbolBacking,
+        &'a mut dyn FnMut(&mut crate::symbol::Obarray, &[crate::intern::SymId]),
+        &'a mut dyn for<'e> FnMut(crate::tagged::gc::ProofEra<'e, K>, Vec<crate::intern::SymId>),
+    ),
+) where
+    K: crate::tagged::gc::mutator_registration::EraKeeper + std::fmt::Debug + 'static,
+{
+    crate::tagged::gc::mutator_registration::run_combined_inputs_case(
+        case,
+        symbol_functions_init_era,
+    );
+}
+
+/// FENCE: run one weak-policy row.
+///
+/// # Safety
+///
+/// For the `Stopped` host, `world_roots` must return only slots that satisfy
+/// `TaggedHeap::set_marker_chain_head_slots`: each slot points to a valid
+/// `*mut MarkerObj` living inside a live `BufferText`'s storage, remains valid
+/// for the GC cycle, and the caller holds exclusive access to the heap and the
+/// buffer manager for that cycle. The core shell passes the real baton walker
+/// from the real `OwnedProofProjection`, not a synthetic slot list.
+#[cfg(all(
+    any(test, feature = "test-support"),
+    not(feature = "gc-memory-telemetry")
+))]
+#[doc(hidden)]
+pub unsafe fn run_weak_policy_case_for_test<K>(
+    case: WeakPolicyCase,
+    host: WeakPolicyHost<'_, '_, K>,
+) where
+    K: crate::tagged::gc::mutator_registration::EraKeeper + std::fmt::Debug + 'static,
+{
+    unsafe { crate::tagged::gc::mutator_registration::run_weak_policy_case(case, host) }
 }

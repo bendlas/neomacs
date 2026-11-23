@@ -4,9 +4,6 @@ use neovm_value::intern::resolve_sym;
 use neovm_value::symbol::CanonicalAccess;
 use neovm_value::value::{Value, ValueKind};
 
-#[cfg(test)]
-mod old_unicode_names_gnu;
-
 /// Helper: read one form from a string, panic on error.
 fn read1(input: &str) -> Value {
     let ob = neovm_value::symbol::Obarray::new();
@@ -148,7 +145,7 @@ fn float_nan() {
 ///               (read "1000000000000000000000.") => 1000000000000000000000
 #[test]
 fn integer_trailing_dot_is_not_a_float() {
-    crate::test_utils::init_test_tracing();
+    let _harness = crate::test_utils::unit_harness();
 
     // "5." => integer 5, not the float 5.0.
     let v = read1("5.");

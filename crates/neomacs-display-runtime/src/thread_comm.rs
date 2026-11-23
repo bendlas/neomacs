@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 mod command_projection;
-pub use command_projection::RenderCommandSender;
+pub use command_projection::{RenderCommandSender, SendTimeoutOutcome};
 
 mod frame_mailbox;
 mod frame_opacity;
@@ -27,6 +27,7 @@ pub use neomacs_display_protocol::{
 };
 use neomacs_video_model::{PlaybackAction, VideoDiagnostics, VideoOpenRequest};
 use neovm_core::window::GuiFrameGeometryHints;
+use neovm_core::window::GuiResizeRequestId;
 
 /// Selection addressed by a clipboard request.
 ///
@@ -141,6 +142,15 @@ pub enum InputEvent {
         /// Emacs frame_id of the window that produced the key event
         emacs_frame_id: u64,
     },
+    /// Application-menu Quit, independent of a physical keyboard chord.
+    ///
+    /// GNU's NS backend posts KEY_NS_POWER_OFF on the selected frame
+    /// (`nsterm.m:6588-6604`). System termination remains a separate native
+    /// delegate decision, including the `ns-confirm-quit` policy.
+    ApplicationQuit {
+        /// Emacs frame associated with the native application-menu action.
+        emacs_frame_id: u64,
+    },
     PositionedPointer(PositionedPointerInput),
     WindowResize {
         width: u32,
@@ -148,6 +158,12 @@ pub enum InputEvent {
         /// Physical device pixels per logical Emacs pixel.
         scale_factor: f64,
         /// Emacs frame_id of the window that resized
+        emacs_frame_id: u64,
+    },
+    /// A synchronous native request returned its final allocation, which may
+    /// differ from its requested size. Published after the actual resize.
+    WindowResizeRequestCompleted {
+        request_id: GuiResizeRequestId,
         emacs_frame_id: u64,
     },
     WindowClose {
@@ -402,6 +418,7 @@ pub enum WindowCommand {
         width: u32,
         height: u32,
         geometry_hints: GuiFrameGeometryHints,
+        resize_request_id: Option<GuiResizeRequestId>,
     },
     /// Update geometry hints for a specific GUI frame window.
     /// `frame.raw_id() == 0` also targets the adopted primary window.
@@ -433,6 +450,9 @@ pub enum WindowCommand {
     RemoveChildFrame { frame_id: u64 },
     /// Request window attention (urgency hint / taskbar flash)
     RequestAttention { urgent: bool },
+    /// Activate a GUI frame's native window (GNU `x-focus-frame`).
+    /// `frame.raw_id() == 0` also targets the adopted primary window.
+    FocusWindow { frame: FrameRef },
 }
 
 /// Typed commands for one stable compositor-owned video session.
@@ -554,6 +574,37 @@ pub enum AssetCommand {
     },
     /// Retire an image after its last render presentation releases it.
     ImageRetire { image: ImageId },
+    /// Free one image's texture now, as GNU's `image-flush` does.
+    ///
+    /// `Fimage_flush` (`src/image.c:2538-2560`) removes the matching images
+    /// from the frame cache via `uncache_image`, which frees their pixmaps
+    /// immediately; `image-cache-size` observes the drop before the next
+    /// redisplay.  This is distinct from [`Self::ImageRetire`], which keeps a
+    /// texture drawable until no accepted or queued presentation references
+    /// it.
+    ImageFlush { image: ImageId },
+    /// Drop every retained image texture and chrome icon residency.
+    ///
+    /// GNU `Fclear_image_cache` (`src/image.c:2436-2478`) frees the selected
+    /// frame's (or every window frame's) image cache before returning; the
+    /// shared catalog is this frontend's analogue of all frames, so editor
+    /// images and tool-bar icons are evicted together.  FILTER nil (selected
+    /// frame) and FILTER t (all frames) therefore have the same effect here.
+    ClearImageCache {
+        /// Admission ticket of the shared decoder at clear time. Decodes
+        /// submitted after it were requested after the clear and survive.
+        through: u64,
+    },
+    /// Recompute the renderer's retained-image usage and publish it, then
+    /// acknowledge.
+    ///
+    /// `image-cache-size` reads the shared snapshot directly.  After an
+    /// invalidation or a synchronous resolve that snapshot is known stale, and
+    /// this round-trip is what makes the next read observe GNU's synchronous
+    /// cache state instead of the previous frame's.
+    PublishImageCacheUsage {
+        ack: std::sync::mpsc::SyncSender<()>,
+    },
     /// Retire CPU-side animation decoder/compositor state independently of
     /// frame textures.
     ImageSequenceRetire {
@@ -688,6 +739,8 @@ pub enum UiCommand {
 // constructors and destructuring code.
 #[allow(clippy::large_enum_variant)]
 pub enum ConfigCommand {
+    /// Desktop font-opening/raster preferences, applied only by Wayland.
+    SetFontRenderOptions(neomacs_display_protocol::DesktopFontRenderOptions),
     /// Replace the complete, already validated visual configuration snapshot.
     SetVisualConfig(VisualConfig),
     /// Replace the compiled NS modifier policy (issue #442).
@@ -1227,7 +1280,9 @@ impl RenderComms {
         matches!(
             event,
             InputEvent::WindowResize { .. }
+                | InputEvent::WindowResizeRequestCompleted { .. }
                 | InputEvent::WindowClose { .. }
+                | InputEvent::ApplicationQuit { .. }
                 | InputEvent::WindowFocus { .. }
                 | InputEvent::MonitorsChanged { .. }
                 | InputEvent::DisplayReset
@@ -1241,12 +1296,14 @@ impl RenderComms {
             }
             InputEvent::RawTtyBytes { .. } => "raw-tty-bytes",
             InputEvent::Key { .. } => "key",
+            InputEvent::ApplicationQuit { .. } => "application-quit",
             InputEvent::PositionedPointer(PositionedPointerInput { action, .. }) => match action {
                 PointerAction::Button { .. } => "positioned-pointer-button",
                 PointerAction::Move { .. } => "positioned-pointer-move",
                 PointerAction::Scroll { .. } => "positioned-pointer-scroll",
             },
             InputEvent::WindowResize { .. } => "window-resize",
+            InputEvent::WindowResizeRequestCompleted { .. } => "window-resize-request-completed",
             InputEvent::WindowClose { .. } => "window-close",
             InputEvent::WindowFocus { .. } => "window-focus",
             InputEvent::MonitorsChanged { .. } => "monitors-changed",

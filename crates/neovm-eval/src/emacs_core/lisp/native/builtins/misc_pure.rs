@@ -1,10 +1,62 @@
 use super::*;
+use crate::emacs_core::eval::Context;
+use crate::emacs_core::subr::{NativeFn, SubrArity, SubrSpec};
 use neovm_value::error::{expect_args, expect_max_args, expect_min_args};
 use neovm_value::intern::WellKnown;
+
+/// Canonical production/unit descriptor; retain the original Core closure and metadata.
+#[doc(hidden)]
+pub static REVERSE_SUBR: SubrSpec = crate::emacs_core::subr::world_subr!(SubrSpec::new(
+    "reverse",
+    NativeFn::ContextVec(|_ctx, args| builtin_reverse(args)),
+    SubrArity::new(1, Some(1)),
+));
+
+/// Canonical production/unit descriptor; retain the original Core closure and metadata.
+#[doc(hidden)]
+pub static SUBRP_SUBR: SubrSpec = crate::emacs_core::subr::world_subr!(SubrSpec::new(
+    "subrp",
+    NativeFn::ContextSlice(|_ctx, args| crate::emacs_core::builtins_extra::builtin_subrp(args)),
+    SubrArity::new(1, Some(1)),
+));
 
 // ===========================================================================
 // Misc
 // ===========================================================================
+
+/// Canonical production/unit descriptor. GNU fns.c Fidentity is 1..1 and
+/// noninteractive; retain the existing ContextVec entry shape.
+#[doc(hidden)]
+pub static IDENTITY_SUBR: SubrSpec = crate::emacs_core::subr::world_subr!(SubrSpec::new(
+    "identity",
+    NativeFn::ContextVec(identity_entry),
+    SubrArity::new(1, Some(1)),
+));
+
+fn identity_entry(_ctx: &mut Context, args: Vec<Value>) -> EvalResult {
+    builtin_identity(args)
+}
+
+/// The shared zero-argument, noninteractive standard syntax table descriptor.
+/// Keep the original ContextVec closure and cached lower constructor unchanged.
+#[doc(hidden)]
+pub static STANDARD_SYNTAX_TABLE_SUBR: SubrSpec =
+    crate::emacs_core::subr::world_subr!(SubrSpec::new(
+        "standard-syntax-table",
+        NativeFn::ContextVec(|_ctx, args| {
+            neovm_text::emacs_core::syntax::builtin_standard_syntax_table(args)
+        }),
+        SubrArity::new(0, Some(0)),
+    ));
+
+/// The original purpose getter, shared by production and unit registration.
+/// GNU chartab.c Fchar_table_subtype validates the table and returns its purpose.
+#[doc(hidden)]
+pub static CHAR_TABLE_SUBTYPE_SUBR: SubrSpec = crate::emacs_core::subr::world_subr!(SubrSpec::new(
+    "char-table-subtype",
+    NativeFn::ContextVec(|_ctx, args| { neovm_value::chartab::builtin_char_table_subtype(args) }),
+    SubrArity::new(1, Some(1)),
+));
 
 #[doc(hidden)]
 pub fn builtin_identity(args: Vec<Value>) -> EvalResult {
@@ -304,6 +356,17 @@ impl super::eval::Context {
             &neovm_value::heap_types::LispString::from_utf8(message),
             MessageLogTermination::Line,
         );
+    }
+
+    /// Append an already-formatted Lisp string as one diagnostic line to the
+    /// configured messages buffer without changing the echo area.
+    ///
+    /// GNU `add_to_log` hands its `Fformat_message` result straight to
+    /// `message_dolog`, which takes multibyte text; this entry preserves that
+    /// for callers that already hold the Lisp string (a printed error datum
+    /// can carry raw bytes a `&str` conversion would drop).
+    pub fn add_to_log_lisp_string(&mut self, message: &neovm_value::heap_types::LispString) {
+        message_dolog(self, message, MessageLogTermination::Line);
     }
 
     /// Append printer output to `*Messages*` without terminating its line.
@@ -613,19 +676,33 @@ pub fn builtin_force_mode_line_update(
 ) -> EvalResult {
     expect_max_args("force-mode-line-update", &args, 1)?;
     let target = if args.first().is_some_and(|value| value.is_truthy()) {
+        // GNU buffer.c:1538-1541 sets `prevent_redisplay_optimizations_p` on
+        // current_buffer in this branch too, so the matrix-reuse predicate
+        // refuses even though only the mode lines were named.  The body
+        // revision stays untouched: this is chrome-only work.
+        if let Some(buffer) = ctx.buffer_manager().current_buffer_id() {
+            ctx.gnu_mark_buffer_prevent_redisplay_optimizations(buffer);
+        }
         super::eval::ModeLineUpdateTarget::AllBuffers
     } else {
         let current_buffer = ctx
             .buffer_manager()
             .current_buffer_id()
             .ok_or_else(|| signal("error", vec![Value::string("No current buffer")]))?;
+        // GNU buffer.c:1542-1545 marks the displayed buffer when it has a
+        // window; an undisplayed buffer has no retained matrix to refuse, so
+        // recording the witness unconditionally is equivalent.
+        ctx.gnu_mark_buffer_prevent_redisplay_optimizations(current_buffer);
         // GNU gates this on `buffer_window_count (current_buffer)', and its
         // initial frame always exists: in `--batch' the current `*scratch*'
         // is displayed in `#<window 1 on *scratch*>' (GNU 31.0.90). Neomacs
         // synthesizes that frame lazily, so resolve it before counting. The
         // lifecycle boot closure owns frame synthesis (eval never names the
         // display module); it is the same in-state ensure, with only the
-        // startup diagnostic suppressed.
+        // startup diagnostic suppressed. The eval unit runtime's seed slot
+        // is an exact premise-asserting no-op (that runtime holds no frame
+        // record), so the count below stays zero there and GNU's no-window
+        // branch follows (buffer.c:1540-1545).
         crate::emacs_core::eval::lifecycle::seed_batch_startup_frame(ctx);
         super::eval::ModeLineUpdateTarget::CurrentBuffer(current_buffer)
     };
@@ -634,21 +711,88 @@ pub fn builtin_force_mode_line_update(
 }
 
 #[doc(hidden)]
-pub fn builtin_get_internal_run_time(args: Vec<Value>) -> EvalResult {
+pub fn builtin_get_internal_run_time(
+    ctx: &mut super::eval::Context,
+    args: Vec<Value>,
+) -> EvalResult {
     expect_args("get-internal-run-time", &args, 0)?;
 
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let dur = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    let secs = dur.as_secs() as i64;
-    let usecs = dur.subsec_micros() as i64;
-    Ok(Value::list(vec![
-        Value::fixnum(secs >> 16),
-        Value::fixnum(secs & 0xFFFF),
-        Value::fixnum(usecs),
-        Value::fixnum(0),
-    ]))
+    let output = super::misc_eval::lisp_time_output_from_context(ctx)?;
+    match process_run_time()? {
+        Some((secs, nanos)) => {
+            #[cfg(windows)]
+            let output = neovm_value::time_core::LispTimeOutput::LegacyList;
+
+            match output {
+                neovm_value::time_core::LispTimeOutput::LegacyList => {
+                    Ok(neovm_value::time_core::make_lisp_time(secs, nanos, output))
+                }
+                neovm_value::time_core::LispTimeOutput::TicksHz => {
+                    let ticks = secs * 1_000_000 + nanos / 1_000;
+                    Ok(Value::cons(Value::fixnum(ticks), Value::fixnum(1_000_000)))
+                }
+            }
+        }
+        None => Ok(neovm_value::time_core::current_time_value(output)),
+    }
+}
+
+#[cfg(unix)]
+fn process_run_time() -> Result<Option<(i64, i64)>, neovm_value::error::Flow> {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    // SAFETY: getrusage initializes the output struct when it succeeds.
+    if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } != 0 {
+        return Err(neovm_value::error::signal("error", Vec::new()));
+    }
+    // SAFETY: the successful getrusage call initialized the struct.
+    let usage = unsafe { usage.assume_init() };
+    let secs = i64::from(usage.ru_utime.tv_sec) + i64::from(usage.ru_stime.tv_sec);
+    let usecs = i64::from(usage.ru_utime.tv_usec) + i64::from(usage.ru_stime.tv_usec);
+    let carry = usecs / 1_000_000;
+    let usecs = usecs % 1_000_000;
+    Ok(Some((secs + carry, usecs * 1_000)))
+}
+
+#[cfg(windows)]
+fn process_run_time() -> Result<Option<(i64, i64)>, neovm_value::error::Flow> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+
+    let mut creation = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    // SAFETY: all output pointers refer to initialized writable FILETIME values.
+    let ok = unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut creation,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    if ok == 0 {
+        return Ok(None);
+    }
+
+    let filetime_ticks =
+        |time: FILETIME| (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+    // FILETIME counts 100 ns intervals. GNU's w32 ltime preserves that
+    // precision in the picosecond field of its four-element timestamp.
+    let total_100ns = filetime_ticks(kernel).saturating_add(filetime_ticks(user));
+    let Some(secs) = i64::try_from(total_100ns / 10_000_000).ok() else {
+        return Ok(None);
+    };
+    let Some(nanos) = i64::try_from(total_100ns % 10_000_000).ok() else {
+        return Ok(None);
+    };
+    Ok(Some((secs, nanos * 100)))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn process_run_time() -> Result<Option<(i64, i64)>, neovm_value::error::Flow> {
+    Ok(None)
 }
 
 #[doc(hidden)]

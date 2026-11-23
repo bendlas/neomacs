@@ -2,6 +2,7 @@ mod canonical_subr_plan_command;
 mod compile_wave;
 mod dependency_coherence;
 mod gc_stress;
+mod gnu_defsyms_command;
 mod info_manuals;
 mod oracle_preflight_command;
 mod pentry_inventory_command;
@@ -457,6 +458,13 @@ fn run_xtask(repo_root: PathBuf, args: impl IntoIterator<Item = OsString>) -> Re
     }
     if matches!(
         args.peek().and_then(|arg| arg.to_str()),
+        Some("gnu-defsyms")
+    ) {
+        args.next();
+        return gnu_defsyms_command::run(&repo_root, args);
+    }
+    if matches!(
+        args.peek().and_then(|arg| arg.to_str()),
         Some("upper-snapshots")
     ) {
         args.next();
@@ -542,6 +550,65 @@ fn run_xtask(repo_root: PathBuf, args: impl IntoIterator<Item = OsString>) -> Re
     if matches!(args.peek().and_then(|arg| arg.to_str()), Some("infra")) {
         args.next();
         return run_workspace_cli("neomacs-infra", &[], args);
+    }
+    // Fill the shared sha-verified font cache once. Tests still download on a
+    // miss, and a miss panics with FIXTURE-FETCH rather than an assertion.
+    if matches!(
+        args.peek().and_then(|arg| arg.to_str()),
+        Some("font-fixtures")
+    ) {
+        args.next();
+        if let Some(unexpected) = args.next() {
+            return Err(format!(
+                "font-fixtures does not accept arguments; found `{}`",
+                unexpected.to_string_lossy()
+            )
+            .into());
+        }
+        return run_workspace_cli(
+            "neomacs-test-fonts",
+            &["--bin", "prefetch-font-fixtures"],
+            std::iter::empty::<OsString>(),
+        );
+    }
+    // Image tests consume the sha-verified cache without downloading on a miss.
+    if matches!(
+        args.peek().and_then(|arg| arg.to_str()),
+        Some("image-fixtures")
+    ) {
+        args.next();
+        if let Some(unexpected) = args.next() {
+            return Err(format!(
+                "image-fixtures does not accept arguments; found `{}`",
+                unexpected.to_string_lossy()
+            )
+            .into());
+        }
+        return run_workspace_cli(
+            "neomacs-infra",
+            &["--bin", "prefetch-image-fixtures"],
+            std::iter::empty::<OsString>(),
+        );
+    }
+    // Tree-sitter grammar tests consume the sha-verified grammar cache
+    // without cloning on a miss.
+    if matches!(
+        args.peek().and_then(|arg| arg.to_str()),
+        Some("treesit-grammars")
+    ) {
+        args.next();
+        if let Some(unexpected) = args.next() {
+            return Err(format!(
+                "treesit-grammars does not accept arguments; found `{}`",
+                unexpected.to_string_lossy()
+            )
+            .into());
+        }
+        return run_workspace_cli(
+            "neomacs-melpa-test-support",
+            &["--bin", "prefetch-tree-sitter-grammars"],
+            std::iter::empty::<OsString>(),
+        );
     }
     let options = FreshBuildOptions::parse(repo_root, args)?;
     run_fresh_build(&options)
@@ -4662,6 +4729,9 @@ fn usage_text() -> &'static str {
 Usage: cargo xtask [fresh-build] (--release | --profile NAME) [--bin-dir DIR] [--runtime-root DIR] [--dry-run] [--low-memory|--jobs N] [--native-comp|--no-native-comp] [--skip-build] [--no-byte-compile] [--aot-preload|--no-aot-preload]
        cargo xtask build-info --binary PATH [--runtime-root DIR] [--dry-run]
        cargo xtask check-dependency-coherence
+       cargo xtask font-fixtures
+       cargo xtask image-fixtures
+       cargo xtask treesit-grammars
        cargo xtask render-window-icon --out-dir DIR [--source PATH]
        cargo xtask perf list
        cargo xtask perf run SCENARIO [--editor PATH] [--iterations N] [--frontend batch|tui|gui]

@@ -11,6 +11,143 @@ pub use neovm_value::test_utils::{
     cargo_workspace_root, init_test_tracing, nextest_workspace_root, workspace_root,
 };
 
+/// The one GNU oracle resolver for tests in this crate.
+///
+/// Re-exported so unit tests write `crate::test_utils::gnu_oracle()` rather
+/// than each carrying its own environment/default-path discovery.
+pub use neomacs_test_oracle::gnu::{GnuOracle, gnu_oracle};
+
+/// The canonical environment for GNU oracles spawned by in-crate unit tests.
+///
+/// The two `TempDir`s live for the whole process so the pinned HOME/TMPDIR
+/// stay valid.  `bounded_temp_dir` keeps the temp root short enough for any
+/// unix socket a probe binds.
+struct CanonicalTestSpawn {
+    _home: tempfile::TempDir,
+    _tmp: tempfile::TempDir,
+    environment: neomacs_test_env::CanonicalEnvironment,
+}
+
+fn canonical_test_spawn() -> &'static CanonicalTestSpawn {
+    static SPAWN: std::sync::OnceLock<CanonicalTestSpawn> = std::sync::OnceLock::new();
+    SPAWN.get_or_init(|| {
+        let home = neomacs_test_env::bounded_temp_dir("nv-kbd-home-")
+            .expect("create canonical unit-test HOME");
+        let tmp = neomacs_test_env::bounded_temp_dir("nv-kbd-tmp-")
+            .expect("create canonical unit-test TMPDIR");
+        let environment = neomacs_test_env::CanonicalEnvironment::new(
+            neomacs_test_env::CanonicalProfile::Oracle,
+            home.path(),
+            tmp.path(),
+            workspace_root(),
+        )
+        .expect("canonical unit-test environment");
+        CanonicalTestSpawn {
+            _home: home,
+            _tmp: tmp,
+            environment,
+        }
+    })
+}
+
+/// A canonically pinned command for a GNU oracle spawned inside a unit test.
+///
+/// Recorded GNU fixtures were captured under the oracle profile (locale, time
+/// zone, login/full name, host, HOME, TMPDIR, umask); a test that spawns GNU
+/// itself must give it the same answers or the fixture becomes host-keyed.
+pub fn canonical_oracle_command(
+    program: impl AsRef<std::ffi::OsStr>,
+) -> neomacs_test_env::PinnedCommand {
+    canonical_test_spawn().environment.command(program)
+}
+
+/// A canonically pinned command for a hermetic child a unit test spawns that
+/// is not GNU -- a re-executed test binary, for example.
+///
+/// The child gets the same Oracle-profile environment as every other
+/// harness-spawned process: a test that re-executes itself must not inherit
+/// the parent's ambient HOME, TMPDIR, locale or identity, or its result
+/// becomes host-keyed.
+pub fn canonical_test_command(
+    program: impl AsRef<std::ffi::OsStr>,
+) -> neomacs_test_env::PinnedCommand {
+    canonical_oracle_command(program)
+}
+
+/// A canonically pinned command for a GNU probe.
+///
+/// The campaign's optional process-sandbox wrappers are honored --
+/// `NEOVM_LISP_SANDBOX`, then `NEOMACS_PROBE_SANDBOX` -- and the GNU oracle
+/// is always the attested reference, run under the canonical oracle
+/// environment.  The environment pins do not depend on the wrapper, so a
+/// standalone probe, a refresh and a campaign run compare the same values.
+pub fn gnu_probe_command() -> neomacs_test_env::PinnedCommand {
+    let emacs = gnu_oracle().executable_path();
+    // A test already inside a PID sandbox must not nest systemd scopes (the
+    // carframe probe's documented constraint); the environment pins still
+    // apply to the direct child.
+    if std::env::var("CARFRAME_TEST_IN_SANDBOX").as_deref() == Ok("1") {
+        return canonical_oracle_command(emacs);
+    }
+    match probe_sandbox() {
+        Some(wrapper) => {
+            let mut command = canonical_oracle_command(wrapper);
+            command.arg(emacs);
+            command
+        }
+        None => canonical_oracle_command(emacs),
+    }
+}
+
+/// A canonically pinned GNU command for recording an expectation.
+///
+/// Recording evaluates Lisp in GNU, so on Linux it must run in the campaign
+/// sandbox: the same wrappers as [`gnu_probe_command`], or the campaign's
+/// `tmp/v10x/sandbox-run.sh` found from the workspace root (the main
+/// checkout when the test runs in a worktree).  A host without that wrapper
+/// cannot refresh Linux GNU expectations, and saying so beats silently
+/// recording them unsandboxed.
+pub fn gnu_refresh_command() -> neomacs_test_env::PinnedCommand {
+    let emacs = gnu_oracle().executable_path();
+    if std::env::var("CARFRAME_TEST_IN_SANDBOX").as_deref() == Ok("1") {
+        return canonical_oracle_command(emacs);
+    }
+    let wrapper = probe_sandbox().unwrap_or_else(|| {
+        panic!(
+            "refreshing GNU expectations requires the campaign sandbox: set \
+             NEOVM_LISP_SANDBOX (or NEOMACS_PROBE_SANDBOX), or keep \
+             tmp/v10x/sandbox-run.sh in the workspace or one of its ancestors"
+        )
+    });
+    let mut command = canonical_oracle_command(wrapper);
+    command.arg(emacs);
+    command
+}
+
+/// The campaign sandbox wrapper, when one is configured or installed.
+///
+/// A worktree does not carry the ignored `tmp/` tree, so the script is
+/// searched for in the workspace root and each of its ancestors; that finds
+/// the main checkout's copy without hardcoding a host path.
+fn probe_sandbox() -> Option<std::ffi::OsString> {
+    std::env::var_os("NEOVM_LISP_SANDBOX")
+        .or_else(|| std::env::var_os("NEOMACS_PROBE_SANDBOX"))
+        .or_else(|| std::env::var_os("NEOVM_SANDBOX_RUN"))
+        .or_else(|| {
+            // The campaign sandbox is a Linux process wrapper
+            // (`systemd-run` + PID namespaces); a Darwin host runs the local
+            // GNU reference directly and has no such script.
+            if !cfg!(target_os = "linux") {
+                return None;
+            }
+            workspace_root()
+                .ancestors()
+                .map(|root| root.join("tmp/v10x/sandbox-run.sh"))
+                .find(|path| path.is_file())
+                .map(std::path::PathBuf::into_os_string)
+        })
+}
+
 /// The checked-in canonical production registration plan (generated by
 /// `cargo xtask canonical-subr-plan`), beside the H3 snapshots.
 const CANONICAL_SUBR_NAMES: &str = include_str!("canonical_subr_names.tsv");
@@ -200,8 +337,10 @@ pub fn canonical_host_active_trace_for_test() -> Vec<crate::emacs_core::subr::Su
 ///
 /// One set per crate: eval and the layers below it are REAL; every upper
 /// layer slot is either an ABSENT-LAYER refusal (PANIC), a recorded
-/// absent-by-construction no-op, or one of the three structural ASSERT-EMPTY
-/// checks. The proof is minted only by the one production publication entry,
+/// absent-by-construction no-op, or a structural ASSERT-EMPTY check. The
+/// sqlite, dbus, and timefns carried slots are empty markers: this runtime
+/// cannot see those system thread-locals. The proof is minted only by the
+/// one production publication entry,
 /// [`hooks_proof::install_eval_hooks`], after the full set is installed.
 #[cfg(test)]
 mod unit_runtime {
@@ -223,7 +362,7 @@ mod unit_runtime {
         LifecycleHooks, TerminalHooks, WindowTreeHooks, WorldStateHooks, XfacesHooks,
     };
     use crate::emacs_core::eval::perf::PerfHooks;
-    use crate::emacs_core::eval::process_hooks::{MainWaitHooks, ProcessHooks, SelectHooks};
+    use crate::emacs_core::eval::process_hooks::ProcessHooks;
     use neovm_value::error::EvalResult;
     use neovm_value::value::Value;
     use std::sync::OnceLock;
@@ -231,16 +370,83 @@ mod unit_runtime {
     crate::eval_absent_layer_slots!();
     use absent_layer_slots as s;
 
-    /// The eval unit runtime's terminal slot panics. Production disconnect
-    /// code compares the installed pointer and skips that call.
-    pub(crate) fn terminal_live_ids_slot_is_absent(slot: fn() -> Vec<u64>) -> bool {
-        slot == absent_layer_slots::terminal_live_terminal_ids
+    /// Exact premise-asserting terminal live-ids slot for the eval unit
+    /// runtime.
+    ///
+    /// The runtime has no native terminal and every terminal-creating path is
+    /// an absent hook, so zero live terminals is the exact answer — GNU's
+    /// keyboard.c:8113-8124 last-terminal test (`!terminal_list->next_terminal`)
+    /// also takes the fatal path at zero. The eval-side Lisp registry is real:
+    /// Context construction installs this runtime's per-thread empty handle
+    /// (`terminal_current_registry_handle`) and `ensure_terminal` would
+    /// populate it. Assert the registry is still empty; a terminal record
+    /// here means the fold is not exact and the test must run in core.
+    fn unit_terminal_live_ids() -> Vec<u64> {
+        let handle = s::terminal_current_registry_handle();
+        let has_records = !handle.borrow().terminals.is_empty();
+        assert!(
+            !has_records,
+            "ABSENT layer: the eval unit runtime has a terminal record; run this test in core"
+        );
+        Vec::new()
     }
 
-    pub(crate) fn terminal_delete_noelisp_slot_is_absent(
-        slot: fn(&mut crate::emacs_core::eval::Context, u64) -> neovm_value::error::EvalResult,
-    ) -> bool {
-        slot == absent_layer_slots::terminal_delete_noelisp
+    /// Exact premise-asserting no-op delete for the eval unit runtime.
+    ///
+    /// GNU `delete_terminal` with no matching record is an empty fold; assert
+    /// the requested id has no terminal record in this runtime's registry,
+    /// then answer nil. The native delete slot stays display-owned in
+    /// production.
+    fn unit_terminal_delete_noelisp(
+        ctx: &mut crate::emacs_core::eval::Context,
+        terminal_id: u64,
+    ) -> neovm_value::error::EvalResult {
+        let present = ctx
+            .terminal_registry
+            .borrow()
+            .terminals
+            .contains_key(&terminal_id);
+        assert!(
+            !present,
+            "ABSENT layer: the eval unit runtime has terminal record {terminal_id}; run this test in core"
+        );
+        Ok(Value::NIL)
+    }
+
+    /// The two exact terminal slots must REFUSE the fold the moment a terminal
+    /// Lisp record exists in the unit runtime: the empty answer is exact only
+    /// while the runtime's registry is empty (GNU keyboard.c:8113-8124 and
+    /// terminal.c delete_terminal). This proves the ABSENT panic rather than a
+    /// silent wrong answer.
+    #[test]
+    fn unit_terminal_slots_refuse_when_a_terminal_record_exists() {
+        let mut context = Context::new(unit_runtime());
+        context.terminal_registry.borrow_mut().ensure_terminal(7);
+        let live =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unit_terminal_live_ids()));
+        let payload = live.expect_err("a terminal record must refuse the live-ids fold");
+        let message = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("");
+        assert!(
+            message.contains("ABSENT layer"),
+            "unexpected live-ids panic message: {message}"
+        );
+        let delete = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            unit_terminal_delete_noelisp(&mut context, 7)
+        }));
+        let payload = delete.expect_err("a terminal record must refuse the delete fold");
+        let message = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("");
+        assert!(
+            message.contains("ABSENT layer"),
+            "unexpected delete panic message: {message}"
+        );
     }
 
     include!("upper_subrs.generated.rs");
@@ -261,6 +467,22 @@ mod unit_runtime {
     /// The production arm is core's real platform hook; the eval unit harness
     /// does not need the w32 symbol block, so this slot is a no-op here.
     fn boot_register_platform_bootstrap_vars(_obarray: &mut neovm_value::symbol::Obarray) {}
+
+    /// The unit runtime's startup-frame seed. Eval cannot name the display
+    /// module and this runtime holds no frame record, so seeding is an
+    /// exact no-op: the premise below refuses the fold the moment a frame
+    /// ever exists here, and the returned id has no semantic consumer
+    /// (two call sites discard it and the third only prints it in a
+    /// bootstrap trace, load/mod.rs:6414; the frame manager stays empty),
+    /// so GNU's `buffer_window_count == 0' branch of
+    /// `force-mode-line-update' follows by construction (buffer.c:1540-1545).
+    fn boot_seed_batch_startup_frame(ctx: &mut Context) -> neovm_value::display_vocab::FrameId {
+        assert!(
+            ctx.frame_manager().frames.is_empty(),
+            "ABSENT layer: the eval unit runtime cannot seed a startup frame over existing frames; run this test in core"
+        );
+        neovm_value::display_vocab::FrameId(0)
+    }
 
     /// Walk the canonical production registration plan. Eval-owned steps call
     /// the same registrars production calls; the event step runs the same
@@ -330,6 +552,11 @@ mod unit_runtime {
                         let class = crate::host_cfg::HostCfgClass::from_label(row.cfg)
                             .unwrap_or_else(|| panic!("unknown plan cfg label {:?}", row.cfg));
                         if !class.is_active() {
+                            // Eval-owned feature classes are compiled in every
+                            // build. Activity still decides registration.
+                            if class.standin_ignores_feature_cfg() {
+                                upper.remove(row.name);
+                            }
                             continue;
                         }
                         let (upper_min, upper_max, function) =
@@ -342,6 +569,24 @@ mod unit_runtime {
                             "{}: plan arity",
                             row.name
                         );
+                        if let Some(spec) = buffer_family_subr(row.name)
+                            .or_else(|| arithmetic_family_subr(row.name))
+                            .or_else(|| symbols_family_subr(row.name))
+                            .or_else(|| strings_family_subr(row.name))
+                            .or_else(|| misc_family_subr(row.name))
+                            .or_else(|| editfns_family_subr(row.name))
+                            .or_else(|| propertize_family_subr(row.name))
+                        {
+                            let arity = spec.arity();
+                            assert_eq!(
+                                (arity.min(), arity.max()),
+                                (upper_min, upper_max),
+                                "{}: bound subr arity",
+                                row.name
+                            );
+                            ctx.register_subr(spec);
+                            continue;
+                        }
                         ctx.register_subr(crate::emacs_core::subr::SubrSpec::new(
                             row.name,
                             crate::emacs_core::subr::NativeFn::ContextVec(function),
@@ -359,11 +604,15 @@ mod unit_runtime {
         );
     }
 
+    #[cfg(debug_assertions)]
+    const DYNAMIC_MODULE_FINGERPRINT: Option<fn(&mut u64)> = Some(s::dynamic_module_fingerprint);
+    #[cfg(not(debug_assertions))]
+    const DYNAMIC_MODULE_FINGERPRINT: Option<fn(&mut u64)> = None;
+
     static LIFECYCLE: LifecycleHooks = LifecycleHooks::new(
         DynamicModuleHooks::new(
             s::dynamic_module_reset,
-            Some(s::dynamic_module_fingerprint),
-            s::dynamic_module_panic_message,
+            DYNAMIC_MODULE_FINGERPRINT,
             s::dynamic_module_load_module,
             s::dynamic_module_apply_module_function,
             s::dynamic_module_module_call_active,
@@ -397,7 +646,7 @@ mod unit_runtime {
             s::boot_install_host_environment_snapshot,
             s::boot_shell_file_name_install,
             s::boot_shell_file_name_install_dump_default,
-            s::boot_seed_batch_startup_frame,
+            boot_seed_batch_startup_frame,
             boot_register_core_bootstrap_vars,
             boot_register_platform_bootstrap_vars,
             s::boot_init_frame_lisp_faces,
@@ -409,13 +658,13 @@ mod unit_runtime {
         FileIoHooks::new(
             s::fileio_expand_file_name_entry,
             s::fileio_dispatch_file_handler,
-            s::fileio_resolve_filename,
             s::fileio_lock_file,
             s::fileio_unlock_file,
+            s::fileio_unlink_file_path,
         ),
         TerminalHooks::new(
             s::terminal_handle_value,
-            s::terminal_delete_noelisp,
+            unit_terminal_delete_noelisp,
             s::terminal_frame_terminal,
             s::terminal_print_handle,
             s::terminal_configure_window_system_runtime,
@@ -425,10 +674,11 @@ mod unit_runtime {
             s::terminal_reset_handle,
             s::terminal_world_state_placeholder,
             s::terminal_swap_world_state,
-            s::terminal_live_terminal_ids,
+            unit_terminal_live_ids,
             s::terminal_current_registry_handle,
             s::terminal_install_registry_handle,
             s::terminal_install_owner_registry_handle,
+            Some(s::terminal_detach_registry),
         ),
         FontsetHooks::new(
             s::fontset_alias_alist_startup_value,
@@ -444,17 +694,22 @@ mod unit_runtime {
             s::command_unwind_minibuffer_session,
             s::command_unwind_minibuffer_buffer,
             s::command_get_char_property,
-            s::command_try_completion,
-            s::command_all_completions,
-            s::command_test_completion,
+            // The real completion seam trio, not stand-ins: these are the
+            // same functions core publishes (`minibuffer::*` re-exports them)
+            // and production registers as `try-completion`,
+            // `all-completions`, and `test-completion`.
+            crate::emacs_core::eval::data::minibuffer_entry::builtin_try_completion,
+            crate::emacs_core::eval::data::minibuffer_entry::builtin_all_completions,
+            // The real completion seam, not a stand-in: this is the same
+            // function core publishes (`minibuffer::builtin_test_completion`
+            // re-exports it) and production registers as `test-completion`.
+            crate::emacs_core::eval::data::minibuffer_entry::builtin_test_completion,
             s::command_menu_bar_top_level_items,
             s::command_key_binding,
             s::command_where_is_internal,
         ),
         WindowTreeHooks::new(
-            s::window_tree_char_property_window_lookup,
             s::window_tree_window_resize_check,
-            s::window_tree_window_resize_apply,
             s::window_tree_apply_mini_window_resize,
             s::window_tree_frame_resize_pixelwise,
             s::window_tree_frame_parameter_entry,
@@ -464,64 +719,78 @@ mod unit_runtime {
             Some(s::xfaces_carrier_tls_fingerprint),
             s::xfaces_current_registry_handle,
             s::xfaces_install_registry_handle,
+            Some(s::xfaces_detach_registry),
         ),
         s::timefns_reset,
         s::sqlite_reset,
     );
 
-    /// Scheduler lib tests register a manager wake without a `Context`.
-    /// Unknown tokens still hit the absent-layer panic. The product
-    /// `select_nudge` / `select_control_source` functions do not branch.
-    fn select_nudge(
-        token: crate::emacs_core::eval::process_hooks::SelectHandleToken,
-        destination: crate::host_effect::wake::ControlDestination,
-        reason: crate::host_effect::wake::ControlNudge,
-    ) {
-        if crate::emacs_core::eval::process_hooks::test_select_nudge(token, destination, reason) {
-            return;
-        }
-        s::select_nudge(token, destination, reason);
+    /// Documented no-op process shutdown for the eval unit runtime.
+    ///
+    /// Process creation is a system-layer primitive, so a well-formed unit
+    /// runtime has an empty live process table and GNU's `shut_down_emacs`
+    /// "shut down every process" fold is exact. The premise is asserted: if a
+    /// test ever seats a live process here, the no-op would silently skip
+    /// real teardown, so it refuses instead. Production installs the real
+    /// system body.
+    fn unit_process_shutdown_noop(ctx: &mut Context) -> Result<(), neovm_value::error::Flow> {
+        let live = ctx.processes().live_process_ids();
+        assert!(
+            live.is_empty(),
+            "ABSENT layer: unit process table is not empty ({live:?}); run this test in core"
+        );
+        Ok(())
     }
-
-    fn select_control_source(
-        token: crate::emacs_core::eval::process_hooks::SelectHandleToken,
-    ) -> Option<std::sync::Arc<crate::host_effect::wake::ControlWake>> {
-        if let Some(wake) = crate::emacs_core::eval::process_hooks::test_select_wake(token) {
-            return Some(wake);
-        }
-        s::select_control_source(token)
-    }
-
-    static SELECT: SelectHooks = SelectHooks::new(
-        s::select_handle,
-        s::select_notify,
-        select_nudge,
-        select_control_source,
-        s::select_wait_until,
-        s::select_arm,
-        s::select_wait_registered,
-        s::select_cancel_arm,
-    );
-
-    static MAIN_WAIT: MainWaitHooks =
-        MainWaitHooks::new(s::main_wait_prepare, s::main_wait_wait, s::main_wait_cancel);
 
     static PROCESS: ProcessHooks = ProcessHooks::new(
-        s::process_unlink,
-        s::process_delete,
+        unit_process_shutdown_noop,
         s::process_open_channel,
         s::process_print_handle,
         s::process_wait_notifier,
         s::process_terminate_and_defer_reaping,
-        SELECT,
-        MAIN_WAIT,
     );
+
+    /// GNU's `pending_signals` (src/keyboard.c:105), read exactly as the
+    /// production slot reads it: one load of the evaluator's
+    /// `ASYNC_ATTENTION` word's `OsSignal` bit (system `os_signal::pending`).
+    ///
+    /// The eval unit runtime installs no OS-signal source (`unit_harness`
+    /// never runs core's `os_signal::install`), so in product use the bit
+    /// stays clear and the answer is false. A test that raises the bit is
+    /// controlling the same word production reads, NOT a different predicate:
+    /// the slot must never answer differently from production for the same
+    /// state (peer 5786). What to do with the raised bit is the drain's job,
+    /// exactly as on the production path.
+    fn unit_os_signal_pending() -> bool {
+        crate::emacs_core::eval::ASYNC_ATTENTION
+            .is_raised(crate::emacs_core::eval::AsyncSource::OsSignal)
+    }
+
+    /// The exact empty fold of GNU's `process_pending_signals`
+    /// (`os_signal::drain_pending_os_signals`), for a runtime with no signal
+    /// source:
+    ///
+    /// 1. clear the pending flag first -- production's first statement takes
+    ///    the same `ASYNC_ATTENTION` bit, so a delivery cannot make every
+    ///    later safe point take the cold path;
+    /// 2. consume a captured termination signal -- structurally absent here
+    ///    (`input_take_termination_signal` is ASSERT-EMPTY `None`);
+    /// 3. walk the per-signal `PENDING` slots -- no handler exists to fill
+    ///    them, so the fold has nothing to deliver.
+    ///
+    /// Nothing else is skipped: the unit runtime has no source that could
+    /// produce a delivery, so the fold is exact rather than a stub.
+    fn unit_drain_pending_os_signals(_ctx: &mut Context) -> Result<(), neovm_value::error::Flow> {
+        crate::emacs_core::eval::ASYNC_ATTENTION
+            .take(crate::emacs_core::eval::AsyncSource::OsSignal);
+        Ok(())
+    }
 
     static INPUT: InputHooks = InputHooks::new(
         s::input_interrupt_for_input_event_if_requested,
-        s::input_os_signal_pending,
+        unit_os_signal_pending,
         s::input_take_termination_signal,
-        s::input_drain_pending_os_signals,
+        unit_drain_pending_os_signals,
         SignalWakeSource::SelfPipe {
             read_fd: s::input_signal_wake_pipe_read_fd,
             drain: s::input_drain_signal_wake_pipe,
@@ -532,14 +801,100 @@ mod unit_runtime {
         CallInteractivelyHooks::new(s::call_interactively_resolve);
 
     static CASE_TABLES: CaseTableHooks = CaseTableHooks::new(
-        s::case_tables_canon,
-        s::case_tables_upcase,
-        s::case_tables_sync,
-        s::case_tables_standard,
-        s::case_tables_override_for_current_buffer,
+        crate::emacs_core::eval::case_table_adapter::current_case_canon_table,
+        crate::emacs_core::eval::case_table_adapter::current_case_upcase_table,
+        crate::emacs_core::eval::case_table_adapter::sync_current_buffer_case_table_state,
+        crate::emacs_core::eval::case_table_adapter::standard_case_table_for_admission,
+        crate::emacs_core::eval::case_table_adapter::case_table_override_for_current_buffer,
     );
 
     static BUFFER_KILL: BufferKillHooks = BufferKillHooks::new(s::buffer_kill_before);
+
+    /// Documented no-op auto-save body for the eval unit runtime.
+    ///
+    /// The no-op is exact only while the runtime has no auto-save candidate
+    /// buffer: a buffer whose `buffer-auto-save-file-name` is a string and
+    /// which was modified since its last auto-save. The unit runtime CAN make
+    /// such a buffer, and GNU would then call the system auto-save body, so
+    /// the premise is asserted rather than silently folded. The counter is
+    /// test-only evidence that the shutdown and command-loop seams actually
+    /// reach this slot.
+    static AUTO_SAVE_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// True when any live buffer meets GNU's auto-save candidate test
+    /// (`STRINGP (auto_save_file_name)` and modified since the last
+    /// auto-save; indirect buffers are skipped by `Fdo_auto_save`).
+    fn auto_save_candidate_exists(ctx: &Context) -> bool {
+        ctx.edit.buffers.buffer_list().into_iter().any(|id| {
+            let Some(buffer) = ctx.edit.buffers.get(id) else {
+                return false;
+            };
+            buffer.auto_save_file_name_value().is_string()
+                && buffer.base_buffer().is_none()
+                && buffer.autosave_modified_tick() < buffer.modified_tick()
+        })
+    }
+
+    fn unit_auto_save_noop(ctx: &mut Context, _no_message: Value, _current: Value) -> EvalResult {
+        if auto_save_candidate_exists(ctx) {
+            panic!(
+                "ABSENT layer: do-auto-save has a candidate buffer in the eval unit runtime; run this test in core"
+            );
+        }
+        AUTO_SAVE_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(Value::NIL)
+    }
+
+    /// Number of times the unit auto-save slot was entered (test evidence).
+    pub(crate) fn auto_save_slot_calls_for_test() -> usize {
+        AUTO_SAVE_CALLS.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Reset the unit auto-save slot counter before a seam assertion.
+    pub(crate) fn reset_auto_save_slot_calls_for_test() {
+        AUTO_SAVE_CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    static AUTO_SAVE: crate::emacs_core::eval::auto_save_hooks::AutoSaveHooks =
+        crate::emacs_core::eval::auto_save_hooks::AutoSaveHooks::new(unit_auto_save_noop);
+
+    /// A buffer the unit runtime made file-visiting and modified must refuse
+    /// the "empty fold" no-op: its premise (no auto-save candidate) is false,
+    /// so GNU would have called the system body. The test proves the ABSENT
+    /// panic rather than a silent nil.
+    #[test]
+    fn unit_auto_save_slot_refuses_a_candidate_buffer() {
+        let mut context = Context::new(unit_runtime());
+        context
+            .eval_str("(setq unit-auto-save-b (get-buffer-create \"unit-auto-save-candidate\"))")
+            .expect("candidate buffer");
+        let buffer = context
+            .eval_str("unit-auto-save-b")
+            .expect("candidate buffer value");
+        let id = buffer.as_buffer_id().expect("candidate buffer object");
+        context
+            .edit
+            .buffers
+            .get_mut(id)
+            .expect("candidate buffer live")
+            .set_auto_save_file_name_value(Value::string("unit-auto-save-candidate.auto"));
+        context
+            .eval_str("(save-current-buffer (set-buffer unit-auto-save-b) (insert \"x\"))")
+            .expect("candidate buffer mutation");
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            unit_auto_save_noop(&mut context, Value::T, Value::NIL)
+        }));
+        let payload = outcome.expect_err("a candidate buffer must refuse the unit no-op");
+        let message = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("");
+        assert!(
+            message.contains("ABSENT layer"),
+            "unexpected panic message: {message}"
+        );
+    }
 
     static KMACRO: KmacroHooks = KmacroHooks::new(
         s::kmacro_start,
@@ -575,8 +930,59 @@ mod unit_runtime {
         DISPLAY_WINDOW,
     );
 
+    #[cfg(debug_assertions)]
+    const PERF_CARRIER_FINGERPRINT: Option<fn(&mut u64)> = Some(s::perf_fingerprint);
+    #[cfg(not(debug_assertions))]
+    const PERF_CARRIER_FINGERPRINT: Option<fn(&mut u64)> = None;
+
     static PERF: PerfHooks =
-        PerfHooks::new(s::perf_record, s::perf_reset, Some(s::perf_fingerprint));
+        PerfHooks::new(s::perf_record, s::perf_reset, PERF_CARRIER_FINGERPRINT);
+
+    /// The eval unit runtime's deadline wait: one Green select slice; with no
+    /// Green seat, block the OS thread to the shared timer deadline. There is
+    /// no process-output backend below eval to service here.
+    fn unit_wait_for_duration_until_timer_deadline(
+        ctx: &mut Context,
+        duration: std::time::Duration,
+        timer_deadline: crate::emacs_core::eval::GnuTimerTimestamp,
+    ) -> Result<(), neovm_value::error::Flow> {
+        // F-4: this unit body is the exact wait only while the runtime has no
+        // other wake source: no live process can queue a wait notification,
+        // and no wait-notifier poller is registered. Assert both premises.
+        let live = ctx.processes().live_process_ids();
+        assert!(
+            live.is_empty(),
+            "ABSENT layer: unit wait reached with live processes ({live:?}); \
+             the Green/select sleep would ignore process output"
+        );
+        // PEER 5796: the OS-signal self-pipe half was vacuous (that slot is
+        // the constant-None absent-layer value). A notifier-source assert
+        // cannot be written from the poller field either: the unit runtime
+        // does own a poller, but its handle is reachable only through the
+        // `process.wait_notifier` hook, which is still a refusal stand-in
+        // here, so nothing can publish a wake. The empty process table above
+        // already covers the only other source (process output). The
+        // process-table assert is therefore the real premise.
+        match ctx.green_select_switch(duration)? {
+            crate::emacs_core::eval::SelectTurn::Switched => Ok(()),
+            crate::emacs_core::eval::SelectTurn::Block(wait_time) => {
+                let now = crate::emacs_core::eval::GnuTimerTimestamp::now();
+                if timer_deadline > now {
+                    let sleep_for = wait_time.min(timer_deadline.duration_until(now));
+                    // GNU `thread_select` (src/thread.c:613-643) releases the
+                    // global lock before the timeout block, and
+                    // `post_acquire_global_lock` (:141-154) delivers a pending
+                    // thread-signal when the select returns.
+                    ctx.sim_release_point(crate::emacs_core::threads::SimReleasePoint::Select)?;
+                    if !sleep_for.is_zero() {
+                        std::thread::sleep(sleep_for);
+                    }
+                    ctx.deliver_pending_sim_signal()?;
+                }
+                Ok(())
+            }
+        }
+    }
 
     static WAIT: WaitServiceHooks = WaitServiceHooks {
         service_input_pending_with_timers: s::wait_service_input_pending_with_timers,
@@ -584,6 +990,7 @@ mod unit_runtime {
         service_timers_without_redisplay: s::wait_service_timers_without_redisplay,
         wait_for_command_input_with_idle_policy: s::wait_for_command_input_with_idle_policy,
         wait_for_resize_ack_until: s::wait_for_resize_ack_until,
+        wait_for_duration_until_timer_deadline: unit_wait_for_duration_until_timer_deadline,
     };
 
     static TIMER: TimerServiceHooks = TimerServiceHooks {
@@ -617,6 +1024,7 @@ mod unit_runtime {
         &CALL_INTERACTIVELY,
         &CASE_TABLES,
         &BUFFER_KILL,
+        &AUTO_SAVE,
         &KMACRO,
         &DISPLAY_QUERY,
         false,
@@ -629,6 +1037,2699 @@ mod unit_runtime {
         &DISPLAY_SERVICE,
         &FILE_NOTIFY,
     );
+
+    /// `propertize`, whose body lives in this crate. The unit runtime binds
+    /// the same entry shape production registers in `subrs.rs`.
+    fn propertize_family_subr(name: &str) -> Option<crate::emacs_core::subr::SubrSpec> {
+        use crate::emacs_core::builtins::builtin_propertize;
+        use crate::emacs_core::subr::{NativeFn, SubrArity, SubrSpec};
+        use neovm_value::error::EvalResult;
+        use neovm_value::value::Value;
+
+        fn bind_propertize(_ctx: &mut Context, args: Vec<Value>) -> EvalResult {
+            builtin_propertize(args)
+        }
+
+        Some(match name {
+            "propertize" => SubrSpec::new(
+                "propertize",
+                NativeFn::ContextVec(bind_propertize),
+                SubrArity::new(1, None),
+            ),
+            _ => return None,
+        })
+    }
+
+    /// Editfns subrs whose bodies live in `neovm-edit`. The unit runtime
+    /// binds the same entry shape production registers in `subrs.rs`.
+    fn editfns_family_subr(name: &str) -> Option<crate::emacs_core::subr::SubrSpec> {
+        use crate::emacs_core::eval::interactive_registry::BuiltinInteractiveSpec;
+        use crate::emacs_core::subr::{FixedMin2, NativeFn, SubrArity, SubrSpec};
+        use neovm_edit::emacs_core::editfns::{
+            builtin_delete_region_2, builtin_erase_buffer, builtin_following_char_0,
+        };
+        use neovm_value::error::EvalResult;
+        use neovm_value::value::Value;
+
+        fn bind_erase_buffer(ctx: &mut Context, args: Vec<Value>) -> EvalResult {
+            builtin_erase_buffer(ctx, args)
+        }
+        fn bind_delete_region(ctx: &mut Context, start: Value, end: Value) -> EvalResult {
+            builtin_delete_region_2(ctx, start, end)
+        }
+        fn bind_following_char(ctx: &mut Context) -> EvalResult {
+            builtin_following_char_0(ctx)
+        }
+
+        Some(match name {
+            "bobp" => crate::emacs_core::builtins::buffer_subrs::BOBP_SUBR,
+            "erase-buffer" => SubrSpec::new(
+                "erase-buffer",
+                NativeFn::ContextVec(bind_erase_buffer),
+                SubrArity::new(0, Some(0)),
+            )
+            .disabled_command()
+            .interactive(BuiltinInteractiveSpec::String("*")),
+            "delete-region" => {
+                SubrSpec::fixed2("delete-region", bind_delete_region, FixedMin2::Two)
+                    .interactive(BuiltinInteractiveSpec::String("r"))
+            }
+            "following-char" => SubrSpec::fixed0("following-char", bind_following_char),
+            _ => return None,
+        })
+    }
+
+    #[test]
+    fn unit_bobp_uses_canonical_registered_entry() {
+        use crate::emacs_core::builtins::buffer_subrs::BOBP_SUBR;
+        use crate::emacs_core::eval::subr_abi::SubrFn;
+        use crate::emacs_core::subr::{CommandDefault, NoEvalPolicy, SubrArity};
+
+        let expected = BOBP_SUBR;
+        let bound = editfns_family_subr("bobp").expect("unit bobp descriptor");
+        assert_eq!(expected.name(), "bobp");
+        assert_eq!(expected.arity(), SubrArity::new(0, Some(0)));
+        assert_eq!(bound.name(), expected.name());
+        assert_eq!(bound.arity(), expected.arity());
+        assert_eq!(bound.dispatch_kind(), expected.dispatch_kind());
+        assert!(bound.interactive_spec().is_none());
+        assert!(expected.interactive_spec().is_none());
+        assert_eq!(bound.no_eval_policy(), expected.no_eval_policy());
+        assert_eq!(expected.no_eval_policy(), NoEvalPolicy::Native);
+        assert_eq!(bound.command_default(), expected.command_default());
+        assert_eq!(expected.command_default(), CommandDefault::Enabled);
+        assert!(bound.leaf_spec().is_none());
+        assert!(expected.leaf_spec().is_none());
+        let (Some(SubrFn::A0(expected_fn)), Some(SubrFn::A0(bound_fn))) =
+            (expected.function(), bound.function())
+        else {
+            panic!("bobp retains fixed0 ABI");
+        };
+        assert!(std::ptr::fn_addr_eq(bound_fn, expected_fn));
+
+        let mut context = Context::new(unit_runtime());
+        let id = neovm_value::intern::intern("bobp");
+        let actual =
+            crate::emacs_core::eval::lookup_global_subr_entry(id).expect("registered unit bobp");
+        let Some(SubrFn::A0(actual_fn)) = actual.function else {
+            panic!("registered fixed0 ABI");
+        };
+        assert!(std::ptr::fn_addr_eq(actual_fn, expected_fn));
+        assert_eq!((actual.min_args, actual.max_args), (0, Some(0)));
+        assert_eq!(actual.dispatch_kind, expected.dispatch_kind());
+        assert!(actual.interactive_spec.is_none());
+        assert_eq!(
+            crate::emacs_core::subr::no_eval_policy(id),
+            expected.no_eval_policy()
+        );
+        assert!(crate::emacs_core::subr::leaf::subr_leaf(id).is_none());
+        assert!(
+            context
+                .obarray_view()
+                .get_property("bobp", "disabled")
+                .unwrap_or(Value::NIL)
+                .is_nil()
+        );
+        assert_eq!(actual_fn(&mut context).unwrap(), Value::T);
+        context.eval_str("(insert \"x\")").expect("advance point");
+        assert_eq!(actual_fn(&mut context).unwrap(), Value::NIL);
+    }
+
+    /// The eval unit runtime's exact `accept-process-output` slot: GNU's
+    /// timeout path with an empty process table (asserted). Any premise in
+    /// which a process could produce output is an explicit ABSENT-LAYER
+    /// refusal, never a silent no-op.
+    fn unit_accept_process_output(ctx: &mut Context, args: Vec<Value>) -> EvalResult {
+        use neovm_value::error::{LispCondition, expect_max_args, signal};
+        use neovm_value::value::{ValueKind, VecLikeType};
+
+        expect_max_args("accept-process-output", &args, 4)?;
+        assert!(
+            ctx.processes().list_processes().is_empty(),
+            "ABSENT-LAYER system::accept-process-output: the eval unit runtime carries no process backend"
+        );
+        if let Some(process) = args.first().copied() {
+            if !process.is_nil() {
+                assert!(
+                    process.is_process(),
+                    "accept-process-output: PROCESS must be a process"
+                );
+                panic!(
+                    "ABSENT-LAYER system::accept-process-output: a process argument needs the system wait backend"
+                );
+            }
+        }
+        let seconds = match args.get(1).copied() {
+            None => 0.0,
+            Some(value) if value.is_nil() => 0.0,
+            Some(value) => match value.kind() {
+                ValueKind::Fixnum(_) => value.as_fixnum().expect("fixnum") as f64,
+                ValueKind::Float => value.xfloat(),
+                ValueKind::Veclike(VecLikeType::Bignum) => {
+                    panic!("ABSENT-LAYER system::accept-process-output: bignum timeout")
+                }
+                _ => {
+                    return Err(signal(
+                        LispCondition::WrongTypeArgument,
+                        vec![Value::symbol("numberp"), value],
+                    ));
+                }
+            },
+        };
+        let millis = match args.get(2).copied() {
+            None => 0,
+            Some(value) if value.is_nil() => 0,
+            Some(value) => value.as_fixnum().ok_or_else(|| {
+                signal(
+                    LispCondition::WrongTypeArgument,
+                    vec![Value::symbol("fixnump"), value],
+                )
+            })?,
+        };
+        let total_secs = seconds + millis as f64 / 1000.0;
+        if total_secs > 0.0 {
+            let total = std::time::Duration::from_secs_f64(total_secs);
+            let end_time = crate::emacs_core::eval::GnuTimerTimestamp::now().add_duration(total);
+            loop {
+                let now = crate::emacs_core::eval::GnuTimerTimestamp::now();
+                if now >= end_time {
+                    break;
+                }
+                let remaining = end_time.duration_until(now);
+                crate::emacs_core::eval::hooks_proof::wait::wait_for_duration_until_timer_deadline(
+                    ctx, remaining, end_time,
+                )?;
+            }
+        }
+        Ok(Value::NIL)
+    }
+
+    /// Misc descriptors owned by this crate, including lower host-generic bodies.
+    /// The unit runtime uses the same production descriptor or entry shape.
+    fn misc_family_subr(name: &str) -> Option<crate::emacs_core::subr::SubrSpec> {
+        use crate::emacs_core::builtins::{
+            builtin_current_time_in_context, builtin_this_single_command_keys,
+            builtin_waiting_for_user_input_p_ctx,
+        };
+        use crate::emacs_core::misc::{builtin_make_list, builtin_string_to_unibyte};
+        use crate::emacs_core::print::builtin_print_preprocess;
+        use crate::emacs_core::subr::{NativeFn, SubrArity, SubrSpec};
+        use neovm_value::error::EvalResult;
+        use neovm_value::value::Value;
+
+        fn bind_make_list(_ctx: &mut Context, args: Vec<Value>) -> EvalResult {
+            builtin_make_list(args)
+        }
+        fn bind_string_to_unibyte(_ctx: &mut Context, args: Vec<Value>) -> EvalResult {
+            builtin_string_to_unibyte(args)
+        }
+
+        Some(match name {
+            "hash-table-count" => crate::emacs_core::builtins::collections::HASH_TABLE_COUNT_SUBR,
+            "subrp" => crate::emacs_core::builtins::misc_pure::SUBRP_SUBR,
+            "reverse" => crate::emacs_core::builtins::misc_pure::REVERSE_SUBR,
+            "identity" => crate::emacs_core::builtins::misc_pure::IDENTITY_SUBR,
+            "test-completion" => crate::emacs_core::builtins::misc_eval::TEST_COMPLETION_SUBR,
+            "all-completions" => crate::emacs_core::builtins::misc_eval::ALL_COMPLETIONS_SUBR,
+            "try-completion" => crate::emacs_core::builtins::misc_eval::TRY_COMPLETION_SUBR,
+            "command-modes" => crate::emacs_core::builtins::misc_eval::COMMAND_MODES_SUBR,
+            "commandp" => crate::emacs_core::builtins::misc_eval::COMMANDP_SUBR,
+            "current-time" => SubrSpec::new(
+                "current-time",
+                NativeFn::ContextVec(builtin_current_time_in_context),
+                SubrArity::new(0, Some(0)),
+            ),
+            "print--preprocess" => SubrSpec::new(
+                "print--preprocess",
+                NativeFn::ContextVec(builtin_print_preprocess),
+                SubrArity::new(1, Some(1)),
+            ),
+            "this-single-command-keys" => SubrSpec::new(
+                "this-single-command-keys",
+                NativeFn::ContextVec(builtin_this_single_command_keys),
+                SubrArity::new(0, Some(0)),
+            ),
+            "waiting-for-user-input-p" => SubrSpec::new(
+                "waiting-for-user-input-p",
+                NativeFn::ContextVec(builtin_waiting_for_user_input_p_ctx),
+                SubrArity::new(0, Some(0)),
+            ),
+            "make-char-table" => crate::emacs_core::builtins::misc_eval::MAKE_CHAR_TABLE_SUBR,
+            "standard-syntax-table" => {
+                crate::emacs_core::builtins::misc_pure::STANDARD_SYNTAX_TABLE_SUBR
+            }
+            "copy-marker" => crate::emacs_core::builtins::misc_eval::COPY_MARKER_SUBR,
+            "sleep-for" => crate::emacs_core::builtins::misc_eval::SLEEP_FOR_SUBR,
+            // The system owns production `accept-process-output`; the unit
+            // runtime binds its own exact timeout-only entry (see above).
+            "accept-process-output" => SubrSpec::new(
+                "accept-process-output",
+                NativeFn::ContextVec(unit_accept_process_output),
+                SubrArity::new(0, Some(4)),
+            ),
+            "char-table-subtype" => crate::emacs_core::builtins::misc_pure::CHAR_TABLE_SUBTYPE_SUBR,
+            "set-char-table-range" => {
+                crate::emacs_core::builtins::misc_eval::SET_CHAR_TABLE_RANGE_SUBR
+            }
+            "set-syntax-table" => crate::emacs_core::builtins::misc_eval::SET_SYNTAX_TABLE_SUBR,
+            "copy-syntax-table" => crate::emacs_core::builtins::misc_eval::COPY_SYNTAX_TABLE_SUBR,
+            "make-list" => SubrSpec::new(
+                "make-list",
+                NativeFn::ContextVec(bind_make_list),
+                SubrArity::new(2, Some(2)),
+            ),
+            "string-to-unibyte" => SubrSpec::new(
+                "string-to-unibyte",
+                NativeFn::ContextVec(bind_string_to_unibyte),
+                SubrArity::new(1, Some(1)),
+            ),
+            _ => return None,
+        })
+    }
+
+    #[test]
+    fn unit_hash_table_count_uses_canonical_descriptor_and_registered_entry() {
+        use crate::emacs_core::builtins::collections::HASH_TABLE_COUNT_SUBR;
+        use crate::emacs_core::eval::subr_abi::SubrFn;
+        use crate::emacs_core::subr::{CommandDefault, NoEvalPolicy, SubrArity, no_eval_policy};
+        let expected = HASH_TABLE_COUNT_SUBR;
+        let actual =
+            misc_family_subr("hash-table-count").expect("real unit hash-table-count descriptor");
+        assert_eq!(actual.name(), expected.name());
+        assert_eq!(expected.name(), "hash-table-count");
+        assert_eq!(actual.arity(), expected.arity());
+        assert_eq!(actual.arity(), SubrArity::new(1, Some(1)));
+        assert_eq!(actual.dispatch_kind(), expected.dispatch_kind());
+        assert!(actual.interactive_spec().is_none());
+        assert!(expected.interactive_spec().is_none());
+        assert_eq!(actual.no_eval_policy(), expected.no_eval_policy());
+        assert_eq!(actual.no_eval_policy(), NoEvalPolicy::Native);
+        assert_eq!(actual.command_default(), expected.command_default());
+        assert_eq!(expected.command_default(), CommandDefault::Enabled);
+        assert!(actual.leaf_spec().is_none());
+        assert!(expected.leaf_spec().is_none());
+        let Some(SubrFn::Many(expected_fn)) = expected.function() else {
+            panic!("ContextVec ABI");
+        };
+        let Some(SubrFn::Many(actual_fn)) = actual.function() else {
+            panic!("unit ContextVec ABI");
+        };
+        assert!(std::ptr::fn_addr_eq(actual_fn, expected_fn));
+
+        let mut context = Context::new(unit_runtime());
+        let entry = crate::emacs_core::eval::lookup_global_subr_entry(neovm_value::intern::intern(
+            "hash-table-count",
+        ))
+        .expect("registered unit hash-table-count");
+        let Some(SubrFn::Many(registered_fn)) = entry.function else {
+            panic!("registered ContextVec ABI");
+        };
+        assert!(std::ptr::fn_addr_eq(registered_fn, expected_fn));
+        assert_eq!(
+            (entry.min_args, entry.max_args),
+            (expected.arity().min(), expected.arity().max())
+        );
+        assert_eq!(entry.dispatch_kind, expected.dispatch_kind());
+        assert!(entry.interactive_spec.is_none());
+        let id = neovm_value::intern::intern(expected.name());
+        assert_eq!(no_eval_policy(id), expected.no_eval_policy());
+        assert!(crate::emacs_core::subr::leaf::subr_leaf(id).is_none());
+        assert!(
+            context
+                .obarray_view()
+                .get_property("hash-table-count", "disabled")
+                .unwrap_or(Value::NIL)
+                .is_nil()
+        );
+        assert_eq!(
+            context
+                .eval_str("(let ((h (make-hash-table))) (puthash 'a 1 h) (puthash 'b 2 h) (hash-table-count h))")
+                .unwrap(),
+            neovm_value::value::Value::fixnum(2)
+        );
+        assert_eq!(
+            context.eval_str(
+                "(condition-case e (hash-table-count 7) (wrong-type-argument (equal e '(wrong-type-argument hash-table-p 7))))"
+            ).unwrap(),
+            neovm_value::value::Value::T
+        );
+    }
+
+    #[test]
+    fn unit_subrp_uses_canonical_descriptor_and_registered_entry() {
+        use crate::emacs_core::builtins::misc_pure::SUBRP_SUBR;
+        use crate::emacs_core::eval::subr_abi::SubrFn;
+        use crate::emacs_core::subr::{CommandDefault, NoEvalPolicy, SubrArity, no_eval_policy};
+        let expected = SUBRP_SUBR;
+        let actual = misc_family_subr("subrp").expect("real unit subrp descriptor");
+        assert_eq!(actual.name(), expected.name());
+        assert_eq!(expected.name(), "subrp");
+        assert_eq!(actual.arity(), expected.arity());
+        assert_eq!(actual.arity(), SubrArity::new(1, Some(1)));
+        assert_eq!(actual.dispatch_kind(), expected.dispatch_kind());
+        assert!(actual.interactive_spec().is_none());
+        assert!(expected.interactive_spec().is_none());
+        assert_eq!(actual.no_eval_policy(), expected.no_eval_policy());
+        assert_eq!(actual.no_eval_policy(), NoEvalPolicy::Native);
+        assert_eq!(actual.command_default(), expected.command_default());
+        assert_eq!(expected.command_default(), CommandDefault::Enabled);
+        assert!(actual.leaf_spec().is_none());
+        assert!(expected.leaf_spec().is_none());
+        let Some(SubrFn::ManySlice(expected_fn)) = expected.function() else {
+            panic!("ContextSlice ABI");
+        };
+        let Some(SubrFn::ManySlice(actual_fn)) = actual.function() else {
+            panic!("unit ContextSlice ABI");
+        };
+        assert!(std::ptr::fn_addr_eq(actual_fn, expected_fn));
+
+        let mut context = Context::new(unit_runtime());
+        let entry =
+            crate::emacs_core::eval::lookup_global_subr_entry(neovm_value::intern::intern("subrp"))
+                .expect("registered unit subrp");
+        let Some(SubrFn::ManySlice(registered_fn)) = entry.function else {
+            panic!("registered ContextSlice ABI");
+        };
+        assert!(std::ptr::fn_addr_eq(registered_fn, expected_fn));
+        assert_eq!(
+            (entry.min_args, entry.max_args),
+            (expected.arity().min(), expected.arity().max())
+        );
+        assert_eq!(entry.dispatch_kind, expected.dispatch_kind());
+        assert!(entry.interactive_spec.is_none());
+        let id = neovm_value::intern::intern(expected.name());
+        assert_eq!(no_eval_policy(id), expected.no_eval_policy());
+        assert!(crate::emacs_core::subr::leaf::subr_leaf(id).is_none());
+        assert!(
+            context
+                .obarray_view()
+                .get_property("subrp", "disabled")
+                .unwrap_or(Value::NIL)
+                .is_nil()
+        );
+        assert_eq!(
+            context
+                .eval_str(
+                    "(and (subrp (symbol-function 'subrp)) (null (subrp nil)) (null (subrp 'subrp)))"
+                )
+                .unwrap(),
+            neovm_value::value::Value::T
+        );
+    }
+
+    #[test]
+    fn unit_reverse_uses_canonical_descriptor_and_registered_entry() {
+        use crate::emacs_core::builtins::misc_pure::REVERSE_SUBR;
+        use crate::emacs_core::eval::subr_abi::SubrFn;
+        use crate::emacs_core::subr::{CommandDefault, NoEvalPolicy, SubrArity, no_eval_policy};
+        let expected = REVERSE_SUBR;
+        let actual = misc_family_subr("reverse").expect("real unit reverse descriptor");
+        assert_eq!(actual.name(), expected.name());
+        assert_eq!(expected.name(), "reverse");
+        assert_eq!(actual.arity(), expected.arity());
+        assert_eq!(actual.arity(), SubrArity::new(1, Some(1)));
+        assert_eq!(actual.dispatch_kind(), expected.dispatch_kind());
+        assert!(actual.interactive_spec().is_none());
+        assert!(expected.interactive_spec().is_none());
+        assert_eq!(actual.no_eval_policy(), expected.no_eval_policy());
+        assert_eq!(actual.no_eval_policy(), NoEvalPolicy::Native);
+        assert_eq!(actual.command_default(), expected.command_default());
+        assert_eq!(expected.command_default(), CommandDefault::Enabled);
+        assert!(actual.leaf_spec().is_none());
+        assert!(expected.leaf_spec().is_none());
+        let Some(SubrFn::Many(expected_fn)) = expected.function() else {
+            panic!("ContextVec ABI");
+        };
+        let Some(SubrFn::Many(actual_fn)) = actual.function() else {
+            panic!("unit ContextVec ABI");
+        };
+        assert!(std::ptr::fn_addr_eq(actual_fn, expected_fn));
+
+        let mut context = Context::new(unit_runtime());
+        let entry = crate::emacs_core::eval::lookup_global_subr_entry(neovm_value::intern::intern(
+            "reverse",
+        ))
+        .expect("registered unit reverse");
+        let Some(SubrFn::Many(registered_fn)) = entry.function else {
+            panic!("registered ContextVec ABI");
+        };
+        assert!(std::ptr::fn_addr_eq(registered_fn, expected_fn));
+        assert_eq!(
+            (entry.min_args, entry.max_args),
+            (expected.arity().min(), expected.arity().max())
+        );
+        assert_eq!(entry.dispatch_kind, expected.dispatch_kind());
+        assert!(entry.interactive_spec.is_none());
+        let id = neovm_value::intern::intern(expected.name());
+        assert_eq!(no_eval_policy(id), expected.no_eval_policy());
+        assert!(crate::emacs_core::subr::leaf::subr_leaf(id).is_none());
+        assert!(
+            context
+                .obarray_view()
+                .get_property("reverse", "disabled")
+                .unwrap_or(Value::NIL)
+                .is_nil()
+        );
+        assert_eq!(
+            context
+                .eval_str(
+                    "(let ((x (list 1 2 3))) (and (equal (reverse x) '(3 2 1)) (equal x '(1 2 3))))"
+                )
+                .unwrap(),
+            neovm_value::value::Value::T
+        );
+    }
+
+    #[test]
+    fn unit_classification_uses_canonical_descriptors_and_installed_entries() {
+        use crate::emacs_core::builtins::misc_eval::{COMMAND_MODES_SUBR, COMMANDP_SUBR};
+        use crate::emacs_core::eval::subr_abi::SubrFn;
+        use crate::emacs_core::subr::{CommandDefault, NoEvalPolicy, SubrArity, no_eval_policy};
+        let mut context = Context::new(unit_runtime());
+        for (name, expected, min, max) in [
+            ("commandp", COMMANDP_SUBR, 1, Some(2)),
+            ("command-modes", COMMAND_MODES_SUBR, 1, Some(1)),
+        ] {
+            let actual = misc_family_subr(name).expect("real unit classification descriptor");
+            assert_eq!(actual.name(), expected.name());
+            assert_eq!(actual.name(), name);
+            assert_eq!(actual.arity(), expected.arity());
+            assert_eq!(actual.arity(), SubrArity::new(min, max));
+            assert_eq!(actual.dispatch_kind(), expected.dispatch_kind());
+            assert!(actual.interactive_spec().is_none());
+            assert!(expected.interactive_spec().is_none());
+            assert_eq!(actual.no_eval_policy(), expected.no_eval_policy());
+            // Both original declarations used SubrSpec::new with no policy builder;
+            // SubrSpec::native defaults to Native. world_subr! adds no metadata.
+            assert_eq!(actual.no_eval_policy(), NoEvalPolicy::Native);
+            assert_eq!(actual.command_default(), expected.command_default());
+            assert!(actual.leaf_spec().is_none());
+            assert!(expected.leaf_spec().is_none());
+            let entry = crate::emacs_core::eval::lookup_global_subr_entry(
+                neovm_value::intern::intern(name),
+            )
+            .expect("installed unit classification entry");
+            assert_eq!((entry.min_args, entry.max_args), (min, max));
+            assert_eq!(entry.dispatch_kind, expected.dispatch_kind());
+            assert!(entry.interactive_spec.is_none());
+            let id = neovm_value::intern::intern(name);
+            assert_eq!(no_eval_policy(id), expected.no_eval_policy());
+            assert_eq!(expected.command_default(), CommandDefault::Enabled);
+            assert!(
+                context
+                    .obarray_view()
+                    .get_property(name, "disabled")
+                    .unwrap_or(Value::NIL)
+                    .is_nil()
+            );
+            assert!(crate::emacs_core::subr::leaf::subr_leaf(id).is_none());
+            match (name, expected.function(), actual.function(), entry.function) {
+                (
+                    "commandp",
+                    Some(SubrFn::ManySlice(expected_fn)),
+                    Some(SubrFn::ManySlice(actual_fn)),
+                    Some(SubrFn::ManySlice(installed_fn)),
+                ) => {
+                    assert!(std::ptr::fn_addr_eq(actual_fn, expected_fn));
+                    assert!(std::ptr::fn_addr_eq(installed_fn, expected_fn));
+                }
+                (
+                    "command-modes",
+                    Some(SubrFn::Many(expected_fn)),
+                    Some(SubrFn::Many(actual_fn)),
+                    Some(SubrFn::Many(installed_fn)),
+                ) => {
+                    assert!(std::ptr::fn_addr_eq(actual_fn, expected_fn));
+                    assert!(std::ptr::fn_addr_eq(installed_fn, expected_fn));
+                }
+                _ => panic!("{name}: production, unit and installed ABIs must match"),
+            }
+        }
+        assert_eq!(
+            context.eval_str("(commandp 'forward-char)").unwrap(),
+            neovm_value::value::Value::T,
+        );
+        assert!(
+            context
+                .eval_str("(command-modes 'forward-char)")
+                .unwrap()
+                .is_nil()
+        );
+    }
+
+    #[test]
+    fn unit_completions_use_canonical_descriptors_and_installed_entries() {
+        use crate::emacs_core::builtins::misc_eval::{
+            ALL_COMPLETIONS_SUBR, TEST_COMPLETION_SUBR, TRY_COMPLETION_SUBR,
+        };
+        use crate::emacs_core::eval::subr_abi::SubrFn;
+        use crate::emacs_core::subr::{CommandDefault, NoEvalPolicy, SubrArity, no_eval_policy};
+        let context = Context::new(unit_runtime());
+        for (name, expected) in [
+            ("try-completion", TRY_COMPLETION_SUBR),
+            ("all-completions", ALL_COMPLETIONS_SUBR),
+            ("test-completion", TEST_COMPLETION_SUBR),
+        ] {
+            let actual = misc_family_subr(name).expect("real unit completion descriptor");
+            assert_eq!(actual.name(), expected.name());
+            assert_eq!(actual.name(), name);
+            assert_eq!(actual.arity(), expected.arity());
+            assert_eq!(actual.arity(), SubrArity::new(2, Some(3)));
+            assert_eq!(actual.dispatch_kind(), expected.dispatch_kind());
+            assert!(actual.interactive_spec().is_none());
+            assert!(expected.interactive_spec().is_none());
+            assert_eq!(actual.no_eval_policy(), expected.no_eval_policy());
+            // The three original declarations use SubrSpec::new without a
+            // policy builder. world_subr! adds no runtime policy metadata.
+            assert_eq!(actual.no_eval_policy(), NoEvalPolicy::Native);
+            assert_eq!(actual.command_default(), expected.command_default());
+            assert!(actual.leaf_spec().is_none());
+            assert!(expected.leaf_spec().is_none());
+            let entry = crate::emacs_core::eval::lookup_global_subr_entry(
+                neovm_value::intern::intern(name),
+            )
+            .expect("installed unit completion entry");
+            assert_eq!((entry.min_args, entry.max_args), (2, Some(3)));
+            assert_eq!(entry.dispatch_kind, expected.dispatch_kind());
+            assert!(entry.interactive_spec.is_none());
+            let id = neovm_value::intern::intern(name);
+            assert_eq!(no_eval_policy(id), expected.no_eval_policy());
+            assert_eq!(expected.command_default(), CommandDefault::Enabled);
+            assert!(
+                context
+                    .obarray_view()
+                    .get_property(name, "disabled")
+                    .unwrap_or(Value::NIL)
+                    .is_nil()
+            );
+            assert!(crate::emacs_core::subr::leaf::subr_leaf(id).is_none());
+            match (expected.function(), actual.function(), entry.function) {
+                (
+                    Some(SubrFn::Many(expected_fn)),
+                    Some(SubrFn::Many(actual_fn)),
+                    Some(SubrFn::Many(installed_fn)),
+                ) => {
+                    assert!(std::ptr::fn_addr_eq(actual_fn, expected_fn));
+                    assert!(std::ptr::fn_addr_eq(installed_fn, expected_fn));
+                }
+                _ => panic!("{name}: production, unit and installed ContextVec ABIs must match"),
+            }
+        }
+    }
+
+    #[test]
+    fn unit_identity_uses_canonical_descriptor_and_registered_entry() {
+        use crate::emacs_core::builtins::misc_pure::IDENTITY_SUBR;
+        use crate::emacs_core::eval::subr_abi::SubrFn;
+        use crate::emacs_core::subr::{CommandDefault, NoEvalPolicy, SubrArity, no_eval_policy};
+        let expected = IDENTITY_SUBR;
+        let actual = misc_family_subr("identity").expect("real unit identity descriptor");
+        assert_eq!(actual.name(), expected.name());
+        assert_eq!(expected.name(), "identity");
+        assert_eq!(actual.arity(), expected.arity());
+        assert_eq!(actual.arity(), SubrArity::new(1, Some(1)));
+        assert_eq!(actual.dispatch_kind(), expected.dispatch_kind());
+        assert!(actual.interactive_spec().is_none());
+        assert!(expected.interactive_spec().is_none());
+        assert_eq!(actual.no_eval_policy(), expected.no_eval_policy());
+        assert_eq!(actual.no_eval_policy(), NoEvalPolicy::Native);
+        assert_eq!(actual.command_default(), expected.command_default());
+        assert_eq!(expected.command_default(), CommandDefault::Enabled);
+        assert!(actual.leaf_spec().is_none());
+        assert!(expected.leaf_spec().is_none());
+        let Some(SubrFn::Many(expected_fn)) = expected.function() else {
+            panic!("ContextVec ABI");
+        };
+        let Some(SubrFn::Many(actual_fn)) = actual.function() else {
+            panic!("unit ContextVec ABI");
+        };
+        assert!(std::ptr::fn_addr_eq(actual_fn, expected_fn));
+
+        let mut context = Context::new(unit_runtime());
+        let entry = crate::emacs_core::eval::lookup_global_subr_entry(neovm_value::intern::intern(
+            "identity",
+        ))
+        .expect("registered unit identity");
+        let Some(SubrFn::Many(registered_fn)) = entry.function else {
+            panic!("registered ContextVec ABI");
+        };
+        assert!(std::ptr::fn_addr_eq(registered_fn, expected_fn));
+        assert_eq!(
+            (entry.min_args, entry.max_args),
+            (expected.arity().min(), expected.arity().max())
+        );
+        assert_eq!(entry.dispatch_kind, expected.dispatch_kind());
+        assert!(entry.interactive_spec.is_none());
+        let id = neovm_value::intern::intern(expected.name());
+        assert_eq!(no_eval_policy(id), expected.no_eval_policy());
+        assert!(crate::emacs_core::subr::leaf::subr_leaf(id).is_none());
+        assert!(
+            context
+                .obarray_view()
+                .get_property("identity", "disabled")
+                .unwrap_or(Value::NIL)
+                .is_nil()
+        );
+        assert_eq!(
+            context
+                .eval_str("(let ((x (list 1))) (eq x (identity x)))")
+                .unwrap(),
+            neovm_value::value::Value::T
+        );
+    }
+
+    #[test]
+    fn unit_make_char_table_uses_canonical_descriptor_and_registered_entry() {
+        use crate::emacs_core::builtins::misc_eval::MAKE_CHAR_TABLE_SUBR;
+        use crate::emacs_core::eval::subr_abi::SubrFn;
+        use crate::emacs_core::subr::{CommandDefault, NoEvalPolicy, SubrArity, no_eval_policy};
+        use neovm_value::chartab::{
+            builtin_char_table_subtype, char_table_default, char_table_extra_slot_value, ct_ref,
+            is_char_table,
+        };
+        use neovm_value::intern::intern;
+        use neovm_value::value::Value;
+
+        let expected = MAKE_CHAR_TABLE_SUBR;
+        let descriptor = misc_family_subr("make-char-table")
+            .expect("unit runtime uses the production descriptor");
+        assert_eq!(expected.name(), "make-char-table");
+        assert_eq!(descriptor.name(), expected.name());
+        assert_eq!(descriptor.arity(), expected.arity());
+        assert_eq!(expected.arity(), SubrArity::new(1, Some(2)));
+        assert_eq!(descriptor.dispatch_kind(), expected.dispatch_kind());
+        assert!(descriptor.interactive_spec().is_none());
+        assert!(expected.interactive_spec().is_none());
+        assert_eq!(descriptor.no_eval_policy(), expected.no_eval_policy());
+        assert_eq!(expected.no_eval_policy(), NoEvalPolicy::Native);
+        assert_eq!(descriptor.command_default(), expected.command_default());
+        assert!(descriptor.leaf_spec().is_none());
+        assert!(expected.leaf_spec().is_none());
+        let (Some(SubrFn::Many(expected_fn)), Some(SubrFn::Many(descriptor_fn))) =
+            (expected.function(), descriptor.function())
+        else {
+            panic!("make-char-table retains the ContextVec ABI");
+        };
+        assert!(std::ptr::fn_addr_eq(descriptor_fn, expected_fn));
+
+        let mut context = Context::new(unit_runtime());
+        let id = intern("make-char-table");
+        let actual = crate::emacs_core::eval::lookup_global_subr_entry(id)
+            .expect("registered unit make-char-table");
+        let Some(SubrFn::Many(actual_fn)) = actual.function else {
+            panic!("registered make-char-table ContextVec ABI");
+        };
+        assert!(std::ptr::fn_addr_eq(actual_fn, expected_fn));
+        assert_eq!((actual.min_args, actual.max_args), (1, Some(2)));
+        assert_eq!(actual.dispatch_kind, expected.dispatch_kind());
+        assert!(actual.interactive_spec.is_none());
+        assert_eq!(no_eval_policy(id), NoEvalPolicy::Native);
+        assert_eq!(expected.command_default(), CommandDefault::Enabled);
+        assert!(
+            context
+                .obarray_view()
+                .get_property("make-char-table", "disabled")
+                .is_none_or(|value| value.is_nil())
+        );
+        assert!(crate::emacs_core::subr::leaf::subr_leaf(id).is_none());
+
+        let purpose = Value::symbol("unit-make-char-table-purpose");
+        context
+            .obarray
+            .put_property_id(
+                purpose.as_bare_symbol_id().expect("purpose symbol"),
+                intern("char-table-extra-slots"),
+                Value::fixnum(2),
+            )
+            .expect("real extra-slot property");
+        let init = Value::fixnum(29);
+        let table =
+            actual_fn(&mut context, vec![purpose, init]).expect("registered constructor body");
+        assert!(is_char_table(&table));
+        assert_eq!(builtin_char_table_subtype(vec![table]).unwrap(), purpose);
+        assert_eq!(char_table_default(&table), init);
+        assert_eq!(ct_ref(&table, 65), init);
+        assert_eq!(char_table_extra_slot_value(&table, 0), Some(init));
+        assert_eq!(char_table_extra_slot_value(&table, 1), Some(init));
+        assert_eq!(char_table_extra_slot_value(&table, 2), None);
+        let defaulted = actual_fn(&mut context, vec![purpose])
+            .expect("registered constructor optional initializer");
+        assert!(is_char_table(&defaulted));
+        assert_eq!(char_table_default(&defaulted), Value::NIL);
+        assert_eq!(char_table_extra_slot_value(&defaulted, 0), Some(Value::NIL));
+    }
+
+    #[test]
+    fn unit_char_table_subtype_uses_canonical_descriptor_and_registered_entry() {
+        use crate::emacs_core::builtins::misc_pure::CHAR_TABLE_SUBTYPE_SUBR;
+        use crate::emacs_core::eval::subr_abi::SubrFn;
+        use crate::emacs_core::subr::{CommandDefault, NoEvalPolicy, SubrArity, no_eval_policy};
+        use neovm_value::chartab::make_char_table_value;
+        use neovm_value::intern::intern;
+        use neovm_value::value::Value;
+
+        let expected = CHAR_TABLE_SUBTYPE_SUBR;
+        let descriptor = misc_family_subr("char-table-subtype")
+            .expect("unit runtime uses the production descriptor");
+        assert_eq!(expected.name(), "char-table-subtype");
+        assert_eq!(descriptor.name(), expected.name());
+        assert_eq!(descriptor.arity(), expected.arity());
+        assert_eq!(expected.arity(), SubrArity::new(1, Some(1)));
+        assert_eq!(
+            expected.dispatch_kind(),
+            neovm_value::tagged::header::SubrDispatchKind::Builtin
+        );
+        assert_eq!(descriptor.dispatch_kind(), expected.dispatch_kind());
+        assert!(descriptor.interactive_spec().is_none());
+        assert!(expected.interactive_spec().is_none());
+        assert_eq!(descriptor.no_eval_policy(), expected.no_eval_policy());
+        assert_eq!(expected.no_eval_policy(), NoEvalPolicy::Native);
+        assert_eq!(descriptor.command_default(), expected.command_default());
+        assert!(descriptor.leaf_spec().is_none());
+        assert!(expected.leaf_spec().is_none());
+        let (Some(SubrFn::Many(expected_fn)), Some(SubrFn::Many(descriptor_fn))) =
+            (expected.function(), descriptor.function())
+        else {
+            panic!("char-table-subtype retains the ContextVec ABI");
+        };
+        assert!(std::ptr::fn_addr_eq(descriptor_fn, expected_fn));
+
+        let mut context = Context::new(unit_runtime());
+        let id = intern("char-table-subtype");
+        let actual = crate::emacs_core::eval::lookup_global_subr_entry(id)
+            .expect("registered unit char-table-subtype");
+        let Some(SubrFn::Many(actual_fn)) = actual.function else {
+            panic!("registered char-table-subtype ContextVec ABI");
+        };
+        assert!(std::ptr::fn_addr_eq(actual_fn, expected_fn));
+        assert_eq!((actual.min_args, actual.max_args), (1, Some(1)));
+        assert_eq!(actual.dispatch_kind, expected.dispatch_kind());
+        assert!(actual.interactive_spec.is_none());
+        assert_eq!(no_eval_policy(id), NoEvalPolicy::Native);
+        assert_eq!(expected.command_default(), CommandDefault::Enabled);
+        assert!(
+            context
+                .obarray_view()
+                .get_property("char-table-subtype", "disabled")
+                .is_none_or(|value| value.is_nil())
+        );
+        assert!(crate::emacs_core::subr::leaf::subr_leaf(id).is_none());
+
+        let purpose = Value::symbol("round4-subtype-purpose");
+        let table = make_char_table_value(purpose, Value::fixnum(23));
+        let result = actual_fn(&mut context, vec![table]).expect("registered subtype body");
+        assert_eq!(result, purpose);
+        let nil_purpose = make_char_table_value(Value::NIL, Value::NIL);
+        assert_eq!(
+            actual_fn(&mut context, vec![nil_purpose]).unwrap(),
+            Value::NIL
+        );
+        let bad = Value::fixnum(9);
+        let error = actual_fn(&mut context, vec![bad]).unwrap_err();
+        let signal = error.as_signal().expect("wrong-type signal");
+        assert_eq!(signal.symbol, intern("wrong-type-argument"));
+        assert_eq!(signal.data, vec![Value::symbol("char-table-p"), bad]);
+        let error = actual_fn(&mut context, vec![]).unwrap_err();
+        let signal = error.as_signal().expect("arity signal");
+        assert_eq!(signal.symbol, intern("wrong-number-of-arguments"));
+        assert_eq!(
+            signal.data,
+            vec![Value::symbol("char-table-subtype"), Value::fixnum(0)]
+        );
+    }
+
+    #[test]
+    fn unit_set_syntax_table_uses_canonical_descriptor_and_registered_entry() {
+        use crate::emacs_core::builtins::misc_eval::SET_SYNTAX_TABLE_SUBR;
+        use crate::emacs_core::eval::lookup_global_subr_entry;
+        use crate::emacs_core::eval::subr_abi::SubrFn;
+        use crate::emacs_core::subr::{CommandDefault, NoEvalPolicy, SubrArity, no_eval_policy};
+        use neovm_value::intern::intern;
+        use neovm_value::value::Value;
+        let expected = SET_SYNTAX_TABLE_SUBR;
+        assert_eq!(expected.name(), "set-syntax-table");
+        assert_eq!(expected.arity(), SubrArity::new(1, Some(1)));
+        assert_eq!(
+            expected.dispatch_kind(),
+            neovm_value::tagged::header::SubrDispatchKind::Builtin
+        );
+        assert!(expected.interactive_spec().is_none());
+        assert_eq!(expected.no_eval_policy(), NoEvalPolicy::Native);
+        assert_eq!(expected.command_default(), CommandDefault::Enabled);
+        assert!(expected.leaf_spec().is_none());
+        let descriptor = misc_family_subr("set-syntax-table").expect("actual unit family resolver");
+        assert_eq!(descriptor.name(), expected.name());
+        assert_eq!(descriptor.arity(), expected.arity());
+        assert_eq!(descriptor.dispatch_kind(), expected.dispatch_kind());
+        assert!(descriptor.interactive_spec().is_none());
+        assert_eq!(descriptor.no_eval_policy(), expected.no_eval_policy());
+        assert_eq!(descriptor.command_default(), expected.command_default());
+        assert!(descriptor.leaf_spec().is_none());
+        let (Some(SubrFn::A1(descriptor_fn)), Some(SubrFn::A1(expected_fn))) =
+            (descriptor.function(), expected.function())
+        else {
+            panic!("original A1 ABI");
+        };
+        assert!(std::ptr::fn_addr_eq(descriptor_fn, expected_fn));
+        let mut context = crate::emacs_core::eval::Context::new(unit_runtime());
+        let context = &mut context;
+        let id = intern("set-syntax-table");
+        let actual = lookup_global_subr_entry(id).expect("actual registered set-syntax-table");
+        let (Some(SubrFn::A1(actual_fn)), Some(SubrFn::A1(expected_fn))) =
+            (actual.function, expected.function())
+        else {
+            panic!("original registered A1 ABI");
+        };
+        assert!(std::ptr::fn_addr_eq(actual_fn, expected_fn));
+        assert_eq!(
+            (actual.min_args, actual.max_args),
+            (expected.arity().min(), expected.arity().max())
+        );
+        assert_eq!(actual.dispatch_kind, expected.dispatch_kind());
+        assert!(actual.interactive_spec.is_none());
+        assert_eq!(no_eval_policy(id), expected.no_eval_policy());
+        assert!(crate::emacs_core::subr::leaf::subr_leaf(id).is_none());
+        assert!(
+            context
+                .obarray_view()
+                .get_property("set-syntax-table", "disabled")
+                .is_none_or(|value| value.is_nil())
+        );
+        use neovm_edit::buffer::buffer::BUFFER_SLOT_SYNTAX_TABLE;
+        use neovm_value::chartab::make_char_table_value;
+        let current = context
+            .edit
+            .buffers
+            .current_buffer_id()
+            .expect("current buffer");
+        let original =
+            context.edit.buffers.get(current).unwrap().slots()[BUFFER_SLOT_SYNTAX_TABLE.index()];
+        let original_local = context
+            .edit
+            .buffers
+            .get(current)
+            .unwrap()
+            .slot_local_flag(BUFFER_SLOT_SYNTAX_TABLE);
+        let other = context
+            .edit
+            .buffers
+            .create_buffer("*round4-set-syntax-other*");
+        let other_original =
+            context.edit.buffers.get(other).unwrap().slots()[BUFFER_SLOT_SYNTAX_TABLE.index()];
+        let other_original_local = context
+            .edit
+            .buffers
+            .get(other)
+            .unwrap()
+            .slot_local_flag(BUFFER_SLOT_SYNTAX_TABLE);
+        let table = make_char_table_value(Value::symbol("syntax-table"), Value::NIL);
+        assert_eq!(actual_fn(context, table).unwrap().bits(), table.bits());
+        assert_eq!(
+            context.edit.buffers.get(current).unwrap().slots()[BUFFER_SLOT_SYNTAX_TABLE.index()]
+                .bits(),
+            table.bits()
+        );
+        assert!(
+            context
+                .edit
+                .buffers
+                .get(current)
+                .unwrap()
+                .slot_local_flag(BUFFER_SLOT_SYNTAX_TABLE)
+        );
+        assert_eq!(
+            context.edit.buffers.get(other).unwrap().slots()[BUFFER_SLOT_SYNTAX_TABLE.index()],
+            other_original
+        );
+        assert_eq!(
+            context
+                .edit
+                .buffers
+                .get(other)
+                .unwrap()
+                .slot_local_flag(BUFFER_SLOT_SYNTAX_TABLE),
+            other_original_local
+        );
+        let other_table = make_char_table_value(Value::symbol("syntax-table"), Value::NIL);
+        context.edit.buffers.set_current(other);
+        assert_eq!(
+            actual_fn(context, other_table).unwrap().bits(),
+            other_table.bits()
+        );
+        assert_eq!(
+            context.edit.buffers.get(other).unwrap().slots()[BUFFER_SLOT_SYNTAX_TABLE.index()]
+                .bits(),
+            other_table.bits()
+        );
+        assert_eq!(
+            context.edit.buffers.get(current).unwrap().slots()[BUFFER_SLOT_SYNTAX_TABLE.index()]
+                .bits(),
+            table.bits()
+        );
+        context.edit.buffers.set_current(current);
+        for bad in [
+            Value::fixnum(9),
+            make_char_table_value(Value::symbol("not-syntax-table"), Value::NIL),
+        ] {
+            let error = actual_fn(context, bad).unwrap_err();
+            let signal = error.as_signal().expect("wrong type");
+            assert_eq!(signal.symbol, intern("wrong-type-argument"));
+            assert_eq!(signal.data, vec![Value::symbol("syntax-table-p"), bad]);
+            assert_eq!(
+                context.edit.buffers.get(current).unwrap().slots()
+                    [BUFFER_SLOT_SYNTAX_TABLE.index()]
+                .bits(),
+                table.bits()
+            );
+        }
+        // Existing public policy field: exercise the exact selected generic method read.
+        let original_mode = context.symbols_with_pos_enabled;
+        let positioned_purpose = context
+            .tagged_heap
+            .alloc_symbol_with_pos(Value::symbol("syntax-table"), Value::fixnum(17));
+        let positioned = make_char_table_value(positioned_purpose, Value::NIL);
+        context.symbols_with_pos_enabled = false;
+        let error = actual_fn(context, positioned).unwrap_err();
+        let signal = error
+            .as_signal()
+            .expect("bare policy rejects positioned purpose");
+        assert_eq!(signal.symbol, intern("wrong-type-argument"));
+        assert_eq!(
+            signal.data,
+            vec![Value::symbol("syntax-table-p"), positioned]
+        );
+        context.symbols_with_pos_enabled = true;
+        assert_eq!(
+            actual_fn(context, positioned).unwrap().bits(),
+            positioned.bits()
+        );
+        context.symbols_with_pos_enabled = original_mode;
+        // Keep later existing R0 helpers independent of this body fixture's slot writes.
+        context.edit.buffers.get_mut(current).unwrap().slots_mut()
+            [BUFFER_SLOT_SYNTAX_TABLE.index()] = original;
+        context
+            .edit
+            .buffers
+            .get_mut(current)
+            .unwrap()
+            .set_slot_local_flag(BUFFER_SLOT_SYNTAX_TABLE, original_local);
+        context.edit.buffers.get_mut(other).unwrap().slots_mut()
+            [BUFFER_SLOT_SYNTAX_TABLE.index()] = other_original;
+        context
+            .edit
+            .buffers
+            .get_mut(other)
+            .unwrap()
+            .set_slot_local_flag(BUFFER_SLOT_SYNTAX_TABLE, other_original_local);
+        assert_eq!(context.edit.buffers.current_buffer_id(), Some(current));
+    }
+
+    #[test]
+    fn unit_copy_syntax_table_uses_canonical_descriptor_and_registered_entry() {
+        use crate::emacs_core::builtins::misc_eval::COPY_SYNTAX_TABLE_SUBR;
+        use crate::emacs_core::eval::lookup_global_subr_entry;
+        use crate::emacs_core::eval::subr_abi::SubrFn;
+        use crate::emacs_core::subr::{CommandDefault, NoEvalPolicy, SubrArity, no_eval_policy};
+        use neovm_value::intern::intern;
+        use neovm_value::value::Value;
+        let expected = COPY_SYNTAX_TABLE_SUBR;
+        assert_eq!(expected.name(), "copy-syntax-table");
+        assert_eq!(expected.arity(), SubrArity::new(0, Some(1)));
+        assert_eq!(
+            expected.dispatch_kind(),
+            neovm_value::tagged::header::SubrDispatchKind::Builtin
+        );
+        assert!(expected.interactive_spec().is_none());
+        assert_eq!(expected.no_eval_policy(), NoEvalPolicy::Native);
+        assert_eq!(expected.command_default(), CommandDefault::Enabled);
+        assert!(expected.leaf_spec().is_none());
+        let descriptor =
+            misc_family_subr("copy-syntax-table").expect("actual unit family resolver");
+        assert_eq!(descriptor.name(), expected.name());
+        assert_eq!(descriptor.arity(), expected.arity());
+        assert_eq!(descriptor.dispatch_kind(), expected.dispatch_kind());
+        assert!(descriptor.interactive_spec().is_none());
+        assert_eq!(descriptor.no_eval_policy(), expected.no_eval_policy());
+        assert_eq!(descriptor.command_default(), expected.command_default());
+        assert!(descriptor.leaf_spec().is_none());
+        let (Some(SubrFn::Many(descriptor_fn)), Some(SubrFn::Many(expected_fn))) =
+            (descriptor.function(), expected.function())
+        else {
+            panic!("original Many ABI");
+        };
+        assert!(std::ptr::fn_addr_eq(descriptor_fn, expected_fn));
+        let mut context = crate::emacs_core::eval::Context::new(unit_runtime());
+        let context = &mut context;
+        let id = intern("copy-syntax-table");
+        let actual = lookup_global_subr_entry(id).expect("actual registered copy-syntax-table");
+        let (Some(SubrFn::Many(actual_fn)), Some(SubrFn::Many(expected_fn))) =
+            (actual.function, expected.function())
+        else {
+            panic!("original registered Many ABI");
+        };
+        assert!(std::ptr::fn_addr_eq(actual_fn, expected_fn));
+        assert_eq!(
+            (actual.min_args, actual.max_args),
+            (expected.arity().min(), expected.arity().max())
+        );
+        assert_eq!(actual.dispatch_kind, expected.dispatch_kind());
+        assert!(actual.interactive_spec.is_none());
+        assert_eq!(no_eval_policy(id), expected.no_eval_policy());
+        assert!(crate::emacs_core::subr::leaf::subr_leaf(id).is_none());
+        assert!(
+            context
+                .obarray_view()
+                .get_property("copy-syntax-table", "disabled")
+                .is_none_or(|value| value.is_nil())
+        );
+        use neovm_value::chartab::{
+            char_table_default, char_table_extra_slot_value, char_table_set_char_direct, ct_ref,
+            is_char_table, make_char_table_value, make_char_table_with_extra_slots,
+        };
+        use neovm_value::tagged::SymbolMode;
+        let current = context.edit.buffers.current_buffer_id();
+        let standard =
+            neovm_text::emacs_core::syntax::builtin_standard_syntax_table(vec![]).unwrap();
+        let standard_a = ct_ref(&standard, 'a' as i64);
+        let defaulted = actual_fn(context, vec![]).expect("default standard source");
+        let nil_source = actual_fn(context, vec![Value::NIL]).expect("nil standard source");
+        assert!(is_char_table(&defaulted) && is_char_table(&nil_source));
+        assert_ne!(defaulted.bits(), standard.bits());
+        assert_ne!(nil_source.bits(), standard.bits());
+        assert_ne!(nil_source.bits(), defaulted.bits());
+        assert!(char_table_default(&defaulted).is_nil());
+        assert!(char_table_default(&nil_source).is_nil());
+        assert_eq!(
+            defaulted.as_char_table_obj().unwrap().parent.get().bits(),
+            standard.bits()
+        );
+        assert_eq!(
+            nil_source.as_char_table_obj().unwrap().parent.get().bits(),
+            standard.bits()
+        );
+        assert_eq!(ct_ref(&defaulted, 'a' as i64).bits(), standard_a.bits());
+        let purpose = Value::symbol("syntax-table");
+        let parent = make_char_table_value(purpose, Value::fixnum(77));
+        let source = make_char_table_with_extra_slots(purpose, Value::fixnum(31), 2);
+        let shared = Value::cons(Value::fixnum(2), Value::NIL);
+        source
+            .with_char_table_mut(|object| {
+                object.set_parent(parent);
+                object.set_extra(0, shared);
+                object.set_extra(1, Value::fixnum(9));
+            })
+            .unwrap();
+        char_table_set_char_direct(source, 0x1234, shared, SymbolMode::Bare);
+        let copied = actual_fn(context, vec![source]).expect("explicit source");
+        assert_ne!(copied.bits(), source.bits());
+        assert_eq!(
+            copied.as_char_table_obj().unwrap().purpose.get().bits(),
+            purpose.bits()
+        );
+        assert!(char_table_default(&copied).is_nil());
+        assert_eq!(char_table_default(&source), Value::fixnum(31));
+        assert_eq!(
+            copied.as_char_table_obj().unwrap().parent.get().bits(),
+            parent.bits()
+        );
+        assert_eq!(
+            char_table_extra_slot_value(&copied, 0).unwrap().bits(),
+            shared.bits()
+        );
+        assert_eq!(
+            char_table_extra_slot_value(&copied, 1),
+            Some(Value::fixnum(9))
+        );
+        assert_eq!(char_table_extra_slot_value(&copied, 2), None);
+        assert_eq!(
+            ct_ref(&copied, 0x1234).bits(),
+            shared.bits(),
+            "ordinary leaf Values remain shared"
+        );
+        assert_ne!(
+            copied.as_char_table_obj().unwrap().contents[0].get().bits(),
+            source.as_char_table_obj().unwrap().contents[0].get().bits(),
+            "subtable storage must be fresh"
+        );
+        char_table_set_char_direct(copied, 0x1234, Value::fixnum(44), SymbolMode::Bare);
+        assert_eq!(ct_ref(&source, 0x1234).bits(), shared.bits());
+        assert_eq!(ct_ref(&copied, 0x1234), Value::fixnum(44));
+        char_table_set_char_direct(defaulted, 'a' as i64, Value::fixnum(45), SymbolMode::Bare);
+        assert_eq!(ct_ref(&standard, 'a' as i64).bits(), standard_a.bits());
+        for bad in [
+            Value::fixnum(9),
+            make_char_table_value(Value::symbol("not-syntax-table"), Value::NIL),
+        ] {
+            let error = actual_fn(context, vec![bad]).unwrap_err();
+            let signal = error.as_signal().expect("wrong type");
+            assert_eq!(signal.symbol, intern("wrong-type-argument"));
+            assert_eq!(signal.data, vec![Value::symbol("syntax-table-p"), bad]);
+        }
+        let error = actual_fn(context, vec![Value::NIL, Value::NIL]).unwrap_err();
+        let signal = error.as_signal().expect("wrong arity");
+        assert_eq!(signal.symbol, intern("wrong-number-of-arguments"));
+        assert_eq!(
+            signal.data,
+            vec![Value::symbol("copy-syntax-table"), Value::fixnum(2)]
+        );
+        let original_mode = context.symbols_with_pos_enabled;
+        let positioned_purpose = context
+            .tagged_heap
+            .alloc_symbol_with_pos(purpose, Value::fixnum(17));
+        let positioned = make_char_table_value(positioned_purpose, Value::NIL);
+        context.symbols_with_pos_enabled = false;
+        let error = actual_fn(context, vec![positioned]).unwrap_err();
+        let signal = error
+            .as_signal()
+            .expect("bare policy rejects positioned purpose");
+        assert_eq!(signal.symbol, intern("wrong-type-argument"));
+        assert_eq!(
+            signal.data,
+            vec![Value::symbol("syntax-table-p"), positioned]
+        );
+        context.symbols_with_pos_enabled = true;
+        let positioned_copy =
+            actual_fn(context, vec![positioned]).expect("positioned policy projects purpose");
+        assert_eq!(
+            positioned_copy
+                .as_char_table_obj()
+                .unwrap()
+                .purpose
+                .get()
+                .bits(),
+            positioned_purpose.bits()
+        );
+        context.symbols_with_pos_enabled = original_mode;
+        assert_eq!(context.edit.buffers.current_buffer_id(), current);
+    }
+
+    #[test]
+    fn unit_standard_syntax_table_uses_canonical_descriptor_and_registered_entry() {
+        use crate::emacs_core::builtins::misc_pure::STANDARD_SYNTAX_TABLE_SUBR;
+        use crate::emacs_core::eval::subr_abi::SubrFn;
+        use crate::emacs_core::subr::{CommandDefault, NoEvalPolicy, SubrArity, no_eval_policy};
+        use neovm_value::chartab::{builtin_char_table_subtype, is_char_table};
+        use neovm_value::intern::intern;
+        use neovm_value::tagged::header::SubrDispatchKind;
+        use neovm_value::value::Value;
+
+        let expected = STANDARD_SYNTAX_TABLE_SUBR;
+        let descriptor = misc_family_subr("standard-syntax-table")
+            .expect("unit runtime uses the production descriptor");
+        assert_eq!(expected.name(), "standard-syntax-table");
+        assert_eq!(descriptor.name(), expected.name());
+        assert_eq!(descriptor.arity(), expected.arity());
+        assert_eq!(expected.arity(), SubrArity::new(0, Some(0)));
+        assert_eq!(descriptor.dispatch_kind(), expected.dispatch_kind());
+        assert_eq!(expected.dispatch_kind(), SubrDispatchKind::Builtin);
+        assert!(descriptor.interactive_spec().is_none());
+        assert!(expected.interactive_spec().is_none());
+        assert_eq!(descriptor.no_eval_policy(), expected.no_eval_policy());
+        assert_eq!(expected.no_eval_policy(), NoEvalPolicy::Native);
+        assert_eq!(descriptor.command_default(), expected.command_default());
+        assert_eq!(expected.command_default(), CommandDefault::Enabled);
+        assert!(descriptor.leaf_spec().is_none());
+        assert!(expected.leaf_spec().is_none());
+        let (Some(SubrFn::Many(expected_fn)), Some(SubrFn::Many(descriptor_fn))) =
+            (expected.function(), descriptor.function())
+        else {
+            panic!("standard-syntax-table retains the ContextVec ABI");
+        };
+        assert!(std::ptr::fn_addr_eq(descriptor_fn, expected_fn));
+
+        let mut context = Context::new(unit_runtime());
+        let id = intern("standard-syntax-table");
+        let actual = crate::emacs_core::eval::lookup_global_subr_entry(id)
+            .expect("registered unit standard-syntax-table");
+        let Some(SubrFn::Many(actual_fn)) = actual.function else {
+            panic!("registered standard-syntax-table ContextVec ABI");
+        };
+        assert!(std::ptr::fn_addr_eq(actual_fn, expected_fn));
+        assert_eq!((actual.min_args, actual.max_args), (0, Some(0)));
+        assert_eq!(actual.dispatch_kind, expected.dispatch_kind());
+        assert!(actual.interactive_spec.is_none());
+        assert_eq!(no_eval_policy(id), expected.no_eval_policy());
+        assert_eq!(no_eval_policy(id), NoEvalPolicy::Native);
+        assert!(crate::emacs_core::subr::leaf::subr_leaf(id).is_none());
+        assert_eq!(
+            context
+                .obarray_view()
+                .get_property("standard-syntax-table", "disabled")
+                .unwrap_or(Value::NIL),
+            Value::NIL
+        );
+
+        let table = actual_fn(&mut context, vec![]).expect("registered standard syntax body");
+        assert!(is_char_table(&table));
+        assert_eq!(
+            builtin_char_table_subtype(vec![table]).unwrap(),
+            Value::symbol("syntax-table")
+        );
+        let again = actual_fn(&mut context, vec![]).expect("registered cached standard syntax");
+        assert_eq!(
+            again.bits(),
+            table.bits(),
+            "the standard table is canonical"
+        );
+    }
+
+    #[test]
+    fn unit_copy_marker_uses_canonical_descriptor_and_registered_entry() {
+        use crate::emacs_core::builtins::misc_eval::COPY_MARKER_SUBR;
+        use crate::emacs_core::eval::subr_abi::SubrFn;
+        use crate::emacs_core::subr::{CommandDefault, NoEvalPolicy, SubrArity, no_eval_policy};
+        use neovm_edit::buffer::{EmacsBytePos, LispCharPos1};
+        use neovm_edit::emacs_core::marker::{
+            make_registered_buffer_marker, marker_logical_fields,
+        };
+        use neovm_value::intern::intern;
+        use neovm_value::value::Value;
+
+        let expected = COPY_MARKER_SUBR;
+        let descriptor = misc_family_subr("copy-marker")
+            .expect("unit runtime uses the production marker descriptor");
+        assert_eq!(expected.name(), "copy-marker");
+        assert_eq!(descriptor.name(), expected.name());
+        assert_eq!(descriptor.arity(), expected.arity());
+        assert_eq!(expected.arity(), SubrArity::new(0, Some(2)));
+        assert_eq!(descriptor.dispatch_kind(), expected.dispatch_kind());
+        assert_eq!(
+            expected.dispatch_kind(),
+            neovm_value::tagged::header::SubrDispatchKind::Builtin
+        );
+        assert!(descriptor.interactive_spec().is_none());
+        assert!(expected.interactive_spec().is_none());
+        assert_eq!(descriptor.no_eval_policy(), expected.no_eval_policy());
+        assert_eq!(expected.no_eval_policy(), NoEvalPolicy::Native);
+        assert_eq!(descriptor.command_default(), expected.command_default());
+        assert_eq!(expected.command_default(), CommandDefault::Enabled);
+        assert!(descriptor.leaf_spec().is_none());
+        assert!(expected.leaf_spec().is_none());
+        let (Some(SubrFn::ManySlice(expected_fn)), Some(SubrFn::ManySlice(descriptor_fn))) =
+            (expected.function(), descriptor.function())
+        else {
+            panic!("copy-marker retains the ContextSlice ABI");
+        };
+        assert!(std::ptr::fn_addr_eq(descriptor_fn, expected_fn));
+
+        let mut context = Context::new(unit_runtime());
+        let id = intern("copy-marker");
+        let actual = crate::emacs_core::eval::lookup_global_subr_entry(id)
+            .expect("registered unit copy-marker");
+        let Some(SubrFn::ManySlice(actual_fn)) = actual.function else {
+            panic!("registered copy-marker ContextSlice ABI");
+        };
+        assert!(std::ptr::fn_addr_eq(actual_fn, expected_fn));
+        assert_eq!((actual.min_args, actual.max_args), (0, Some(2)));
+        assert_eq!(actual.dispatch_kind, expected.dispatch_kind());
+        assert!(actual.interactive_spec.is_none());
+        assert_eq!(no_eval_policy(id), NoEvalPolicy::Native);
+        assert!(crate::emacs_core::subr::leaf::subr_leaf(id).is_none());
+        assert!(
+            context
+                .obarray_view()
+                .get_property("copy-marker", "disabled")
+                .is_none_or(|value| value.is_nil())
+        );
+        let context = &mut context;
+        let detached = actual_fn(context, &[]).expect("registered no-argument marker copy");
+        let second = actual_fn(context, &[Value::NIL]).expect("registered nil marker copy");
+        assert!(detached.is_marker() && second.is_marker());
+        assert_ne!(
+            detached.bits(),
+            second.bits(),
+            "each copy allocates a fresh marker"
+        );
+        assert_eq!(marker_logical_fields(&detached), Some((None, None, false)));
+        let advancing = actual_fn(context, &[Value::NIL, Value::T])
+            .expect("registered detached marker with insertion type");
+        assert_eq!(marker_logical_fields(&advancing), Some((None, None, true)));
+
+        let current = context
+            .edit
+            .buffers
+            .current_buffer_id()
+            .expect("current buffer");
+        let source_buffer = context
+            .edit
+            .buffers
+            .create_buffer("*registered-copy-marker-source*");
+        assert_ne!(
+            source_buffer, current,
+            "copy must keep a noncurrent source buffer"
+        );
+        context
+            .edit
+            .buffers
+            .get_mut(source_buffer)
+            .unwrap()
+            .insert("a中b");
+        let source = make_registered_buffer_marker(
+            &mut context.edit.buffers,
+            source_buffer,
+            LispCharPos1::new(2),
+            true,
+        );
+        let copied = actual_fn(context, &[source]).expect("registered marker source copy");
+        let typed = actual_fn(context, &[source, Value::T]).expect("registered typed marker copy");
+        assert_ne!(copied.bits(), source.bits());
+        assert_ne!(typed.bits(), source.bits());
+        assert_ne!(typed.bits(), copied.bits());
+        assert_eq!(
+            marker_logical_fields(&copied),
+            Some((Some(source_buffer), Some(LispCharPos1::new(2)), false)),
+            "an omitted insertion type is nil, not inherited from the source"
+        );
+        assert_eq!(
+            marker_logical_fields(&typed),
+            Some((Some(source_buffer), Some(LispCharPos1::new(2)), true))
+        );
+        // All three marker objects must be on the actual source buffer's chain.
+        let buffer = context.edit.buffers.get_mut(source_buffer).unwrap();
+        buffer.goto_emacs_byte_pos(EmacsBytePos::new(1));
+        buffer.insert("X");
+        assert_eq!(
+            marker_logical_fields(&source).unwrap().1,
+            Some(LispCharPos1::new(3))
+        );
+        assert_eq!(
+            marker_logical_fields(&copied).unwrap().1,
+            Some(LispCharPos1::new(2))
+        );
+        assert_eq!(
+            marker_logical_fields(&typed).unwrap().1,
+            Some(LispCharPos1::new(3))
+        );
+
+        assert_eq!(context.edit.buffers.current_buffer_id(), Some(current));
+        let full_end = context.edit.buffers.get(current).unwrap().z_lisp_char_pos();
+        let numeric = actual_fn(context, &[Value::fixnum(Value::MOST_POSITIVE_FIXNUM)])
+            .expect("registered numeric copy in the current buffer");
+        assert_eq!(
+            marker_logical_fields(&numeric),
+            Some((Some(current), Some(full_end), false))
+        );
+    }
+
+    macro_rules! same_subr_entry {
+        ($expected:expr, $actual:expr) => {{
+            use crate::emacs_core::eval::subr_abi::SubrFn;
+            match ($expected.function(), $actual.function()) {
+                (Some(SubrFn::Many(a)), Some(SubrFn::Many(b))) => a as usize == b as usize,
+                (Some(SubrFn::ManyNoContext(a)), Some(SubrFn::ManyNoContext(b))) => {
+                    a as usize == b as usize
+                }
+                (Some(SubrFn::ManySlice(a)), Some(SubrFn::ManySlice(b))) => {
+                    a as usize == b as usize
+                }
+                (Some(SubrFn::A0(a)), Some(SubrFn::A0(b))) => a as usize == b as usize,
+                (Some(SubrFn::A1(a)), Some(SubrFn::A1(b))) => a as usize == b as usize,
+                (Some(SubrFn::A2(a)), Some(SubrFn::A2(b))) => a as usize == b as usize,
+                (Some(SubrFn::A3(a)), Some(SubrFn::A3(b))) => a as usize == b as usize,
+                (Some(SubrFn::A4(a)), Some(SubrFn::A4(b))) => a as usize == b as usize,
+                (Some(SubrFn::A5(a)), Some(SubrFn::A5(b))) => a as usize == b as usize,
+                (Some(SubrFn::A6(a)), Some(SubrFn::A6(b))) => a as usize == b as usize,
+                (Some(SubrFn::A7(a)), Some(SubrFn::A7(b))) => a as usize == b as usize,
+                (Some(SubrFn::A8(a)), Some(SubrFn::A8(b))) => a as usize == b as usize,
+                _ => false,
+            }
+        }};
+    }
+
+    macro_rules! same_registered_subr_entry {
+        ($expected:expr, $actual:expr) => {{
+            use crate::emacs_core::eval::subr_abi::SubrFn;
+            match ($expected.function(), $actual.function) {
+                (Some(SubrFn::Many(a)), Some(SubrFn::Many(b))) => a as usize == b as usize,
+                (Some(SubrFn::ManyNoContext(a)), Some(SubrFn::ManyNoContext(b))) => {
+                    a as usize == b as usize
+                }
+                (Some(SubrFn::ManySlice(a)), Some(SubrFn::ManySlice(b))) => {
+                    a as usize == b as usize
+                }
+                (Some(SubrFn::A0(a)), Some(SubrFn::A0(b))) => a as usize == b as usize,
+                (Some(SubrFn::A1(a)), Some(SubrFn::A1(b))) => a as usize == b as usize,
+                (Some(SubrFn::A2(a)), Some(SubrFn::A2(b))) => a as usize == b as usize,
+                (Some(SubrFn::A3(a)), Some(SubrFn::A3(b))) => a as usize == b as usize,
+                (Some(SubrFn::A4(a)), Some(SubrFn::A4(b))) => a as usize == b as usize,
+                (Some(SubrFn::A5(a)), Some(SubrFn::A5(b))) => a as usize == b as usize,
+                (Some(SubrFn::A6(a)), Some(SubrFn::A6(b))) => a as usize == b as usize,
+                (Some(SubrFn::A7(a)), Some(SubrFn::A7(b))) => a as usize == b as usize,
+                (Some(SubrFn::A8(a)), Some(SubrFn::A8(b))) => a as usize == b as usize,
+                _ => false,
+            }
+        }};
+    }
+
+    #[test]
+    fn unit_sleep_for_uses_canonical_descriptor_and_registered_entry() {
+        use crate::emacs_core::builtins::misc_eval::SLEEP_FOR_SUBR;
+        use crate::emacs_core::subr::{CommandDefault, NoEvalPolicy, SubrArity, no_eval_policy};
+        use neovm_value::intern::intern;
+        use neovm_value::value::Value;
+
+        let expected = SLEEP_FOR_SUBR;
+        let descriptor = misc_family_subr("sleep-for").expect("real unit sleep-for descriptor");
+        assert_eq!(expected.name(), "sleep-for");
+        assert_eq!(descriptor.name(), "sleep-for");
+        assert_eq!(descriptor.arity(), expected.arity());
+        assert_eq!(expected.arity(), SubrArity::new(1, Some(2)));
+        assert!(
+            same_subr_entry!(expected, descriptor),
+            "unit family does not copy the canonical sleep-for static"
+        );
+        assert_eq!(descriptor.dispatch_kind(), expected.dispatch_kind());
+        assert_eq!(
+            expected.dispatch_kind(),
+            neovm_value::tagged::header::SubrDispatchKind::Builtin
+        );
+        assert!(descriptor.interactive_spec().is_none());
+        assert_eq!(descriptor.no_eval_policy(), expected.no_eval_policy());
+        assert_eq!(expected.no_eval_policy(), NoEvalPolicy::Native);
+        assert!(descriptor.leaf_spec().is_none());
+        assert_eq!(expected.command_default(), CommandDefault::Enabled);
+
+        let mut context = Context::new(unit_runtime());
+        let id = intern("sleep-for");
+        let actual = crate::emacs_core::eval::lookup_global_subr_entry(id)
+            .expect("registered unit sleep-for");
+        assert!(
+            same_registered_subr_entry!(expected, actual),
+            "registered entry is not the canonical sleep-for static"
+        );
+        assert_eq!((actual.min_args, actual.max_args), (1, Some(2)));
+        assert_eq!(actual.dispatch_kind, expected.dispatch_kind());
+        assert!(actual.interactive_spec.is_none());
+        assert_eq!(no_eval_policy(id), NoEvalPolicy::Native);
+        assert!(crate::emacs_core::subr::leaf::subr_leaf(id).is_none());
+
+        assert_eq!(
+            context.eval_str("(sleep-for 0)").expect("zero sleep"),
+            Value::NIL
+        );
+        assert!(
+            context.eval_str("(sleep-for \"x\")").is_err(),
+            "sleep-for rejects a non-number"
+        );
+        let started = std::time::Instant::now();
+        assert_eq!(
+            context.eval_str("(sleep-for 0.02)").expect("short sleep"),
+            Value::NIL
+        );
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(10),
+            "the eval-only wait did not wait: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn unit_accept_process_output_is_the_exact_timeout_path() {
+        use neovm_value::value::Value;
+
+        let mut context = Context::new(unit_runtime());
+        assert!(
+            context.processes().list_processes().is_empty(),
+            "the accepted unit premise is an empty process table"
+        );
+        assert_eq!(
+            context
+                .eval_str("(accept-process-output nil 0)")
+                .expect("zero-timeout accept"),
+            Value::NIL
+        );
+        let started = std::time::Instant::now();
+        assert_eq!(
+            context
+                .eval_str("(accept-process-output nil 0.02)")
+                .expect("short-timeout accept"),
+            Value::NIL
+        );
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(10),
+            "the unit accept timeout did not wait: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            context
+                .eval_str("(accept-process-output nil \"x\")")
+                .is_err(),
+            "a non-number timeout is refused"
+        );
+    }
+
+    #[test]
+    fn unit_set_char_table_range_uses_canonical_descriptor_and_registered_entry() {
+        use crate::emacs_core::builtins::misc_eval::SET_CHAR_TABLE_RANGE_SUBR;
+        use crate::emacs_core::eval::data::window_state::current_char_table_layout_revision;
+        use crate::emacs_core::eval::subr_abi::SubrFn;
+        use crate::emacs_core::subr::{CommandDefault, NoEvalPolicy, SubrArity, no_eval_policy};
+        use neovm_value::chartab::{char_table_default, ct_ref, make_char_table_value};
+        use neovm_value::intern::intern;
+        use neovm_value::value::{Value, char_table_write_tick};
+        let expected = SET_CHAR_TABLE_RANGE_SUBR;
+        let descriptor = misc_family_subr("set-char-table-range")
+            .expect("unit uses production range descriptor");
+        assert_eq!(descriptor.name(), expected.name());
+        assert_eq!(descriptor.arity(), expected.arity());
+        assert_eq!(descriptor.dispatch_kind(), expected.dispatch_kind());
+        assert!(descriptor.interactive_spec().is_none());
+        assert_eq!(descriptor.no_eval_policy(), expected.no_eval_policy());
+        assert_eq!(descriptor.command_default(), expected.command_default());
+        assert!(descriptor.leaf_spec().is_none());
+        let (Some(SubrFn::Many(expected_fn)), Some(SubrFn::Many(descriptor_fn))) =
+            (expected.function(), descriptor.function())
+        else {
+            panic!("range setter retains ContextVec ABI");
+        };
+        assert!(std::ptr::fn_addr_eq(descriptor_fn, expected_fn));
+        let mut context = Context::new(unit_runtime());
+        let id = intern("set-char-table-range");
+        let actual = crate::emacs_core::eval::lookup_global_subr_entry(id)
+            .expect("registered unit range setter");
+        let Some(SubrFn::Many(actual_fn)) = actual.function else {
+            panic!("registered range setter retains ContextVec ABI");
+        };
+        assert!(
+            std::ptr::fn_addr_eq(actual_fn, expected_fn),
+            "actual={actual_fn:p} expected={expected_fn:p} delta={:#x}",
+            (actual_fn as usize).abs_diff(expected_fn as usize)
+        );
+        let context = &mut context;
+        assert_eq!(expected.name(), "set-char-table-range");
+        assert_eq!(expected.arity(), SubrArity::new(3, Some(3)));
+        assert_eq!(
+            expected.dispatch_kind(),
+            neovm_value::tagged::header::SubrDispatchKind::Builtin
+        );
+        assert_eq!(
+            (actual.min_args, actual.max_args),
+            (expected.arity().min(), expected.arity().max())
+        );
+        assert_eq!(actual.dispatch_kind, expected.dispatch_kind());
+        assert!(expected.interactive_spec().is_none());
+        assert!(actual.interactive_spec.is_none());
+        assert_eq!(no_eval_policy(id), expected.no_eval_policy());
+        assert_eq!(expected.no_eval_policy(), NoEvalPolicy::Native);
+        assert_eq!(expected.command_default(), CommandDefault::Enabled);
+        assert!(
+            context
+                .obarray_view()
+                .get_property("set-char-table-range", "disabled")
+                .is_none_or(|value| value.is_nil())
+        );
+        assert!(expected.leaf_spec().is_none());
+        assert!(crate::emacs_core::subr::leaf::subr_leaf(id).is_none());
+        // These direct lower calls allocate without evaluator safepoints.
+        let table = make_char_table_value(Value::symbol("round4-range-purpose"), Value::fixnum(1));
+        let before_tick = char_table_write_tick();
+        let before_layout = current_char_table_layout_revision();
+        assert_eq!(
+            actual_fn(context, vec![table, Value::NIL, Value::fixnum(42)]).unwrap(),
+            Value::fixnum(42)
+        );
+        assert_eq!(char_table_default(&table), Value::fixnum(42));
+        assert_ne!(char_table_write_tick(), before_tick);
+        assert_ne!(current_char_table_layout_revision(), before_layout);
+        assert_eq!(
+            actual_fn(context, vec![table, Value::T, Value::fixnum(7)]).unwrap(),
+            Value::fixnum(7)
+        );
+        assert_eq!(
+            char_table_default(&table),
+            Value::fixnum(42),
+            "t retains the default slot"
+        );
+        assert_eq!(ct_ref(&table, 65), Value::fixnum(7));
+        assert_eq!(ct_ref(&table, 0x3f_ffff), Value::fixnum(7));
+        assert_eq!(
+            actual_fn(
+                context,
+                vec![table, Value::fixnum(0x4e2d), Value::fixnum(9)]
+            )
+            .unwrap(),
+            Value::fixnum(9)
+        );
+        assert_eq!(ct_ref(&table, 0x4e2d), Value::fixnum(9));
+
+        let payload = Value::vector(vec![Value::fixnum(17)]);
+        let range = Value::cons(Value::fixnum(126), Value::fixnum(129));
+        let returned = actual_fn(context, vec![table, range, payload]).unwrap();
+        assert_eq!(returned.bits(), payload.bits());
+        for ch in 126..=129 {
+            assert_eq!(ct_ref(&table, ch).bits(), payload.bits());
+        }
+        assert_eq!(ct_ref(&table, 125), Value::fixnum(7));
+        assert_eq!(ct_ref(&table, 130), Value::fixnum(7));
+        let reverse = Value::cons(Value::fixnum(90), Value::fixnum(65));
+        assert_eq!(
+            actual_fn(context, vec![table, reverse, Value::fixnum(10)]).unwrap(),
+            Value::fixnum(10)
+        );
+        assert_eq!(ct_ref(&table, 65), Value::fixnum(7));
+
+        let tick = char_table_write_tick();
+        let error = actual_fn(context, vec![]).unwrap_err();
+        let signal = error.as_signal().expect("arity signal");
+        assert_eq!(signal.symbol, intern("wrong-number-of-arguments"));
+        assert_eq!(
+            signal.data,
+            vec![Value::symbol("set-char-table-range"), Value::fixnum(0)]
+        );
+        assert_eq!(
+            char_table_write_tick(),
+            tick,
+            "arity errors precede the write tick"
+        );
+
+        let bad_table = Value::fixnum(9);
+        let bad_range = Value::string("invalid");
+        let tick = char_table_write_tick();
+        let layout = current_char_table_layout_revision();
+        let error = actual_fn(context, vec![bad_table, bad_range, Value::NIL]).unwrap_err();
+        let signal = error.as_signal().expect("table validation signal");
+        assert_eq!(signal.symbol, intern("wrong-type-argument"));
+        assert_eq!(signal.data, vec![Value::symbol("char-table-p"), bad_table]);
+        assert_ne!(
+            char_table_write_tick(),
+            tick,
+            "the original error-side tick is retained"
+        );
+        assert_eq!(current_char_table_layout_revision(), layout);
+
+        for (car, cdr, offending) in [
+            (Value::fixnum(-1), Value::fixnum(65), Value::fixnum(-1)),
+            (Value::fixnum(65), bad_range, bad_range),
+        ] {
+            let pair = Value::cons(car, cdr);
+            let layout = current_char_table_layout_revision();
+            let error = actual_fn(context, vec![table, pair, Value::NIL]).unwrap_err();
+            let signal = error.as_signal().expect("endpoint validation signal");
+            assert_eq!(signal.symbol, intern("wrong-type-argument"));
+            assert_eq!(signal.data, vec![Value::symbol("characterp"), offending]);
+            assert_eq!(current_char_table_layout_revision(), layout);
+        }
+
+        // Exercise the real TextHost variable view, not the no-view style helper.
+        let previous_style = context
+            .variables()
+            .value_by_name("text-quoting-style")
+            .unwrap_or(Value::NIL);
+        for (style, message) in [
+            ("grave", "Invalid RANGE argument to `set-char-table-range'"),
+            (
+                "straight",
+                "Invalid RANGE argument to 'set-char-table-range'",
+            ),
+            (
+                "curve",
+                "Invalid RANGE argument to \u{2018}set-char-table-range\u{2019}",
+            ),
+        ] {
+            context.set_variable("text-quoting-style", Value::symbol(style));
+            let table = make_char_table_value(Value::NIL, Value::NIL);
+            for bad in [Value::fixnum(-1), Value::string("invalid")] {
+                let layout = current_char_table_layout_revision();
+                let error = actual_fn(context, vec![table, bad, Value::NIL]).unwrap_err();
+                let signal = error.as_signal().expect("invalid-range signal");
+                assert_eq!(signal.symbol, intern("error"));
+                assert_eq!(signal.data.len(), 1);
+                assert_eq!(signal.data[0].as_utf8_str(), Some(message));
+                assert_eq!(current_char_table_layout_revision(), layout);
+            }
+        }
+        context.set_variable("text-quoting-style", previous_style);
+    }
+
+    /// String subrs whose bodies live in this crate. The unit runtime binds
+    /// the same entry shape production registers in `subrs.rs`.
+    fn strings_family_subr(name: &str) -> Option<crate::emacs_core::subr::SubrSpec> {
+        use crate::emacs_core::builtins::{builtin_concat_slice, builtin_unibyte_string};
+        use crate::emacs_core::subr::{NativeFn, SubrArity, SubrSpec};
+        use neovm_value::error::EvalResult;
+        use neovm_value::value::Value;
+
+        fn bind_concat(_ctx: &mut Context, args: &[Value]) -> EvalResult {
+            builtin_concat_slice(args)
+        }
+        fn bind_unibyte_string(_ctx: &mut Context, args: Vec<Value>) -> EvalResult {
+            builtin_unibyte_string(args)
+        }
+
+        Some(match name {
+            "substring" => crate::emacs_core::builtins::strings::SUBSTRING_SUBR,
+            "number-to-string" => crate::emacs_core::builtins::strings::NUMBER_TO_STRING_SUBR,
+            "string-to-multibyte" => crate::emacs_core::builtins::strings::STRING_TO_MULTIBYTE_SUBR,
+            "base64-encode-string" => {
+                crate::emacs_core::builtins::strings::BASE64_ENCODE_STRING_SUBR
+            }
+            "concat" => SubrSpec::new(
+                "concat",
+                NativeFn::ContextSlice(bind_concat),
+                SubrArity::new(0, None),
+            ),
+            "unibyte-string" => SubrSpec::new(
+                "unibyte-string",
+                NativeFn::ContextVec(bind_unibyte_string),
+                SubrArity::new(0, None),
+            ),
+            _ => return None,
+        })
+    }
+
+    #[test]
+    fn unit_substring_uses_canonical_descriptor_and_registered_entry() {
+        use crate::emacs_core::builtins::strings::SUBSTRING_SUBR;
+        use crate::emacs_core::eval::subr_abi::SubrFn;
+        use crate::emacs_core::subr::{CommandDefault, NoEvalPolicy, SubrArity, no_eval_policy};
+        use neovm_value::intern::intern;
+        use neovm_value::value::Value;
+        let mut context = Context::new(unit_runtime());
+        let expected = SUBSTRING_SUBR;
+        let selected = strings_family_subr("substring").expect("real unit substring descriptor");
+        let id = intern("substring");
+        let actual =
+            crate::emacs_core::eval::lookup_global_subr_entry(id).expect("installed substring");
+        let (
+            Some(SubrFn::ManySlice(expected_fn)),
+            Some(SubrFn::ManySlice(selected_fn)),
+            Some(SubrFn::ManySlice(actual_fn)),
+        ) = (expected.function(), selected.function(), actual.function)
+        else {
+            panic!("substring retains ContextSlice");
+        };
+        assert!(std::ptr::fn_addr_eq(selected_fn, expected_fn));
+        assert!(std::ptr::fn_addr_eq(actual_fn, expected_fn));
+        assert_eq!(expected.name(), "substring");
+        assert_eq!(selected.name(), expected.name());
+        assert_eq!(expected.arity(), SubrArity::new(1, Some(3)));
+        assert_eq!(selected.arity(), expected.arity());
+        assert_eq!((actual.min_args, actual.max_args), (1, Some(3)));
+        assert_eq!(selected.dispatch_kind(), expected.dispatch_kind());
+        assert_eq!(actual.dispatch_kind, expected.dispatch_kind());
+        assert!(expected.interactive_spec().is_none());
+        assert!(selected.interactive_spec().is_none());
+        assert!(actual.interactive_spec.is_none());
+        assert_eq!(selected.no_eval_policy(), expected.no_eval_policy());
+        assert_eq!(no_eval_policy(id), expected.no_eval_policy());
+        assert_eq!(expected.no_eval_policy(), NoEvalPolicy::Native);
+        assert_eq!(expected.command_default(), CommandDefault::Enabled);
+        assert_eq!(selected.command_default(), expected.command_default());
+        assert!(
+            context
+                .obarray_view()
+                .get_property("substring", "disabled")
+                .unwrap_or(Value::NIL)
+                .is_nil()
+        );
+        assert!(expected.leaf_spec().is_none());
+        assert!(selected.leaf_spec().is_none());
+        assert!(crate::emacs_core::subr::leaf::subr_leaf(id).is_none());
+        let result = actual_fn(&mut context, &[Value::string("abc"), Value::fixnum(1)]).unwrap();
+        assert_eq!(result.as_lisp_string().unwrap().as_bytes(), b"bc");
+    }
+
+    #[test]
+    fn unit_substring_runs_registered_string_vector_and_property_body() {
+        let mut runtime = Context::new(unit_runtime());
+        let context = &mut runtime;
+        let call = |context: &mut Context, args: Vec<neovm_value::value::Value>| {
+            context.apply(neovm_value::value::Value::symbol("substring"), args)
+        };
+        use neovm_value::error::FlowRef;
+        use neovm_value::heap_types::LispString;
+        use neovm_value::value::Value;
+
+        let multi = Value::string("aλb");
+        let result = call(context, vec![multi, Value::fixnum(1), Value::fixnum(2)]).unwrap();
+        assert_eq!(result.as_lisp_string().unwrap().as_bytes(), "λ".as_bytes());
+        assert!(result.as_lisp_string().unwrap().is_multibyte());
+
+        let raw = Value::heap_string(LispString::from_unibyte(vec![0xff, b'a', 0xfe]));
+        let result = call(context, vec![raw, Value::fixnum(0), Value::fixnum(1)]).unwrap();
+        assert_eq!(result.as_lisp_string().unwrap().as_bytes(), &[0xff]);
+        assert!(!result.as_lisp_string().unwrap().is_multibyte());
+
+        let vector = Value::vector(vec![Value::fixnum(1), Value::fixnum(2), Value::fixnum(3)]);
+        let result = call(context, vec![vector, Value::fixnum(-2), Value::NIL]).unwrap();
+        let elements = result.as_vector_data().expect("substring vector result");
+        assert_eq!(elements.len(), 2);
+        assert_eq!(elements[0], Value::fixnum(2));
+        assert_eq!(elements[1], Value::fixnum(3));
+        assert!(!neovm_value::value::eq_value(&result, &vector));
+
+        let source = Value::string("abcd");
+        let face = Value::symbol("face");
+        let bold = Value::symbol("bold");
+        let mut properties = neovm_edit::buffer::text_props::TextPropertyTable::new();
+        assert!(properties.put_property_in_char_range(
+            neovm_edit::buffer::CharRange::from_usize(1, 3),
+            face,
+            bold,
+        ));
+        neovm_value::value::set_string_text_properties_table_for_value(source, properties);
+        let result = call(context, vec![source, Value::fixnum(1), Value::fixnum(3)]).unwrap();
+        assert_eq!(result.as_lisp_string().unwrap().as_bytes(), b"bc");
+        let properties = neovm_value::value::get_string_text_properties_table_for_value(result)
+            .expect("substring copies string properties");
+        let intervals = properties.intervals_snapshot();
+        assert_eq!(intervals.len(), 1);
+        assert_eq!((intervals[0].start, intervals[0].end), (0, 2));
+        assert_eq!(intervals[0].properties.get(&face), Some(&bold));
+        let copied = call(context, vec![source]).unwrap();
+        assert!(!neovm_value::value::eq_value(&copied, &source));
+        assert_eq!(copied.as_lisp_string().unwrap().as_bytes(), b"abcd");
+
+        let error = call(context, vec![source, Value::fixnum(2), Value::fixnum(1)])
+            .expect_err("substring rejects reversed bounds");
+        let FlowRef::Signal(signal) = error.kind() else {
+            panic!("bounds error is a signal");
+        };
+        assert_eq!(
+            signal.symbol,
+            neovm_value::intern::intern("args-out-of-range")
+        );
+        assert_eq!(
+            signal.data,
+            vec![source, Value::fixnum(2), Value::fixnum(1)]
+        );
+    }
+
+    #[test]
+    fn unit_number_to_string_uses_canonical_descriptor_and_registered_entry() {
+        use crate::emacs_core::builtins::strings::NUMBER_TO_STRING_SUBR;
+        use crate::emacs_core::eval::subr_abi::SubrFn;
+        use crate::emacs_core::subr::{CommandDefault, NoEvalPolicy, SubrArity, no_eval_policy};
+        let expected = NUMBER_TO_STRING_SUBR;
+        let actual =
+            strings_family_subr("number-to-string").expect("real unit number-to-string descriptor");
+        assert_eq!(actual.name(), expected.name());
+        assert_eq!(expected.name(), "number-to-string");
+        assert_eq!(actual.name(), "number-to-string");
+        assert_eq!(actual.arity(), expected.arity());
+        assert_eq!(actual.arity(), SubrArity::new(1, Some(1)));
+        assert_eq!(actual.dispatch_kind(), expected.dispatch_kind());
+        assert!(actual.interactive_spec().is_none());
+        assert!(expected.interactive_spec().is_none());
+        assert_eq!(actual.no_eval_policy(), expected.no_eval_policy());
+        assert_eq!(actual.no_eval_policy(), NoEvalPolicy::Native);
+        assert_eq!(actual.command_default(), expected.command_default());
+        assert_eq!(expected.command_default(), CommandDefault::Enabled);
+        assert!(actual.leaf_spec().is_none());
+        assert!(expected.leaf_spec().is_none());
+        let Some(SubrFn::Many(expected_fn)) = expected.function() else {
+            panic!("ContextVec ABI");
+        };
+        let Some(SubrFn::Many(actual_fn)) = actual.function() else {
+            panic!("unit ContextVec ABI");
+        };
+        assert!(std::ptr::fn_addr_eq(actual_fn, expected_fn));
+
+        let mut context = Context::new(unit_runtime());
+        let entry = crate::emacs_core::eval::lookup_global_subr_entry(neovm_value::intern::intern(
+            "number-to-string",
+        ))
+        .expect("registered unit number-to-string");
+        let Some(SubrFn::Many(registered_fn)) = entry.function else {
+            panic!("registered ContextVec ABI");
+        };
+        assert!(std::ptr::fn_addr_eq(registered_fn, expected_fn));
+        assert_eq!(
+            (entry.min_args, entry.max_args),
+            (expected.arity().min(), expected.arity().max())
+        );
+        assert_eq!(entry.dispatch_kind, expected.dispatch_kind());
+        assert!(entry.interactive_spec.is_none());
+        let id = neovm_value::intern::intern(expected.name());
+        assert_eq!(no_eval_policy(id), expected.no_eval_policy());
+        assert!(crate::emacs_core::subr::leaf::subr_leaf(id).is_none());
+        assert!(
+            context
+                .obarray_view()
+                .get_property("number-to-string", "disabled")
+                .unwrap_or(Value::NIL)
+                .is_nil()
+        );
+        let result = registered_fn(&mut context, vec![Value::fixnum(17)]).unwrap();
+        assert_eq!(result.as_lisp_string().unwrap().as_bytes(), b"17");
+    }
+
+    #[test]
+    fn unit_number_to_string_reaches_numeric_and_formatting_body() {
+        use neovm_value::error::FlowRef;
+        let mut context = Context::new(unit_runtime());
+        for (source, expected) in [
+            ("(number-to-string -42)", "-42"),
+            ("(number-to-string 1.25)", "1.25"),
+            (
+                "(number-to-string 18446744073709551616)",
+                "18446744073709551616",
+            ),
+            (
+                "(let ((float-output-format \"%.2f\")) (number-to-string 1.23456789))",
+                "1.23",
+            ),
+            (
+                "(let ((float-output-format \"%.99f\")) (number-to-string 1.25))",
+                "1.25",
+            ),
+        ] {
+            let result = context.eval_str(source).expect(source);
+            let string = result.as_lisp_string().expect("number-to-string result");
+            assert_eq!(string.as_bytes(), expected.as_bytes());
+            assert!(!string.is_multibyte());
+        }
+        let error = context
+            .eval_str("(number-to-string nil)")
+            .expect_err("number-to-string rejects a non-number");
+        let error = neovm_value::error::flow_from_eval_error(error);
+        let FlowRef::Signal(signal) = error.kind() else {
+            panic!("number-to-string wrong type is a signal");
+        };
+        assert_eq!(
+            signal.symbol,
+            neovm_value::intern::intern("wrong-type-argument")
+        );
+        assert_eq!(signal.data, vec![Value::symbol("numberp"), Value::NIL]);
+    }
+
+    #[test]
+    fn unit_string_to_multibyte_uses_canonical_descriptor_and_registered_entry() {
+        use crate::emacs_core::builtins::strings::STRING_TO_MULTIBYTE_SUBR;
+        use crate::emacs_core::eval::subr_abi::SubrFn;
+        use crate::emacs_core::subr::{CommandDefault, NoEvalPolicy, SubrArity, no_eval_policy};
+        use neovm_value::heap_types::LispString;
+        let expected = STRING_TO_MULTIBYTE_SUBR;
+        let actual = strings_family_subr("string-to-multibyte")
+            .expect("real unit string-to-multibyte descriptor");
+        assert_eq!(actual.name(), expected.name());
+        assert_eq!(expected.name(), "string-to-multibyte");
+        assert_eq!(actual.name(), "string-to-multibyte");
+        assert_eq!(actual.arity(), expected.arity());
+        assert_eq!(actual.arity(), SubrArity::new(1, Some(1)));
+        assert_eq!(actual.dispatch_kind(), expected.dispatch_kind());
+        assert!(actual.interactive_spec().is_none());
+        assert!(expected.interactive_spec().is_none());
+        assert_eq!(actual.no_eval_policy(), expected.no_eval_policy());
+        assert_eq!(actual.no_eval_policy(), NoEvalPolicy::Native);
+        assert_eq!(actual.command_default(), expected.command_default());
+        assert_eq!(expected.command_default(), CommandDefault::Enabled);
+        assert_eq!(actual.command_default(), CommandDefault::Enabled);
+        assert!(actual.leaf_spec().is_none());
+        assert!(expected.leaf_spec().is_none());
+        let Some(SubrFn::Many(expected_fn)) = expected.function() else {
+            panic!("ContextVec ABI");
+        };
+        let Some(SubrFn::Many(actual_fn)) = actual.function() else {
+            panic!("unit ContextVec ABI");
+        };
+        assert!(std::ptr::fn_addr_eq(actual_fn, expected_fn));
+
+        let mut context = Context::new(unit_runtime());
+        let entry = crate::emacs_core::eval::lookup_global_subr_entry(neovm_value::intern::intern(
+            "string-to-multibyte",
+        ))
+        .expect("registered unit string-to-multibyte");
+        let Some(SubrFn::Many(registered_fn)) = entry.function else {
+            panic!("registered ContextVec ABI");
+        };
+        assert!(std::ptr::fn_addr_eq(registered_fn, expected_fn));
+        assert_eq!(
+            (entry.min_args, entry.max_args),
+            (expected.arity().min(), expected.arity().max())
+        );
+        assert_eq!(entry.dispatch_kind, expected.dispatch_kind());
+        assert!(entry.interactive_spec.is_none());
+        let id = neovm_value::intern::intern(expected.name());
+        assert_eq!(no_eval_policy(id), expected.no_eval_policy());
+        assert!(crate::emacs_core::subr::leaf::subr_leaf(id).is_none());
+        assert!(
+            context
+                .obarray_view()
+                .get_property("string-to-multibyte", "disabled")
+                .unwrap_or(Value::NIL)
+                .is_nil()
+        );
+
+        let unicode = Value::string("λ🙂");
+        let unchanged = registered_fn(&mut context, vec![unicode]).unwrap();
+        assert_eq!(unchanged.bits(), unicode.bits());
+        let byte_cases: [(&[u8], &[u8]); 4] = [
+            (b"", b""),
+            (b"ASCII", b"ASCII"),
+            (&[0x80, 0xff], &[0xc0, 0x80, 0xc1, 0xbf]),
+            (&[0xc3, 0xa9], &[0xc1, 0x83, 0xc0, 0xa9]),
+        ];
+        for (bytes, expected_bytes) in byte_cases {
+            let input = Value::heap_string(LispString::from_unibyte_slice(bytes));
+            let converted = registered_fn(&mut context, vec![input]).unwrap();
+            assert_ne!(converted.bits(), input.bits());
+            let string = converted.as_lisp_string().unwrap();
+            assert!(string.is_multibyte());
+            assert_eq!(string.as_bytes(), expected_bytes);
+        }
+    }
+
+    #[test]
+    fn unit_base64_encode_string_uses_canonical_registered_entry() {
+        use crate::emacs_core::builtins::strings::BASE64_ENCODE_STRING_SUBR;
+        use crate::emacs_core::eval::subr_abi::SubrFn;
+        use crate::emacs_core::subr::{CommandDefault, NoEvalPolicy, SubrArity};
+
+        let expected = BASE64_ENCODE_STRING_SUBR;
+        let bound = strings_family_subr("base64-encode-string").expect("unit base64 descriptor");
+        assert_eq!(expected.name(), "base64-encode-string");
+        assert_eq!(expected.arity(), SubrArity::new(1, Some(2)));
+        assert_eq!(bound.name(), expected.name());
+        assert_eq!(bound.arity(), expected.arity());
+        assert_eq!(bound.dispatch_kind(), expected.dispatch_kind());
+        assert!(bound.interactive_spec().is_none());
+        assert!(expected.interactive_spec().is_none());
+        assert_eq!(bound.no_eval_policy(), expected.no_eval_policy());
+        assert_eq!(expected.no_eval_policy(), NoEvalPolicy::Native);
+        assert_eq!(bound.command_default(), expected.command_default());
+        assert_eq!(expected.command_default(), CommandDefault::Enabled);
+        assert!(bound.leaf_spec().is_none());
+        assert!(expected.leaf_spec().is_none());
+        let (Some(SubrFn::Many(expected_fn)), Some(SubrFn::Many(bound_fn))) =
+            (expected.function(), bound.function())
+        else {
+            panic!("base64-encode-string retains ContextVec ABI");
+        };
+        assert!(std::ptr::fn_addr_eq(bound_fn, expected_fn));
+
+        let mut context = Context::new(unit_runtime());
+        let id = neovm_value::intern::intern("base64-encode-string");
+        let actual = crate::emacs_core::eval::lookup_global_subr_entry(id)
+            .expect("registered unit base64-encode-string");
+        let Some(SubrFn::Many(actual_fn)) = actual.function else {
+            panic!("registered ContextVec ABI");
+        };
+        assert!(std::ptr::fn_addr_eq(actual_fn, expected_fn));
+        assert_eq!((actual.min_args, actual.max_args), (1, Some(2)));
+        assert_eq!(actual.dispatch_kind, expected.dispatch_kind());
+        assert!(actual.interactive_spec.is_none());
+        assert_eq!(
+            crate::emacs_core::subr::no_eval_policy(id),
+            expected.no_eval_policy()
+        );
+        assert!(crate::emacs_core::subr::leaf::subr_leaf(id).is_none());
+        assert!(
+            context
+                .obarray_view()
+                .get_property("base64-encode-string", "disabled")
+                .unwrap_or(Value::NIL)
+                .is_nil()
+        );
+        let result = actual_fn(&mut context, vec![Value::string("abc"), Value::T])
+            .expect("unit base64 body");
+        assert_eq!(crate::emacs_core::print::print_value(&result), r#""YWJj""#);
+    }
+
+    /// Symbol and closure subrs whose bodies live in this crate. The unit
+    /// runtime binds the same entry shape production registers in `subrs.rs`.
+    fn symbols_family_subr(name: &str) -> Option<crate::emacs_core::subr::SubrSpec> {
+        use crate::emacs_core::builtins::{
+            builtin_make_byte_code, builtin_make_closure, builtin_obarray_make, builtin_record,
+        };
+        use crate::emacs_core::subr::{NativeFn, SubrArity, SubrSpec};
+        use neovm_value::error::EvalResult;
+        use neovm_value::value::Value;
+
+        fn bind_make_byte_code(_ctx: &mut Context, args: Vec<Value>) -> EvalResult {
+            builtin_make_byte_code(args)
+        }
+        fn bind_make_closure(_ctx: &mut Context, args: &[Value]) -> EvalResult {
+            builtin_make_closure(args)
+        }
+        fn bind_record(_ctx: &mut Context, args: Vec<Value>) -> EvalResult {
+            builtin_record(args)
+        }
+        fn bind_obarray_make(_ctx: &mut Context, args: Vec<Value>) -> EvalResult {
+            builtin_obarray_make(args)
+        }
+
+        Some(match name {
+            "make-byte-code" => SubrSpec::new(
+                "make-byte-code",
+                NativeFn::ContextVec(bind_make_byte_code),
+                SubrArity::new(4, None),
+            ),
+            "make-closure" => SubrSpec::new(
+                "make-closure",
+                NativeFn::ContextSlice(bind_make_closure),
+                SubrArity::new(1, None),
+            ),
+            "record" => SubrSpec::new(
+                "record",
+                NativeFn::ContextVec(bind_record),
+                SubrArity::new(1, None),
+            ),
+            "obarray-make" => SubrSpec::new(
+                "obarray-make",
+                NativeFn::ContextVec(bind_obarray_make),
+                SubrArity::new(0, Some(1)),
+            ),
+            _ => return None,
+        })
+    }
+
+    /// Arithmetic subrs whose bodies live in this crate. The unit runtime
+    /// binds the same entry shape production registers in `subrs.rs`.
+    fn arithmetic_family_subr(name: &str) -> Option<crate::emacs_core::subr::SubrSpec> {
+        use crate::emacs_core::builtins::{
+            builtin_ash_slice, builtin_div, builtin_expt, builtin_float, builtin_logand_slice,
+            builtin_mul,
+        };
+        use crate::emacs_core::subr::{NativeFn, SubrArity, SubrSpec};
+        use neovm_value::error::EvalResult;
+        use neovm_value::value::Value;
+
+        fn bind_mul(_ctx: &mut Context, args: &[Value]) -> EvalResult {
+            builtin_mul(args)
+        }
+        fn bind_div(_ctx: &mut Context, args: &[Value]) -> EvalResult {
+            builtin_div(args)
+        }
+        fn bind_expt(_ctx: &mut Context, args: Vec<Value>) -> EvalResult {
+            builtin_expt(args)
+        }
+        fn bind_logand(_ctx: &mut Context, args: &[Value]) -> EvalResult {
+            builtin_logand_slice(args)
+        }
+        fn bind_ash(_ctx: &mut Context, args: &[Value]) -> EvalResult {
+            builtin_ash_slice(args)
+        }
+        fn bind_float(_ctx: &mut Context, args: &[Value]) -> EvalResult {
+            builtin_float(args)
+        }
+
+        Some(match name {
+            "*" => SubrSpec::new(
+                "*",
+                NativeFn::ContextSlice(bind_mul),
+                SubrArity::new(0, None),
+            ),
+            "/" => SubrSpec::new(
+                "/",
+                NativeFn::ContextSlice(bind_div),
+                SubrArity::new(1, None),
+            ),
+            "expt" => SubrSpec::new(
+                "expt",
+                NativeFn::ContextVec(bind_expt),
+                SubrArity::new(2, Some(2)),
+            ),
+            "logand" => SubrSpec::new(
+                "logand",
+                NativeFn::ContextSlice(bind_logand),
+                SubrArity::new(0, None),
+            ),
+            "ash" => SubrSpec::new(
+                "ash",
+                NativeFn::ContextSlice(bind_ash),
+                SubrArity::new(2, Some(2)),
+            ),
+            "float" => SubrSpec::new(
+                "float",
+                NativeFn::ContextSlice(bind_float),
+                SubrArity::new(1, Some(1)),
+            ),
+            _ => return None,
+        })
+    }
+
+    #[test]
+    fn unit_buffer_line_statistics_uses_canonical_registered_entry() {
+        use crate::emacs_core::builtins::buffer_subrs::BUFFER_LINE_STATISTICS_SUBR;
+        use crate::emacs_core::eval::subr_abi::SubrFn;
+        use crate::emacs_core::subr::{CommandDefault, NoEvalPolicy, SubrArity};
+
+        let expected = BUFFER_LINE_STATISTICS_SUBR;
+        let bound =
+            buffer_family_subr("buffer-line-statistics").expect("unit statistics descriptor");
+        assert_eq!(expected.name(), "buffer-line-statistics");
+        assert_eq!(expected.arity(), SubrArity::new(0, Some(1)));
+        assert_eq!(bound.name(), expected.name());
+        assert_eq!(bound.arity(), expected.arity());
+        assert_eq!(bound.dispatch_kind(), expected.dispatch_kind());
+        assert!(bound.interactive_spec().is_none());
+        assert!(expected.interactive_spec().is_none());
+        assert_eq!(bound.no_eval_policy(), expected.no_eval_policy());
+        assert_eq!(expected.no_eval_policy(), NoEvalPolicy::Native);
+        assert_eq!(bound.command_default(), expected.command_default());
+        assert_eq!(expected.command_default(), CommandDefault::Enabled);
+        assert!(bound.leaf_spec().is_none());
+        assert!(expected.leaf_spec().is_none());
+        let (Some(SubrFn::Many(expected_fn)), Some(SubrFn::Many(bound_fn))) =
+            (expected.function(), bound.function())
+        else {
+            panic!("buffer-line-statistics retains ContextVec ABI");
+        };
+        assert!(std::ptr::fn_addr_eq(bound_fn, expected_fn));
+
+        let mut context = Context::new(unit_runtime());
+        let id = neovm_value::intern::intern("buffer-line-statistics");
+        let actual = crate::emacs_core::eval::lookup_global_subr_entry(id)
+            .expect("registered unit buffer-line-statistics");
+        let Some(SubrFn::Many(actual_fn)) = actual.function else {
+            panic!("registered ContextVec ABI");
+        };
+        assert!(std::ptr::fn_addr_eq(actual_fn, expected_fn));
+        assert_eq!((actual.min_args, actual.max_args), (0, Some(1)));
+        assert_eq!(actual.dispatch_kind, expected.dispatch_kind());
+        assert!(actual.interactive_spec.is_none());
+        assert_eq!(
+            crate::emacs_core::subr::no_eval_policy(id),
+            expected.no_eval_policy()
+        );
+        assert!(crate::emacs_core::subr::leaf::subr_leaf(id).is_none());
+        assert!(
+            context
+                .obarray_view()
+                .get_property("buffer-line-statistics", "disabled")
+                .unwrap_or(Value::NIL)
+                .is_nil()
+        );
+        context
+            .eval_str("(progn (erase-buffer) (insert \"a\\nbb\"))")
+            .expect("statistics fixture");
+        for args in [vec![], vec![Value::NIL]] {
+            let result = actual_fn(&mut context, args).expect("unit statistics body");
+            assert_eq!(crate::emacs_core::print::print_value(&result), "(2 2 1.5)");
+        }
+    }
+
+    /// Buffer subrs whose bodies live in `neovm-edit`. The unit runtime
+    /// binds the same entry shape production registers in `subrs.rs`.
+    fn buffer_family_subr(name: &str) -> Option<crate::emacs_core::subr::SubrSpec> {
+        use crate::emacs_core::builtins::goto_char_interactive_spec;
+        use crate::emacs_core::eval::interactive_registry::{
+            BuiltinInteractiveSpec, FORWARD_CHAR_INTERACTIVE_SPEC, WIDEN_INTERACTIVE_SPEC,
+        };
+        use crate::emacs_core::subr::{FixedMin1, FixedMin2, NativeFn, SubrArity, SubrSpec};
+        use neovm_edit::emacs_core::buffer::{
+            builtin_char_after_1, builtin_current_buffer_0, builtin_get_buffer,
+            builtin_get_buffer_create, builtin_get_file_buffer, builtin_goto_char_1,
+            builtin_insert, builtin_insert_byte, builtin_kill_all_local_variables,
+            builtin_narrow_to_region_2, builtin_ntake, builtin_point_0, builtin_point_max_0,
+            builtin_point_min_0, builtin_set_buffer_1, builtin_widen_0,
+        };
+        use neovm_edit::emacs_core::navigation::{builtin_bolp_0, builtin_forward_char_1};
+        use neovm_value::error::EvalResult;
+        use neovm_value::value::Value;
+
+        fn bind_get_buffer_create(ctx: &mut Context, args: Vec<Value>) -> EvalResult {
+            builtin_get_buffer_create(ctx, args)
+        }
+        fn bind_get_buffer(ctx: &mut Context, args: Vec<Value>) -> EvalResult {
+            builtin_get_buffer(&mut ctx.edit.buffers, args)
+        }
+        fn bind_get_file_buffer(ctx: &mut Context, args: Vec<Value>) -> EvalResult {
+            builtin_get_file_buffer(ctx, args)
+        }
+        fn bind_current_buffer(ctx: &mut Context) -> EvalResult {
+            builtin_current_buffer_0(&mut ctx.edit.buffers)
+        }
+        fn bind_set_buffer(ctx: &mut Context, arg: Value) -> EvalResult {
+            builtin_set_buffer_1(ctx, arg)
+        }
+        fn bind_char_after(ctx: &mut Context, arg: Value) -> EvalResult {
+            builtin_char_after_1(&mut ctx.edit.buffers, arg)
+        }
+        fn bind_bolp(ctx: &mut Context) -> EvalResult {
+            builtin_bolp_0(&ctx.edit.buffers)
+        }
+        fn bind_point(ctx: &mut Context) -> EvalResult {
+            builtin_point_0(&mut ctx.edit.buffers)
+        }
+        fn bind_point_min(ctx: &mut Context) -> EvalResult {
+            builtin_point_min_0(&mut ctx.edit.buffers)
+        }
+        fn bind_point_max(ctx: &mut Context) -> EvalResult {
+            builtin_point_max_0(&mut ctx.edit.buffers)
+        }
+        fn bind_goto_char(ctx: &mut Context, arg: Value) -> EvalResult {
+            builtin_goto_char_1(ctx, arg)
+        }
+        fn bind_insert(ctx: &mut Context, args: Vec<Value>) -> EvalResult {
+            builtin_insert(ctx, args)
+        }
+        fn bind_insert_byte(ctx: &mut Context, args: Vec<Value>) -> EvalResult {
+            builtin_insert_byte(ctx, args)
+        }
+        fn bind_kill_all_local_variables(ctx: &mut Context, args: Vec<Value>) -> EvalResult {
+            builtin_kill_all_local_variables(ctx, args)
+        }
+        fn bind_narrow_to_region(ctx: &mut Context, start: Value, end: Value) -> EvalResult {
+            builtin_narrow_to_region_2(ctx, start, end)
+        }
+        fn bind_ntake(_ctx: &mut Context, args: Vec<Value>) -> EvalResult {
+            builtin_ntake(args)
+        }
+
+        Some(match name {
+            "make-indirect-buffer" => {
+                crate::emacs_core::builtins::misc_eval::MAKE_INDIRECT_BUFFER_SUBR
+            }
+            "bufferp" => crate::emacs_core::builtins::types::BUFFERP_SUBR,
+            "buffer-line-statistics" => {
+                crate::emacs_core::builtins::buffer_subrs::BUFFER_LINE_STATISTICS_SUBR
+            }
+            "get-buffer-create" => SubrSpec::new(
+                "get-buffer-create",
+                NativeFn::ContextVec(bind_get_buffer_create),
+                SubrArity::new(1, Some(2)),
+            ),
+            "get-buffer" => SubrSpec::new(
+                "get-buffer",
+                NativeFn::ContextVec(bind_get_buffer),
+                SubrArity::new(1, Some(1)),
+            ),
+            "get-file-buffer" => SubrSpec::new(
+                "get-file-buffer",
+                NativeFn::ContextVec(bind_get_file_buffer),
+                SubrArity::new(1, Some(1)),
+            ),
+            "current-buffer" => SubrSpec::fixed0("current-buffer", bind_current_buffer),
+            "set-buffer" => SubrSpec::fixed1("set-buffer", bind_set_buffer, FixedMin1::One),
+            "char-after" => SubrSpec::fixed1("char-after", bind_char_after, FixedMin1::Zero),
+            "bolp" => SubrSpec::fixed0("bolp", bind_bolp),
+            "widen" => {
+                SubrSpec::fixed0("widen", builtin_widen_0).interactive(WIDEN_INTERACTIVE_SPEC)
+            }
+            "point" => SubrSpec::fixed0("point", bind_point),
+            "forward-char" => {
+                SubrSpec::fixed1("forward-char", builtin_forward_char_1, FixedMin1::Zero)
+                    .interactive(FORWARD_CHAR_INTERACTIVE_SPEC)
+            }
+            "point-min" => SubrSpec::fixed0("point-min", bind_point_min),
+            "point-max" => SubrSpec::fixed0("point-max", bind_point_max),
+            "goto-char" => SubrSpec::fixed1("goto-char", bind_goto_char, FixedMin1::One)
+                .interactive(BuiltinInteractiveSpec::Form(goto_char_interactive_spec)),
+            "insert" => SubrSpec::new(
+                "insert",
+                NativeFn::ContextVec(bind_insert),
+                SubrArity::new(0, None),
+            ),
+            "insert-byte" => SubrSpec::new(
+                "insert-byte",
+                NativeFn::ContextVec(bind_insert_byte),
+                SubrArity::new(2, Some(3)),
+            ),
+            "kill-all-local-variables" => SubrSpec::new(
+                "kill-all-local-variables",
+                NativeFn::ContextVec(bind_kill_all_local_variables),
+                SubrArity::new(0, Some(1)),
+            )
+            .requires_eval_state(),
+            "narrow-to-region" => {
+                SubrSpec::fixed2("narrow-to-region", bind_narrow_to_region, FixedMin2::Two)
+                    .interactive(BuiltinInteractiveSpec::String("r"))
+            }
+            "ntake" => SubrSpec::new(
+                "ntake",
+                NativeFn::ContextVec(bind_ntake),
+                SubrArity::new(2, Some(2)),
+            ),
+            _ => return None,
+        })
+    }
+
+    #[test]
+    fn unit_make_indirect_buffer_uses_canonical_descriptor_and_registered_entry() {
+        use crate::emacs_core::builtins::misc_eval::MAKE_INDIRECT_BUFFER_SUBR;
+        use crate::emacs_core::eval::interactive_registry::BuiltinInteractiveSpec;
+        use crate::emacs_core::eval::subr_abi::SubrFn;
+        use crate::emacs_core::subr::{CommandDefault, NoEvalPolicy, SubrArity, no_eval_policy};
+        use neovm_value::intern::intern;
+        use neovm_value::value::Value;
+        let mut context = Context::new(unit_runtime());
+        let expected = MAKE_INDIRECT_BUFFER_SUBR;
+        let selected =
+            buffer_family_subr("make-indirect-buffer").expect("real unit indirect descriptor");
+        let id = intern("make-indirect-buffer");
+        let actual = crate::emacs_core::eval::lookup_global_subr_entry(id)
+            .expect("installed indirect descriptor");
+        let (
+            Some(SubrFn::Many(expected_fn)),
+            Some(SubrFn::Many(selected_fn)),
+            Some(SubrFn::Many(actual_fn)),
+        ) = (expected.function(), selected.function(), actual.function)
+        else {
+            panic!("make-indirect-buffer retains ContextVec");
+        };
+        assert!(std::ptr::fn_addr_eq(selected_fn, expected_fn));
+        assert!(std::ptr::fn_addr_eq(actual_fn, expected_fn));
+        assert_eq!(expected.name(), "make-indirect-buffer");
+        assert_eq!(selected.name(), expected.name());
+        assert_eq!(expected.arity(), SubrArity::new(2, Some(4)));
+        assert_eq!(selected.arity(), expected.arity());
+        assert_eq!((actual.min_args, actual.max_args), (2, Some(4)));
+        assert_eq!(selected.dispatch_kind(), expected.dispatch_kind());
+        assert_eq!(actual.dispatch_kind, expected.dispatch_kind());
+        let (
+            Some(BuiltinInteractiveSpec::String(expected_prompt)),
+            Some(BuiltinInteractiveSpec::String(selected_prompt)),
+            Some(BuiltinInteractiveSpec::String(actual_prompt)),
+        ) = (
+            expected.interactive_spec(),
+            selected.interactive_spec(),
+            actual.interactive_spec,
+        )
+        else {
+            panic!("indirect descriptor retains its String interactive spec");
+        };
+        assert_eq!(
+            expected_prompt,
+            "bMake indirect buffer (to buffer): \nBName of indirect buffer: "
+        );
+        assert_eq!(selected_prompt, expected_prompt);
+        assert_eq!(actual_prompt, expected_prompt);
+        assert_eq!(selected.no_eval_policy(), expected.no_eval_policy());
+        assert_eq!(no_eval_policy(id), expected.no_eval_policy());
+        assert_eq!(expected.no_eval_policy(), NoEvalPolicy::RequiresEvalState);
+        assert_eq!(expected.command_default(), CommandDefault::Enabled);
+        assert_eq!(selected.command_default(), expected.command_default());
+        assert!(
+            context
+                .obarray_view()
+                .get_property("make-indirect-buffer", "disabled")
+                .unwrap_or(Value::NIL)
+                .is_nil()
+        );
+        assert!(expected.leaf_spec().is_none());
+        assert!(selected.leaf_spec().is_none());
+        assert!(crate::emacs_core::subr::leaf::subr_leaf(id).is_none());
+        let base_id = context
+            .buffer_manager_mut()
+            .create_buffer("*libeval-indirect-meta-base*");
+        let result = actual_fn(
+            &mut context,
+            vec![
+                Value::make_buffer(base_id),
+                Value::string("*libeval-indirect-meta-child*"),
+                Value::NIL,
+                Value::T,
+            ],
+        )
+        .unwrap();
+        assert!(result.is_buffer());
+    }
+
+    #[test]
+    fn unit_make_indirect_buffer_runs_registered_shared_state_and_hooks() {
+        let mut runtime = Context::new(unit_runtime());
+        let context = &mut runtime;
+        let call = |context: &mut Context, args: Vec<neovm_value::value::Value>| {
+            context.apply(
+                neovm_value::value::Value::symbol("make-indirect-buffer"),
+                args,
+            )
+        };
+        use neovm_edit::emacs_core::buffer::{
+            builtin_buffer_base_buffer, builtin_goto_char_1, builtin_point_0, builtin_set_buffer_1,
+        };
+        use neovm_value::error::FlowRef;
+        use neovm_value::value::Value;
+        let saved_current = context
+            .buffer_manager()
+            .current_buffer_id()
+            .expect("current buffer");
+        let base_id = context
+            .buffer_manager_mut()
+            .create_buffer("*libeval-indirect-base*");
+        let base = Value::make_buffer(base_id);
+        builtin_set_buffer_1(context, base).unwrap();
+        context
+            .buffer_manager_mut()
+            .insert_into_buffer(base_id, "abcd")
+            .expect("base text");
+        builtin_goto_char_1(context, Value::fixnum(2)).unwrap();
+        let indirect = call(
+            context,
+            vec![
+                base,
+                Value::string("*libeval-indirect-child*"),
+                Value::NIL,
+                Value::T,
+            ],
+        )
+        .unwrap();
+        let indirect_id = indirect.as_buffer_id().expect("indirect buffer result");
+        assert_eq!(context.buffer_manager().current_buffer_id(), Some(base_id));
+        assert_eq!(
+            builtin_buffer_base_buffer(context.buffer_manager_mut(), vec![indirect]).unwrap(),
+            base
+        );
+        assert!(
+            context
+                .buffer_manager()
+                .get(base_id)
+                .unwrap()
+                .shares_text_storage_with(context.buffer_manager().get(indirect_id).unwrap(),)
+        );
+        builtin_set_buffer_1(context, indirect).unwrap();
+        builtin_goto_char_1(context, Value::fixnum(4)).unwrap();
+        builtin_set_buffer_1(context, base).unwrap();
+        assert_eq!(
+            builtin_point_0(context.buffer_manager_mut()).unwrap(),
+            Value::fixnum(2)
+        );
+        builtin_goto_char_1(context, Value::fixnum(1)).unwrap();
+        context
+            .buffer_manager_mut()
+            .insert_into_buffer(base_id, "zz")
+            .expect("shared mutation");
+        assert_eq!(
+            context
+                .buffer_manager()
+                .get(indirect_id)
+                .unwrap()
+                .buffer_string(),
+            "zzabcd"
+        );
+        let second = call(
+            context,
+            vec![
+                indirect,
+                Value::string("*libeval-indirect-second*"),
+                Value::NIL,
+                Value::T,
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            builtin_buffer_base_buffer(context.buffer_manager_mut(), vec![second]).unwrap(),
+            base
+        );
+
+        context
+            .eval_str("(setq libeval-indirect-clone-current nil libeval-indirect-list-ran nil)")
+            .unwrap();
+        let cloned = context
+            .eval_str(
+                r#"(let ((clone-indirect-buffer-hook
+                 (list (lambda () (setq libeval-indirect-clone-current (current-buffer)))))
+                (buffer-list-update-hook
+                 (list (lambda () (setq libeval-indirect-list-ran t)))))
+             (make-indirect-buffer "*libeval-indirect-base*" "*libeval-indirect-clone*" t t))"#,
+            )
+            .unwrap();
+        assert_eq!(
+            context.eval_str("libeval-indirect-clone-current").unwrap(),
+            cloned
+        );
+        assert_eq!(
+            context.eval_str("libeval-indirect-list-ran").unwrap(),
+            Value::NIL
+        );
+        assert_eq!(context.buffer_manager().current_buffer_id(), Some(base_id));
+        context.eval_str(r#"(let ((buffer-list-update-hook
+                 (list (lambda () (setq libeval-indirect-list-ran t)))))
+             (make-indirect-buffer "*libeval-indirect-base*" "*libeval-indirect-listed*" nil nil))"#).unwrap();
+        assert_eq!(
+            context.eval_str("libeval-indirect-list-ran").unwrap(),
+            Value::T
+        );
+        assert_eq!(context.buffer_manager().current_buffer_id(), Some(base_id));
+
+        for name in ["", "*libeval-indirect-child*"] {
+            let error = call(
+                context,
+                vec![base, Value::string(name), Value::NIL, Value::T],
+            )
+            .expect_err("invalid name");
+            let FlowRef::Signal(signal) = error.kind() else {
+                panic!("name error is a signal");
+            };
+            assert_eq!(signal.symbol, neovm_value::intern::intern("error"));
+        }
+        builtin_set_buffer_1(context, Value::make_buffer(saved_current)).unwrap();
+    }
+
+    #[test]
+    fn unit_bufferp_uses_canonical_descriptor_and_registered_entry() {
+        use crate::emacs_core::builtins::types::BUFFERP_SUBR;
+        use crate::emacs_core::eval::subr_abi::SubrFn;
+        use crate::emacs_core::subr::{CommandDefault, NoEvalPolicy, SubrArity, no_eval_policy};
+        let expected = BUFFERP_SUBR;
+        let actual = buffer_family_subr("bufferp").expect("real unit bufferp descriptor");
+        assert_eq!(actual.name(), expected.name());
+        assert_eq!(expected.name(), "bufferp");
+        assert_eq!(actual.arity(), expected.arity());
+        assert_eq!(actual.arity(), SubrArity::new(1, Some(1)));
+        assert_eq!(actual.dispatch_kind(), expected.dispatch_kind());
+        assert!(actual.interactive_spec().is_none());
+        assert!(expected.interactive_spec().is_none());
+        assert_eq!(actual.no_eval_policy(), expected.no_eval_policy());
+        assert_eq!(actual.no_eval_policy(), NoEvalPolicy::Native);
+        assert_eq!(actual.command_default(), expected.command_default());
+        assert_eq!(expected.command_default(), CommandDefault::Enabled);
+        assert!(actual.leaf_spec().is_none());
+        assert!(expected.leaf_spec().is_none());
+        let Some(SubrFn::Many(expected_fn)) = expected.function() else {
+            panic!("ContextVec ABI");
+        };
+        let Some(SubrFn::Many(actual_fn)) = actual.function() else {
+            panic!("unit ContextVec ABI");
+        };
+        assert!(std::ptr::fn_addr_eq(actual_fn, expected_fn));
+
+        let mut context = Context::new(unit_runtime());
+        let entry = crate::emacs_core::eval::lookup_global_subr_entry(neovm_value::intern::intern(
+            "bufferp",
+        ))
+        .expect("registered unit bufferp");
+        let Some(SubrFn::Many(registered_fn)) = entry.function else {
+            panic!("registered ContextVec ABI");
+        };
+        assert!(std::ptr::fn_addr_eq(registered_fn, expected_fn));
+        assert_eq!(
+            (entry.min_args, entry.max_args),
+            (expected.arity().min(), expected.arity().max())
+        );
+        assert_eq!(entry.dispatch_kind, expected.dispatch_kind());
+        assert!(entry.interactive_spec.is_none());
+        let id = neovm_value::intern::intern(expected.name());
+        assert_eq!(no_eval_policy(id), expected.no_eval_policy());
+        assert!(crate::emacs_core::subr::leaf::subr_leaf(id).is_none());
+        assert!(
+            context
+                .obarray_view()
+                .get_property("bufferp", "disabled")
+                .unwrap_or(Value::NIL)
+                .is_nil()
+        );
+        assert_eq!(
+            context
+                .eval_str(
+                    "(and (bufferp (current-buffer)) (null (bufferp nil)) (null (bufferp 'bufferp)))"
+                )
+                .unwrap(),
+            neovm_value::value::Value::T
+        );
+    }
 
     /// The one cfg(test) unit runtime (H5a). The proof is minted only by the
     /// production publication entry, after the full set is installed, and
@@ -661,9 +3762,22 @@ mod unit_runtime {
 #[allow(unused_imports)]
 pub(crate) use unit_runtime::unit_runtime;
 #[cfg(test)]
-pub(crate) use unit_runtime::{
-    terminal_delete_noelisp_slot_is_absent, terminal_live_ids_slot_is_absent,
-};
+pub(crate) use unit_runtime::{auto_save_slot_calls_for_test, reset_auto_save_slot_calls_for_test};
+
+/// Enter an explicitly context-free evaluator unit fixture.
+///
+/// Arm the existing per-thread fallback heap permission and publish the unit
+/// lifecycle/input hook sets. Both initializers are idempotent; publication
+/// is cached in `unit_runtime`'s `OnceLock`. This evaluates no Lisp and does
+/// not allocate a heap until the fixture needs one. The returned proof records
+/// permanent process publication, so dropping it does not undo initialization.
+/// Keep this entry under `cfg(test)`: core's `test-support` dependency build
+/// must retain its production hook set, and other consumers remain unarmed.
+#[cfg(test)]
+pub(crate) fn unit_harness() -> crate::emacs_core::eval::hooks_proof::EvalHooksInstalled {
+    init_test_tracing();
+    unit_runtime::unit_runtime()
+}
 
 /// Drift gate for the H3/H3b snapshots (peer r2 (d)): the checked-in TSVs,
 /// the generated registration source and the compiled tables must agree row
@@ -704,19 +3818,19 @@ mod snapshot_consistency {
             "upper_bootstrap_vars.generated.rs is stale; run `cargo xtask upper-snapshots`"
         );
 
-        // The host-active slice of the snapshot is exactly the compiled
-        // registration table, in the same order.
+        // Compiled stand-ins are the host-active rows plus the eval-owned
+        // feature classes, which are compiled in every build. Registration
+        // still follows is_active. Order is the snapshot order.
         let compiled = upper_subrs_for_snapshot_test();
-        let active: Vec<_> = rows
+        let present: Vec<_> = rows
             .iter()
             .filter(|row| {
-                HostCfgClass::from_label(&row.cfg)
-                    .expect("snapshot cfg label")
-                    .is_active()
+                let class = HostCfgClass::from_label(&row.cfg).expect("snapshot cfg label");
+                class.is_active() || class.standin_ignores_feature_cfg()
             })
             .collect();
-        assert_eq!(active.len(), compiled.len());
-        for (row, compiled) in active.iter().zip(compiled.iter()) {
+        assert_eq!(present.len(), compiled.len());
+        for (row, compiled) in present.iter().zip(compiled.iter()) {
             assert_eq!(
                 (row.name.as_str(), row.min, row.max),
                 (compiled.0, compiled.1, compiled.2),
@@ -913,6 +4027,49 @@ mod plan_consistency {
         let steps = parse_plan(PLAN);
         assert!(names.len() > 1_000, "canonical plan lost most of its names");
 
+        // Pin the platform registrar separately from eval-owned w32notify.
+        // Selecting its name family also catches an incorrect cfg or layer.
+        let windows: Vec<_> = names
+            .iter()
+            .filter(|row| row.name.starts_with("w32-"))
+            .map(|row| {
+                (
+                    row.name.as_str(),
+                    row.min,
+                    row.max,
+                    row.layer.as_str(),
+                    row.cfg.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            windows,
+            [
+                ("w32-short-file-name", 1, Some(1), "system", "windows"),
+                ("w32-long-file-name", 1, Some(1), "system", "windows"),
+                ("w32-get-valid-codepages", 0, Some(0), "system", "windows"),
+                ("w32-get-console-codepage", 0, Some(0), "system", "windows"),
+                ("w32-set-console-codepage", 1, Some(1), "system", "windows"),
+                (
+                    "w32-get-console-output-codepage",
+                    0,
+                    Some(0),
+                    "system",
+                    "windows"
+                ),
+                (
+                    "w32-set-console-output-codepage",
+                    1,
+                    Some(1),
+                    "system",
+                    "windows"
+                ),
+                ("w32-get-codepage-charset", 1, Some(1), "system", "windows"),
+                ("w32-shell-execute", 2, Some(4), "system", "windows"),
+            ],
+            "the canonical plan must retain the cfg(windows) registrar"
+        );
+
         let mut seen = std::collections::BTreeSet::new();
         for row in &names {
             assert!(
@@ -1056,6 +4213,135 @@ mod plan_consistency {
             plan_upper, snapshot,
             "the plan's upper names differ from the H3 snapshot"
         );
+    }
+
+    /// W-REG mechanical H3 gate (lead ruling): expanding the step plan in
+    /// order must yield exactly the canonical name sequence. After a row move
+    /// the plan's step kinds/ids/positions may be regenerated, but the
+    /// expanded sequence may not change.
+    #[test]
+    fn the_expanded_plan_yields_the_names_sequence() {
+        let names = parse_names(NAMES);
+        let steps = parse_plan(PLAN);
+        let mut expanded = Vec::new();
+        for step in &steps {
+            expanded.extend(
+                names[step.first - 1..step.first - 1 + step.count]
+                    .iter()
+                    .map(|row| {
+                        (
+                            row.name.clone(),
+                            row.min,
+                            row.max,
+                            row.layer.clone(),
+                            row.cfg.clone(),
+                        )
+                    }),
+            );
+        }
+        let expected: Vec<_> = names
+            .iter()
+            .map(|row| {
+                (
+                    row.name.clone(),
+                    row.min,
+                    row.max,
+                    row.layer.clone(),
+                    row.cfg.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            expanded, expected,
+            "expanding the canonical step plan does not reproduce the name sequence"
+        );
+    }
+
+    /// W-REG mechanical H3 gate (peer criterion): the upper ledger is
+    /// semantically identical to the canonical plan's non-eval rows: same
+    /// name set, arity, layer and cfg. Ledger order may change with the
+    /// direct/batch partition; the semantic mapping may not.
+    #[test]
+    fn the_upper_ledger_matches_the_canonical_names_set_and_fields() {
+        let names = parse_names(NAMES);
+        let mut ledger = std::collections::BTreeMap::new();
+        for row in parse_names(SNAPSHOT) {
+            assert!(
+                ledger
+                    .insert(row.name.clone(), (row.min, row.max, row.layer, row.cfg),)
+                    .is_none(),
+                "duplicate upper ledger name {:?}",
+                row.name
+            );
+        }
+        let mut canonical = 0usize;
+        for row in &names {
+            if row.layer == "eval" {
+                continue;
+            }
+            canonical += 1;
+            let Some((min, max, layer, cfg)) = ledger.get(&row.name) else {
+                panic!(
+                    "canonical upper name {:?} is missing from the H3 ledger",
+                    row.name
+                );
+            };
+            assert_eq!(
+                (*min, *max, layer.as_str(), cfg.as_str()),
+                (row.min, row.max, row.layer.as_str(), row.cfg.as_str()),
+                "H3 ledger row for {:?} is not arity/layer/cfg identical to the plan",
+                row.name
+            );
+        }
+        assert_eq!(
+            ledger.len(),
+            canonical,
+            "the H3 ledger has names the canonical plan does not carry"
+        );
+    }
+
+    /// W-REG R0 loud-failure gate: the owner manifest must either resolve a
+    /// registrar or fail with the module, owning crate, segment id and the
+    /// parsed row counts of the known segments.
+    #[test]
+    fn the_owner_manifest_names_or_rejects_every_registrar() {
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        assert_eq!(
+            generator::owner_manifest_probe_for_test(
+                &repo_root,
+                "crate::emacs_core::sqlite",
+                None,
+            )
+            .expect("known sqlite registrar"),
+            ("neovm-system", "sqlite")
+        );
+
+        let error = generator::owner_manifest_probe_for_test(
+            &repo_root,
+            "crate::emacs_core::sqlite",
+            Some("NoSuchSegment"),
+        )
+        .expect_err("unknown segment must fail");
+        for needle in [
+            "NoSuchSegment",
+            "crate::emacs_core::sqlite",
+            "neovm-system",
+            "rows)",
+        ] {
+            assert!(
+                error.contains(needle),
+                "segment diagnostic is missing {needle:?}: {error}"
+            );
+        }
+
+        let error =
+            generator::owner_manifest_probe_for_test(&repo_root, "no::such::registrar", None)
+                .expect_err("unknown registrar must fail");
+        assert!(
+            error.contains("unknown batch registrar `no::such::registrar`"),
+            "{error}"
+        );
+        assert!(error.contains("owner manifest"), "{error}");
     }
 }
 
@@ -1229,5 +4515,203 @@ mod upper_subrs_generated_drift {
             rendered, tracked,
             "upper_subrs.generated.rs is stale; run `cargo xtask upper-subrs`"
         );
+    }
+}
+
+/// ASSERT-EMPTY contracts for upper-layer state the eval unit runtime cannot own.
+#[cfg(test)]
+mod absent_signal_and_fontset_state {
+    use std::any::Any;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use crate::emacs_core::eval::Context;
+    use crate::emacs_core::eval::data::fontset_state::{
+        FontsetDataSnapshot, FontsetRegistrySnapshot,
+    };
+    use crate::emacs_core::eval::input_hooks::take_termination_signal;
+    use crate::emacs_core::eval::lifecycle::{
+        fontset_list_value, fontset_registry_snapshot, restore_fontset_registry,
+    };
+    use neovm_value::heap_types::LispString;
+
+    fn empty_fontset() -> FontsetRegistrySnapshot {
+        FontsetRegistrySnapshot {
+            ordered_names: Vec::new(),
+            alias_to_name: Vec::new(),
+            fontsets: Vec::new(),
+            generation: 0,
+        }
+    }
+
+    fn panic_text(payload: Box<dyn Any + Send>) -> String {
+        match payload.downcast::<String>() {
+            Ok(text) => *text,
+            Err(payload) => match payload.downcast::<&str>() {
+                Ok(text) => (*text).to_owned(),
+                Err(_) => "<non-string panic>".to_owned(),
+            },
+        }
+    }
+
+    #[test]
+    fn an_unlinked_signal_handler_has_no_termination_signal() {
+        let _context = Context::new(super::unit_runtime());
+        assert_eq!(take_termination_signal(), None);
+        assert_eq!(take_termination_signal(), None);
+    }
+
+    #[test]
+    fn an_unlinked_fontset_round_trips_an_empty_snapshot() {
+        let _context = Context::new(super::unit_runtime());
+        assert_eq!(fontset_registry_snapshot(), empty_fontset());
+        restore_fontset_registry(fontset_registry_snapshot());
+        assert_eq!(fontset_registry_snapshot(), empty_fontset());
+    }
+
+    #[test]
+    fn an_unlinked_fontset_rejects_every_nonempty_snapshot_field() {
+        let _context = Context::new(super::unit_runtime());
+        let name = LispString::from_utf8("fontset-nonempty");
+        let mut snapshots = [
+            empty_fontset(),
+            empty_fontset(),
+            empty_fontset(),
+            empty_fontset(),
+        ];
+        snapshots[0].ordered_names.push(name.clone());
+        snapshots[1]
+            .alias_to_name
+            .push((name.clone(), name.clone()));
+        snapshots[2]
+            .fontsets
+            .push((name, FontsetDataSnapshot::default()));
+        snapshots[3].generation = 1;
+        for snapshot in snapshots {
+            let err = catch_unwind(AssertUnwindSafe(|| restore_fontset_registry(snapshot)));
+            let text = panic_text(err.expect_err("nonempty fontset must be refused"));
+            assert!(
+                text.contains("ABSENT-LAYER display::fontset.restore (non-empty registry)"),
+                "fontset restore panic was {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unlinked_fontset_behaviour_hook_still_panics_absent() {
+        let _context = Context::new(super::unit_runtime());
+        let err = catch_unwind(AssertUnwindSafe(fontset_list_value));
+        let text = panic_text(err.expect_err("fontset list must still panic"));
+        assert!(text.contains("ABSENT-LAYER display::fontset.list_value"));
+    }
+}
+
+/// Module frames cannot exist without the unlinked system module loader.
+#[cfg(test)]
+mod absent_module_call_state {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use crate::emacs_core::eval::Context;
+    use crate::emacs_core::eval::lifecycle::{
+        dynamic_module_apply_module_function, dynamic_module_call_active, load_module,
+    };
+    use neovm_value::value::Value;
+
+    #[test]
+    fn an_unlinked_module_call_cannot_be_active() {
+        let _context = Context::new(super::unit_runtime());
+        assert!(!dynamic_module_call_active());
+    }
+
+    #[test]
+    fn module_load_and_apply_still_panic_absent() {
+        let mut context = Context::new(super::unit_runtime());
+        let load = catch_unwind(AssertUnwindSafe(|| {
+            load_module(&mut context, "unlinked-test-module.so".into())
+        }));
+        let apply = catch_unwind(AssertUnwindSafe(|| {
+            dynamic_module_apply_module_function(&mut context, Value::NIL, Vec::new())
+        }));
+        for (result, marker) in [
+            (load, "ABSENT-LAYER system::dynamic_module.load_module"),
+            (
+                apply,
+                "ABSENT-LAYER system::dynamic_module.apply_module_function",
+            ),
+        ] {
+            let payload = result.expect_err(marker);
+            let text = payload
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&str>().copied())
+                .expect("named ABSENT panic");
+            assert!(text.contains(marker), "panic was {text}, wanted {marker}");
+        }
+    }
+}
+
+/// W-REG semantic baselines.
+///
+/// The effect inventory (`effect_inventory.inc`) is generated data whose dense
+/// row indices are allowed to shift when a registration row moves into its
+/// owning crate. What must NOT change is the semantic mapping from a subr name
+/// to its kind, authority, E4 parallel class, variant and alias target. This
+/// module pins that mapping through the runtime lookup
+/// (`effect_catalog::inventory()`), never by dense index, against a checked-in
+/// pre-move baseline.
+#[cfg(test)]
+mod wreg_effect_baseline {
+    use crate::emacs_core::subr::effect_catalog;
+
+    const BASELINE: &str =
+        include_str!("emacs_core/lisp/native/subr/effect_inventory.semantic-baseline.tsv");
+
+    fn runtime_rows() -> Vec<String> {
+        let mut rows: Vec<String> = effect_catalog::inventory()
+            .iter()
+            .map(|entry| {
+                format!(
+                    "{:?}\t{}\t{:?}\t{:?}\t{:?}\t{:?}",
+                    entry.kind,
+                    entry.name,
+                    entry.authority,
+                    entry.class,
+                    entry.variant,
+                    entry.target,
+                )
+            })
+            .collect();
+        rows.sort();
+        rows
+    }
+
+    fn baseline_rows() -> Vec<&'static str> {
+        BASELINE
+            .lines()
+            .filter(|line| {
+                !line.is_empty() && !line.starts_with('#') && !line.starts_with("kind\t")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn effect_inventory_semantic_mapping_matches_the_pre_move_baseline() {
+        assert_eq!(
+            runtime_rows(),
+            baseline_rows(),
+            "the effect inventory's name -> kind/authority/E4-class/variant/target \
+             mapping changed; dense indices may shift, the semantic mapping may not"
+        );
+    }
+
+    /// Fixture generator. Run with
+    /// `cargo nextest run -p neovm-eval --lib -E 'test(print_effect_inventory_semantic_baseline)' --run-ignored ignored-only --no-capture`
+    /// and replace the baseline file with the printed lines (header included).
+    #[test]
+    #[ignore = "fixture generator; prints the checked-in semantic baseline"]
+    fn print_effect_inventory_semantic_baseline() {
+        println!("kind\tname\tauthority\tclass\tvariant\ttarget");
+        for row in runtime_rows() {
+            println!("{row}");
+        }
     }
 }

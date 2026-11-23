@@ -100,7 +100,7 @@ fn function_of(ev: &Context, name: &str) -> Value {
 #[cfg(target_os = "linux")]
 #[test]
 fn lazy_prewarm_serves_a_marked_member_from_the_preload() {
-    let mut ev = Context::new_minimal_vm_harness();
+    let mut ev = Context::new_minimal_vm_harness(crate::test_utils::unit_runtime());
     let add5 = Member {
         name: "lazy-prewarm-add5",
         ops: vec![Op::Constant(0), Op::Add, Op::Return],
@@ -134,7 +134,7 @@ fn lazy_prewarm_serves_a_marked_member_from_the_preload() {
         "the marked member must be served from the preload"
     );
 
-    super::super::cache::clear();
+    super::super::cache::clear_with_serial_receipt().expect("serial jit grace");
     test_support::reset();
 }
 
@@ -148,7 +148,7 @@ fn lazy_prewarm_serves_a_marked_member_from_the_preload() {
 #[cfg(target_os = "linux")]
 #[test]
 fn lazy_prewarm_battery_matches_the_interpreter_and_serves_every_member() {
-    let mut ev = Context::new_minimal_vm_harness();
+    let mut ev = Context::new_minimal_vm_harness(crate::test_utils::unit_runtime());
     let members = [
         Member {
             name: "lazy-battery-add5",
@@ -241,7 +241,7 @@ fn lazy_prewarm_battery_matches_the_interpreter_and_serves_every_member() {
     assert_eq!(stats.aot_loads, members.len() as u64, "{stats:?}");
     assert_eq!(stats.total_compiles, 0, "{stats:?}");
 
-    super::super::cache::clear();
+    super::super::cache::clear_with_serial_receipt().expect("serial jit grace");
     test_support::reset();
 }
 
@@ -254,7 +254,7 @@ fn lazy_prewarm_battery_matches_the_interpreter_and_serves_every_member() {
 fn lazy_prewarm_marks_pdump_stubs_without_materializing_them() {
     crate::test_utils::init_test_tracing();
     let scratch = crate::emacs_core::eval::save_scratch_gc_roots();
-    let mut ctx = Context::new();
+    let mut ctx = Context::new(crate::test_utils::unit_runtime());
     // GNU bytecode (the reader literal): dumped as a lazy stub.
     ctx.eval_str("(defalias 'lazy-stub-add5 #[257 \"\\211\\300\\\\\\207\" [5] 3])")
         .expect("defalias");
@@ -283,7 +283,9 @@ fn lazy_prewarm_marks_pdump_stubs_without_materializing_them() {
     let dump_path = dir.path().join("lazy-stubs.pdump");
     crate::emacs_core::pdump::dump_to_file(&ctx, &dump_path).expect("dump");
     crate::emacs_core::eval::restore_scratch_gc_roots(scratch);
-    let mut loaded = crate::emacs_core::pdump::load_from_dump(&dump_path).expect("load");
+    let mut loaded =
+        crate::emacs_core::pdump::load_from_dump_with_proof(&dump_path, ctx.hooks_installed())
+            .expect("load");
 
     let lib = unsafe { libloading::Library::new(&so_path) }.expect("dlopen");
     test_support::set_forced_enabled(true);
@@ -329,7 +331,7 @@ fn lazy_prewarm_marks_pdump_stubs_without_materializing_them() {
         Some(true)
     );
 
-    super::super::cache::clear();
+    super::super::cache::clear_with_serial_receipt().expect("serial jit grace");
     test_support::reset();
 }
 
@@ -408,7 +410,7 @@ fn manifest_member_stream_yields_members_behind_the_interlock() {
 #[test]
 fn call_glue_members_are_served_at_tier_up_not_from_call_1() {
     for policy in [PrewarmPolicy::Profitable, PrewarmPolicy::All] {
-        let mut ev = Context::new_minimal_vm_harness();
+        let mut ev = Context::new_minimal_vm_harness(crate::test_utils::unit_runtime());
         let glue = Member {
             name: "lazy-glue-add5",
             ops: vec![Op::Constant(0), Op::Add, Op::Return],
@@ -469,7 +471,7 @@ fn call_glue_members_are_served_at_tier_up_not_from_call_1() {
             Some(true)
         );
 
-        super::super::cache::clear();
+        super::super::cache::clear_with_serial_receipt().expect("serial jit grace");
         test_support::reset();
     }
 }

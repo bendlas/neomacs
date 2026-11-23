@@ -57,7 +57,8 @@ pub struct MutatorStartFailure<'era> {
     permit: MutatorPermit<'era>,
 }
 impl<'era> MutatorStartFailure<'era> {
-    pub fn into_permit(self) -> MutatorPermit<'era> {
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    pub(crate) fn into_permit(self) -> MutatorPermit<'era> {
         self.permit
     }
 }
@@ -244,7 +245,9 @@ pub struct MutatorFinishFailure<'era> {
     owner: Mutator<'era>,
 }
 impl<'era> MutatorFinishFailure<'era> {
-    pub fn into_owner(self) -> Mutator<'era> {
+    #[cfg(any(test, feature = "test-support"))]
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    pub(crate) fn into_owner(self) -> Mutator<'era> {
         self.owner
     }
 }
@@ -382,7 +385,9 @@ impl<'era> Mutator<'era> {
         RegistrationError::Busy
     }
 
-    pub fn begin_publication(
+    #[cfg(any(test, feature = "test-support"))]
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    pub(crate) fn begin_publication(
         &mut self,
         epoch: NonZeroU64,
     ) -> Result<OwnerPublication<'_, 'era>, RegistrationError> {
@@ -816,3 +821,14 @@ static_assertions::assert_not_impl_any!(OwnerPublication<'static, 'static>: Send
 static_assertions::assert_not_impl_any!(RunAccess<'static, 'static>: Send, Sync, Clone, Copy);
 static_assertions::assert_impl_all!(YoungWorkerLoan<'static>: Send);
 static_assertions::assert_not_impl_any!(YoungWorkerLoan<'static>: Sync, Clone, Copy);
+
+impl<'era> Mutator<'era> {
+    /// Hold the A8 probe suppressor across `body`. `Suppression` stays
+    /// crate-private; dropping it restores the previous recording scope.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn with_a8_probes_suppressed_for_test<R>(body: impl FnOnce() -> R) -> R {
+        let _guard = super::a8_probes::suppress();
+        body()
+    }
+}

@@ -5,6 +5,7 @@ use super::*;
 use crate::emacs_core::bytecode::ByteCodeFunctionExt;
 use crate::emacs_core::bytecode::value_api::TaggedValueBytecodeExt;
 use crate::emacs_core::jit::cache;
+use neovm_value::intern::intern;
 use neovm_value::value::LambdaParams;
 
 fn function(ops: Vec<Op>, constants: Vec<Value>, arity: usize) -> ByteCodeFunction {
@@ -25,7 +26,7 @@ fn function(ops: Vec<Op>, constants: Vec<Value>, arity: usize) -> ByteCodeFuncti
 }
 
 fn install(ev: &mut Context, name: &str, f: ByteCodeFunction) -> Value {
-    let sym = Value::symbol(name);
+    let sym = Value::from_sym_id(intern(name));
     ev.obarray
         .set_symbol_function_id(sym.as_bare_symbol_id().unwrap(), Value::make_bytecode(f));
     sym
@@ -102,7 +103,15 @@ fn jit_obs_tier_up_seam_deopt_is_counted_on_the_cached_leaf() {
     assert_eq!(before.id, id, "the cache stamps the leaf with its id");
     assert_eq!(before.deopt_at + before.deopt_rerun, 0);
     if let Some(out) = run(Value::make_float(1.5)) {
-        assert_eq!(Value::from_bits(out).as_float(), Some(2.5), "resumed");
+        assert_eq!(
+            unsafe {
+                /* SAFETY: the compiled-call Ok word is a real Value's tagged bits */
+                Value::from_bits(out)
+            }
+            .as_float(),
+            Some(2.5),
+            "resumed"
+        );
     }
     let after = row_for(id, cache::LeafState::Live).obs;
     assert_eq!(after.deopt_at + after.deopt_rerun, 1, "{after:?}");
@@ -142,6 +151,7 @@ fn jit_obs_force_deopt_counts_every_call() {
 /// rerun, not as a precise deopt.
 #[test]
 fn jit_obs_mir_rerun_deopt_counted() {
+    let _harness = crate::test_utils::unit_harness();
     // Exact native outcomes: immune to a NEOVM_JIT_FORCE_DEOPT=1 suite run.
     crate::emacs_core::jit::compile::force_deopt_for_test(false);
     let ops = vec![Op::StackRef(1), Op::StackRef(1), Op::Add, Op::Return];
@@ -210,7 +220,14 @@ fn jit_obs_direct_path_deopt_counted_once() {
     assert_eq!(base.deopt_at + base.deopt_rerun, 0);
     for _ in 0..2 {
         match leaf.call(ctx, &[Value::make_float(5.0)]) {
-            NativeRun::Ok(bits) => assert_eq!(Value::from_bits(bits).as_float(), Some(4.0)),
+            NativeRun::Ok(bits) => assert_eq!(
+                unsafe {
+                    /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+                    Value::from_bits(bits)
+                }
+                .as_float(),
+                Some(4.0)
+            ),
             other => panic!("expected the resumed result, got {other:?}"),
         }
     }

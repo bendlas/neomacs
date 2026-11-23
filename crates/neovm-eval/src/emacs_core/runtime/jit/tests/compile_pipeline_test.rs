@@ -7,6 +7,7 @@ use crate::emacs_core::bytecode::function_slots::FunctionParamsExt as _;
 use crate::emacs_core::bytecode::value_api::TaggedValueBytecodeExt;
 use crate::emacs_core::jit::cache;
 use crate::emacs_core::jit::stats::{self, CompileOrigin, CompilePhase};
+use neovm_value::intern::intern;
 use neovm_value::value::LambdaParams;
 
 pub(crate) fn function(ops: Vec<Op>, constants: Vec<Value>, arity: usize) -> ByteCodeFunction {
@@ -388,7 +389,7 @@ pub(crate) fn captured_code(compile: impl FnOnce()) -> Vec<String> {
 /// leaf, a baseline leaf with calls, a loop, a condition-case and float
 /// arithmetic.
 pub(crate) fn corpus() -> Vec<(Vec<Op>, Vec<Value>, usize)> {
-    let sym = |name: &str| Value::symbol(name);
+    let sym = |name: &str| Value::from_sym_id(intern(name));
     vec![
         // (lambda (x) (+ x 1)): MIR.
         (
@@ -799,6 +800,7 @@ fn throw_if() -> ByteCodeFunction {
 /// take its body, on the leaf it produced (`mir=` on `[neovm-jit-final-leaf]`).
 #[test]
 fn jit_pipeline_leaf_records_its_mir_verdict() {
+    let _harness = crate::test_utils::unit_harness();
     let _backend = crate::emacs_core::jit::compile::opt_mode_scope_for_test(
         crate::emacs_core::jit::compile::OptMode::Legacy,
     );
@@ -842,6 +844,7 @@ fn jit_pipeline_leaf_records_its_mir_verdict() {
 /// With every report knob off no verdict is recorded at all.
 #[test]
 fn jit_pipeline_no_mir_verdict_without_a_report_knob() {
+    let _harness = crate::test_utils::unit_harness();
     force_deopt_for_test(false);
     stats::force_observe_for_test(stats::ObserveOverride::default());
     for f in [add1(), optional_add1(), throw_if()] {

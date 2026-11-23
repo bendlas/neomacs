@@ -200,12 +200,12 @@ use neovm_core::emacs_core::display_host::{
 #[cfg(feature = "video")]
 use neovm_core::emacs_core::eval::VideoResolveSource;
 use neovm_core::emacs_core::eval::{
-    FontEntityMetricsRequest, FontOtfCapability, FontSpecResolveRequest, GuiFrameHostSize,
-    ResolvedFontEntityMetrics, ResolvedFontMatch, ResolvedFontSpecMatch, ResolvedFrameFont,
-    ResolvedOpenedFont, ResolvedSurface, ResolvedVideo, ResolvedWebKit, ShaderSurfaceContent,
-    ShaderSurfaceCreateRequest, ShaderSurfaceLanguage, ShaderSurfaceUniformInit,
-    SurfaceChannelKind, SurfaceResolveRequest, VideoResolveRequest, WebKitResolveRequest,
-    WebKitResolveSource,
+    FontEntityMetricsRequest, FontOtfCapability, FontSpecResolveRequest, FrameFontSelection,
+    GuiFrameHostSize, ResolvedFontEntityMetrics, ResolvedFontMatch, ResolvedFontSpecMatch,
+    ResolvedFrameFont, ResolvedOpenedFont, ResolvedSurface, ResolvedVideo, ResolvedWebKit,
+    ShaderSurfaceContent, ShaderSurfaceCreateRequest, ShaderSurfaceLanguage,
+    ShaderSurfaceUniformInit, SurfaceChannelKind, SurfaceResolveRequest, VideoResolveRequest,
+    WebKitResolveRequest, WebKitResolveSource,
 };
 use neovm_core::emacs_core::image_catalog::{
     ImageCatalog, ImageResolveRequest, ImageSizeLimit, ReadyImage,
@@ -219,7 +219,8 @@ use neovm_core::emacs_core::load::{
 use neovm_core::emacs_core::print_value_with_eval;
 use neovm_core::emacs_core::terminal::pure::{
     TerminalRuntimeConfig, configure_terminal_runtime, ensure_terminal_runtime_owner,
-    reset_terminal_host, reset_terminal_runtime, set_terminal_host,
+    reset_terminal_host, reset_terminal_runtime, set_initial_terminal_winsize_query,
+    set_terminal_host,
 };
 use neovm_core::emacs_core::value::list_length;
 use neovm_core::emacs_core::{
@@ -430,9 +431,19 @@ fn finish_gui_connection(
     let font_observer =
         neomacs_display_runtime::font_defaults::observe_font_defaults(identity.backend())
             .map_err(|error| format!("failed to observe desktop fonts: {error}"))?;
+    #[cfg(target_os = "linux")]
+    identity.observe_font_render_options(font_observer.initial_raster_options().desktop_options());
+    // Native Wayland consumes logical text DPI from the same settings owner
+    // that discovered the desktop fonts. Backing scale remains frame-local.
+    let observation = match (host.observation(), font_observer.initial_text_dpi()) {
+        (neomacs_display_protocol::DisplayObservation::Wayland, Some(dpi)) => {
+            neomacs_display_protocol::DisplayObservation::WaylandWithTextDpi(dpi)
+        }
+        (observation, _) => observation,
+    };
     let mut display = bootstrap_gui_display_config(
         interactivity,
-        gui_frame_font_scale_from_observation(host.observation()),
+        gui_frame_font_scale_from_observation(observation),
         identity,
     );
     display.font_defaults = font_observer.initial().clone();
@@ -1073,6 +1084,7 @@ fn startup_dimensions(
     frontend: FrontendKind,
     frame_metrics: BootstrapFrameMetrics,
     noninteractive: bool,
+    daemon: bool,
 ) -> (u32, u32) {
     match frontend {
         FrontendKind::Gui => {
@@ -1117,16 +1129,30 @@ fn startup_dimensions(
             (width.max(200), height.max(100))
         }
         FrontendKind::Tty => {
-            if noninteractive {
-                // GNU `make_frame` seeds the initial non-window frame with
-                // total size 80x25, then gives the root window 24 lines plus
-                // a one-line minibuffer.
+            // GNU `make_frame` seeds the initial non-window frame with total
+            // size 80x25. A daemon never reaches `init_tty`
+            // (`dispnew.c:7222-7237`), so it uses that seed too.
+            if !tty_init::initial_tty_fatal_checks_apply(noninteractive, daemon) {
                 return (80, 25);
             }
             // TTY frames use 1x1 character cells (GNU Emacs frame.c:1184-1185),
             // so frame dimensions are in character cells, not pixels.
-            let (cols, rows) = tty_init::query_terminal_size_cells().unwrap_or((80, 25));
-            (cols, rows)
+            // GNU `init_tty` (term.c:4805-4814) replaces an ioctl side `<= 0`
+            // with termcap `co`/`li`, and `vfatal`s below 3×3. The initial
+            // terminal is the fatal call (dispnew.c:7348). `make-terminal-frame`
+            // does not use this size. The same call opens `/dev/tty` first
+            // and fatals if that open fails (term.c:4464-4470).
+            if let Some(diagnostic) = tty_init::initial_tty_open_failure() {
+                eprintln!("emacs: {diagnostic}");
+                std::process::exit(1);
+            }
+            match tty_init::initial_tty_startup_cells() {
+                Ok(cells) => cells,
+                Err(error) => {
+                    eprintln!("emacs: {error}");
+                    std::process::exit(1);
+                }
+            }
         }
     }
 }
@@ -1306,6 +1332,9 @@ fn font_entity_query(
     }
     if let Some(width) = request.width {
         query = query.with_width(width);
+    }
+    if let Some(otf) = request.otf.as_ref() {
+        query = query.with_otf(otf.clone());
     }
     query
 }
@@ -1492,6 +1521,7 @@ struct PrimaryWindowDisplayHost {
     /// Whether the native backend is X11 (only then are window ids published).
     x11_backend: bool,
     last_window_titles: Mutex<HashMap<neovm_core::window::FrameId, LispString>>,
+    display_identity: Option<neomacs_display_protocol::GraphicalDisplayIdentity>,
     font_metrics: Option<FontMetricsService>,
     font_entities: FontEntityCatalog,
     primary_window_size: SharedPrimaryWindowSize,
@@ -1773,9 +1803,14 @@ fn record_primary_window_resize(shared: &SharedPrimaryWindowSize, event: &Displa
 
 impl PrimaryWindowDisplayHost {
     fn synchronized_font_metrics(&mut self) -> &mut FontMetricsService {
-        let service = self
-            .font_metrics
-            .get_or_insert_with(FontMetricsService::new);
+        let binding = &self.display_identity;
+        let service = self.font_metrics.get_or_insert_with(|| {
+            let mut service = FontMetricsService::new();
+            if let Some(identity) = binding {
+                service.set_display_identity(identity.clone());
+            }
+            service
+        });
         let _ = service.synchronize_font_catalog();
         service
     }
@@ -1922,7 +1957,7 @@ impl DisplayHost for PrimaryWindowDisplayHost {
             let error = startup_frame::StartupFrameError::NoUsableFont.to_string();
             return Err(error);
         };
-        let (width, height) = startup_dimensions(FrontendKind::Gui, font.metrics(), false);
+        let (width, height) = startup_dimensions(FrontendKind::Gui, font.metrics(), false, false);
         let selected = font.into_selected();
         let height_tenths = startup
             .display
@@ -2393,6 +2428,7 @@ impl DisplayHost for PrimaryWindowDisplayHost {
         self.send_render_command(
             RenderCommand::Window(WindowCommand::ResizeWindow {
                 frame,
+                resize_request_id: request.resize_request_id,
                 width: request.width,
                 height: request.height,
                 geometry_hints: request.geometry_hints,
@@ -2462,6 +2498,21 @@ impl DisplayHost for PrimaryWindowDisplayHost {
         self.send_render_command(
             RenderCommand::Window(WindowCommand::SetWindowVisibility { frame, visibility }),
             "failed to update GUI frame visibility",
+        )
+    }
+
+    fn focus_gui_frame(
+        &mut self,
+        frame_id: neovm_core::window::FrameId,
+        _no_activate: bool,
+    ) -> Result<(), String> {
+        // The native activation request has no non-activating variant on
+        // Windows, where GNU's w32 hook also ignores NOACTIVATE
+        // (`src/w32term.c:7367`).
+        let frame = self.frame_ref_for_gui_frame(frame_id);
+        self.send_render_command(
+            RenderCommand::Window(WindowCommand::FocusWindow { frame }),
+            "failed to focus GUI frame",
         )
     }
 
@@ -2627,6 +2678,13 @@ impl DisplayHost for PrimaryWindowDisplayHost {
         )
     }
 
+    fn set_ns_confirm_quit(&mut self, enabled: bool) {
+        #[cfg(target_os = "macos")]
+        neomacs_display_runtime::render_thread::set_ns_confirm_quit(enabled);
+        #[cfg(not(target_os = "macos"))]
+        let _ = enabled;
+    }
+
     fn set_modifier_policy(
         &mut self,
         policy: neomacs_display_protocol::ModifierPolicy,
@@ -2635,6 +2693,18 @@ impl DisplayHost for PrimaryWindowDisplayHost {
             RenderCommand::Config(ConfigCommand::SetModifierPolicy(policy)),
             "failed to set the NS modifier policy",
         )
+    }
+
+    fn synchronize_symbol_font_policy(
+        &mut self,
+        use_primary_font: bool,
+        char_script_table: Option<Value>,
+    ) {
+        // The same GNU symbol-reuse rule the layout engine's font service
+        // applies; this host's service is the evaluator-path counterpart and
+        // has no other source for the policy.
+        self.synchronized_font_metrics()
+            .synchronize_symbol_font_policy(use_primary_font, char_script_table);
     }
 
     fn resolve_font_for_char(
@@ -2707,17 +2777,41 @@ impl DisplayHost for PrimaryWindowDisplayHost {
         let requested_family_storage = face.family_runtime_string_owned();
         let requested_family = requested_family_storage.as_deref().unwrap_or("Monospace");
         let requested_weight = face.weight.unwrap_or(FontWeight::NORMAL).css_weight();
-        let requested_italic = face.slant.map(|slant| slant.is_italic()).unwrap_or(false);
+        let requested_slant = face.slant.unwrap_or(neovm_core::face::FontSlant::Normal);
+        let requested_width = face.width.unwrap_or(neovm_core::face::FontWidth::Normal);
+        let foundry = face
+            .foundry
+            .as_ref()
+            .and_then(|value| value.as_lisp_string())
+            .map(|value| neovm_core::emacs_core::emacs_char::to_utf8_lossy(value.as_bytes()));
         let Some(font_size) = font_sizing.font_size_px_for_request(request.size()) else {
             return Ok(None);
         };
-        let selected = self.synchronized_font_metrics().select_font_for_char(
-            'M',
-            requested_family,
-            requested_weight,
-            requested_italic,
-            font_size.get(),
-        );
+        let pixel_size = (font_size.get().round() as u32).max(1);
+        let metrics = self.synchronized_font_metrics();
+        let selected = if request.selection() == FrameFontSelection::FontSpecification {
+            // An absent family retains this host's existing Monospace default;
+            // the request does not yet carry the old lface's inherited context.
+            let query = neomacs_layout_engine::font::resolver::FontEntityQuery::new(
+                neomacs_layout_engine::font_backend::FontFamilyName::new(requested_family),
+            )
+            .with_selection(neovm_core::emacs_core::eval::FontSpecSelection::OpenBySpec)
+            .with_weight(requested_weight)
+            .with_slant(requested_slant)
+            .with_width(requested_width);
+            metrics
+                .resolve_font_entity(&query)
+                .and_then(|entity| metrics.open_platform_match_font(&entity.matched, pixel_size))
+        } else {
+            metrics.open_face_font(
+                requested_family,
+                foundry.as_deref(),
+                requested_weight,
+                requested_slant,
+                requested_width,
+                pixel_size,
+            )
+        };
         let Some(font) = selected else {
             return Ok(None);
         };
@@ -2837,6 +2931,13 @@ impl DisplayHost for PrimaryWindowDisplayHost {
         })
     }
 
+    fn font_opening_pixel_size(
+        &mut self,
+        size: neovm_core::emacs_core::eval::FontOpeningSize,
+    ) -> Result<Option<u32>, String> {
+        Ok(Some(self.font_sizing.font_opening_size_px(size).get()))
+    }
+
     fn probe_font_px_metrics(
         &mut self,
         file: &str,
@@ -2844,10 +2945,65 @@ impl DisplayHost for PrimaryWindowDisplayHost {
         pixel_size: u32,
         wght: Option<f32>,
     ) -> Result<Option<neovm_core::emacs_core::eval::FontPxProbeResult>, String> {
-        Ok(neomacs_layout_engine::font::probe::probe_font_px_metrics(
+        let metrics = neomacs_layout_engine::font::probe::probe_font_px_metrics(
             file, face_index, pixel_size, wght,
-        )
-        .map(core_font_px_metrics))
+        );
+        if let Some(metrics) = metrics {
+            self.synchronized_font_metrics()
+                .observe_opened_font_metrics(metrics.ascent, metrics.descent);
+        }
+        Ok(metrics.map(core_font_px_metrics))
+    }
+
+    fn open_font_entity(
+        &mut self,
+        request: neovm_core::emacs_core::eval::FontOpenEntityRequest,
+    ) -> Result<Option<Value>, String> {
+        let Some(handle) = request.handle else {
+            return Ok(None);
+        };
+        let Some(matched) = self.font_entities.get(handle).cloned() else {
+            return Ok(None);
+        };
+        let pixel_size = self.font_sizing.font_opening_size_px(request.size).get();
+        let reported_size = request.reported_size.unwrap_or(i64::from(pixel_size));
+        let Some(selected) = self
+            .synchronized_font_metrics()
+            .open_platform_match_font(&matched, pixel_size)
+        else {
+            return Ok(None);
+        };
+        let capability = selected
+            .resolved
+            .identity
+            .file_path
+            .as_deref()
+            .and_then(|file| {
+                self.font_otf_capability(file, selected.resolved.identity.file_face_index())
+                    .ok()
+                    .flatten()
+            });
+        let opened = core_opened_font_from_selection(selected, |_, _| capability.clone());
+        Ok(Some(neovm_core::emacs_core::font::font_object_from_opened(
+            &opened,
+            reported_size,
+            matched.metadata.spacing,
+        )))
+    }
+
+    fn font_open_point_pixels(&mut self, points: f64) -> Result<Option<i64>, String> {
+        // GNU Fopen_font: POINT_TO_PIXEL (round-half-up, then C truncation
+        // toward zero) with the frame's integer resolution.  The zero -> 120
+        // rule is applied by the caller after this conversion.
+        if !points.is_finite() {
+            return Ok(None);
+        }
+        let dpi = f64::from(self.font_sizing.layout_dpi().trunc());
+        let pixels = (points * dpi / 72.0 + 0.5).trunc();
+        if !pixels.is_finite() || pixels < i64::MIN as f64 || pixels > i64::MAX as f64 {
+            return Ok(None);
+        }
+        Ok(Some(pixels as i64))
     }
 
     fn probe_font_entity_metrics(
@@ -2914,6 +3070,8 @@ impl DisplayHost for PrimaryWindowDisplayHost {
         ) else {
             return Ok(None);
         };
+        self.synchronized_font_metrics()
+            .observe_opened_font_metrics(metrics.ascent, metrics.descent);
         let capability = self.font_otf_capability(file, 0).ok().flatten();
         Ok(Some(ResolvedFontEntityMetrics {
             metrics: core_font_px_metrics(metrics),
@@ -3717,6 +3875,7 @@ fn adopt_existing_primary_gui_frame(eval: &mut Context) -> Result<(), String> {
     };
     host.set_gui_frame_alpha(frame_id, alpha, limit)?;
     host.realize_gui_frame(GuiFrameHostRequest {
+        resize_request_id: None,
         frame_id,
         width,
         height,
@@ -3779,6 +3938,10 @@ fn initialize_reused_gui_startup_frame(eval: &mut Context, frame_id: FrameId) {
         frame.set_known_parameter(FrameParam::MenuBarLines, Value::fixnum(1));
         frame.set_known_parameter(FrameParam::ToolBarLines, Value::fixnum(1));
     }
+
+    // The graphical frame must own its initial matrix allocation before the
+    // face-initialization Lisp can query it, as at GNU frame creation.
+    neovm_core::emacs_core::window_cmds::adjust_frame_glyph_matrices(eval, frame_id);
 
     // Callers bootstrapping an existing GUI frame, including isolated test
     // fixtures, bypass faces.el:x-create-frame-with-faces. Apply its frame-local
@@ -3846,6 +4009,19 @@ fn throw_on_input_active(eval: &Context) -> bool {
 }
 
 fn sync_selected_gui_chrome_state(eval: &mut Context) {
+    #[cfg(target_os = "macos")]
+    {
+        // This runs even when the visible-frame forest is empty. AppKit's
+        // key/main window may be nil after iconifying every frame, while
+        // Lisp still has a selected frame (possibly a presented child).
+        let frames = eval.frame_manager();
+        let selected_root = frames
+            .selected_frame()
+            .filter(|frame| frame.effective_window_system().is_some())
+            .and_then(|frame| frames.root_frame_id(frame.id))
+            .map(|frame| frame.0);
+        neomacs_display_runtime::render_thread::set_selected_gui_frame(selected_root);
+    }
     // GUI chrome collection evaluates dynamic menu/tool-bar forms and this
     // host callback cannot propagate their non-local control flow. Preserve
     // the last snapshot until GNU's `while-no-input` scope has finished.
@@ -3901,6 +4077,12 @@ fn sync_selected_gui_chrome_state(eval: &mut Context) {
         if frame.effective_window_system().is_none() {
             return;
         }
+        let previous_geometry = (
+            *frame.root_window().bounds(),
+            frame.menu_bar_height,
+            frame.tool_bar_height,
+            frame.compact_bar_height,
+        );
         // A shown GUI frame realizes its menu/tab/tool bars into the frame's
         // top margin (GNU's FRAME_TOP_MARGIN), so the window text area — and
         // the windows' tab/header lines — must sit below them.  The reused
@@ -3919,13 +4101,25 @@ fn sync_selected_gui_chrome_state(eval: &mut Context) {
         } else {
             GuiBarPresentation::Separate
         });
-        geometry_hints = Some((frame.id, frame.gui_geometry_hints()));
+        let geometry_changed = previous_geometry
+            != (
+                *frame.root_window().bounds(),
+                frame.menu_bar_height,
+                frame.tool_bar_height,
+                frame.compact_bar_height,
+            );
+        geometry_hints = Some((frame.id, frame.gui_geometry_hints(), geometry_changed));
     }
 
-    if let Some((frame_id, hints)) = geometry_hints
-        && let Some(host) = eval.display_host.as_mut()
-    {
-        let _ = host.set_gui_frame_geometry_hints(frame_id, hints);
+    if let Some((frame_id, hints, geometry_changed)) = geometry_hints {
+        if geometry_changed {
+            // GNU bar-height changes adjust matrices after reflow. An unchanged
+            // chrome sync must not consume a pending unused-font opening.
+            neovm_core::emacs_core::window_cmds::adjust_frame_glyph_matrices(eval, frame_id);
+        }
+        if let Some(host) = eval.display_host.as_mut() {
+            let _ = host.set_gui_frame_geometry_hints(frame_id, hints);
+        }
     }
 }
 
@@ -4162,6 +4356,23 @@ fn run_gui_main_thread(
 
     let comms = ThreadComms::new().with_image_decoder(image_decoder);
     let (emacs_comms, render_comms) = comms.split();
+    #[cfg(target_os = "linux")]
+    if matches!(&bootstrap_display.kind, BootstrapDisplayKind::Gui { identity, .. }
+        if identity.backend() == neomacs_display_protocol::GraphicalBackend::Wayland)
+    {
+        // Queue the startup snapshot before the native loop can paint. Font
+        // openings already see this same connection-owned preference value.
+        if let Err(error) =
+            emacs_comms
+                .cmd_tx
+                .send(RenderCommand::Config(ConfigCommand::SetFontRenderOptions(
+                    font_observer.initial_raster_options().desktop_options(),
+                )))
+        {
+            tracing::error!(%error, "failed to queue initial font rendering preferences");
+            return;
+        }
+    }
     let (startup_reply, startup_ready) =
         neomacs_display_runtime::render_thread::InitialWindowReply::channel(
             event_loop.create_proxy(),
@@ -4483,6 +4694,9 @@ fn run_gui_evaluator_worker(
     };
     if startup.daemon.is_none() {
         evaluator.initialize_graphical_terminal(identity.clone());
+        // Seed after loading the image, on its Lisp owner thread. GNU's
+        // handle-args can still replace this with an explicit -d/--display.
+        evaluator.set_variable("x-display-name", Value::string(identity.terminal_name()));
     }
     let font_display = identity.clone();
     evaluator.set_variable("dump-mode", Value::NIL);
@@ -4543,6 +4757,10 @@ fn run_gui_evaluator_worker(
         x11_backend: identity.backend()
             == neomacs_display_protocol::GraphicalBackend::X11,
         last_window_titles: Mutex::new(HashMap::new()),
+        display_identity: match &bootstrap_display.kind {
+            BootstrapDisplayKind::Gui { identity, .. } => Some(identity.clone()),
+            BootstrapDisplayKind::Tty { .. } => None,
+        },
         font_metrics: None,
         font_entities: FontEntityCatalog::default(),
         primary_window_size: Arc::clone(&primary_window_size),
@@ -4566,13 +4784,42 @@ fn run_gui_evaluator_worker(
     let secondary_ttys = secondary_tty::SecondaryTtyRegistry::default();
     let display_input_rx = emacs_comms.input_rx;
     let mut font_changes = font_observer.take_changes();
+    #[cfg(target_os = "linux")]
+    let mut font_render_changes = font_observer.take_raster_changes();
+    #[cfg(not(target_os = "linux"))]
+    let mut font_render_changes: crossbeam_channel::Receiver<
+        neomacs_display_protocol::DesktopFontRenderOptions,
+    > = crossbeam_channel::never();
+    let font_render_tx = emacs_comms.cmd_tx.clone();
+    let font_render_waker = render_waker.clone();
     let secondary_input_tx = input;
     let secondary_quit_requested = evaluator.quit_requested.clone();
     std::thread::Builder::new()
         .name("input-bridge".to_string())
         .spawn(move || {
+            let mut pending_font_render_options = None;
             loop {
+                // Both transport queues are bounded. Keep draining native
+                // input if the renderer is temporarily unable to accept a
+                // preference update; only the latest snapshot is needed.
+                if let Some(options) = pending_font_render_options.take() {
+                    match font_render_tx.try_send(RenderCommand::Config(
+                        ConfigCommand::SetFontRenderOptions(options),
+                    )) {
+                        Ok(()) => font_render_waker.wake(),
+                        Err(crossbeam_channel::TrySendError::Full(_)) => {
+                            pending_font_render_options = Some(options);
+                        }
+                        Err(crossbeam_channel::TrySendError::Disconnected(_)) => break,
+                    }
+                }
+                let font_render_retry = if pending_font_render_options.is_some() {
+                    crossbeam_channel::after(std::time::Duration::from_millis(10))
+                } else {
+                    crossbeam_channel::never()
+                };
                 let event = crossbeam_channel::select! {
+                    recv(font_render_retry) -> _ => continue,
                     recv(display_input_rx) -> event => match event {
                         Ok(event) => event,
                         Err(_) => break,
@@ -4585,6 +4832,31 @@ fn run_gui_evaluator_worker(
                         match input_publisher.publish_core(
                             neovm_core::keyboard::InputEvent::SystemFontsChanged {
                                 fonts,
+                                display: font_display.clone(),
+                            },
+                        ) {
+                            Publication::Delivered => {}
+                            Publication::ReceiverClosed => break,
+                        }
+                        continue;
+                    }
+                    recv(font_render_changes) -> options => {
+                        let Ok(options) = options else {
+                            font_render_changes = crossbeam_channel::never();
+                            continue;
+                        };
+                        #[cfg(target_os = "linux")]
+                        let options = options.desktop_options();
+                        if font_display.backend() != neomacs_display_protocol::GraphicalBackend::Wayland {
+                            continue;
+                        }
+                        if font_display.observe_font_render_options(options) {
+                            pending_font_render_options = Some(options);
+                        }
+                        // GNU emits font-render for every relevant settings
+                        // signal, even when its effective options are unchanged.
+                        match input_publisher.publish_core(
+                            neovm_core::keyboard::InputEvent::SystemFontRenderingChanged {
                                 display: font_display.clone(),
                             },
                         ) {
@@ -4610,7 +4882,13 @@ fn run_gui_evaluator_worker(
     )));
     install_diagnostics_eval_hooks(&mut evaluator);
 
-    frame_layout::configure_gui_runtime(bootstrap_display.font_sizing());
+    frame_layout::configure_gui_runtime(
+        bootstrap_display.font_sizing(),
+        match &bootstrap_display.kind {
+            BootstrapDisplayKind::Gui { identity, .. } => Some(identity.clone()),
+            BootstrapDisplayKind::Tty { .. } => None,
+        },
+    );
     let preview_tx = emacs_comms.cmd_tx.clone();
     let preview_waker = render_waker.clone();
     evaluator.scroll_preview_fn = Some(Box::new(move |eval, frame, window, inputs| {
@@ -4636,6 +4914,7 @@ fn run_gui_evaluator_worker(
     frame_layout::install_frame_snapshot_fn(&mut evaluator);
     frame_layout::install_window_layout_query_fn(&mut evaluator);
     frame_layout::install_font_shape_driver(&mut evaluator);
+    frame_layout::install_font_glyph_metrics_driver(&mut evaluator);
     // Lisp's frame-initialize will create the first GUI frame. Publishing the
     // startup terminal as a GUI scene would expose the same premature frame.
 
@@ -4683,7 +4962,6 @@ fn run_gui_evaluator_worker(
     if let Some(request) = evaluator.shutdown_request() {
         if startup.daemon.is_some() {
             secondary_ttys.close_all();
-            evaluator.close_processes_for_exit();
         }
         let exit = EvaluatorExit {
             exit_code: request.exit_code,
@@ -5073,9 +5351,6 @@ pub fn run(mode: RuntimeMode) {
     // from a graphical session, retain native hosting on the OS main thread;
     // the existing startup lifecycle waits without creating a window until
     // Lisp receives the first graphical frame request.
-    let inherited_display = ["WAYLAND_DISPLAY", "DISPLAY"]
-        .iter()
-        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
     let gui_connection = if startup.frontend == FrontendKind::Gui {
         let system_name = graphical_system_name();
         Some(
@@ -5093,7 +5368,10 @@ pub fn run(mode: RuntimeMode) {
                 }
             },
         )
-    } else if startup.daemon.is_some() && !startup.noninteractive && inherited_display {
+    } else if startup.daemon.is_some()
+        && !startup.noninteractive
+        && neomacs_display_runtime::display_identity::should_open_daemon_gui_host()
+    {
         let system_name = graphical_system_name();
         match neomacs_display_runtime::render_thread::open_gui_connection_host(&system_name) {
             Ok(host) => match finish_gui_connection(interactivity, &host) {
@@ -5142,8 +5420,12 @@ pub fn run(mode: RuntimeMode) {
     // TTY geometry is in character cells and performs no native font lookup.
     // GUI geometry is prepared once on the evaluator thread instead.
     let frame_metrics = BootstrapFrameMetrics::TTY;
-    let (width, height) =
-        startup_dimensions(startup.frontend, frame_metrics, startup.noninteractive);
+    let (width, height) = startup_dimensions(
+        startup.frontend,
+        frame_metrics,
+        startup.noninteractive,
+        startup.daemon.is_some(),
+    );
 
     // 2. Initialize the evaluator from the canonical bootstrap surface.
     //    GNU loads the dumped bootstrap image here, then lets the outer
@@ -5156,6 +5438,14 @@ pub fn run(mode: RuntimeMode) {
     if tty_init::should_enable_live_tty_io(&startup) {
         reset_terminal_host();
         configure_terminal_runtime(tty_init::detect_tty_runtime(&startup));
+        // Root `make-terminal-frame` re-reads this terminal's winsize
+        // (`frame.c:1861`). The query lives on the initial terminal's
+        // record. The same function may be installed again; a different
+        // one is refused. The initial frame keeps the size startup stored.
+        if let Err(error) = set_initial_terminal_winsize_query(tty_init::initial_tty_winsize_cells)
+        {
+            tracing::error!("initial terminal winsize query refused: {error:?}");
+        }
         // GNU `init_sys_modes' (src/sysdep.c:1130) publishes the terminal's
         // ERASE character here, read from the termios it saved before touching
         // the terminal modes. Do the same while stdout is still cooked and
@@ -5410,7 +5700,6 @@ pub fn run(mode: RuntimeMode) {
     if let Some(request) = evaluator.shutdown_request() {
         if startup.daemon.is_some() {
             daemon_tty_cleanup.close_all();
-            evaluator.close_processes_for_exit();
         }
         if request.restart {
             if startup.daemon.is_some() {
@@ -5999,6 +6288,10 @@ fn bootstrap_buffers_with_font(
         }
     }
     eval.create_window_markers_for_minibuffer(frame_id, mini_id);
+    if display.frontend() == FrontendKind::Gui {
+        // Startup has now finalized the font and root/minibuffer geometry.
+        neovm_core::emacs_core::window_cmds::adjust_frame_glyph_matrices(eval, frame_id);
+    }
 
     BootstrapResult {
         scratch_id,

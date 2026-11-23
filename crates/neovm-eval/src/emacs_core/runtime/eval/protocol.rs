@@ -14,12 +14,13 @@ use neovm_edit::buffer::BufferId;
 
 use super::data::face::{Face, FaceHeight};
 use super::{
-    FontEntityMetricsRequest, FontListError, FontListFilter, FontOtfCapability, FontPxProbeResult,
-    FontSpecListQuery, FontSpecResolveRequest, GuiFrameHostRequest, GuiFrameHostSize,
-    ListedFontEntity, PopupMenuRequest, ResolvedFontEntityMetrics, ResolvedFontMatch,
-    ResolvedFontSpecMatch, ResolvedFrameFont, ResolvedSurface, ResolvedVideo, ResolvedWebKit,
-    ShaderSurfaceCreateRequest, ShaderSurfaceLanguage, ShaderSurfaceUniformInit,
-    SurfaceResolveRequest, VideoResolveRequest, WebKitResolveRequest,
+    FontEntityMetricsRequest, FontListError, FontListFilter, FontOpenEntityRequest,
+    FontOtfCapability, FontPxProbeResult, FontSpecListQuery, FontSpecResolveRequest,
+    GuiFrameHostRequest, GuiFrameHostSize, ListedFontEntity, PopupMenuRequest,
+    ResolvedFontEntityMetrics, ResolvedFontMatch, ResolvedFontSpecMatch, ResolvedFrameFont,
+    ResolvedSurface, ResolvedVideo, ResolvedWebKit, ShaderSurfaceCreateRequest,
+    ShaderSurfaceLanguage, ShaderSurfaceUniformInit, SurfaceResolveRequest, VideoResolveRequest,
+    WebKitResolveRequest,
 };
 use neomacs_display_protocol::font::ResolvedFontIdentity;
 use neomacs_display_protocol::{
@@ -176,7 +177,7 @@ impl FrameFontSize {
         PositiveFontScalar::new(value).map(Self::Relative)
     }
 
-    pub fn from_face_height(height: FaceHeight) -> Option<Self> {
+    pub(crate) fn from_face_height(height: FaceHeight) -> Option<Self> {
         match height {
             FaceHeight::Absolute(tenths) => Self::points(f64::from(tenths) / 10.0),
             FaceHeight::Relative(scale) => Self::relative(scale),
@@ -396,6 +397,19 @@ pub trait DisplayHost {
     ) -> Result<(), String> {
         Ok(())
     }
+    /// Activate a GUI frame's native window, the host half of
+    /// `x-focus-frame`.
+    ///
+    /// GNU dispatches this to the toolkit's `focus_frame_hook`
+    /// (`src/frame.c:3767`); the win32 hook calls `SetForegroundWindow`
+    /// (`src/w32term.c:7386`). `no_activate` is GNU's NOACTIVATE, which the
+    /// win32 hook documents as having no effect because Windows cannot
+    /// activate an inactive window without also raising it. Backends without
+    /// a non-activating activation request ignore the flag for the same
+    /// reason.
+    fn focus_gui_frame(&mut self, _frame_id: FrameId, _no_activate: bool) -> Result<(), String> {
+        Ok(())
+    }
     fn set_gui_frame_title(
         &mut self,
         _frame_id: FrameId,
@@ -521,6 +535,23 @@ pub trait DisplayHost {
     ) -> Result<Vec<AvailableFontFamilyName>, String> {
         Ok(Vec::new())
     }
+    /// Publish the live inputs of GNU's symbol-font reuse rule so host-side
+    /// character font selection applies it before fontset fallback.
+    ///
+    /// GNU `face_for_char` reads `use-default-font-for-symbols` and
+    /// `char-script-table` on every character lookup (src/fontset.c:930-948
+    /// at a360712c9d272d950d8d8255ef74570f7e90b7d9) and keeps the ASCII
+    /// face's font when the rule fires, opening nothing. The evaluator owns
+    /// those globals and the host owns font selection, so the evaluator
+    /// publishes them at the same point GNU reads them. Steady state inside
+    /// the host is an identity/generation check, as with the layout engine's
+    /// copy of the same policy. `None` marks an unreadable table.
+    fn synchronize_symbol_font_policy(
+        &mut self,
+        _use_primary_font: bool,
+        _char_script_table: Option<neovm_value::value::Value>,
+    ) {
+    }
     fn resolve_font_for_char(
         &mut self,
         _request: FontResolveRequest,
@@ -554,6 +585,28 @@ pub trait DisplayHost {
         _request: FontCoverageRequest,
     ) -> Result<FontCoverage, String> {
         Ok(FontCoverage::NeedsOpening)
+    }
+    /// GNU `font_pixel_size` for a point size on the selected frame: the
+    /// frame's resolution converts points to pixels. `None` when the host has
+    /// no window frame (GNU returns 1 for a non-window frame).
+    fn font_opening_pixel_size(&mut self, _size: FontOpeningSize) -> Result<Option<u32>, String> {
+        Ok(None)
+    }
+    /// GNU `font_open_entity`: open the exact entity published by the font
+    /// catalog at `request.size` and return its opaque font-object Value.
+    /// `None` when the host is not graphical, the handle is stale, or the
+    /// driver cannot open that face.
+    fn open_font_entity(
+        &mut self,
+        _request: FontOpenEntityRequest,
+    ) -> Result<Option<neovm_value::value::Value>, String> {
+        Ok(None)
+    }
+    /// GNU `POINT_TO_PIXEL` for `open-font`'s float size argument: the frame
+    /// resolution turns points into an `intmax_t` pixel operand *before* the
+    /// zero-to-120 rule.  `None` when the host has no frame resolution.
+    fn font_open_point_pixels(&mut self, _points: f64) -> Result<Option<i64>, String> {
+        Ok(None)
     }
     fn probe_font_px_metrics(
         &mut self,
@@ -774,6 +827,10 @@ pub trait DisplayHost {
     ) -> Result<(), String> {
         Ok(())
     }
+    /// Mirror GNU's live `ns-confirm-quit` value to the native application.
+    /// This scalar crosses threads; native callbacks must never read Lisp state.
+    fn set_ns_confirm_quit(&mut self, _enabled: bool) {}
+
     /// Publish the compiled NS modifier policy to the display backend.
     ///
     /// GNU's `nsterm.m` reads `ns-command-modifier' and friends at every
@@ -807,6 +864,16 @@ pub trait DisplayHost {
 pub struct FrameFontRequest {
     face: Face,
     size: FrameFontSize,
+    selection: FrameFontSelection,
+}
+
+/// Face attributes are preferences; an explicit font specification constrains
+/// native discovery. GNU only permits an unconstrained family pass for the
+/// former (`font_find_for_lface`, font.c).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameFontSelection {
+    FacePreferences,
+    FontSpecification,
 }
 
 impl FrameFontRequest {
@@ -816,12 +883,29 @@ impl FrameFontRequest {
             .take()
             .and_then(FrameFontSize::from_face_height)
             .unwrap_or(FrameFontSize::Default);
-        Self { face, size }
+        Self {
+            face,
+            size,
+            selection: FrameFontSelection::FacePreferences,
+        }
     }
 
     pub fn with_size(mut face: Face, size: FrameFontSize) -> Self {
         face.height = None;
-        Self { face, size }
+        Self {
+            face,
+            size,
+            selection: FrameFontSelection::FacePreferences,
+        }
+    }
+
+    pub fn for_font_specification(mut self) -> Self {
+        self.selection = FrameFontSelection::FontSpecification;
+        self
+    }
+
+    pub const fn selection(&self) -> FrameFontSelection {
+        self.selection
     }
 
     pub const fn face(&self) -> &Face {

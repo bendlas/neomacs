@@ -992,8 +992,9 @@ fn concurrent_try_mark_owned_with_symbols<
         // the termination drain — `mark_value` early-returns on the mark
         // bit — drops no children):
         //  (a) fresh claim: THIS arm gray-pushes exactly the fields
-        //      `trace_veclike`'s ByteCode arm traces (the two `aref` slot
-        //      objects, arglist, constants, env, doc_form, interactive,
+        //      `trace_veclike`'s ByteCode arm traces (the `aref` slot
+        //      objects — code, constants and the reader-installed GNU slot
+        //      vector — plus arglist, constants, env, doc_form, interactive,
         //      extra_slots and the Dynamic parameter child; Stack/Named
         //      parameters carry no heap children), and the drain traces them
         //      to the fixpoint (a mid-drain stop hands residual gray to the
@@ -1986,7 +1987,7 @@ pub fn with_tagged_heap<R>(f: impl FnOnce(&mut TaggedHeap) -> R) -> R {
             // compiles the feature for every dependent, and a crate that
             // never arms it must keep the production panic.
             if !test_fallback_enabled() {
-                panic!("no TaggedHeap set for this thread");
+                panic!("no TaggedHeap set for this thread; a test tree must arm it: test_utils::init_test_tracing / unit_harness at fixture entry");
             }
             TEST_FALLBACK_TAGGED_HEAP.with(|fb| {
                 // Copy the root out first: holding the `RefCell` borrow across
@@ -2010,7 +2011,7 @@ pub fn with_tagged_heap<R>(f: impl FnOnce(&mut TaggedHeap) -> R) -> R {
             feature = "test-thread-fallback-heap"
         )))]
         {
-            panic!("no TaggedHeap set for this thread");
+            panic!("no TaggedHeap set for this thread; a test tree must arm it: test_utils::init_test_tracing / unit_harness at fixture entry");
         }
     })
 }
@@ -2060,17 +2061,6 @@ pub fn note_heap_write(owner: TaggedValue, kind: HeapWriteKind) {
             note_heap_write_slow(owner, kind, None, None);
         }
     }
-}
-
-/// Central mutation hook for slot writes to the tagged heap.
-#[inline(always)]
-pub fn note_heap_slot_write(
-    owner: TaggedValue,
-    kind: HeapWriteKind,
-    slot: usize,
-    value: TaggedValue,
-) {
-    with_store_state(|store| note_heap_slot_write_in_store(store, owner, kind, slot, value));
 }
 
 #[inline(always)]
@@ -2546,23 +2536,43 @@ mod once_survived_young_cons_tests;
 #[path = "tests/concurrent_major_worker_test.rs"]
 mod concurrent_major_worker_tests;
 
-#[cfg(test)]
+#[cfg(all(
+    any(test, feature = "test-support"),
+    not(feature = "gc-memory-telemetry")
+))]
 #[path = "tests/chartable_concurrent_write_test.rs"]
 mod chartable_concurrent_write_tests;
+#[cfg(all(
+    any(test, feature = "test-support"),
+    not(feature = "gc-memory-telemetry")
+))]
+pub(crate) use chartable_concurrent_write_tests::{
+    ChartableConcurrentWriteCase, run_chartable_concurrent_write_test,
+};
 
-#[cfg(test)]
+#[cfg(all(
+    any(test, feature = "test-support"),
+    not(feature = "gc-memory-telemetry")
+))]
 #[path = "tests/concurrent_leaf_claim_tests.rs"]
 mod concurrent_leaf_claim_tests;
+#[cfg(all(
+    any(test, feature = "test-support"),
+    not(feature = "gc-memory-telemetry")
+))]
+pub(crate) use concurrent_leaf_claim_tests::{
+    ConcurrentLeafClaimCase, run_concurrent_leaf_claim_test,
+};
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[path = "tests/concurrent_hash_worker_tests.rs"]
-mod concurrent_hash_worker_tests;
+pub(crate) mod concurrent_hash_worker_tests;
 
 #[cfg(test)]
 mod worker_symbol_classification_tests {
     use super::*;
     use crate::heap_types::LispString;
-    use crate::intern::{intern, intern_uninterned};
+    use crate::intern::{intern, make_uninterned_symbol};
 
     #[test]
     fn worker_symbol_classification_preserves_namesakes_and_deduplicates_ids() {
@@ -2592,10 +2602,10 @@ mod worker_symbol_classification_tests {
 
         let ids = [
             intern("u35-worker-symbol-classification"),
-            intern_uninterned("u35-worker-symbol-classification"),
-            intern_uninterned("nil"),
-            intern_uninterned("t"),
-            intern_uninterned("unbound"),
+            make_uninterned_symbol("u35-worker-symbol-classification"),
+            make_uninterned_symbol("nil"),
+            make_uninterned_symbol("t"),
+            make_uninterned_symbol("unbound"),
         ];
         assert_ne!(ids[0], ids[1], "same name does not imply same identity");
         for _ in 0..2 {
@@ -2723,3 +2733,16 @@ mod collector_test_support;
 #[cfg(test)]
 #[path = "tests/collector_start_test.rs"]
 mod collector_start_tests;
+
+#[cfg(test)]
+pub(crate) mod b13_test_hooks {
+    use super::*;
+    pub(crate) fn note_heap_slot_write(
+        owner: TaggedValue,
+        kind: HeapWriteKind,
+        slot: usize,
+        value: TaggedValue,
+    ) {
+        with_store_state(|store| note_heap_slot_write_in_store(store, owner, kind, slot, value));
+    }
+}

@@ -4,11 +4,19 @@ pub(super) mod control;
 mod keeper;
 mod owner;
 mod resume;
+mod run_admission;
+mod sync;
 
 pub use control::{Mode, Phase, Request};
-pub use keeper::{AllStopped, AllStoppedFailure};
+pub use keeper::AllStopped;
+pub use keeper::AllStoppedFailure;
+pub use owner::PollOutcome;
 pub use owner::RootedRetireFailure;
-pub use resume::{ResumeGcImage, ResumeGcImageFailure};
+pub use resume::ResumeGcImage;
+pub use resume::ResumeGcImageFailure;
+
+#[cfg(any(test, feature = "test-support"))]
+use std::num::NonZeroU64;
 
 use super::*;
 use crate::tagged::transport::{ParallelRootBatchError, ParallelRootIdentity, SharedRoot};
@@ -25,6 +33,11 @@ pub enum RendezvousError {
     Capacity,
     Root,
     Registration(RegistrationError),
+    /// E3.3: this build carries `gc-memory-telemetry`, for which the stopped
+    /// collector takes the documented serial-only route (DESIGN §4: a complete
+    /// stopped aggregation or an explicit serial-only route, never partial
+    /// data). The heap stays on the typed Baton-serial fallback.
+    TelemetryStoppedGcUnavailable,
 }
 impl std::fmt::Display for RendezvousError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -134,10 +147,10 @@ impl StoppedRootAdmission<'_> {
 /// grow the `dyn FnOnce(): Send` note.  The two `mod` declarations are the
 /// split-cfg guard's exemption for a bare `test` predicate; `Hooks` exists in
 /// every build, so `OwnerLocal` needs no cfg on its field.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 mod owner_test_hooks {
     #[derive(Default)]
-    pub(super) struct Hooks {
+    pub(in crate::tagged::gc::mutator_registration) struct Hooks {
         pub(super) publication_hook: Option<Box<dyn FnOnce()>>,
         pub(super) restore_wait_hook: Option<Box<dyn FnOnce()>>,
     }
@@ -150,7 +163,7 @@ mod owner_test_hooks {
         }
     }
 }
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "test-support")))]
 mod owner_test_hooks {
     #[derive(Default)]
     pub(super) struct Hooks;
@@ -186,14 +199,14 @@ pub struct Rendezvous<'era> {
 }
 #[derive(Debug, Clone)]
 pub struct Snapshot {
-    pub phase: Phase,
-    pub request_epoch: u64,
-    pub completed_epoch: u64,
-    pub queued: bool,
-    pub frozen: Vec<MutatorKey>,
-    pub debt: Vec<MutatorKey>,
+    pub(crate) phase: Phase,
+    pub(crate) request_epoch: u64,
+    pub(crate) completed_epoch: u64,
+    pub(crate) queued: bool,
+    pub(crate) frozen: Vec<MutatorKey>,
+    pub(crate) debt: Vec<MutatorKey>,
     pub owners: Vec<(MutatorKey, Mode)>,
-    pub traces: usize,
+    pub(crate) traces: usize,
 }
 impl std::fmt::Debug for Rendezvous<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -220,7 +233,7 @@ impl Rendezvous<'_> {
         })
     }
     /// A notification is only a hint; predicate loops decide every transition.
-    pub fn notify(&self) {
+    pub(crate) fn notify(&self) {
         self.registry.park.wake.notify_all();
     }
 }
@@ -232,7 +245,7 @@ impl<K: EraKeeper> EraCore<'_, K> {
             .retain()
             .expect("live fixture epoch")
     }
-    pub fn rendezvous(&self) -> Rendezvous<'_> {
+    pub(crate) fn rendezvous(&self) -> Rendezvous<'_> {
         Rendezvous {
             registry: self.registry(),
         }
@@ -293,6 +306,68 @@ pub(super) fn request(registry: &Registry) -> Result<Request, RendezvousError> {
     registry.park.wake.notify_all();
     Ok(request)
 }
+
+/// Queue one serial request on the live registry. L6.7 owns the product
+/// enqueue. `generation` is recorded and is not checked here; a stop refuses
+/// the grant before the keeper's publication `ready` callback.
+#[cfg(any(test, feature = "test-support"))]
+pub(super) fn enqueue_serial_for_test(
+    registry: &Registry,
+    owner: MutatorKey,
+    generation: NonZeroU64,
+) -> Result<u64, RendezvousError> {
+    let mut gate = registry.lock()?;
+    Ok(gate.rendezvous.enqueue_serial(owner, generation)?.get())
+}
+
+/// Ring length, head id, and whether a grant is issued now. Stopping and
+/// Tracing return no grant and leave the ring unchanged.
+#[cfg(any(test, feature = "test-support"))]
+pub(super) fn serial_stop_priority_for_test(
+    registry: &Registry,
+) -> Result<(usize, Option<u64>, Option<u64>), RendezvousError> {
+    let mut gate = registry.lock()?;
+    gate.rendezvous.live()?;
+    let len = gate.rendezvous.ring_len();
+    let head = gate.rendezvous.ring_head().map(|id| id.get());
+    let members = membership(&gate)?;
+    let granted = gate
+        .rendezvous
+        .try_grant_head(&members, |_| true)?
+        .map(|id| id.get());
+    Ok((len, head, granted))
+}
+
+/// Head of the live ring, without granting it.
+#[cfg(any(test, feature = "test-support"))]
+pub(super) fn serial_ring_head_for_test(
+    registry: &Registry,
+) -> Result<(usize, Option<u64>), RendezvousError> {
+    let gate = registry.lock()?;
+    gate.rendezvous.live()?;
+    Ok((
+        gate.rendezvous.ring_len(),
+        gate.rendezvous.ring_head().map(|id| id.get()),
+    ))
+}
+
+/// Retire the current head when it is `id`. A granted head retires the same way.
+#[cfg(any(test, feature = "test-support"))]
+pub(super) fn retire_serial_head_for_test(
+    registry: &Registry,
+    id: u64,
+) -> Result<(), RendezvousError> {
+    let mut gate = registry.lock()?;
+    let head = gate
+        .rendezvous
+        .ring_head()
+        .ok_or(RendezvousError::Identity)?;
+    if head.get() != id {
+        return Err(RendezvousError::Identity);
+    }
+    gate.rendezvous.retire_serial(head)
+}
+
 pub(super) fn finish_debt(
     registry: &Registry,
     gate: &mut RegistryState,
@@ -379,5 +454,9 @@ static_assertions::assert_impl_all!(Rendezvous<'static>:Send,Sync,Clone,Copy);
 static_assertions::assert_not_impl_any!(OwnerRootAdmission<'static>:Send,Sync,Clone,Copy);
 static_assertions::assert_not_impl_any!(StoppedRootAdmission<'static>:Send,Sync,Clone,Copy);
 
-#[cfg(test)]
-mod tests;
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod fixture_helpers;
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod rooted_tests;
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) use rooted_tests::run_rooted_mutator_case;

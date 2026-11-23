@@ -64,7 +64,7 @@ fn gc_preserves_condition_variable_name_interval_plists() {
 #[test]
 fn thread_current_buffer_survives_gc_through_registry_seed() {
     let mut ctx = Context::new(crate::test_utils::unit_runtime());
-    let buffer_id = ctx.buffers.create_buffer("thread-current-buffer-root");
+    let buffer_id = ctx.edit.buffers.create_buffer("thread-current-buffer-root");
     let canonical = Value::make_buffer(buffer_id);
     let thread_id = ctx.threads.current_thread_id();
     assert!(
@@ -100,9 +100,12 @@ fn thread_current_buffer_survives_gc_through_registry_seed() {
 /// remembered log and allocation debt must also remain unchanged.
 #[test]
 fn p15_native_thread_updates_do_not_record_lisp_writes() {
-    let mut ctx = Context::new_with_threading(super::super::eval::ThreadingMode::Sim);
+    let mut ctx = Context::new_with_threading(
+        super::super::eval::ThreadingMode::Sim,
+        crate::test_utils::unit_runtime(),
+    );
     ctx.gc_collect_exact();
-    let buffer = ctx.buffers.create_buffer("p15-native-state");
+    let buffer = ctx.edit.buffers.create_buffer("p15-native-state");
     let child = Value::vector(vec![Value::fixnum(25)]);
     let native = ctx.threads.create_thread(child, ThreadName::UNNAMED);
     ctx.gc_collect_exact();
@@ -110,19 +113,37 @@ fn p15_native_thread_updates_do_not_record_lisp_writes() {
     assert!(ctx.tagged_heap.owns_heap_value_for_test(thread));
     assert!(ctx.tagged_heap.owns_heap_value_for_test(child));
 
-    ctx.tagged_heap.set_concurrent_active_for_test(true);
-    let before_satb = ctx.tagged_heap.take_satb_shared_for_test();
+    // SAFETY: serial unit fixture; no concurrent marker is running on this heap.
+    unsafe {
+        neovm_value::test_support::authority::set_concurrent_active_for_test(
+            &mut *ctx.tagged_heap,
+            true,
+        );
+    };
+    let before_satb = unsafe {
+        // SAFETY: serial unit fixture; no concurrent marker is running on this heap.
+        neovm_value::test_support::authority::take_satb_shared_for_test(&mut *ctx.tagged_heap)
+    };
     let before_remset = ctx.tagged_heap.remembered_log_len_for_test();
     let before_debt = ctx.tagged_heap.bytes_since_gc_exact();
     ctx.threads.start_thread(native);
     let changed = ctx.threads.set_thread_current_buffer(native, Some(buffer));
     let unchanged = ctx.threads.set_thread_current_buffer(native, Some(buffer));
     ctx.threads.mark_thread_exited(native);
-    let native_satb = ctx.tagged_heap.take_satb_shared_for_test();
+    let native_satb = unsafe {
+        // SAFETY: serial unit fixture; no concurrent marker is running on this heap.
+        neovm_value::test_support::authority::take_satb_shared_for_test(&mut *ctx.tagged_heap)
+    };
     let after_remset = ctx.tagged_heap.remembered_log_len_for_test();
     let after_debt = ctx.tagged_heap.bytes_since_gc_exact();
     // Disarm before any assertion can panic or a later test collection runs.
-    ctx.tagged_heap.set_concurrent_active_for_test(false);
+    // SAFETY: serial unit fixture; no concurrent marker is running on this heap.
+    unsafe {
+        neovm_value::test_support::authority::set_concurrent_active_for_test(
+            &mut *ctx.tagged_heap,
+            false,
+        );
+    };
 
     assert!(before_satb.is_empty());
     assert!(changed && unchanged);
@@ -134,7 +155,11 @@ fn p15_native_thread_updates_do_not_record_lisp_writes() {
     assert_eq!(after_debt, before_debt);
     assert_eq!(ctx.threads.thread_current_buffer(native), Some(buffer));
     assert_eq!(
-        ctx.threads.get_thread(native).unwrap().children.function,
+        ctx.threads
+            .get_thread(native)
+            .unwrap()
+            .children()
+            .function(),
         child
     );
     ctx.gc_collect_exact();
@@ -182,19 +207,22 @@ fn thread_lifecycle_created_running_finished() {
     crate::test_utils::init_test_tracing();
     let mut mgr = ThreadManager::new();
     let id = mgr.create_thread(Value::NIL, ThreadName::UNNAMED);
-    assert_eq!(mgr.get_thread(id).unwrap().native.phase, ThreadPhase::New);
+    assert_eq!(
+        mgr.get_thread(id).unwrap().native().phase(),
+        ThreadPhase::New
+    );
     assert!(mgr.thread_alive_p(id));
 
     mgr.start_thread(id);
     assert_eq!(
-        mgr.get_thread(id).unwrap().native.phase,
+        mgr.get_thread(id).unwrap().native().phase(),
         ThreadPhase::Active(RunState::Running)
     );
     assert!(mgr.thread_alive_p(id));
 
     mgr.finish_thread(id, Value::fixnum(42));
     assert_eq!(
-        mgr.get_thread(id).unwrap().native.phase,
+        mgr.get_thread(id).unwrap().native().phase(),
         ThreadPhase::Completing(ThreadOutcome::Returned)
     );
     // GNU `thread_live_p` is false once `run_thread` clears `m_specpdl`
@@ -219,7 +247,7 @@ fn thread_signal_records_error() {
         Value::cons(Value::symbol("test-error"), Value::string("bad")),
     );
     assert_eq!(
-        mgr.get_thread(id).unwrap().native.phase,
+        mgr.get_thread(id).unwrap().native().phase(),
         ThreadPhase::Active(RunState::Running)
     );
     assert!(mgr.thread_alive_p(id));
@@ -572,9 +600,13 @@ fn test_main_thread_variable_matches_current_thread() {
 fn test_main_thread_tracks_current_buffer() {
     crate::test_utils::init_test_tracing();
     let mut eval = Context::new(crate::test_utils::unit_runtime());
-    let original = eval.buffers.current_buffer_id().expect("current buffer");
+    let original = eval
+        .edit
+        .buffers
+        .current_buffer_id()
+        .expect("current buffer");
     assert_eq!(eval.threads.thread_current_buffer(0), Some(original));
-    let other = eval.buffers.create_buffer("thread-main-other");
+    let other = eval.edit.buffers.create_buffer("thread-main-other");
     eval.switch_current_buffer(other)
         .expect("switch current buffer");
     assert_eq!(eval.threads.thread_current_buffer(0), Some(other));
@@ -687,7 +719,7 @@ fn parked_caller_specpdl_remains_gc_rooted_while_worker_runs() {
 }
 
 #[test]
-fn failed_thread_entry_discards_unreturned_thread() {
+fn failed_sim_thread_entry_discards_registered_thread() {
     crate::test_utils::init_test_tracing();
     let mut eval = Context::new(crate::test_utils::unit_runtime());
     let symbol = neovm_value::intern::intern("undo-limit");
@@ -696,21 +728,30 @@ fn failed_thread_entry_discards_unreturned_thread() {
         .expect("undo-limit has a forwarded default");
     eval.try_specbind(symbol, Value::fixnum(5))
         .expect("bind valid undo-limit");
+    let rejected = Value::string("bad");
     super::super::eval::set_default_toplevel_value(
         &mut eval,
-        vec![Value::from_sym_id(symbol), Value::string("bad")],
+        vec![Value::from_sym_id(symbol), rejected],
     )
     .expect("install rejected saved value");
     let before = eval.threads.all_thread_ids();
 
+    // Sim creation returns before the worker enters its runtime. Exercise
+    // the rejected restore at the deferred-entry seam, not at construction.
+    let worker = builtin_make_thread(&mut eval, vec![Value::NIL])
+        .expect("creation defers worker runtime entry");
+    let worker_id = expect_thread_id(&eval.threads, &worker).expect("registered worker");
+    assert!(eval.threads.thread_is_pending_sim_run(worker_id));
     assert!(matches!(
-        builtin_make_thread(&mut eval, vec![Value::NIL]).kinded_ref(),
-        Err(FlowRef::Signal(_))
+        run_pending_sim_thread(&mut eval, worker_id).kinded_ref(),
+        Err(FlowRef::Signal(signal))
+            if signal.symbol_name() == "wrong-type-argument"
+                && signal.data == vec![Value::symbol("integerp"), rejected]
     ));
     assert_eq!(
         eval.threads.all_thread_ids(),
         before,
-        "a thread whose runtime entry failed was never returned to Lisp"
+        "a thread whose deferred runtime entry failed leaves the live registry"
     );
 
     super::super::eval::set_default_toplevel_value(
@@ -752,8 +793,11 @@ fn failed_blocked_thread_entry_preserves_continuation() {
         .threads
         .get_thread(thread_id)
         .expect("blocked thread remains registered");
-    assert_eq!(thread.native.phase, ThreadPhase::Active(RunState::Blocked));
-    assert_eq!(thread.children.blocked_remaining_forms, continuation);
+    assert_eq!(
+        thread.native().phase(),
+        ThreadPhase::Active(RunState::Blocked)
+    );
+    assert_eq!(thread.children().blocked_remaining_forms(), continuation);
 
     super::super::eval::set_default_toplevel_value(
         &mut eval,
@@ -1125,7 +1169,7 @@ fn test_builtin_thread_signal_preserves_raw_symbol_identity_through_join() {
 /// thread object even after exit; Fthread_join:1135-1143 re-raises that error.
 /// A retained joined thread must not need a live native registration to signal.
 fn signal_joined_terminal_thread(mode: super::super::eval::ThreadingMode) {
-    let mut eval = Context::new_with_threading(mode);
+    let mut eval = Context::new_with_threading(mode, crate::test_utils::unit_runtime());
     let thread = eval
         .eval_str("(setq p15-signal-retained-thread (make-thread (lambda () 42)))")
         .unwrap();
@@ -1266,8 +1310,12 @@ fn test_builtin_thread_set_buffer_disposition_rejects_non_nil_main_thread_value(
 fn test_builtin_make_thread_preserves_caller_current_buffer() {
     crate::test_utils::init_test_tracing();
     let mut eval = Context::new(crate::test_utils::unit_runtime());
-    let main_buffer = eval.buffers.current_buffer_id().expect("current buffer");
-    let worker_buffer = eval.buffers.create_buffer("thread-worker-buffer");
+    let main_buffer = eval
+        .edit
+        .buffers
+        .current_buffer_id()
+        .expect("current buffer");
+    let worker_buffer = eval.edit.buffers.create_buffer("thread-worker-buffer");
 
     eval.set_function(
         "thread-switch-buffer",
@@ -1292,7 +1340,7 @@ fn test_builtin_make_thread_preserves_caller_current_buffer() {
     let joined = builtin_thread_join(&mut eval, vec![thread]).expect("thread-join");
 
     assert_eq!(joined, Value::make_buffer(worker_buffer));
-    assert_eq!(eval.buffers.current_buffer_id(), Some(main_buffer));
+    assert_eq!(eval.edit.buffers.current_buffer_id(), Some(main_buffer));
     assert_eq!(
         eval.threads.thread_current_buffer_for_value(thread),
         Some(worker_buffer)
@@ -1527,6 +1575,201 @@ fn test_builtin_condition_wait_noop() {
     assert!(unlock.is_ok());
 }
 
+/// A worker `condition-wait` inside `with-mutex` must park. Returning at
+/// once reads the flag before main sets it (GNU `Fcondition_wait` parks,
+/// src/thread.c:446-501). The `unwind-protect` cleanup stays parked and
+/// unlocks once, after the resume relocks.
+#[test]
+fn test_worker_condition_wait_inside_with_mutex_parks() {
+    crate::test_utils::init_test_tracing();
+    let mut eval = Context::new(crate::test_utils::unit_runtime());
+    let value = eval
+        .eval_str(
+            r#"(eval
+                 '(progn
+                    (defvar e8s-park-flag nil)
+                    (setq e8s-park-flag nil)
+                    (let* ((m (make-mutex))
+                           (c (make-condition-variable m))
+                           (ready nil)
+                           (th (make-thread
+                                (lambda ()
+                                  ;; `with-mutex` is a Lisp macro. This is its
+                                  ;; expansion: the cleanup is an unwind-protect.
+                                  (let ((sym m))
+                                    (mutex-lock sym)
+                                    (unwind-protect
+                                        (progn
+                                          (setq ready t)
+                                          (condition-notify c t)
+                                          (condition-wait c)
+                                          e8s-park-flag)
+                                      (mutex-unlock sym))))
+                                "park-waiter")))
+                      (let ((sym m))
+                        (mutex-lock sym)
+                        (unwind-protect
+                            (while (eq ready nil) (condition-wait c))
+                          (mutex-unlock sym)))
+                      (setq e8s-park-flag t)
+                      (let ((sym m))
+                        (mutex-lock sym)
+                        (unwind-protect
+                            (condition-notify c t)
+                          (mutex-unlock sym)))
+                      (thread-join th)))
+                 t)"#,
+        )
+        .expect("worker parks inside with-mutex until notify");
+    assert!(
+        value.is_truthy(),
+        "waiter saw the flag main set while it was parked, got {value:?}"
+    );
+}
+
+/// A `while` that blocks in `condition-wait` must run the rest of that
+/// iteration and enter the `while` again. The `let` of `rounds` is a
+/// lexical frame GNU keeps live across the wait (eval.c:1151). One
+/// notify, then a broadcast once `go` is set, returns from the wait twice.
+#[test]
+fn test_worker_while_reenters_after_condition_wait() {
+    crate::test_utils::init_test_tracing();
+    let mut eval = Context::new(crate::test_utils::unit_runtime());
+    let value = eval
+        .eval_str(
+            r#"(eval
+                 '(progn
+                    (let* ((m (make-mutex))
+                           (c (make-condition-variable m))
+                           (gate (make-condition-variable m))
+                           (ready nil)
+                           (go nil)
+                           (returns 0)
+                           (th (make-thread
+                                (lambda ()
+                                  (let ((sym m))
+                                    (mutex-lock sym)
+                                    (unwind-protect
+                                        (progn
+                                          (setq ready t)
+                                          (condition-notify gate t)
+                                          (let ((rounds 0))
+                                            (while (and (eq go nil) (< rounds 20))
+                                              (condition-wait c)
+                                              (setq returns (1+ returns))
+                                              (setq rounds (1+ rounds)))
+                                            (list 'ok rounds)))
+                                      (mutex-unlock sym))))
+                                "rewait")))
+                      (let ((sym m))
+                        (mutex-lock sym)
+                        (unwind-protect
+                            (while (eq ready nil) (condition-wait gate))
+                          (mutex-unlock sym)))
+                      (let ((sym m))
+                        (mutex-lock sym)
+                        (unwind-protect
+                            (condition-notify c)
+                          (mutex-unlock sym)))
+                      (let ((spins 0))
+                        (while (eq returns 0)
+                          (setq spins (1+ spins))
+                          (thread-yield)
+                          (if (> spins 100000) (setq returns -1))))
+                      (let ((after returns))
+                        (setq go t)
+                        (let ((sym m))
+                          (mutex-lock sym)
+                          (unwind-protect
+                              (condition-notify c t)
+                            (mutex-unlock sym)))
+                        (list after (thread-join th) returns))))
+                 t)"#,
+        )
+        .expect("while re-enters after condition-wait");
+    let printed = crate::emacs_core::print::print_value(&value);
+    assert_eq!(printed, "(1 (ok 2) 2)", "got {printed}");
+}
+
+/// Many simulated workers parked in `condition-wait` must not add their
+/// `lisp-eval-depth` together. GNU stores the counter in the thread state
+/// (`src/thread.h` `m_lisp_eval_depth`), so a switch of `current_thread`
+/// switches the counter and a new worker starts at 0. Nesting every parked
+/// waiter on one counter trips `max-lisp-eval-depth` (the cache floor is
+/// 100) before the readiness notify, and main then reports the readiness
+/// condvar. This is `soak_many_gated.el` at N=300 with the default limit
+/// of 1600.
+#[test]
+fn test_sim_gated_workers_keep_separate_lisp_eval_depth() {
+    crate::test_utils::init_test_tracing();
+    let mut eval = Context::new(crate::test_utils::unit_runtime());
+    let value = eval
+        .eval_str(
+            r#"(eval
+                 '(progn
+                    (setq max-lisp-eval-depth 100)
+                    (let* ((n 24)
+                           (m (make-mutex))
+                           (c (make-condition-variable m))
+                           (rm (make-mutex))
+                           (rc (make-condition-variable rm))
+                           (ready 0)
+                           (go nil)
+                           (ths nil)
+                           (i 0))
+                      (while (< i n)
+                        (let ((id i))
+                          (setq ths
+                                (cons
+                                 (make-thread
+                                  (lambda ()
+                                    (let ((sym m))
+                                      (mutex-lock sym)
+                                      (unwind-protect
+                                          (progn
+                                            (let ((rs rm))
+                                              (mutex-lock rs)
+                                              (unwind-protect
+                                                  (progn
+                                                    (setq ready (1+ ready))
+                                                    (condition-notify rc t))
+                                                (mutex-unlock rs)))
+                                            (let ((rounds 0))
+                                              (while (and (eq go nil) (< rounds 5))
+                                                (setq rounds (1+ rounds))
+                                                (condition-wait c))))
+                                        (mutex-unlock sym)))
+                                    (+ id 1))
+                                  "mg")
+                                 ths)))
+                        (setq i (1+ i)))
+                      (let ((sym rm))
+                        (mutex-lock sym)
+                        (unwind-protect
+                            (let ((rounds 0))
+                              (while (and (< ready n) (< rounds 50))
+                                (setq rounds (1+ rounds))
+                                (condition-wait rc)))
+                          (mutex-unlock sym)))
+                      (let ((sym m))
+                        (mutex-lock sym)
+                        (unwind-protect
+                            (progn
+                              (setq go t)
+                              (condition-notify c t))
+                          (mutex-unlock sym)))
+                      (let ((sum 0))
+                        (while ths
+                          (setq sum (+ sum (thread-join (car ths))))
+                          (setq ths (cdr ths)))
+                        (list ready sum))))
+                 t)"#,
+        )
+        .expect("gated workers park without sharing lisp-eval-depth");
+    let printed = crate::emacs_core::print::print_value(&value);
+    assert_eq!(printed, "(24 300)", "got {printed}");
+}
+
 #[test]
 fn test_builtin_condition_notify_noop() {
     crate::test_utils::init_test_tracing();
@@ -1662,17 +1905,20 @@ fn test_thread_last_error_is_published_when_signaled_thread_exits() {
     let _ = builtin_thread_last_error(&mut eval, vec![Value::T]).unwrap();
 
     let thread = builtin_make_thread(&mut eval, vec![Value::symbol("car")]).unwrap();
+    let pending_error = builtin_thread_last_error(&mut eval, vec![]).unwrap();
+    assert!(pending_error.is_nil());
+
+    // GNU records the error when the worker runs, after acquiring the global
+    // lock. Joining supplies the release point and waits for that publication.
+    // Internal errors are not re-raised by join, which returns the result.
+    let join_result = builtin_thread_join(&mut eval, vec![thread]);
+    assert_eq!(join_result.unwrap(), Value::NIL);
+
     let published = builtin_thread_last_error(&mut eval, vec![]).unwrap();
     assert_eq!(
         super::super::print::print_value(&published),
         "(wrong-number-of-arguments #<subr car> 0)"
     );
-
-    // Internal thread errors are not re-raised by join (GNU semantics); the
-    // error stays in thread-last-error (asserted above) and join returns the
-    // thread's result.
-    let join_result = builtin_thread_join(&mut eval, vec![thread]);
-    assert!(join_result.is_ok());
 
     let _ = builtin_thread_last_error(&mut eval, vec![Value::T]).unwrap();
     let cleared = builtin_thread_last_error(&mut eval, vec![]).unwrap();
@@ -1906,7 +2152,10 @@ fn sim_thread_creation_preserves_exchanged_locals_until_remake() {
             r##"((bound (exchange-bound default remade) bound) local t)"##,
         ),
     ] {
-        let mut eval = Context::new_with_threading(super::super::eval::ThreadingMode::Sim);
+        let mut eval = Context::new_with_threading(
+            super::super::eval::ThreadingMode::Sim,
+            crate::test_utils::unit_runtime(),
+        );
         let result = eval
             .eval_str(form)
             .expect("caller remakes its local after creation");
@@ -1917,7 +2166,10 @@ fn sim_thread_creation_preserves_exchanged_locals_until_remake() {
 #[test]
 fn sim_thread_creation_roots_the_preserved_local_values() {
     crate::test_utils::init_test_tracing();
-    let mut eval = Context::new_with_threading(super::super::eval::ThreadingMode::Sim);
+    let mut eval = Context::new_with_threading(
+        super::super::eval::ThreadingMode::Sim,
+        crate::test_utils::unit_runtime(),
+    );
     let result = eval.eval_str(r##"(progn
   (defvar g3e-local 'default)
   (fset 'g3e-local-probe
@@ -1939,18 +2191,22 @@ fn sim_thread_creation_roots_the_preserved_local_values() {
 }
 
 #[test]
-fn failed_sim_thread_creation_preserves_an_absent_local_entry() {
+fn failed_sim_thread_entry_preserves_an_absent_local_entry() {
     crate::test_utils::init_test_tracing();
-    let mut eval = Context::new_with_threading(super::super::eval::ThreadingMode::Sim);
+    let mut eval = Context::new_with_threading(
+        super::super::eval::ThreadingMode::Sim,
+        crate::test_utils::unit_runtime(),
+    );
     let depth = eval.specpdl.len();
     let forwarded = neovm_value::intern::intern("undo-limit");
     let outer_default = super::super::data::default_value_by_id(&eval, forwarded)
         .expect("undo-limit has a forwarded default");
     eval.try_specbind(forwarded, Value::fixnum(5))
         .expect("valid binding");
+    let rejected = Value::string("rejected");
     super::super::eval::set_default_toplevel_value(
         &mut eval,
-        vec![Value::from_sym_id(forwarded), Value::string("rejected")],
+        vec![Value::from_sym_id(forwarded), rejected],
     )
     .expect("save a rejected forwarded restore");
     let local_depth = eval.specpdl.len();
@@ -1964,9 +2220,17 @@ fn failed_sim_thread_creation_preserves_an_absent_local_entry() {
     eval.eval_str("(kill-local-variable 'sim-creation-local)")
         .expect("remove local");
     let before = eval.threads.all_thread_ids();
+    // Sim creation returns before the worker enters its runtime. Exercise
+    // the rejected restore at the deferred-entry seam, not at construction.
+    let worker = builtin_make_thread(&mut eval, vec![Value::NIL])
+        .expect("creation defers worker runtime entry");
+    let worker_id = expect_thread_id(&eval.threads, &worker).expect("registered worker");
+    assert!(eval.threads.thread_is_pending_sim_run(worker_id));
     assert!(matches!(
-        builtin_make_thread(&mut eval, vec![Value::NIL]).kinded_ref(),
-        Err(FlowRef::Signal(_))
+        run_pending_sim_thread(&mut eval, worker_id).kinded_ref(),
+        Err(FlowRef::Signal(signal))
+            if signal.symbol_name() == "wrong-type-argument"
+                && signal.data == vec![Value::symbol("integerp"), rejected]
     ));
     assert_eq!(eval.threads.all_thread_ids(), before);
     eval.eval_str("(set (make-local-variable 'sim-creation-local) 'replacement)")
@@ -1999,7 +2263,10 @@ fn failed_sim_thread_creation_preserves_an_absent_local_entry() {
 /// the thread-object owner (P15).
 #[test]
 fn finished_threads_are_removed_from_the_registry() {
-    let mut eval = Context::new_with_threading(super::super::eval::ThreadingMode::Sim);
+    let mut eval = Context::new_with_threading(
+        super::super::eval::ThreadingMode::Sim,
+        crate::test_utils::unit_runtime(),
+    );
     let cycle = "(progn (thread-join (make-thread (lambda () nil))) nil)";
     for _ in 0..20 {
         eval.eval_str(cycle)
@@ -2027,7 +2294,10 @@ fn finished_threads_are_removed_from_the_registry() {
 /// retirement alone is insufficient: the heap-visible objects must die too.
 #[test]
 fn p15_gc_finished_thread_objects_are_reclaimed() {
-    let mut eval = Context::new_with_threading(super::super::eval::ThreadingMode::Sim);
+    let mut eval = Context::new_with_threading(
+        super::super::eval::ThreadingMode::Sim,
+        crate::test_utils::unit_runtime(),
+    );
     let cycle = "(progn (thread-join (make-thread (lambda () nil))) nil)";
     for _ in 0..20 {
         eval.eval_str(cycle)
@@ -2078,7 +2348,10 @@ fn threading_object_count(eval: &mut Context, kind: ThreadingKind) -> ThreadingO
 /// The existing P11 soak reuses mutexes, so it cannot detect this leak.
 #[test]
 fn p15_gc_dropped_mutex_objects_are_reclaimed() {
-    let mut eval = Context::new_with_threading(super::super::eval::ThreadingMode::Sim);
+    let mut eval = Context::new_with_threading(
+        super::super::eval::ThreadingMode::Sim,
+        crate::test_utils::unit_runtime(),
+    );
     eval.gc_collect_exact();
     let before = threading_object_count(&mut eval, ThreadingKind::Mutex);
     for _ in 0..64 {
@@ -2099,7 +2372,10 @@ fn p15_gc_dropped_mutex_objects_are_reclaimed() {
 /// src/alloc.c:3127-3132,3270-3285. No thread is created in this churn row.
 #[test]
 fn p15_gc_dropped_condvar_and_mutex_objects_are_reclaimed() {
-    let mut eval = Context::new_with_threading(super::super::eval::ThreadingMode::Sim);
+    let mut eval = Context::new_with_threading(
+        super::super::eval::ThreadingMode::Sim,
+        crate::test_utils::unit_runtime(),
+    );
     eval.gc_collect_exact();
     let before = (
         threading_object_count(&mut eval, ThreadingKind::CondVar),
@@ -2126,7 +2402,10 @@ fn p15_gc_dropped_condvar_and_mutex_objects_are_reclaimed() {
 /// finished object must not depend on a permanent native registry entry.
 #[test]
 fn p15_gc_reachable_finished_thread_preserves_name_and_result() {
-    let mut eval = Context::new_with_threading(super::super::eval::ThreadingMode::Sim);
+    let mut eval = Context::new_with_threading(
+        super::super::eval::ThreadingMode::Sim,
+        crate::test_utils::unit_runtime(),
+    );
     let result = eval.eval_str(
         "(progn (setq p15-retained-thread (make-thread (lambda () (vector 17 23)) (copy-sequence \"retained\"))) (thread-join p15-retained-thread))",
     ).expect("join a retained thread");
@@ -2170,7 +2449,10 @@ fn p15_gc_reachable_finished_thread_preserves_name_and_result() {
 /// (src/thread.h:293-297), even when no separate mutex variable remains.
 #[test]
 fn p15_gc_condition_variable_is_the_only_mutex_edge() {
-    let mut eval = Context::new_with_threading(super::super::eval::ThreadingMode::Sim);
+    let mut eval = Context::new_with_threading(
+        super::super::eval::ThreadingMode::Sim,
+        crate::test_utils::unit_runtime(),
+    );
     let condition = eval
         .eval_str("(setq p15-retained-condition (make-condition-variable (make-mutex)))")
         .expect("retain only the condition variable");
@@ -2199,7 +2481,10 @@ fn p15_gc_condition_variable_is_the_only_mutex_edge() {
 #[test]
 fn p15_gc_thread_payload_fields_have_only_object_edges() {
     crate::test_utils::init_test_tracing();
-    let mut eval = Context::new_with_threading(super::super::eval::ThreadingMode::Sim);
+    let mut eval = Context::new_with_threading(
+        super::super::eval::ThreadingMode::Sim,
+        crate::test_utils::unit_runtime(),
+    );
     eval.gc_stress = false;
     eval.gc_collect_exact();
     eval.tagged_heap.set_gc_threshold(usize::MAX);
@@ -2214,13 +2499,23 @@ fn p15_gc_thread_payload_fields_have_only_object_edges() {
             // copies prepared words, without allocating, collecting or yielding.
             unsafe {
                 heap.with_thread_payload_mut(thread, |payload| {
-                    payload.function = probes[0];
-                    payload.result = probes[1];
-                    payload.last_error = Some(probes[2]);
-                    payload.buffer_disposition = probes[3];
-                    payload.event_object = probes[4];
-                    payload.blocked_remaining_forms = probes[5];
-                    payload.error_data = probes[6];
+                    // `function` has a reader and no setter. Rebuild through
+                    // the public constructor so the untouched words stay put.
+                    let name = payload.name();
+                    let error_symbol = payload.error_symbol();
+                    let stored_events = payload.stored_events().to_vec();
+                    *payload = neovm_value::heap_types::threading::ThreadChildren::new(
+                        name,
+                        probes[0],
+                        probes[1],
+                        Some(probes[2]),
+                        probes[3],
+                        probes[4],
+                        error_symbol,
+                        probes[6],
+                        probes[5],
+                        stored_events,
+                    );
                 })
             }
             .expect("same-World thread payload")
@@ -2283,7 +2578,10 @@ fn p15_gc_thread_payload_fields_have_only_object_edges() {
 #[test]
 fn p15_gc_old_thread_payload_remembers_young_children() {
     crate::test_utils::init_test_tracing();
-    let mut eval = Context::new_with_threading(super::super::eval::ThreadingMode::Sim);
+    let mut eval = Context::new_with_threading(
+        super::super::eval::ThreadingMode::Sim,
+        crate::test_utils::unit_runtime(),
+    );
     eval.gc_stress = false;
     eval.gc_collect_exact();
     eval.tagged_heap.set_gc_threshold(usize::MAX);
@@ -2308,7 +2606,7 @@ fn p15_gc_old_thread_payload_remembers_young_children() {
             // the barrier closure does not allocate, collect, or yield.
             unsafe {
                 heap.with_thread_payload_mut(thread, |payload| {
-                    payload.result = child;
+                    *payload.result_mut() = child;
                 })
             }
             .expect("same-World old thread payload");
@@ -2375,7 +2673,10 @@ fn p15_external_root_words(context: &Context) -> Vec<Value> {
 
 #[test]
 fn p15_gc_unjoined_sim_completions_return_exactly_to_baseline() {
-    let mut eval = Context::new_with_threading(super::super::eval::ThreadingMode::Sim);
+    let mut eval = Context::new_with_threading(
+        super::super::eval::ThreadingMode::Sim,
+        crate::test_utils::unit_runtime(),
+    );
     eval.gc_collect_exact();
     let before = threading_object_count(&mut eval, ThreadingKind::Thread);
     assert_eq!(before, ThreadingObjectCount(1));
@@ -2412,7 +2713,10 @@ fn p15_gc_unjoined_sim_completions_return_exactly_to_baseline() {
 /// the product handoff under test, not a retry/poll or serialized creation.
 #[test]
 fn p15_gc_unjoined_green_bursts_return_exactly_to_baseline() {
-    let mut eval = Context::new_with_threading(super::super::eval::ThreadingMode::Green);
+    let mut eval = Context::new_with_threading(
+        super::super::eval::ThreadingMode::Green,
+        crate::test_utils::unit_runtime(),
+    );
     eval.start_green_threads()
         .expect("initialize Green infrastructure before baseline");
     eval.eval_str("(setq p15-unjoined-completed 0)").unwrap();
@@ -2457,7 +2761,10 @@ fn p15_gc_unjoined_green_bursts_return_exactly_to_baseline() {
 /// remain in the target's error fields for thread-join (:985-991,1135-1143).
 #[test]
 fn p15_worker_signals_never_queue_native_transport() {
-    let mut eval = Context::new_with_threading(super::super::eval::ThreadingMode::Sim);
+    let mut eval = Context::new_with_threading(
+        super::super::eval::ThreadingMode::Sim,
+        crate::test_utils::unit_runtime(),
+    );
     let native = eval.threads.create_thread(Value::NIL, ThreadName::UNNAMED);
     let worker = eval.threads.thread_handle(native).unwrap();
     let id = eval.threads.get_thread(native).unwrap().id();
@@ -2467,8 +2774,8 @@ fn p15_worker_signals_never_queue_native_transport() {
         eval.threads
             .get_thread(native)
             .unwrap()
-            .children
-            .stored_events
+            .children()
+            .stored_events()
             .is_empty()
     );
     let pending = eval
@@ -2500,7 +2807,10 @@ fn p15_worker_signals_never_queue_native_transport() {
 /// but must not clear ordinary stored children of a still-referenced handle.
 #[test]
 fn p15_stored_worker_event_survives_completion_without_external_leases() {
-    let mut eval = Context::new_with_threading(super::super::eval::ThreadingMode::Sim);
+    let mut eval = Context::new_with_threading(
+        super::super::eval::ThreadingMode::Sim,
+        crate::test_utils::unit_runtime(),
+    );
     let native = eval.threads.create_thread(Value::NIL, ThreadName::UNNAMED);
     let worker = eval.threads.thread_handle(native).unwrap();
     let id = eval.threads.get_thread(native).unwrap().id();
@@ -2521,13 +2831,13 @@ fn p15_stored_worker_event_survives_completion_without_external_leases() {
     // SAFETY: allocation membership was checked above; no collection or yield
     // occurs while this retained Thread-tagged allocation is inspected.
     let payload = unsafe {
-        &(*worker
+        (*worker
             .as_veclike_ptr()
             .unwrap()
             .cast::<neovm_value::tagged::header::ThreadObj>())
-        .payload
+        .payload()
     };
-    let stored = &payload.children.stored_events;
+    let stored = payload.children().stored_events();
     assert_eq!(stored.len(), 1);
     assert_eq!(stored[0].values(), [sender, Value::NIL, Value::NIL]);
 }

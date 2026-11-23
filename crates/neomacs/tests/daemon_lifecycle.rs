@@ -6,7 +6,7 @@
 
 use std::fs;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::{
@@ -186,6 +186,21 @@ impl Fixture {
         self.path("runtime/emacs").join(name)
     }
 
+    /// Replacing kill-emacs-hook removes server-force-stop. GNU closes the
+    /// listener during native shutdown but leaves its filesystem socket node.
+    fn assert_closed_server_socket_preserved(&self, name: &str, before_inode: u64) {
+        let path = self.socket(name);
+        let metadata = fs::symlink_metadata(&path).unwrap();
+        assert!(
+            metadata.file_type().is_socket(),
+            "custom shutdown hook must preserve the server socket pathname"
+        );
+        assert_eq!(metadata.ino(), before_inode, "server socket inode changed");
+        let error = std::os::unix::net::UnixStream::connect(&path)
+            .expect_err("exited daemon still accepts server connections");
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
+    }
+
     fn command(&self, binary: &str) -> Command {
         let mut command = Command::new(binary);
         command
@@ -240,6 +255,46 @@ impl Fixture {
             std::thread::sleep(Duration::from_millis(25));
         }
         // An endpoint alone is not readiness: prove an ordinary eval roundtrip.
+        assert_eq!(self.eval(name, "(+ 20 22)"), "42");
+    }
+
+    /// `--fg-daemon` with no controlling terminal. GNU `init_display` returns
+    /// before `init_tty` when `IS_DAEMON` (`dispnew.c:7222-7237`), so the
+    /// initial `/dev/tty` fatal never runs.
+    fn foreground_without_controlling_tty(&mut self, name: &str) {
+        use std::os::unix::process::CommandExt;
+        let mut command = self.editor();
+        let stderr_path = self.path("daemon-stderr");
+        let stderr = fs::File::create(&stderr_path).unwrap();
+        command
+            .arg(format!("--fg-daemon={name}"))
+            .arg("-Q")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(stderr));
+        // SAFETY: setsid is async-signal-safe and runs only in this owned
+        // child, before exec. It drops the controlling terminal.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        self.daemon = Some(command.spawn().unwrap());
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !self.socket(name).exists() {
+            if let Some(status) = self.daemon.as_mut().unwrap().try_wait().unwrap() {
+                panic!(
+                    "daemon exited before readiness: {status}; stderr={}; log={}",
+                    fs::read_to_string(&stderr_path).unwrap_or_default(),
+                    fs::read_to_string(self.path("runtime.log")).unwrap_or_default()
+                );
+            }
+            assert!(Instant::now() < deadline, "daemon never became ready");
+            std::thread::sleep(Duration::from_millis(25));
+        }
         assert_eq!(self.eval(name, "(+ 20 22)"), "42");
     }
 
@@ -947,6 +1002,9 @@ fn sigchld_retention_and_lost_authority_never_signal_an_auto_reaped_child() {
                 );
                 std::thread::sleep(Duration::from_millis(10));
             }
+            let server_inode = fs::symlink_metadata(fixture.socket("retention"))
+                .unwrap()
+                .ino();
             // Real TERM before any status probe; no external holder release.
             assert_eq!(
                 unsafe { libc::kill(fixture.daemon.as_ref().unwrap().id() as i32, libc::SIGTERM) },
@@ -958,7 +1016,7 @@ fn sigchld_retention_and_lost_authority_never_signal_an_auto_reaped_child() {
             );
             wait_child(&mut client.0, Duration::from_secs(5));
             assert_eq!(fs::read_to_string(fixture.path("hook")).unwrap(), "1");
-            assert!(!fixture.socket("retention").exists());
+            fixture.assert_closed_server_socket_preserved("retention", server_inode);
             assert!(
                 !fs::read_to_string(fixture.path("trace"))
                     .unwrap_or_default()
@@ -968,6 +1026,30 @@ fn sigchld_retention_and_lost_authority_never_signal_an_auto_reaped_child() {
             drop(holder);
         }
     }
+}
+
+#[test]
+#[should_panic(expected = "server socket inode changed")]
+fn closed_server_socket_preservation_rejects_a_replacement_inode() {
+    use std::os::unix::net::UnixListener;
+
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.path("runtime/emacs")).unwrap();
+    let path = fixture.socket("inode-control");
+    let original = UnixListener::bind(&path).unwrap();
+    let original_inode = fs::symlink_metadata(&path).unwrap().ino();
+    // Keep the original listener open while rebinding so its inode cannot be
+    // recycled for the replacement node. Neither listener is a daemon child.
+    fs::remove_file(&path).unwrap();
+    let replacement = UnixListener::bind(&path).unwrap();
+    assert_ne!(
+        original_inode,
+        fs::symlink_metadata(&path).unwrap().ino(),
+        "negative control needs a distinct replacement inode"
+    );
+    drop(original);
+    drop(replacement);
+    fixture.assert_closed_server_socket_preserved("inode-control", original_inode);
 }
 
 #[test]
@@ -1312,6 +1394,9 @@ fn signal_terminal_cleanup(pgo: bool) {
             client.0.try_wait().unwrap().is_none(),
             "client detached before the signal"
         );
+        let server_inode = fs::symlink_metadata(fixture.socket("signal-tty"))
+            .unwrap()
+            .ino();
         assert_eq!(
             unsafe { libc::kill(fixture.daemon.as_ref().unwrap().id() as i32, sig) },
             0
@@ -1354,13 +1439,27 @@ fn signal_terminal_cleanup(pgo: bool) {
             fs::read_to_string(fixture.path("shutdown-hook")).unwrap(),
             "1"
         );
-        assert!(!fixture.socket("signal-tty").exists());
+        if pgo {
+            // This arm intentionally replaced kill-emacs-hook above, removing
+            // server-force-stop; native process teardown only closes the socket.
+            fixture.assert_closed_server_socket_preserved("signal-tty", server_inode);
+        } else {
+            // The ordinary hook list retains the Lisp server cleanup control.
+            assert!(!fixture.socket("signal-tty").exists());
+        }
         subprocess.assert_exited();
         assert!(
             !fixture.path("compiler-pid").exists(),
             "daemon ran optional compiler during shutdown"
         );
     }
+}
+
+#[test]
+fn fg_daemon_reaches_readiness_without_a_controlling_tty() {
+    let mut fixture = Fixture::new();
+    fixture.foreground_without_controlling_tty("notty");
+    fixture.eval("notty", "(kill-emacs)");
 }
 
 #[test]

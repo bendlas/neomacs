@@ -8,7 +8,7 @@ use neovm_value::value::Value;
 
 fn green() -> Context {
     crate::test_utils::init_test_tracing();
-    Context::new_with_threading(ThreadingMode::Green)
+    Context::new_with_threading(ThreadingMode::Green, crate::test_utils::unit_runtime())
 }
 
 fn prepare(
@@ -39,7 +39,7 @@ fn published(baton: &Baton, heap: &TaggedHeap, roots: &[Value]) -> RootBatchLeas
     // no GC, callback or handoff occurs while publishing the live root slice.
     unsafe { prepared.finalize(roots) }
         .unwrap()
-        .publish()
+        .publish_finalized_root_batch()
         .unwrap()
 }
 

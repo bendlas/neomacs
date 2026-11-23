@@ -298,8 +298,18 @@ impl MenuPresentation {
             .zip(request.session.panels())
             .take_while(|(popup, panel)| popup.items == panel.item_indices)
             .count();
+        let retired = self.panels.len() - common;
         self.truncate(common);
         self.commit_retirements(commit);
+        if retired > 0 && wanted > common {
+            // winit retires a closed popup's native window at the end of the
+            // event-loop iteration that observes the drop, after
+            // `about_to_wait`. Mapping its replacement now would violate
+            // xdg-shell's topmost-popup rule while the retired popup still
+            // holds the grab (#567). The drop wakes the loop; open on the
+            // next pass, after that retirement has reached the compositor.
+            return Ok(());
+        }
         for depth in common..wanted {
             self.dismiss_help();
             self.commit_retirements(commit);
@@ -572,25 +582,27 @@ impl MenuPresentation {
             .atlas
             .set_scale_factor(geometry.device_scale().get());
         self.host.draw(depth, device, queue, |target| {
-            renderer.begin_draw(target).paint_menu(
-                &MenuPanelPaint {
-                    panel: &local,
-                    menu: request.session.menu(),
-                    role: if depth == 0 {
-                        neomacs_display_protocol::menu::MenuPanelRole::Root
-                    } else {
-                        neomacs_display_protocol::menu::MenuPanelRole::Submenu
+            if let Ok(mut draw) = renderer.begin_draw(target) {
+                draw.paint_menu(
+                    &MenuPanelPaint {
+                        panel: &local,
+                        menu: request.session.menu(),
+                        role: if depth == 0 {
+                            neomacs_display_protocol::menu::MenuPanelRole::Root
+                        } else {
+                            neomacs_display_protocol::menu::MenuPanelRole::Submenu
+                        },
+                        face_fg: request.session.face_fg,
+                        face_bg: request.session.face_bg,
+                        font_face: request
+                            .fonts
+                            .font_bindings()
+                            .faces
+                            .get(&neomacs_display_protocol::FaceId::new(0)),
                     },
-                    face_fg: request.session.face_fg,
-                    face_bg: request.session.face_bg,
-                    font_face: request
-                        .fonts
-                        .font_bindings()
-                        .faces
-                        .get(&neomacs_display_protocol::FaceId::new(0)),
-                },
-                &mut request.atlas,
-            );
+                    &mut request.atlas,
+                );
+            }
         });
     }
 }

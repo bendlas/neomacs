@@ -75,7 +75,7 @@ struct Prog {
 impl Prog {
     #[doc(hidden)]
     pub fn constants(var: &str) -> Vec<Value> {
-        vec![Value::symbol(var), Value::symbol("vft-body")]
+        vec![Value::from_sym_id(intern(var)), Value::symbol("vft-body")]
     }
 
     /// `(lambda () VAR)`
@@ -214,7 +214,10 @@ fn run(ev: &mut Context, engine: Engine, prog: &Prog, var: &str, args: &[Value])
             .expect("program lowers");
             let ctx = ev as *mut Context as *mut u8;
             match leaf.call(ctx, args) {
-                NativeRun::Ok(bits) => print_value(&Value::from_bits(bits)),
+                NativeRun::Ok(bits) => print_value(&unsafe {
+                    /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+                    Value::from_bits(bits)
+                }),
                 NativeRun::Signal => flow_text(take_pending_flow().expect("flow stashed")),
                 other => format!("ERR unexpected {other:?}"),
             }
@@ -305,11 +308,11 @@ fn fixture() -> Context {
     // letting a GC root walk inside a JIT program find the heap changed.
     #[cfg(feature = "jit")]
     {
-        crate::emacs_core::jit::cache::clear();
+        crate::emacs_core::jit::cache::clear_with_serial_receipt().expect("serial jit grace");
         let _ = crate::emacs_core::jit::cache::prepopulate_aot_leaves(Vec::new());
     }
     for name in ["vft-obj", "vft-kbd", "vft-lobj"] {
-        ev.obarray.intern(name);
+        ev.obarray.intern_member(name);
     }
     ev.obarray
         .install_objfwd(intern("vft-obj"), alloc_objfwd(Value::symbol("obj0")));
@@ -1126,6 +1129,7 @@ fn bind_once(var: &str, value: Value, cached: bool) -> (bool, String, String, St
 /// and it refuses every other shape without pushing or storing anything.
 #[test]
 fn bind_tier_pushes_the_general_paths_entry() {
+    let _harness = crate::test_utils::unit_harness();
     let taken: &[(&str, Value)] = &[
         ("vft-loc", Value::make_int(200)),
         ("vft-locd", Value::make_int(200)),

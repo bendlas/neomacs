@@ -13,7 +13,7 @@ use neovm_value::intern::{SymId, intern};
 use neovm_value::value::Value;
 
 fn context(projected: bool) -> Context {
-    let mut ev = Context::new();
+    let mut ev = Context::new(crate::test_utils::unit_runtime());
     eval(
         &mut ev,
         "(progn (defvar tob-v 5) (defvar tob-log nil)
@@ -268,19 +268,6 @@ fn kill_all_local_variables_captures_owner_local_bindings() {
              (setq tob-auto 34)
              (list tob-auto (local-variable-p 'tob-auto))))",
         "(save-current-buffer (set-buffer \" tob-other\") (list tob-auto (local-variable-p 'tob-auto)))",
-    ]);
-}
-
-#[test]
-fn killing_a_buffer_drops_owner_bindings_of_its_locals() {
-    same_answers(&[
-        "(let ((b (get-buffer-create \" tob-k\")))
-           (save-current-buffer (set-buffer b)
-             (setq tob-auto 7)
-             (let ((tob-auto 35))
-               (kill-buffer b)
-               (list tob-auto (default-value 'tob-auto) (buffer-live-p b)))))",
-        "(list tob-auto (default-value 'tob-auto))",
     ]);
 }
 

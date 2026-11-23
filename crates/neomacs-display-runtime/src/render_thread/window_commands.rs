@@ -59,7 +59,11 @@ impl RenderApp {
                         .renderer_effects
                         .scroll_effects_active()
                     && let Some(frame) = state.render.compositor.current_frame.as_ref()
-                    && state.render.compositor.input_scroll.resolve(frame, intent)
+                    && state.render.compositor.input_scroll.resolve(
+                        &state.render.compositor.coverage_retention,
+                        frame,
+                        intent,
+                    )
                 {
                     state.render.compositor.current_scene_generation =
                         super::frame_state::next_scene_generation();
@@ -174,7 +178,7 @@ impl RenderApp {
             WindowCommand::SetWindowSize { width, height } => {
                 tracing::debug!("WindowCommand::SetWindowSize {}x{}", width, height);
                 if let Some(primary_state) = self.frame_windows.primary_window_mut() {
-                    let outcome = primary_state.request_inner_size(width, height);
+                    let outcome = primary_state.request_inner_size(width, height, None);
                     self.complete_resize_request(outcome);
                 }
             }
@@ -183,6 +187,7 @@ impl RenderApp {
                 width,
                 height,
                 geometry_hints,
+                resize_request_id,
             } => {
                 let emacs_frame_id = frame.raw_id();
                 tracing::debug!(
@@ -193,7 +198,7 @@ impl RenderApp {
                 );
                 if let Some(window_state) = self.frame_windows.get_mut(emacs_frame_id) {
                     window_state.apply_geometry_hints(geometry_hints);
-                    let outcome = window_state.request_inner_size(width, height);
+                    let outcome = window_state.request_inner_size(width, height, resize_request_id);
                     self.complete_resize_request(outcome);
                 } else {
                     tracing::warn!(
@@ -244,6 +249,15 @@ impl RenderApp {
                         Some(UserAttentionType::Informational)
                     };
                     window.request_user_attention(attention);
+                }
+            }
+            WindowCommand::FocusWindow { frame } => {
+                let emacs_frame_id = frame.raw_id();
+                if !self.frame_windows.focus(emacs_frame_id) {
+                    tracing::warn!(
+                        "FocusWindow requested for unknown frame_id=0x{:x}",
+                        emacs_frame_id
+                    );
                 }
             }
             WindowCommand::CreateWindow {

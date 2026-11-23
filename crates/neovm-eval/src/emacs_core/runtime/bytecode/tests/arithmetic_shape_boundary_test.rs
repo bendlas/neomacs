@@ -74,7 +74,8 @@ fn function(name: &str, verified: bool) -> ByteCodeFunction {
         // Checked execution still requires normalized, sealed instructions.
         // Conservatively revoke only the stack proof, as existing checked
         // fixtures do; never manufacture a proof for unverified code.
-        function.stack_verified = false;
+        // SAFETY: false revokes the proof; it does not claim one.
+        unsafe { function.set_stack_verified(false) };
     }
     assert_eq!(function.executes_verified_ops(), verified);
     function
@@ -230,7 +231,10 @@ fn arithmetic_shape_dynamic_native_and_precise_deopt_match_gnu() {
         let result = match leaves[case.operation].call(ctx_ptr, &args) {
             NativeRun::Ok(bits) => {
                 native_answers += 1;
-                Ok(Value::from_bits(bits))
+                Ok(unsafe {
+                    /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+                    Value::from_bits(bits)
+                })
             }
             NativeRun::Signal => Err(take_pending_flow().expect("native arithmetic signal")),
             NativeRun::Deopt => {

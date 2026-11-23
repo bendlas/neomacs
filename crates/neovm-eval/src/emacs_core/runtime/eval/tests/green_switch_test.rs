@@ -20,7 +20,7 @@ fn green() -> Context {
     crate::test_utils::init_test_tracing();
     #[cfg(feature = "jit")]
     crate::emacs_core::jit::force_jit_off_for_test(true);
-    Context::new_with_threading(ThreadingMode::Green)
+    Context::new_with_threading(ThreadingMode::Green, crate::test_utils::unit_runtime())
 }
 
 /// Native protocol owned by one test invocation, never evaluator/TLS state.
@@ -566,6 +566,98 @@ fn a_signal_into_a_thread_that_has_not_run_waits_for_its_first_switch() {
     );
 }
 
+/// The error stays pending until it is raised. A wait skips itself
+/// (GNU thread.c:232-234, :457-464), and an unlock that releases raises it
+/// (:377). Holding it apart left these waits parked with nothing to wake them.
+#[test]
+fn a_signal_into_a_thread_that_has_not_run_ends_its_first_wait_or_release() {
+    let mut ev = green();
+    assert_eq!(
+        eval(
+            &mut ev,
+            "(progn
+               (setq tgn-held (make-mutex) tgn-results nil)
+               (mutex-lock tgn-held)
+               (setq tgn-bodies
+                     (list
+                      (lambda ()
+                        (let ((m (make-mutex)))
+                          (mutex-lock m) (setq tgn-log (cons 'locked tgn-log))
+                          (mutex-unlock m) (setq tgn-log (cons 'unlocked tgn-log))
+                          (thread-yield) (setq tgn-log (cons 'yielded tgn-log))))
+                      (lambda ()
+                        (setq tgn-log (cons 'locking tgn-log))
+                        (mutex-lock tgn-held) (setq tgn-log (cons 'got-it tgn-log)))
+                      (lambda ()
+                        (let* ((m (make-mutex)) (c (make-condition-variable m)))
+                          (mutex-lock m) (setq tgn-log (cons 'locked tgn-log))
+                          (condition-wait c) (setq tgn-log (cons 'woke tgn-log))))))
+               (while tgn-bodies
+                 (setq tgn-log nil tgn-body (car tgn-bodies) tgn-bodies (cdr tgn-bodies))
+                 (let ((th (make-thread
+                            (lambda ()
+                              (condition-case e (funcall tgn-body)
+                                (error (setq tgn-log
+                                             (cons (list 'caught (car (cdr e))) tgn-log))))))))
+                   (thread-signal th 'error '(\"n\"))
+                   (let ((turns 200))
+                     (while (and (thread-live-p th) (> turns 0))
+                       (thread-yield)
+                       (setq turns (1- turns))))
+                   (setq tgn-results
+                         (cons (list (thread-live-p th) (reverse tgn-log)) tgn-results))))
+               (mutex-unlock tgn-held)
+               (nreverse tgn-results))"
+        ),
+        "((nil (locked (caught \"n\"))) (nil (locking (caught \"n\"))) (nil (locked (caught \"n\"))))"
+    );
+}
+
+/// A thread woken from a mutex wait keeps GNU's `wait_condvar` until it runs
+/// (src/thread.c:231-236). A second `thread-signal` to it in that window still
+/// ends with the sender's `post_acquire_global_lock` (:974-982), which raises
+/// the sender's own pending error.
+#[test]
+fn a_signal_to_a_woken_waiter_that_has_not_run_is_still_a_delivery_point() {
+    let mut ev = green();
+    assert_eq!(
+        eval(
+            &mut ev,
+            "(progn
+               (setq tgw-m (make-mutex) tgw-log nil)
+               (mutex-lock tgw-m)
+               (setq tgw-target
+                     (make-thread
+                      (lambda ()
+                        (condition-case e (mutex-lock tgw-m)
+                          (error (setq tgw-log (cons (list 'target (car (cdr e))) tgw-log)))))))
+               (let ((turns 200))
+                 (while (and (null (eq (thread--blocker tgw-target) tgw-m)) (> turns 0))
+                   (thread-yield)
+                   (setq turns (1- turns))))
+               (setq tgw-sender
+                     (make-thread
+                      (lambda ()
+                        (condition-case e
+                            (progn
+                              (setq tgw-log (cons 'sending tgw-log))
+                              (thread-signal tgw-target 'error '(\"second\"))
+                              (setq tgw-log (cons 'sent tgw-log)))
+                          (error (setq tgw-log (cons (list 'sender (car (cdr e))) tgw-log)))))))
+               (thread-signal tgw-sender 'error '(\"early\"))
+               (thread-signal tgw-target 'error '(\"first\"))
+               (let ((turns 200))
+                 (while (and (or (thread-live-p tgw-target) (thread-live-p tgw-sender))
+                             (> turns 0))
+                   (thread-yield)
+                   (setq turns (1- turns))))
+               (mutex-unlock tgw-m)
+               (reverse tgw-log))"
+        ),
+        "(sending (sender \"early\") (target \"second\"))"
+    );
+}
+
 #[test]
 fn thread_join_re_raises_a_signal_pending_when_it_began() {
     let mut ev = green();
@@ -664,87 +756,6 @@ fn sleeping_threads_sleep_at_the_same_time() {
 }
 
 #[test]
-fn killing_a_threads_buffer_moves_it_and_signals_it() {
-    let mut ev = green();
-    assert_eq!(
-        eval(
-            &mut ev,
-            "(progn
-               (setq tgb-log nil)
-               (let* ((b (setq tgb-b (get-buffer-create \"tgb-x\")))
-                      (th (save-current-buffer
-                            (set-buffer b)
-                            (make-thread
-                             (lambda ()
-                               (condition-case e (progn (thread-yield) (setq tgb-log (cons 'resumed tgb-log)))
-                                 (error (setq tgb-log (cons (list e (eq (current-buffer) tgb-b)
-                                                                (buffer-live-p (current-buffer)))
-                                                          tgb-log)))))))))
-                 (thread-yield)
-                 (setq tgb-log (cons (list 'kill (kill-buffer b) (buffer-live-p b)) tgb-log))
-                 (setq tgb-log (cons (condition-case e (thread-join th) (error (list 'join e))) tgb-log))
-                 (nreverse tgb-log)))"
-        ),
-        "((kill t nil) ((thread-buffer-killed) nil t) (join (thread-buffer-killed)))"
-    );
-}
-
-#[test]
-fn a_thread_buffer_disposition_of_silently_or_t() {
-    let mut ev = green();
-    assert_eq!(
-        eval(
-            &mut ev,
-            "(progn
-               (setq tgq-log nil)
-               (let* ((s (setq tgq-s (get-buffer-create \"tgq-s\")))
-                      (k (get-buffer-create \"tgq-k\"))
-                      (quiet (save-current-buffer
-                               (set-buffer s)
-                               (make-thread (lambda ()
-                                              (thread-yield)
-                                              (setq tgq-log (cons (list 'quiet (eq (current-buffer) tgq-s) (buffer-live-p (current-buffer)))
-                                                                tgq-log)))
-                                            nil 'silently)))
-                      (keeper (save-current-buffer
-                                (set-buffer k)
-                                (make-thread (lambda ()
-                                               (thread-yield)
-                                               (setq tgq-log (cons (list 'keeper (buffer-name)) tgq-log)))
-                                             nil t))))
-                 (thread-yield)
-                 (setq tgq-log (cons (list (kill-buffer s) (kill-buffer k) (buffer-live-p k)) tgq-log))
-                 (thread-join quiet)
-                 (thread-join keeper)
-                 (nreverse tgq-log)))"
-        ),
-        "((t nil t) (quiet nil t) (keeper \"tgq-k\"))"
-    );
-}
-
-#[test]
-fn a_thread_starting_leaves_the_previous_threads_buffer_alone() {
-    let mut ev = green();
-    assert_eq!(
-        eval(
-            &mut ev,
-            "(progn
-               (setq tgr-a (get-buffer-create \"tgr-a\") tgr-b (get-buffer-create \"tgr-b\"))
-               (let* ((first (save-current-buffer
-                               (set-buffer tgr-a)
-                               (make-thread (lambda () (thread-yield) (buffer-name)) nil t)))
-                      (second (save-current-buffer
-                                (set-buffer tgr-b)
-                                (make-thread (lambda () (thread-yield) (buffer-name))))))
-                 (thread-yield)
-                 (list (kill-buffer tgr-a) (buffer-live-p tgr-a)
-                       (thread-join first) (thread-join second))))"
-        ),
-        "(nil t \"tgr-a\" \"tgr-b\")"
-    );
-}
-
-#[test]
 fn the_last_thread_to_block_is_told_that_all_threads_are_blocked() {
     let mut ev = green();
     assert_eq!(
@@ -817,6 +828,7 @@ fn a_stale_condition_index_reports_the_scheduler_invariant_at_the_deadlock_verdi
 #[test]
 fn kill_emacs_in_a_thread_exits_from_main_without_cleanups() {
     let mut ev = green();
+    crate::test_utils::reset_auto_save_slot_calls_for_test();
     eval(&mut ev, "(setq tgx-cleanup nil tgx-m (make-mutex))");
     let outcome = eval(
         &mut ev,
@@ -835,6 +847,10 @@ fn kill_emacs_in_a_thread_exits_from_main_without_cleanups() {
     assert_eq!(
         ev.shutdown_request().map(|request| request.exit_code),
         Some(7)
+    );
+    assert!(
+        crate::test_utils::auto_save_slot_calls_for_test() >= 1,
+        "GNU shut_down_emacs must reach Fdo_auto_save through the installed auto-save slot"
     );
     assert!(ev.visible_variable_value_or_nil("tgx-cleanup").is_nil());
     ev.green_teardown();
@@ -1290,83 +1306,6 @@ fn a_thread_sees_a_composition_made_by_another() {
     );
 }
 
-/// The redisplay change marks a buffer change bumps are one World's: the
-/// running owner holds them and hands them on with the Baton.
-#[test]
-fn a_threads_face_and_display_changes_reach_main() {
-    let mut ev = green();
-    let faces = ev.face_change_count();
-    let display = ev.display_var_change_count();
-    assert_eq!(
-        eval(
-            &mut ev,
-            "(thread-join (make-thread (lambda ()
-               (condition-case err
-                   (progn
-                     (internal-make-lisp-face 'tg3w-face)
-                     (internal-set-lisp-face-attribute 'tg3w-face :foreground \"green\")
-                     (set (make-local-variable (quote truncate-lines)) t)
-                     'done)
-                 (error err)))))"
-        ),
-        "done"
-    );
-    assert!(ev.face_change_count() > faces);
-    assert!(ev.display_var_change_count() > display);
-}
-
-#[test]
-fn d1_a_thread_sees_the_time_zone_rule_set_by_another() {
-    let mut ev = green();
-    assert_eq!(
-        eval(
-            &mut ev,
-            "(progn
-               (set-time-zone-rule \"XXX-5\")
-               (list (current-time-zone)
-                     (thread-join (make-thread (lambda () (current-time-zone))))))"
-        ),
-        "((18000 \"XXX\") (18000 \"XXX\"))"
-    );
-}
-
-#[test]
-fn d1_a_thread_sees_a_process_made_by_another() {
-    let mut ev = green();
-    assert_eq!(
-        eval(
-            &mut ev,
-            "(progn
-               (setq tgd1-p (make-pipe-process :name \"tgp\"))
-               (prog1 (thread-join (make-thread
-                                    (lambda ()
-                                      (list (format \"%S\" tgd1-p) (process-name tgd1-p)
-                                            (and (memq tgd1-p (process-list)) t)))))
-                 (delete-process tgd1-p)))"
-        ),
-        "(\"#<process tgp>\" \"tgp\" t)"
-    );
-}
-
-#[test]
-fn d1_a_thread_uses_a_sqlite_handle_opened_by_another() {
-    let mut ev = green();
-    // GNU 31.1 here was built without sqlite; any GNU with sqlite answers
-    // the row the other thread inserted.
-    assert_eq!(
-        eval(
-            &mut ev,
-            "(progn
-               (setq tgd1-db (sqlite-open))
-               (sqlite-execute tgd1-db \"create table t (x)\")
-               (sqlite-execute tgd1-db \"insert into t values (42)\")
-               (thread-join (make-thread
-                             (lambda () (sqlite-select tgd1-db \"select x from t\")))))"
-        ),
-        "((42))"
-    );
-}
-
 fn select_parks() -> usize {
     super::switch::SELECT_PARKS.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -1374,20 +1313,6 @@ fn select_parks() -> usize {
 /// A Sim World's waits are today's: no Green runtime, no slice. Only the
 /// park count is asserted here; the waitclk tests separately require the
 /// full fine-clock timeout in both Sim and Green.
-#[test]
-fn a_sim_worlds_waits_never_slice() {
-    crate::test_utils::init_test_tracing();
-    let mut ev = Context::new_with_threading(ThreadingMode::Sim);
-    let before = select_parks();
-    assert_eq!(
-        eval(
-            &mut ev,
-            "(progn (sleep-for 0.05) (accept-process-output nil 0.05) 'done)"
-        ),
-        "done"
-    );
-    assert_eq!(select_parks(), before);
-}
 
 /// GNU really_call_select releases even with no ready peer. Each positive
 /// wait publishes once; sleeping peers never introduce periodic slices.
@@ -1487,6 +1412,16 @@ fn a_lone_green_select_publishes_and_preserves_a_control_wake_before_arm() {
     assert_no_ready_peer_select_publication(&mut ev, false);
 }
 
+/// A sleeping peer still publishes its select deadline. `thread-signal`
+/// stores the pair without waking the select (`src/thread.c:974-1034`);
+/// the signal is raised at the next reacquire (`src/thread.c:146-154`),
+/// while `Fthread_join` re-raises the `error_symbol` snapshot it copied
+/// before its wait (`src/thread.c:1126-1138`). The attested GNU 31.1
+/// oracle (linux-gtk3, THREADS) therefore reports `(error stop)` at the
+/// join and a nil `thread-last-error`: transcript
+/// `tmp/v10x/oracleb-evalfam/gnu-thread-signal-select-proof.txt`. The
+/// corrected expectation still guards the park publication and the select
+/// deadline because those assertions are unchanged.
 #[test]
 fn a_green_select_with_only_a_sleeping_peer_publishes_its_own_deadline() {
     let mut ev = green();
@@ -1503,8 +1438,11 @@ fn a_green_select_with_only_a_sleeping_peer_publishes_its_own_deadline() {
         "sleeping"
     );
     assert_no_ready_peer_select_publication(&mut ev, true);
-    // `thread-signal` does not end the worker's select (src/thread.c:974-982).
-    // The signal is raised when that select returns.
+    // `thread-signal` does not end the worker's select (src/thread.c:974-1034).
+    // The worker raises the pending pair when its select returns, while the
+    // join re-raises the error snapshot it copied before the wait
+    // (src/thread.c:1126-1138), so the attested GNU oracle reports the
+    // signal here.
     let started = std::time::Instant::now();
     assert_eq!(
         eval(
@@ -1514,7 +1452,7 @@ fn a_green_select_with_only_a_sleeping_peer_publishes_its_own_deadline() {
                (thread-yield)
                (thread-join s2r3-select-sleeper))"
         ),
-        "interrupted"
+        "ERR error (stop)"
     );
     assert!(
         started.elapsed() >= std::time::Duration::from_millis(150),
@@ -1613,8 +1551,16 @@ fn a_yield_without_ready_peers_still_refuses_gc_inhibition() {
 }
 
 /// A worker `sleep-for` runs until its own deadline. `thread-signal` stores
-/// the pair and does not end the select (`src/thread.c:974-982`); the
-/// handler runs when select returns. Join then sees the caught result.
+/// the pair and does not end the select (`src/thread.c:974-1034`); the
+/// condition-case handler runs when select returns. `Fthread_join` copies
+/// the target's `error_symbol` BEFORE its wait (`src/thread.c:1126-1138`)
+/// and raises that snapshot after the wait, while
+/// `post_acquire_global_lock` clears and raises the worker's copy on
+/// reacquire (`src/thread.c:146-154`). The attested GNU 31.1 oracle
+/// (linux-gtk3, THREADS) therefore signals `error (wake)` at the join:
+/// transcript `tmp/v10x/oracleb-evalfam/gnu-thread-signal-select-proof.txt`.
+/// The corrected expectation still guards the deadline: the join cannot
+/// return before the worker's 0.35 s select expires.
 #[test]
 fn a_select_wait_runs_to_its_deadline_before_the_signal_is_raised() {
     let mut ev = green();
@@ -1630,128 +1576,12 @@ fn a_select_wait_runs_to_its_deadline_before_the_signal_is_raised() {
            (thread-yield)
            (list (thread-join th) (thread-last-error th)))"
         ),
-        "(interrupted nil)"
+        "ERR error (wake)"
     );
     assert!(
         started.elapsed() >= std::time::Duration::from_millis(200),
         "thread-signal ended the worker select early"
     );
-}
-
-/// Readiness reaches an owner parked in accept-process-output while its
-/// peer keeps yielding, before the accept timeout or any periodic slice.
-#[test]
-fn fd_readiness_wakes_a_green_select_while_a_peer_yields() {
-    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let mut ev = green();
-    // Establish the connection before arming this ready-peer witness. GNU
-    // select now also parks a lone owner during synchronous connect.
-    let setup = format!(
-        r#"(progn
-      (setq g3f-received nil g3f-peer-stop nil)
-      (setq g3f-process (make-network-process :name "g3f-ready" :host "127.0.0.1"
-                    :service {port} :noquery t
-                    :filter (lambda (_p text) (setq g3f-received text)))) t)"#
-    );
-    assert_eq!(eval(&mut ev, &setup), "t");
-    let (gate, completion) =
-        main_select_park_gate(&mut ev, super::scheduler::SelectParkExpectation::Ordinary);
-    let control = std::sync::Arc::clone(&ev.green_seat().expect("main seat").control);
-    let cancel = ev.quit_requested.clone();
-    let server = std::thread::spawn(move || {
-        let result = write_ready_after_main_select_park(listener, gate);
-        if result.is_err() {
-            cancel.request();
-            control.wake(super::scheduler::ThreadKey::Main);
-        }
-        result.map(|_stream| ())
-    });
-    let started = std::time::Instant::now();
-    let source = format!(
-        r#"(progn
-      (let* ((p g3f-process)
-             (th (make-thread (lambda ()
-                   (while (and (null g3f-received) (null g3f-peer-stop))
-                     (thread-yield)) 'peer))))
-        (unwind-protect
-            (progn (accept-process-output p 2) g3f-received)
-          (setq g3f-peer-stop t)
-          (thread-join th)
-          (delete-process p))))"#
-    );
-    let result = eval(&mut ev, &source);
-    let server_result = server.join().expect("Green peer owner joined");
-    let parked_result = completion.recv_timeout(std::time::Duration::from_secs(5));
-    assert_eq!(result, "\"ready\"");
-    server_result.expect("actual parked-owner output release");
-    assert_eq!(
-        parked_result.expect("actual park/write-ACK completion"),
-        Ok(())
-    );
-    assert!(started.elapsed() < std::time::Duration::from_secs(1));
-}
-
-/// The same descriptor publication reaches main when every other Green
-/// owner has exited. The writer requires the actual Select witness before
-/// writing; a Baton-held ordinary backend block cannot satisfy that gate.
-#[test]
-fn fd_readiness_wakes_a_green_select_without_a_ready_peer() {
-    use std::time::{Duration, Instant};
-
-    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let mut ev = green();
-    assert_eq!(
-        eval(
-            &mut ev,
-            &format!(
-                r#"(progn
-                  (thread-join (make-thread (lambda () nil)))
-                  (setq s2r3-no-peer-output nil)
-                  (setq s2r3-no-peer-process
-                    (make-network-process :name "s2r3-no-peer" :host "127.0.0.1"
-                      :service {port} :noquery t
-                      :filter (lambda (_p text) (setq s2r3-no-peer-output text))))
-                  'connected)"#
-            )
-        ),
-        "connected"
-    );
-    let control = std::sync::Arc::clone(&ev.green_seat().expect("main seat").control);
-    assert!(matches!(
-        control.peers(super::ThreadKey::Main, Instant::now()),
-        super::scheduler::Peers::Blocked
-    ));
-    let (gate, completion) =
-        main_select_park_gate(&mut ev, super::scheduler::SelectParkExpectation::Ordinary);
-    let server = std::thread::spawn(move || write_ready_after_main_select_park(listener, gate));
-    let selected = ev.green_select_switch(Duration::from_secs(30));
-    let stream = server
-        .join()
-        .expect("descriptor writer joined")
-        .expect("descriptor bytes published after canonical park");
-    assert_eq!(
-        completion
-            .recv_timeout(Duration::from_secs(5))
-            .expect("actual Select/write acknowledgement"),
-        Ok(())
-    );
-    assert!(matches!(selected, Ok(super::SelectTurn::Switched)));
-    assert_eq!(
-        eval(
-            &mut ev,
-            "(progn
-               (accept-process-output s2r3-no-peer-process 0)
-               s2r3-no-peer-output)"
-        ),
-        "\"ready\""
-    );
-    assert_eq!(
-        eval(&mut ev, "(delete-process s2r3-no-peer-process)"),
-        "nil"
-    );
-    drop(stream);
 }
 
 /// Marker for the fresh process `a_worker_panic_aborts_the_process_and_never_hangs_main`
@@ -1823,7 +1653,7 @@ fn parking_traces_private_roots_without_world_cells() {
     ev.eval_temp_roots.push(private);
     let mut full = Vec::new();
     ev.trace_roots(
-        ev.tagged_heap.identity(),
+        ev.tagged_heap.tagged_heap_identity(),
         |roots| {
             neovm_value::tagged::transport::collect_shared_root_gc_roots(&ev.tagged_heap, roots)
         },
@@ -1838,7 +1668,7 @@ fn parking_traces_private_roots_without_world_cells() {
     let is_world = std::cell::Cell::new(false);
     let mut expected = Vec::new();
     ev.trace_roots(
-        ev.tagged_heap.identity(),
+        ev.tagged_heap.tagged_heap_identity(),
         |roots| {
             neovm_value::tagged::transport::collect_shared_root_gc_roots(&ev.tagged_heap, roots)
         },
@@ -1869,6 +1699,7 @@ fn parking_traces_private_roots_without_world_cells() {
                     | "threads"
                     | "kmacro"
                     | "command_loop"
+                    | "retained_frame_pins"
                     | "modes"
             ))
         },

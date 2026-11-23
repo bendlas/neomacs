@@ -35,7 +35,7 @@ impl Drop for Settings {
 
 fn reloc_count(ctx: &Context, word: usize) -> usize {
     let mut roots = Vec::new();
-    cache::collect_jit_reloc_gc_roots_for_heap(&mut roots, ctx.tagged_heap.identity());
+    cache::collect_jit_reloc_gc_roots_for_heap(&mut roots, ctx.tagged_heap.tagged_heap_identity());
     roots.iter().filter(|value| value.bits() == word).count()
 }
 
@@ -51,13 +51,19 @@ fn stopped_collection(ctx: &mut Context, old_word: usize) -> (CollectionReport, 
                 let mut stopped = era.stop().map_err(|e| format!("GC stop: {e:?}"))?;
                 let before = era
                     .with_stopped_heap_for_test(&stopped, |heap| {
-                        heap.owns_heap_value_for_test(Value::from_bits(old_word))
+                        heap.owns_heap_value_for_test(unsafe {
+                            /* SAFETY: inverse of Value::bits on this live value */
+                            Value::from_bits(old_word)
+                        })
                     })
                     .map_err(|e| format!("before GC membership: {e:?}"))?;
-                let collected = era.collect_stopped(&mut stopped);
+                let collected = ParallelHeapEraWorldCollectExt::collect_stopped(era, &mut stopped);
                 let after = era.with_stopped_heap_for_test(&stopped, |heap| {
                     // Allocation membership only; never decode an old payload.
-                    heap.owns_heap_value_for_test(Value::from_bits(old_word))
+                    heap.owns_heap_value_for_test(unsafe {
+                        /* SAFETY: inverse of Value::bits on this live value */
+                        Value::from_bits(old_word)
+                    })
                 });
                 let completed = stopped.complete();
                 let report = collected.map_err(|e| format!("stopped GC: {e:?}"))?;
@@ -136,10 +142,13 @@ fn history(named: bool) {
     );
     let (retained, before_gc, after_gc) = stopped_collection(&mut ctx, old_word);
     assert!(retained.major);
-    assert_eq!(retained.frozen_owners, 0);
+    assert_eq!(retained.frozen_owners(), 0);
     assert!(before_gc && after_gc, "old definition remains rooted");
     coherent(&ctx, clock + 1);
-    let old_answer = direct(&mut ctx, Value::from_bits(old_word));
+    let old_answer = direct(&mut ctx, unsafe {
+        /* SAFETY: inverse of Value::bits on this live value */
+        Value::from_bits(old_word)
+    });
     let current_answer = direct(&mut ctx, Value::from_sym_id(ids[0]));
     assert_eq!(
         format!("({old_answer} {first_after} {current_answer})"),
@@ -157,12 +166,12 @@ fn history(named: bool) {
         // reclamation. This is not automatic retirement-store reclamation.
         test_support::settle(&mut ctx);
         assert_eq!(cache::native_depth(), 0);
-        cache::clear();
+        cache::clear_with_serial_receipt().expect("serial jit grace");
     }
     assert_eq!(reloc_count(&ctx, old_word), 0);
     let (released, before_gc, after_gc) = stopped_collection(&mut ctx, old_word);
     assert!(released.major);
-    assert_eq!(released.frozen_owners, 0);
+    assert_eq!(released.frozen_owners(), 0);
     assert!(
         before_gc && !after_gc,
         "unrooted old definition is reclaimed"

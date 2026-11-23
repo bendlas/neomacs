@@ -253,33 +253,41 @@ fn classify(sym: u32) -> Option<VarSite> {
         // SAFETY: round-trip of interned ids stored in inline-var sites (peer seal N8).
         let id = unsafe { SymId::from_raw(sym) };
         let cell = obarray.jit_symbol_cell_addr(id)?;
-        let shape = match obarray.get_by_id(id) {
-            Some(symbol) => match symbol.value_cell() {
-                ValueCell::Localized(blv) => {
-                    let blv_ptr = blv.as_ptr();
-                    // SAFETY: a `Localized` cell names a record the obarray
-                    // owns for its life.
-                    let blv = unsafe { &*blv_ptr };
-                    match blv.fwd {
-                        Some(fwd) if FwdKind::of(fwd.ty()).is_none() => VarShape::Plain,
-                        fwd => VarShape::Localized {
-                            blv: blv_ptr as usize,
-                            fwd: fwd.map_or(0, |f| f.address()),
-                            rule: fwd.and_then(|f| FwdKind::of(f.ty())),
-                            remembered_defcell: None,
-                        },
+        // The `*-consed` DEFVAR_INTs are derived from live allocation
+        // accounting on every read; no cached cell is authoritative. `Plain`
+        // at run time refuses the forwarded redirect and takes the shim,
+        // where `read_var_cached` refreshes the value.
+        let shape = if crate::emacs_core::eval::derived_counters::slot(id).is_some() {
+            VarShape::Plain
+        } else {
+            match obarray.get_by_id(id) {
+                Some(symbol) => match symbol.value_cell() {
+                    ValueCell::Localized(blv) => {
+                        let blv_ptr = blv.as_ptr();
+                        // SAFETY: a `Localized` cell names a record the obarray
+                        // owns for its life.
+                        let blv = unsafe { &*blv_ptr };
+                        match blv.fwd {
+                            Some(fwd) if FwdKind::of(fwd.ty()).is_none() => VarShape::Plain,
+                            fwd => VarShape::Localized {
+                                blv: blv_ptr as usize,
+                                fwd: fwd.map_or(0, |f| f.address()),
+                                rule: fwd.and_then(|f| FwdKind::of(f.ty())),
+                                remembered_defcell: None,
+                            },
+                        }
                     }
-                }
-                ValueCell::Forwarded(fwd) => match FwdKind::of(fwd.ty()) {
-                    Some(kind) => VarShape::Forwarded {
-                        desc: fwd.address(),
-                        kind,
+                    ValueCell::Forwarded(fwd) => match FwdKind::of(fwd.ty()) {
+                        Some(kind) => VarShape::Forwarded {
+                            desc: fwd.address(),
+                            kind,
+                        },
+                        None => VarShape::Plain,
                     },
-                    None => VarShape::Plain,
+                    ValueCell::Plain(_) | ValueCell::Alias(_) => VarShape::Plain,
                 },
-                ValueCell::Plain(_) | ValueCell::Alias(_) => VarShape::Plain,
-            },
-            None => VarShape::Plain,
+                None => VarShape::Plain,
+            }
         };
         let bit = sym as usize;
         let projected = mask
@@ -691,26 +699,28 @@ pub(crate) enum InlineVarOp {
     Unbind = 3,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static SITES_EMITTED: [Cell<u32>; 4] = const { [const { Cell::new(0) }; 4] };
 }
 
 fn note_site(op: InlineVarOp) {
-    #[cfg(test)]
+    // The feature arm is what a core test build sees. Production without
+    // test-support does not store the census.
+    #[cfg(any(test, feature = "test-support"))]
     SITES_EMITTED.with(|s| s[op as usize].set(s[op as usize].get() + 1));
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-support")))]
     let _ = op;
 }
 
 /// Inline sites of OP emitted on this thread since the last reset (tests).
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn inline_var_sites(op: InlineVarOp) -> u32 {
     SITES_EMITTED.with(|s| s[op as usize].get())
 }
 
 /// Forget the census (tests).
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn reset_inline_var_sites() {
     SITES_EMITTED.with(|s| s.iter().for_each(|c| c.set(0)));
 }
@@ -718,7 +728,7 @@ pub(crate) fn reset_inline_var_sites() {
 /// Run F with CTX's compile environment entered: the compiles of a test
 /// that lowers bytecode directly (`lower_leaf`) instead of through the JIT
 /// cache.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn with_compile_env_for_test<R>(ctx: &Context, f: impl FnOnce() -> R) -> R {
     let _scope = CompileEnvScope::enter(ctx);
     f()
@@ -2013,3 +2023,20 @@ pub(crate) fn carrier_tls_fingerprint(h: &mut u64) {
     );
     neovm_value::tls_fingerprint::mix(h, UNBIND_SITES.with(|slot| slot.borrow().len() as u64));
 }
+
+/// Cold source boundary. Never clear pointers that belong to a live compile.
+#[cold]
+pub(crate) fn validate_source_compile_scope()
+-> Result<(), super::super::source_suspension::SourceScopeRefusal> {
+    use super::super::source_suspension::SourceScopeRefusal;
+    match ENV.with(Cell::get) {
+        CompileEnvState::Absent => Ok(()),
+        CompileEnvState::Sim(_) | CompileEnvState::Green(_) => {
+            Err(SourceScopeRefusal::CompileEnvironment)
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "inline_vars/tests/source_suspension_test.rs"]
+mod source_suspension_tests;

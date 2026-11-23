@@ -1913,7 +1913,11 @@ const fn const_assert_vector_record_share_layout() {
 
 /// Lower a no-argument straight-line leaf body. Thin wrapper over [`lower_leaf`]
 /// kept for the existing call sites/tests.
-pub fn lower_nullary_leaf(ops: &[Op], constants: &[Value]) -> Result<CompiledLeaf, CompileError> {
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn lower_nullary_leaf(
+    ops: &[Op],
+    constants: &[Value],
+) -> Result<CompiledLeaf, CompileError> {
     lower_leaf(ops, constants, 0)
 }
 
@@ -4820,7 +4824,7 @@ pub(crate) fn rootwin_carry_restore(snapshot: &[Option<ClifValue>]) {
 
 /// Test observer: `(stores emitted, elided)` for the last successfully defined
 /// leaf. Production headers read their compilation scope's typed snapshot.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn rootwin_counters() -> (u32, u32) {
     rootwin_census::last_completed_counts().into()
 }
@@ -4950,7 +4954,7 @@ pub(crate) fn emit_entry_count(
 /// sharing the file (a parallel test run) interleave whole records, never
 /// fragments of them: a before/after comparison can then sort the records.
 pub(crate) fn dump_clif(func: &cranelift_codegen::ir::Function, header: &str) {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     if let Some(forced) = CLIF_DUMP_TEST_OVERRIDE.with(|p| p.borrow().clone()) {
         if let Some(path) = forced {
             append_clif_record(&path, func, header);
@@ -4965,7 +4969,7 @@ pub(crate) fn dump_clif(func: &cranelift_codegen::ir::Function, header: &str) {
     append_clif_record(path, func, header);
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static CLIF_DUMP_TEST_OVERRIDE: std::cell::RefCell<Option<Option<String>>> =
         const { std::cell::RefCell::new(None) };
@@ -4973,7 +4977,7 @@ thread_local! {
 
 /// Point the CLIF dump at `path` (or turn it off) for compiles on this
 /// thread (tests only), without the process-global environment variable.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn force_clif_dump_for_test(path: Option<String>) {
     CLIF_DUMP_TEST_OVERRIDE.with(|p| *p.borrow_mut() = Some(path));
 }
@@ -6196,6 +6200,7 @@ impl SlotRep {
 /// What the flonum lowering did in the function being lowered: the census
 /// its tests assert and its `compile` trace event reports.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
 pub(crate) struct FlonumCensus {
     /// Float-site results left unboxed.
     pub(crate) results: u32,
@@ -6204,6 +6209,30 @@ pub(crate) struct FlonumCensus {
     pub(crate) escape_boxes: u32,
     /// Boxes made in deopt exits and handler-dispatch blocks.
     pub(crate) cold_boxes: u32,
+}
+
+impl FlonumCensus {
+    /// Unboxed float-site results (widening-hub observed read; the field
+    /// stays pub(crate)).
+    #[cfg(any(test, feature = "test-support"))]
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    pub(crate) const fn results(&self) -> u32 {
+        self.results
+    }
+
+    /// Ordinary-path escape boxes (widening-hub observed read).
+    #[cfg(any(test, feature = "test-support"))]
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    pub(crate) const fn escape_boxes(&self) -> u32 {
+        self.escape_boxes
+    }
+
+    /// Deopt/handler-path cold boxes (widening-hub observed read).
+    #[cfg(any(test, feature = "test-support"))]
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    pub(crate) const fn cold_boxes(&self) -> u32 {
+        self.cold_boxes
+    }
 }
 
 thread_local! {
@@ -6217,6 +6246,7 @@ pub(crate) fn flonum_census_reset() {
 }
 
 /// The flonum census since the last [`flonum_census_reset`].
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
 pub(crate) fn flonum_census() -> FlonumCensus {
     FLONUM_CENSUS.with(|c| c.get())
 }
@@ -6909,12 +6939,12 @@ pub(crate) fn tail_call_dead_residuals(
     {
         return None;
     }
-    #[cfg(any(test, debug_assertions))]
+    #[cfg(any(test, debug_assertions, feature = "test-support"))]
     TAIL_CALLS_UNROOTED.with(|c| c.set(c.get() + 1));
     stack_len.checked_sub(*n as usize + 1)
 }
 
-#[cfg(any(test, debug_assertions))]
+#[cfg(any(test, debug_assertions, feature = "test-support"))]
 thread_local! {
     /// Tail calls lowered without rooting their dead residuals (tests).
     pub(crate) static TAIL_CALLS_UNROOTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };

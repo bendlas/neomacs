@@ -65,6 +65,14 @@ struct BatchDef {
     module: &'static str,
     /// Stable short name used in descriptive display-run ids.
     key: &'static str,
+    /// Owning crate directory (`neovm-eval`, `neovm-display`, ...). W-REG:
+    /// the manifest rows of this batch live in that crate, so the crate can
+    /// keep their fns crate-private.
+    owner: &'static str,
+    /// W-REG stage selector for the two-argument registrar spelling
+    /// `module::register_subrs(ctx, SubrSegment::Variant);`. `None` is the
+    /// legacy one-argument form.
+    segment: Option<&'static str>,
     /// Source file holding the batch's `define_subrs!` block.
     file: &'static str,
     /// cfg for entries with no per-item attribute of their own.
@@ -80,8 +88,10 @@ struct BatchDef {
 
 const BATCHES: &[BatchDef] = &[
     BatchDef {
-        module: "crate::emacs_core::w32",
+        module: "crate::emacs_core::w32::subrs",
         key: "w32",
+        owner: "neovm-system",
+        segment: None,
         file: "crates/neovm-system/src/emacs_core/system/platform/w32/subrs.rs",
         base_cfg: "windows",
         unlisted_layer: None,
@@ -90,22 +100,18 @@ const BATCHES: &[BatchDef] = &[
     BatchDef {
         module: "lcms",
         key: "lcms",
+        owner: "neovm-eval",
+        segment: None,
         file: "crates/neovm-eval/src/emacs_core/lisp/native/builtins/lcms/subrs.rs",
         base_cfg: "lcms2",
         unlisted_layer: Some("eval"),
         event_id: Some("eval.lcms"),
     },
     BatchDef {
-        module: "crate::emacs_core::composite",
-        key: "composite",
-        file: "crates/neovm-core/src/emacs_core/composite/subrs.rs",
-        base_cfg: "always",
-        unlisted_layer: None,
-        event_id: None,
-    },
-    BatchDef {
         module: "crate::emacs_core::neo::terminal",
         key: "terminal",
+        owner: "neovm-display",
+        segment: None,
         file: "crates/neovm-display/src/emacs_core/display/neo/terminal/subrs.rs",
         base_cfg: "always",
         unlisted_layer: None,
@@ -114,6 +120,8 @@ const BATCHES: &[BatchDef] = &[
     BatchDef {
         module: "crate::emacs_core::shader_surface",
         key: "shader",
+        owner: "neovm-display",
+        segment: None,
         file: "crates/neovm-display/src/emacs_core/display/shader_surface/subrs.rs",
         base_cfg: "always",
         unlisted_layer: None,
@@ -122,6 +130,8 @@ const BATCHES: &[BatchDef] = &[
     BatchDef {
         module: "crate::emacs_core::video",
         key: "video",
+        owner: "neovm-display",
+        segment: None,
         file: "crates/neovm-display/src/emacs_core/display/video/subrs.rs",
         base_cfg: "always",
         unlisted_layer: None,
@@ -130,22 +140,18 @@ const BATCHES: &[BatchDef] = &[
     BatchDef {
         module: "crate::emacs_core::xwidget",
         key: "xwidget",
+        owner: "neovm-display",
+        segment: None,
         file: "crates/neovm-display/src/emacs_core/display/xwidget/subrs.rs",
-        base_cfg: "always",
-        unlisted_layer: None,
-        event_id: None,
-    },
-    BatchDef {
-        module: "crate::emacs_core::indent",
-        key: "indent",
-        file: "crates/neovm-core/src/emacs_core/indent/subrs.rs",
-        base_cfg: "always",
+        base_cfg: "xwidgets",
         unlisted_layer: None,
         event_id: None,
     },
     BatchDef {
         module: "file_notify",
         key: "file_notify",
+        owner: "neovm-eval",
+        segment: None,
         file: "crates/neovm-eval/src/emacs_core/lisp/native/builtins/file_notify/subrs.rs",
         base_cfg: "always",
         unlisted_layer: Some("eval"),
@@ -154,6 +160,8 @@ const BATCHES: &[BatchDef] = &[
     BatchDef {
         module: "crate::emacs_core::dbusbind",
         key: "dbusbind",
+        owner: "neovm-system",
+        segment: None,
         file: "crates/neovm-system/src/emacs_core/system/dbusbind/subrs.rs",
         base_cfg: "dbus",
         unlisted_layer: None,
@@ -162,6 +170,8 @@ const BATCHES: &[BatchDef] = &[
     BatchDef {
         module: "crate::emacs_core::sqlite",
         key: "sqlite",
+        owner: "neovm-system",
+        segment: None,
         file: "crates/neovm-system/src/emacs_core/system/sqlite/subrs.rs",
         base_cfg: "sqlite",
         unlisted_layer: None,
@@ -170,6 +180,8 @@ const BATCHES: &[BatchDef] = &[
     BatchDef {
         module: "crate::emacs_core::font",
         key: "font",
+        owner: "neovm-display",
+        segment: None,
         file: "crates/neovm-display/src/emacs_core/display/font/subrs.rs",
         base_cfg: "always",
         unlisted_layer: None,
@@ -178,6 +190,8 @@ const BATCHES: &[BatchDef] = &[
     BatchDef {
         module: "crate::emacs_core::neo::effects",
         key: "effects",
+        owner: "neovm-display",
+        segment: None,
         file: "crates/neovm-display/src/emacs_core/display/neo/effects/subrs.rs",
         base_cfg: "always",
         unlisted_layer: None,
@@ -186,6 +200,8 @@ const BATCHES: &[BatchDef] = &[
     BatchDef {
         module: "crate::emacs_core::neo::modifiers",
         key: "modifiers",
+        owner: "neovm-display",
+        segment: None,
         file: "crates/neovm-display/src/emacs_core/display/neo/modifiers/subrs.rs",
         base_cfg: "always",
         unlisted_layer: None,
@@ -194,7 +210,182 @@ const BATCHES: &[BatchDef] = &[
     BatchDef {
         module: "crate::emacs_core::neo::chrome",
         key: "chrome",
+        owner: "neovm-display",
+        segment: None,
         file: "crates/neovm-display/src/emacs_core/display/neo/chrome/subrs.rs",
+        base_cfg: "always",
+        unlisted_layer: None,
+        event_id: None,
+    },
+    // W-REG R1: SYSTEM staging.  One owner-manifest row per
+    // (module, SubrSegment) pair; core calls the two-argument registrar at
+    // each recorded position in its sequencing chain.
+    BatchDef {
+        module: "neovm_system::emacs_core::stages",
+        key: "wreg_stage01",
+        owner: "neovm-system",
+        segment: Some("Stage01"),
+        file: "crates/neovm-system/src/emacs_core/system/stages/stage01/subrs.rs",
+        base_cfg: "always",
+        unlisted_layer: None,
+        event_id: None,
+    },
+    BatchDef {
+        module: "neovm_system::emacs_core::stages",
+        key: "wreg_stage02",
+        owner: "neovm-system",
+        segment: Some("Stage02"),
+        file: "crates/neovm-system/src/emacs_core/system/stages/stage02/subrs.rs",
+        base_cfg: "always",
+        unlisted_layer: None,
+        event_id: None,
+    },
+    BatchDef {
+        module: "neovm_system::emacs_core::stages",
+        key: "wreg_stage03",
+        owner: "neovm-system",
+        segment: Some("Stage03"),
+        file: "crates/neovm-system/src/emacs_core/system/stages/stage03/subrs.rs",
+        base_cfg: "always",
+        unlisted_layer: None,
+        event_id: None,
+    },
+    BatchDef {
+        module: "neovm_system::emacs_core::stages",
+        key: "wreg_stage04",
+        owner: "neovm-system",
+        segment: Some("Stage04"),
+        file: "crates/neovm-system/src/emacs_core/system/stages/stage04/subrs.rs",
+        base_cfg: "always",
+        unlisted_layer: None,
+        event_id: None,
+    },
+    BatchDef {
+        module: "neovm_system::emacs_core::stages",
+        key: "wreg_stage05",
+        owner: "neovm-system",
+        segment: Some("Stage05"),
+        file: "crates/neovm-system/src/emacs_core/system/stages/stage05/subrs.rs",
+        base_cfg: "always",
+        unlisted_layer: None,
+        event_id: None,
+    },
+    BatchDef {
+        module: "neovm_system::emacs_core::stages",
+        key: "wreg_stage06",
+        owner: "neovm-system",
+        segment: Some("Stage06"),
+        file: "crates/neovm-system/src/emacs_core/system/stages/stage06/subrs.rs",
+        base_cfg: "always",
+        unlisted_layer: None,
+        event_id: None,
+    },
+    BatchDef {
+        module: "neovm_system::emacs_core::stages",
+        key: "wreg_stage07",
+        owner: "neovm-system",
+        segment: Some("Stage07"),
+        file: "crates/neovm-system/src/emacs_core/system/stages/stage07/subrs.rs",
+        base_cfg: "always",
+        unlisted_layer: None,
+        event_id: None,
+    },
+    BatchDef {
+        module: "neovm_system::emacs_core::stages",
+        key: "wreg_stage08",
+        owner: "neovm-system",
+        segment: Some("Stage08"),
+        file: "crates/neovm-system/src/emacs_core/system/stages/stage08/subrs.rs",
+        base_cfg: "always",
+        unlisted_layer: None,
+        event_id: None,
+    },
+    BatchDef {
+        module: "neovm_system::emacs_core::stages",
+        key: "wreg_stage09",
+        owner: "neovm-system",
+        segment: Some("Stage09"),
+        file: "crates/neovm-system/src/emacs_core/system/stages/stage09/subrs.rs",
+        base_cfg: "always",
+        unlisted_layer: None,
+        event_id: None,
+    },
+    BatchDef {
+        module: "neovm_system::emacs_core::stages",
+        key: "wreg_stage10",
+        owner: "neovm-system",
+        segment: Some("Stage10"),
+        file: "crates/neovm-system/src/emacs_core/system/stages/stage10/subrs.rs",
+        base_cfg: "always",
+        unlisted_layer: None,
+        event_id: None,
+    },
+    BatchDef {
+        module: "neovm_system::emacs_core::stages",
+        key: "wreg_stage11",
+        owner: "neovm-system",
+        segment: Some("Stage11"),
+        file: "crates/neovm-system/src/emacs_core/system/stages/stage11/subrs.rs",
+        base_cfg: "always",
+        unlisted_layer: None,
+        event_id: None,
+    },
+    BatchDef {
+        module: "neovm_system::emacs_core::stages",
+        key: "wreg_stage12",
+        owner: "neovm-system",
+        segment: Some("Stage12"),
+        file: "crates/neovm-system/src/emacs_core/system/stages/stage12/subrs.rs",
+        base_cfg: "always",
+        unlisted_layer: None,
+        event_id: None,
+    },
+    BatchDef {
+        module: "neovm_system::emacs_core::stages",
+        key: "wreg_stage13",
+        owner: "neovm-system",
+        segment: Some("Stage13"),
+        file: "crates/neovm-system/src/emacs_core/system/stages/stage13/subrs.rs",
+        base_cfg: "always",
+        unlisted_layer: None,
+        event_id: None,
+    },
+    BatchDef {
+        module: "neovm_system::emacs_core::stages",
+        key: "wreg_stage14",
+        owner: "neovm-system",
+        segment: Some("Stage14"),
+        file: "crates/neovm-system/src/emacs_core/system/stages/stage14/subrs.rs",
+        base_cfg: "always",
+        unlisted_layer: None,
+        event_id: None,
+    },
+    BatchDef {
+        module: "neovm_system::emacs_core::stages",
+        key: "wreg_stage15",
+        owner: "neovm-system",
+        segment: Some("Stage15"),
+        file: "crates/neovm-system/src/emacs_core/system/stages/stage15/subrs.rs",
+        base_cfg: "always",
+        unlisted_layer: None,
+        event_id: None,
+    },
+    BatchDef {
+        module: "neovm_system::emacs_core::stages",
+        key: "wreg_stage16",
+        owner: "neovm-system",
+        segment: Some("Stage16"),
+        file: "crates/neovm-system/src/emacs_core/system/stages/stage16/subrs.rs",
+        base_cfg: "always",
+        unlisted_layer: None,
+        event_id: None,
+    },
+    BatchDef {
+        module: "neovm_system::emacs_core::stages",
+        key: "wreg_stage17",
+        owner: "neovm-system",
+        segment: Some("Stage17"),
+        file: "crates/neovm-system/src/emacs_core/system/stages/stage17/subrs.rs",
         base_cfg: "always",
         unlisted_layer: None,
         event_id: None,
@@ -202,6 +393,64 @@ const BATCHES: &[BatchDef] = &[
 ];
 
 /// The eval-owned registrar pieces, in the order the core manifest runs them.
+/// Resolve one registrar call to its owner-manifest row.
+///
+/// W-REG: the owner manifest is the single place that maps a call-site
+/// module (and, for the segment spelling, a `SubrSegment` variant) to the
+/// owning crate, its `subrs.rs` file and its cfg/layer metadata. An
+/// unrecognized call stays a hard error; the segment error lists every known
+/// segment for that module with its owning crate and parsed row count so a
+/// missing batch row names what it should have registered.
+fn owner_batch(
+    repo_root: &Path,
+    module: &str,
+    segment: Option<&str>,
+) -> Result<&'static BatchDef, String> {
+    if let Some(batch) = BATCHES
+        .iter()
+        .find(|batch| batch.module == module && batch.segment == segment)
+    {
+        return Ok(batch);
+    }
+    let same_module: Vec<&BatchDef> = BATCHES
+        .iter()
+        .filter(|batch| batch.module == module)
+        .collect();
+    let Some(first) = same_module.first() else {
+        return Err(format!(
+            "unknown batch registrar `{module}`; the owner manifest has no batch row for it"
+        ));
+    };
+    let mut known = Vec::with_capacity(same_module.len());
+    for batch in &same_module {
+        let rows = specs_in(&read(repo_root, batch.file)?, batch.base_cfg)?.len();
+        known.push(format!(
+            "{} (owner {}, {} rows)",
+            batch.segment.unwrap_or("<legacy one-arg call>"),
+            batch.owner,
+            rows,
+        ));
+    }
+    Err(format!(
+        "unknown segment `{}` for registrar `{module}` (owner {}); known segments: {}; \
+         the owner manifest needs one batch row per (module, segment) with its subrs.rs \
+         file and row count",
+        segment.unwrap_or("<none>"),
+        first.owner,
+        known.join(", "),
+    ))
+}
+
+/// Test probe for the owner-manifest lookup (W-REG R0 loud-failure gate).
+#[cfg(test)]
+pub(crate) fn owner_manifest_probe_for_test(
+    repo_root: &Path,
+    module: &str,
+    segment: Option<&str>,
+) -> Result<(&'static str, &'static str), String> {
+    owner_batch(repo_root, module, segment).map(|batch| (batch.owner, batch.key))
+}
+
 const EVAL_EVENT_ORDER: [&str; 7] = [
     "eval.lcms",
     "eval.data",
@@ -234,6 +483,27 @@ pub struct PlanStep {
     pub marker: &'static str,
 }
 
+#[path = "canonical_subr_metadata_args.rs"]
+mod metadata_args;
+#[path = "canonical_subr_metadata_inventory.rs"]
+mod metadata_inventory;
+#[path = "canonical_subr_static_guard.rs"]
+mod static_guard;
+
+/// One resolved, immutable descriptor home. This source record also feeds
+/// the fail-closed Core/unit single-home guard; it is not a runtime catalog.
+#[derive(Clone, Debug)]
+struct StaticHome {
+    module: String,
+    static_ident: String,
+    file: String,
+    initializer_factory: Option<String>,
+    name: String,
+    min: u16,
+    max: Option<u16>,
+    cfg: String,
+}
+
 /// A parsed `SubrSpec`/`EvaluatorSubr` entry.
 #[derive(Clone)]
 struct ParsedSpec {
@@ -241,6 +511,7 @@ struct ParsedSpec {
     min: u16,
     max: Option<u16>,
     cfg: String,
+    static_home: Option<StaticHome>,
 }
 
 /// Where a registration row came from: the core manifest itself, one of the
@@ -280,8 +551,8 @@ fn open_delimiter(text: &str, from: usize, open: u8) -> Result<usize, String> {
         .ok_or_else(|| format!("no `{}` after byte {from}", open as char))
 }
 
-/// Index of the delimiter matching `open_index`, skipping strings, char
-/// literals and comments. `open`/`close` must be a `{`/`}` or `[`/`]` pair.
+/// Index of the matching brace, bracket or parenthesis, skipping strings
+/// and comments.
 fn matching_delimiter(text: &str, open_index: usize, open: u8, close: u8) -> Result<usize, String> {
     let bytes = text.as_bytes();
     let mut depth = 0usize;
@@ -386,6 +657,9 @@ fn cfg_from_directive(line: &str) -> Option<&'static str> {
     }
     if line.contains("feature = \"sqlite\"") || line.contains("\"sqlite\"") {
         return Some("sqlite");
+    }
+    if line.contains("feature = \"xwidgets\"") || line.contains("\"xwidgets\"") {
+        return Some("xwidgets");
     }
     if line.contains("neomacs_have_lcms2") {
         return Some("lcms2");
@@ -513,6 +787,7 @@ fn parse_subr_spec_at(
             min,
             max,
             cfg: item_cfg(&text[chunk_start..at], base_cfg),
+            static_home: None,
         },
         parsed_end,
     ))
@@ -773,6 +1048,7 @@ fn public_eval_specs(text: &str) -> Result<Vec<ParsedSpec>, String> {
             min,
             max,
             cfg: "always".to_owned(),
+            static_home: None,
         });
         search_from = at + "EvaluatorSubr::".len() + 1;
     }
@@ -795,10 +1071,416 @@ fn eval_event_for(method: &str) -> Option<&'static str> {
 }
 
 enum Event {
-    Direct { at: usize, spec_at: usize },
-    Batch { at: usize, module: String },
-    Eval { at: usize, id: &'static str },
-    DisplayStep { at: usize, id: String },
+    Direct {
+        at: usize,
+        spec: ParsedSpec,
+    },
+    /// One registrar call. `segment` is `Some(variant)` for the W-REG
+    /// two-argument spelling `module::register_subrs(ctx, SubrSegment::v)`;
+    /// the legacy one-argument call has `None`.
+    Batch {
+        at: usize,
+        module: String,
+        segment: Option<String>,
+    },
+    Eval {
+        at: usize,
+        id: &'static str,
+    },
+    DisplayStep {
+        at: usize,
+        id: String,
+    },
+}
+
+/// A direct registration is either its existing literal descriptor expression
+/// or a canonical immutable-static path. Bound the argument first: never
+/// borrow a constructor from the following statement/registration.
+fn registration_spec(repo_root: &Path, argument: &str) -> Result<ParsedSpec, String> {
+    use syn::parse::Parser;
+    let expressions = syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated
+        .parse_str(argument)
+        .map_err(|error| format!("malformed descriptor argument: {error}"))?;
+    if expressions.len() != 1 {
+        return Err("registration requires exactly one descriptor".to_owned());
+    }
+    // Historical literal registrations may attach these metadata builders.
+    // An arbitrary expression containing a literal is not a declaration.
+    let mut root = &expressions[0];
+    loop {
+        match root {
+            syn::Expr::MethodCall(method) => {
+                if ![
+                    "requires_eval_state",
+                    "interactive",
+                    "placeholder",
+                    "disabled_command",
+                    "leaf",
+                ]
+                .iter()
+                .any(|name| method.method == *name)
+                {
+                    return Err("unsupported descriptor metadata builder".to_owned());
+                }
+                root = &method.receiver;
+            }
+            syn::Expr::Const(expression) if expression.attrs.is_empty() => {
+                let [syn::Stmt::Expr(tail, None)] = expression.block.stmts.as_slice() else {
+                    return Err("inline const descriptor requires one tail expression".to_owned());
+                };
+                root = tail;
+            }
+            _ => break,
+        }
+    }
+    if let syn::Expr::Macro(expression) = root {
+        if !path_is(
+            &expression.mac.path,
+            &["crate", "emacs_core", "subr", "world_subr"],
+        ) {
+            return Err("unsupported literal descriptor macro".to_owned());
+        }
+        let literal: syn::Expr = syn::parse2(expression.mac.tokens.clone())
+            .map_err(|error| format!("inline descriptor: {error}"))?;
+        return literal_spec(&literal, "inline descriptor");
+    }
+    static_spec(repo_root, &expressions[0])
+}
+
+/// Closed static grammar: one immutable, eval-owned descriptor in an
+/// unconditional flat builtin file module. Core and unit copy that actual
+/// static. Its initializer may use one same-file private const factory;
+/// callable providers are never registration expressions.
+fn static_spec(repo_root: &Path, expression: &syn::Expr) -> Result<ParsedSpec, String> {
+    let syn::Expr::Path(reference) = expression else {
+        return Err("descriptor reference must be one canonical static path".to_owned());
+    };
+    let path = &reference.path;
+    let prefix = ["neovm_eval", "emacs_core", "builtins"];
+    if !reference.attrs.is_empty()
+        || reference.qself.is_some()
+        || path.leading_colon.is_some()
+        || path.segments.len() != 5
+        || path
+            .segments
+            .iter()
+            .any(|segment| !matches!(segment.arguments, syn::PathArguments::None))
+        || !path
+            .segments
+            .iter()
+            .take(3)
+            .zip(prefix)
+            .all(|(segment, name)| segment.ident == name)
+    {
+        return Err("unsupported canonical static descriptor path".to_owned());
+    }
+    let module_name = path.segments[3].ident.to_string();
+    let static_ident = path.segments[4].ident.to_string();
+    let modules = read(
+        repo_root,
+        "crates/neovm-eval/src/emacs_core/lisp/native/builtins/mod.rs",
+    )?;
+    let modules = syn::parse_file(&modules).map_err(|error| error.to_string())?;
+    if modules
+        .attrs
+        .iter()
+        .any(|attr| attr.path().is_ident("cfg") || attr.path().is_ident("cfg_attr"))
+    {
+        return Err("cfg-gated builtin module file is unsupported".to_owned());
+    }
+    let declarations: Vec<_> = modules
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            syn::Item::Mod(module) if module.ident == module_name => Some(module),
+            _ => None,
+        })
+        .collect();
+    if declarations.len() != 1
+        || !matches!(declarations[0].vis, syn::Visibility::Public(_))
+        || declarations[0].unsafety.is_some()
+        || declarations[0].content.is_some()
+        || declarations[0]
+            .attrs
+            .iter()
+            .any(|attr| !attr.path().is_ident("doc"))
+    {
+        return Err("descriptor module must be one unconditional public file module".to_owned());
+    }
+    let relative =
+        format!("crates/neovm-eval/src/emacs_core/lisp/native/builtins/{module_name}.rs");
+    let source = read(repo_root, &relative)?;
+    let file = syn::parse_file(&source).map_err(|error| format!("{relative}: {error}"))?;
+    if file
+        .attrs
+        .iter()
+        .any(|attr| attr.path().is_ident("cfg") || attr.path().is_ident("cfg_attr"))
+    {
+        return Err("cfg-gated descriptor file is unsupported".to_owned());
+    }
+    let definitions: Vec<_> = file
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            syn::Item::Static(item) if item.ident == static_ident => Some(item),
+            _ => None,
+        })
+        .collect();
+    if definitions.len() != 1 {
+        return Err(format!(
+            "{relative}: expected exactly one static {static_ident}"
+        ));
+    }
+    let definition = definitions[0];
+    if !matches!(definition.vis, syn::Visibility::Public(_))
+        || !matches!(definition.mutability, syn::StaticMutability::None)
+        || definition
+            .attrs
+            .iter()
+            .any(|attr| !attr.path().is_ident("doc"))
+        || !matches!(definition.ty.as_ref(), syn::Type::Path(ty)
+            if ty.qself.is_none() && ty.path.is_ident("SubrSpec"))
+    {
+        return Err(format!(
+            "{relative}: expected unconditional pub immutable static {static_ident}: SubrSpec"
+        ));
+    }
+    let (initializer, initializer_factory) = match definition.expr.as_ref() {
+        syn::Expr::Macro(_) | syn::Expr::MethodCall(_) => (definition.expr.as_ref(), None),
+        syn::Expr::Call(call) if call.attrs.is_empty() && call.args.is_empty() => {
+            let syn::Expr::Path(function) = call.func.as_ref() else {
+                return Err("static factory must be a same-file private const function".to_owned());
+            };
+            if !function.attrs.is_empty()
+                || function.qself.is_some()
+                || function.path.leading_colon.is_some()
+                || function.path.segments.len() != 1
+                || !matches!(
+                    function.path.segments[0].arguments,
+                    syn::PathArguments::None
+                )
+            {
+                return Err("static factory must be one same-file identifier".to_owned());
+            }
+            let name = function.path.segments[0].ident.to_string();
+            let factories: Vec<_> = file
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    syn::Item::Fn(function) if function.sig.ident == name => Some(function),
+                    _ => None,
+                })
+                .collect();
+            if factories.len() != 1 {
+                return Err(format!(
+                    "{relative}: expected exactly one private const factory {name}"
+                ));
+            }
+            let factory = factories[0];
+            let signature = &factory.sig;
+            if !matches!(factory.vis, syn::Visibility::Inherited)
+                || factory.modifiers.defaultness.is_some()
+                || signature.constness.is_none()
+                || signature.asyncness.is_some()
+                || !matches!(signature.safety, syn::Safety::Default)
+                || signature.abi.is_some()
+                || !signature.generics.params.is_empty()
+                || signature.generics.where_clause.is_some()
+                || !signature.inputs.is_empty()
+                || signature.variadic.is_some()
+                || !matches!(&signature.output, syn::ReturnType::Type(_, ty)
+                    if matches!(ty.as_ref(), syn::Type::Path(path)
+                        if path.qself.is_none() && path.path.is_ident("SubrSpec")))
+                || factory
+                    .attrs
+                    .iter()
+                    .any(|attr| !attr.path().is_ident("doc"))
+            {
+                return Err(format!(
+                    "{relative}: factory {name} must be unconditional private const fn () -> SubrSpec"
+                ));
+            }
+            let [syn::Stmt::Expr(tail, None)] = factory.block.stmts.as_slice() else {
+                return Err("static factory requires one world literal tail".to_owned());
+            };
+            (tail, Some(name))
+        }
+        _ => {
+            return Err(
+                "static initializer must be one world literal or private const factory call"
+                    .to_owned(),
+            );
+        }
+    };
+    let literal = initializer_world_literal(repo_root, &relative, &file, initializer)?;
+    let mut spec = literal_spec(&literal, &static_ident)?;
+    spec.static_home = Some(StaticHome {
+        module: module_name,
+        static_ident,
+        file: relative,
+        initializer_factory,
+        name: spec.name.clone(),
+        min: spec.min,
+        max: spec.max,
+        cfg: spec.cfg.clone(),
+    });
+    Ok(spec)
+}
+
+/// Metadata builders are permitted only at the single descriptor's source
+/// initializer, never on a Core or unit copy of its canonical static.
+fn initializer_world_literal(
+    root: &Path,
+    home_file: &str,
+    home_ast: &syn::File,
+    expr: &syn::Expr,
+) -> Result<syn::Expr, String> {
+    let mut receiver = expr;
+    while let syn::Expr::MethodCall(method) = receiver {
+        let builder = method.method.to_string();
+        if !method.attrs.is_empty()
+            || method.turbofish.is_some()
+            || !matches!(
+                builder.as_str(),
+                "requires_eval_state" | "interactive" | "placeholder" | "disabled_command" | "leaf"
+            )
+        {
+            return Err("unsupported static descriptor metadata builder".to_owned());
+        }
+        metadata_args::validate(root, home_file, home_ast, &builder, &method.args)?;
+        receiver = &method.receiver;
+    }
+    let syn::Expr::Macro(world) = receiver else {
+        return Err("static initializer requires one world literal".to_owned());
+    };
+    if !world.attrs.is_empty()
+        || !path_is(
+            &world.mac.path,
+            &["crate", "emacs_core", "subr", "world_subr"],
+        )
+    {
+        return Err("unsupported static descriptor macro".to_owned());
+    }
+    let literal = syn::parse2(world.mac.tokens.clone())
+        .map_err(|error| format!("static descriptor: {error}"))?;
+    // Keep the world marker's contents a bare literal constructor. The chain
+    // is outside that marker and cannot hide another constructor expression.
+    literal_spec(&literal, "static descriptor")?;
+    Ok(literal)
+}
+
+/// Read the literal descriptor AST itself, never a later textual constructor.
+fn literal_spec(expression: &syn::Expr, call: &str) -> Result<ParsedSpec, String> {
+    let syn::Expr::Call(constructor) = expression else {
+        return Err(format!("{call}: expected one literal SubrSpec constructor"));
+    };
+    let syn::Expr::Path(path) = constructor.func.as_ref() else {
+        return Err(format!("{call}: unsupported descriptor constructor"));
+    };
+    let segments = &path.path.segments;
+    if path.qself.is_some()
+        || path.path.leading_colon.is_some()
+        || segments.len() != 2
+        || segments[0].ident != "SubrSpec"
+        || segments
+            .iter()
+            .any(|segment| !matches!(segment.arguments, syn::PathArguments::None))
+    {
+        return Err(format!("{call}: unsupported descriptor constructor"));
+    }
+    let Some(syn::Expr::Lit(syn::ExprLit {
+        lit: syn::Lit::Str(name),
+        ..
+    })) = constructor.args.first()
+    else {
+        return Err(format!("{call}: descriptor name must be a literal"));
+    };
+    let kind = segments[1].ident.to_string();
+    let arity_expression = constructor.args.get(2);
+    let number = |expression: &syn::Expr| match expression {
+        syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Int(value),
+            ..
+        }) => value.base10_parse::<u16>().ok(),
+        _ => None,
+    };
+    let arity = || -> Option<(u16, Option<u16>)> {
+        if kind == "new" {
+            let syn::Expr::Call(arity) = arity_expression? else {
+                return None;
+            };
+            let syn::Expr::Path(path) = arity.func.as_ref() else {
+                return None;
+            };
+            if path.qself.is_some()
+                || !path_is(&path.path, &["SubrArity", "new"])
+                || arity.args.len() != 2
+            {
+                return None;
+            }
+            let min = number(&arity.args[0])?;
+            let max = match &arity.args[1] {
+                syn::Expr::Path(path) if path.qself.is_none() && path.path.is_ident("None") => None,
+                syn::Expr::Call(some) if some.args.len() == 1 => {
+                    let syn::Expr::Path(path) = some.func.as_ref() else {
+                        return None;
+                    };
+                    if path.qself.is_some() || !path.path.is_ident("Some") {
+                        return None;
+                    }
+                    Some(number(&some.args[0])?)
+                }
+                _ => return None,
+            };
+            Some((min, max))
+        } else {
+            let max = kind.strip_prefix("fixed")?.parse::<u16>().ok()?;
+            if max > 6 {
+                return None;
+            }
+            if max == 0 && constructor.args.len() == 2 {
+                return Some((0, Some(0)));
+            }
+            let syn::Expr::Path(path) = arity_expression? else {
+                return None;
+            };
+            if path.qself.is_some() || path.path.segments.len() != 2 {
+                return None;
+            }
+            let minimum = &path.path.segments;
+            if path.path.leading_colon.is_some()
+                || minimum
+                    .iter()
+                    .any(|segment| !matches!(segment.arguments, syn::PathArguments::None))
+                || minimum[0].ident != format!("FixedMin{max}")
+            {
+                return None;
+            }
+            Some((
+                fixed_minimum_value(&minimum[1].ident.to_string())?,
+                Some(max),
+            ))
+        }
+    };
+    let (min, max) = arity().ok_or_else(|| format!("{call}: unsupported literal arity"))?;
+    if (kind != "fixed0" && constructor.args.len() != 3) || max.is_some_and(|max| min > max) {
+        return Err(format!("{call}: malformed descriptor arity"));
+    }
+    Ok(ParsedSpec {
+        name: name.value(),
+        min,
+        max,
+        cfg: "always".to_owned(),
+        static_home: None,
+    })
+}
+
+fn path_is(path: &syn::Path, expected: &[&str]) -> bool {
+    path.leading_colon.is_none()
+        && path.segments.len() == expected.len()
+        && path.segments.iter().zip(expected).all(|(segment, name)| {
+            segment.ident == *name && matches!(segment.arguments, syn::PathArguments::None)
+        })
 }
 
 /// Scan the core manifest's `register_subrs` body for every registration
@@ -810,29 +1492,15 @@ fn manifest_events(repo_root: &Path) -> Result<(Vec<Event>, String), String> {
         .ok_or_else(|| "core manifest has no register_subrs".to_owned())?;
     let body = brace_block_after(&source, fn_at)?;
     let body_start = body.as_ptr() as usize - source.as_ptr() as usize;
-    let body_end = body_start + body.len();
-
     let mut events = Vec::new();
-    let mut direct_positions = Vec::new();
-    for offset in body.match_indices("ctx.register_subr(") {
-        direct_positions.push(body_start + offset.0);
-    }
-    for (index, position) in direct_positions.iter().copied().enumerate() {
-        let limit = direct_positions.get(index + 1).copied().unwrap_or(body_end);
-        let segment = &source[position..limit];
-        let spec_at = segment
-            .find("SubrSpec::")
-            .map(|offset| position + offset)
-            .ok_or_else(|| {
-                format!(
-                    "direct registration at manifest line {} has no SubrSpec",
-                    line_of(&source, position)
-                )
-            })?;
-        events.push(Event::Direct {
-            at: position,
-            spec_at,
-        });
+    for (offset, _) in body.match_indices("ctx.register_subr(") {
+        let position = body_start + offset;
+        let open = position + "ctx.register_subr".len();
+        let close = matching_delimiter(&source, open, b'(', b')')?;
+        let argument = source[open + 1..close].trim();
+        let spec = registration_spec(repo_root, argument)
+            .map_err(|error| format!("manifest line {}: {error}", line_of(&source, position)))?;
+        events.push(Event::Direct { at: position, spec });
     }
     for offset in body.match_indices("::register_subrs(ctx);") {
         let end = body_start + offset.0;
@@ -845,6 +1513,49 @@ fn manifest_events(repo_root: &Path) -> Result<(Vec<Event>, String), String> {
         events.push(Event::Batch {
             at: end,
             module: source[start..end].to_owned(),
+            segment: None,
+        });
+    }
+    // W-REG stage spelling: `module::register_subrs(ctx, SubrSegment::V);`.
+    // The variant is owner data, not a free-form expression: the owner
+    // manifest must carry one batch row per (module, segment) pair.
+    for (offset, _) in body.match_indices("::register_subrs(ctx,") {
+        let at = body_start + offset;
+        let start = body[..offset]
+            .rfind(|character: char| {
+                !(character.is_ascii_alphanumeric() || character == '_' || character == ':')
+            })
+            .map(|index| body_start + index + 1)
+            .unwrap_or(body_start);
+        let after = &body[offset + "::register_subrs(ctx,".len()..];
+        let after = after.trim_start();
+        let variant = after.strip_prefix("SubrSegment::").ok_or_else(|| {
+            format!(
+                "manifest line {}: segment registrar needs SubrSegment::Variant",
+                line_of(&source, at)
+            )
+        })?;
+        let len = variant
+            .bytes()
+            .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+            .count();
+        if len == 0 {
+            return Err(format!(
+                "manifest line {}: empty segment variant",
+                line_of(&source, at)
+            ));
+        }
+        let segment = variant[..len].to_owned();
+        if !variant[len..].trim_start().starts_with(");") {
+            return Err(format!(
+                "manifest line {}: segment registrar must end with `);`",
+                line_of(&source, at)
+            ));
+        }
+        events.push(Event::Batch {
+            at,
+            module: source[start..at].to_owned(),
+            segment: Some(segment),
         });
     }
     for (offset, _) in body.match_indices("display_subrs::register_") {
@@ -933,6 +1644,15 @@ fn upper_row(map: &BTreeMap<String, NameRow>, spec: &ParsedSpec) -> Result<NameR
 /// Build the canonical item sequence.
 fn canonical_items(repo_root: &Path) -> Result<Vec<Item>, String> {
     let (events, source) = manifest_events(repo_root)?;
+    let homes: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Direct { spec, .. } => spec.static_home.clone(),
+            _ => None,
+        })
+        .collect();
+    metadata_inventory::validate_classification(repo_root)?;
+    static_guard::validate_static_subr_sources(repo_root, &homes)?;
     let upper = snapshot_map(repo_root)?;
     let eval_source = read(repo_root, EVAL_SUBRS)?;
     let eval_batch = specs_in(&eval_source, "always")?;
@@ -952,19 +1672,29 @@ fn canonical_items(repo_root: &Path) -> Result<Vec<Item>, String> {
     };
     let mut declared_display_order: Vec<String> = Vec::new();
 
+    // Keyed by the owner-manifest `key`, not the call-site module: W-REG
+    // stage tables may call one crate dispatcher several times, and each
+    // stage is a distinct batch with its own subrs.rs file.
     let mut batches: BTreeMap<&'static str, Vec<ParsedSpec>> = BTreeMap::new();
     for batch in BATCHES {
-        batches.insert(
-            batch.module,
-            specs_in(&read(repo_root, batch.file)?, batch.base_cfg)?,
-        );
+        if batches
+            .insert(
+                batch.key,
+                specs_in(&read(repo_root, batch.file)?, batch.base_cfg)?,
+            )
+            .is_some()
+        {
+            return Err(format!(
+                "duplicate batch key `{}` in owner manifest",
+                batch.key
+            ));
+        }
     }
 
     let mut items = Vec::new();
     for event in events {
         match event {
-            Event::Direct { at, spec_at } => {
-                let (spec, _) = parse_subr_spec_at(&source, spec_at, spec_at, "always")?;
+            Event::Direct { at, spec } => {
                 let row = upper_row(&upper, &spec).map_err(|error| {
                     format!(
                         "manifest line {} direct registration: {error}",
@@ -977,20 +1707,21 @@ fn canonical_items(repo_root: &Path) -> Result<Vec<Item>, String> {
                     origin: Origin::Inline,
                 });
             }
-            Event::Batch { at, module } => {
-                let batch = BATCHES
-                    .iter()
-                    .find(|batch| batch.module == module)
-                    .ok_or_else(|| {
-                        format!(
-                            "manifest line {}: unknown batch registrar `{module}`",
-                            line_of(&source, at)
-                        )
-                    })?;
+            Event::Batch {
+                at,
+                module,
+                segment,
+            } => {
+                let batch = owner_batch(repo_root, &module, segment.as_deref())
+                    .map_err(|error| format!("manifest line {}: {error}", line_of(&source, at)))?;
                 push_batch_rows(&mut items, &batches, &upper, batch).map_err(|error| {
                     format!(
-                        "manifest line {}: batch `{module}`: {error}",
-                        line_of(&source, at)
+                        "manifest line {}: batch `{module}`{}: {error}",
+                        line_of(&source, at),
+                        segment
+                            .as_deref()
+                            .map(|segment| format!(" segment `{segment}`"))
+                            .unwrap_or_default(),
                     )
                 })?;
             }
@@ -1081,8 +1812,8 @@ fn push_batch_rows(
 ) -> Result<(), String> {
     let module = batch.module;
     let specs = batches
-        .get(module)
-        .ok_or_else(|| format!("unparsed batch `{module}`"))?;
+        .get(batch.key)
+        .ok_or_else(|| format!("unparsed batch `{module}` (owner {})", batch.owner))?;
     for spec in specs {
         let row = match upper.get(&spec.name) {
             Some(row) => {
@@ -1505,4 +2236,963 @@ pub fn generate(repo_root: &Path, check: bool) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod provider_tests {
+    use super::*;
+
+    const PROVIDER_CALL: &str = "neovm_eval::emacs_core::builtins::misc_pure::identity_subr_spec()";
+    const PROVIDER_FILE: &str =
+        "crates/neovm-eval/src/emacs_core/lisp/native/builtins/misc_pure.rs";
+    const PROVIDER: &str = r#"
+        #[doc(hidden)]
+        pub const fn identity_subr_spec() -> SubrSpec {
+            crate::emacs_core::subr::world_subr!(SubrSpec::new(
+                "identity", NativeFn::ContextVec(identity_entry), SubrArity::new(1, Some(1)),
+            ))
+        }
+    "#;
+
+    const STATIC_REFERENCE: &str = "neovm_eval::emacs_core::builtins::misc_pure::IDENTITY_SUBR";
+    const STATIC_FILE: &str = "crates/neovm-eval/src/emacs_core/lisp/native/builtins/misc_pure.rs";
+    const STATIC_DEFINITION: &str = r#"
+        #[doc(hidden)]
+        pub static IDENTITY_SUBR: SubrSpec = crate::emacs_core::subr::world_subr!(SubrSpec::new(
+            "identity", NativeFn::ContextVec(identity_entry), SubrArity::new(1, Some(1)),
+        ));
+    "#;
+    const PRIVATE_FACTORY: &str = r#"
+        const fn identity_spec() -> SubrSpec {
+            crate::emacs_core::subr::world_subr!(SubrSpec::new(
+                "identity", NativeFn::ContextVec(identity_entry), SubrArity::new(1, Some(1)),
+            ))
+        }
+        #[doc(hidden)]
+        pub static IDENTITY_SUBR: SubrSpec = identity_spec();
+    "#;
+
+    fn fixture(manifest: &str, provider: &str) -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        for (relative, text) in [
+            (CORE_MANIFEST, manifest),
+            (STATIC_FILE, provider),
+            (
+                "crates/neovm-eval/src/emacs_core/lisp/native/builtins/mod.rs",
+                "#[doc(hidden)] pub mod misc_pure;",
+            ),
+        ] {
+            let path = root.path().join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        root
+    }
+
+    #[test]
+    fn registration_cannot_borrow_a_later_unregistered_literal() {
+        let root = fixture(
+            r#"
+            pub(crate) fn register_subrs(ctx: &mut Context) {
+                ctx.register_subr(unknown_provider());
+                let unused = SubrSpec::new("wrong", entry, SubrArity::new(0, None));
+            }
+        "#,
+            "",
+        );
+        assert!(
+            manifest_events(root.path()).is_err(),
+            "unknown call must fail closed"
+        );
+    }
+
+    #[test]
+    fn provider_resolution_preserves_manifest_order_and_multiplicity() {
+        let manifest = format!(
+            r#"
+            pub(crate) fn register_subrs(ctx: &mut Context) {{
+                ctx.register_subr(crate::emacs_core::subr::world_subr!(SubrSpec::new(
+                    "before", entry, SubrArity::new(0, None))));
+                ctx.register_subr({STATIC_REFERENCE});
+                ctx.register_subr({STATIC_REFERENCE});
+                ctx.register_subr(crate::emacs_core::subr::world_subr!(SubrSpec::new(
+                    "after", entry, SubrArity::new(2, Some(3)))));
+            }}
+        "#
+        );
+        let root = fixture(&manifest, STATIC_DEFINITION);
+        let (events, _) = manifest_events(root.path()).unwrap();
+        let resolved: Vec<_> = events
+            .into_iter()
+            .map(|event| match event {
+                Event::Direct { spec, .. } => (spec.name, spec.min, spec.max, spec.cfg),
+                _ => panic!("unexpected event"),
+            })
+            .collect();
+        assert_eq!(
+            resolved,
+            vec![
+                ("before".into(), 0, None, "always".into()),
+                ("identity".into(), 1, Some(1), "always".into()),
+                ("identity".into(), 1, Some(1), "always".into()),
+                ("after".into(), 2, Some(3), "always".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn legacy_inline_const_world_descriptor_preserves_leaf_shape() {
+        // Exact production get-char-property shape, including its outer
+        // const block and the metadata chain on the world-marked fixed ABI.
+        let argument = r#"const {
+            crate::emacs_core::subr::world_subr!(SubrSpec::fixed3(
+                "get-char-property",
+                crate::emacs_core::textprop_entries::builtin_get_char_property_3,
+                FixedMin3::Two,
+            ))
+            .leaf(&leaves::GET_CHAR_PROPERTY)
+        },"#;
+        let spec = registration_spec(Path::new("unused"), argument).unwrap();
+        assert_eq!(
+            (spec.name.as_str(), spec.min, spec.max, spec.cfg.as_str()),
+            ("get-char-property", 2, Some(3), "always")
+        );
+        for invalid in [
+            argument.replace("const {", "{"),
+            argument.replace("const {", "const { let side_effect = 0;"),
+            argument.replace(
+                ".leaf(&leaves::GET_CHAR_PROPERTY)",
+                ".leaf(&leaves::GET_CHAR_PROPERTY);",
+            ),
+            argument.replace(".leaf(&leaves::GET_CHAR_PROPERTY)", ".unknown_metadata()"),
+        ] {
+            assert!(
+                registration_spec(Path::new("unused"), &invalid).is_err(),
+                "accepted {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_inline_metadata_builders_remain_supported() {
+        let argument = r#"crate::emacs_core::subr::world_subr!(SubrSpec::new(
+            "legacy", entry, SubrArity::new(0, Some(2))
+        ))
+        .requires_eval_state()
+        .interactive(interactive_spec)
+        .placeholder(NoEvalPlaceholder::Nil)
+        .disabled_command()
+        .leaf(&LEAF)"#;
+        let spec = registration_spec(Path::new("unused"), argument).unwrap();
+        assert_eq!(
+            (spec.name.as_str(), spec.min, spec.max),
+            ("legacy", 0, Some(2))
+        );
+        assert!(spec.static_home.is_none());
+    }
+
+    #[test]
+    fn callable_public_provider_is_rejected_even_with_valid_literal_body() {
+        let root = fixture("", PROVIDER);
+        assert!(
+            registration_spec(
+                root.path(),
+                "neovm_eval::emacs_core::builtins::misc_pure::identity_subr_spec()"
+            )
+            .is_err(),
+            "callable public descriptor factories must fail closed"
+        );
+    }
+
+    #[test]
+    fn static_initializer_metadata_chains_preserve_literal_projection() {
+        for chain in [
+            ".requires_eval_state()",
+            ".requires_eval_state().interactive(crate::emacs_core::eval::interactive_registry::BuiltinInteractiveSpec::String(\"p\",))",
+            ".placeholder(crate::emacs_core::subr::NoEvalPlaceholder::Nil)",
+            ".interactive(crate::emacs_core::eval::interactive_registry::BuiltinInteractiveSpec::Form(crate::emacs_core::builtins::misc_pure::interactive_form))",
+            ".leaf(&crate::emacs_core::builtins::leaves::SAMPLE_LEAF)",
+        ] {
+            let definition =
+                STATIC_DEFINITION.replace("        ));", &format!("        )){chain};"));
+            let form = "\nfn interactive_form() -> neovm_value::value::Value { opaque_form() }";
+            let root = fixture("", &format!("{definition}{form}"));
+            for (relative, source) in [
+                ("crates/neovm-eval/src/lib.rs", "pub mod emacs_core;"),
+                (
+                    "crates/neovm-eval/src/emacs_core/mod.rs",
+                    r#"#[path="runtime/eval/mod.rs"] pub mod eval; #[path="lisp/native/subr/mod.rs"] pub mod subr; #[path="lisp/native/builtins/mod.rs"] pub mod builtins;"#,
+                ),
+                (
+                    "crates/neovm-eval/src/emacs_core/runtime/eval/mod.rs",
+                    "pub mod interactive_registry;",
+                ),
+                (
+                    "crates/neovm-eval/src/emacs_core/runtime/eval/interactive_registry.rs",
+                    "use neovm_value::value::Value; pub enum BuiltinInteractiveSpec { String(&'static str), Form(fn() -> Value) }",
+                ),
+                (
+                    "crates/neovm-eval/src/emacs_core/lisp/native/subr/mod.rs",
+                    "pub enum NoEvalPlaceholder { Nil, FixnumZero, WindowLineHeight } pub(crate) mod leaf;",
+                ),
+                (
+                    "crates/neovm-eval/src/emacs_core/lisp/native/subr/leaf.rs",
+                    "pub struct LeafSpec;",
+                ),
+                (
+                    "crates/neovm-eval/src/emacs_core/lisp/native/builtins/mod.rs",
+                    "pub mod misc_pure; pub mod leaves;",
+                ),
+                (
+                    "crates/neovm-eval/src/emacs_core/lisp/native/builtins/leaves/mod.rs",
+                    "use crate::emacs_core::subr::leaf::LeafSpec; pub static SAMPLE_LEAF: LeafSpec = LeafSpec::new(opaque_effects());",
+                ),
+            ] {
+                let path = root.path().join(relative);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, source).unwrap();
+            }
+            let spec = registration_spec(root.path(), &format!("{STATIC_REFERENCE},")).unwrap();
+            assert_eq!(
+                (spec.name.as_str(), spec.min, spec.max),
+                ("identity", 1, Some(1))
+            );
+            assert!(spec.static_home.unwrap().initializer_factory.is_none());
+            let private =
+                PRIVATE_FACTORY.replace("            ))", &format!("            )){chain}"));
+            std::fs::write(root.path().join(STATIC_FILE), format!("{private}{form}")).unwrap();
+            let spec = registration_spec(root.path(), STATIC_REFERENCE).unwrap();
+            assert_eq!(
+                spec.static_home.unwrap().initializer_factory.as_deref(),
+                Some("identity_spec")
+            );
+        }
+    }
+
+    #[test]
+    fn static_initializer_metadata_chains_reject_recomputation_and_unknown_shapes() {
+        for chain in [
+            ".unknown_metadata()",
+            ".requires_eval_state(1)",
+            ".requires_eval_state::<u8>()",
+            ".interactive(build_interactive())",
+            ".placeholder(make_placeholder())",
+        ] {
+            let definition =
+                STATIC_DEFINITION.replace("        ));", &format!("        )){chain};"));
+            let root = fixture("", &definition);
+            assert!(
+                registration_spec(root.path(), STATIC_REFERENCE).is_err(),
+                "accepted {chain}"
+            );
+            let private =
+                PRIVATE_FACTORY.replace("            ))", &format!("            )){chain}"));
+            std::fs::write(root.path().join(STATIC_FILE), private).unwrap();
+            assert!(
+                registration_spec(root.path(), STATIC_REFERENCE).is_err(),
+                "accepted private {chain}"
+            );
+        }
+        for definition in [
+            PRIVATE_FACTORY.replace("identity_spec();", "identity_spec().requires_eval_state();"),
+            STATIC_DEFINITION.replace(" = crate::", " = #[allow(dead_code)] crate::"),
+            STATIC_DEFINITION.replace("        ));", "        ).requires_eval_state());"),
+            format!("{STATIC_DEFINITION}\n{STATIC_DEFINITION}"),
+        ] {
+            let root = fixture("", &definition);
+            assert!(
+                registration_spec(root.path(), STATIC_REFERENCE).is_err(),
+                "accepted {definition}"
+            );
+        }
+    }
+
+    #[test]
+    fn immutable_static_records_its_single_home() {
+        let root = fixture("", STATIC_DEFINITION);
+        let spec = registration_spec(root.path(), STATIC_REFERENCE).unwrap();
+        let home = spec.static_home.expect("actual static source home");
+        assert_eq!(home.module, "misc_pure");
+        assert_eq!(home.static_ident, "IDENTITY_SUBR");
+        assert_eq!(home.file, STATIC_FILE);
+        assert!(home.initializer_factory.is_none());
+        assert_eq!(
+            (home.name.as_str(), home.min, home.max, home.cfg.as_str()),
+            ("identity", 1, Some(1), "always")
+        );
+    }
+
+    #[test]
+    fn static_initializer_accepts_only_same_file_private_const_factory() {
+        let root = fixture("", PRIVATE_FACTORY);
+        let spec = registration_spec(root.path(), STATIC_REFERENCE).unwrap();
+        assert_eq!(
+            (spec.name.as_str(), spec.min, spec.max, spec.cfg.as_str()),
+            ("identity", 1, Some(1), "always")
+        );
+        assert_eq!(
+            spec.static_home.unwrap().initializer_factory.as_deref(),
+            Some("identity_spec")
+        );
+        for invalid in [
+            PRIVATE_FACTORY.replace("const fn", "pub const fn"),
+            PRIVATE_FACTORY.replace("const fn", "pub(crate) const fn"),
+            PRIVATE_FACTORY.replace("const fn", "fn"),
+            PRIVATE_FACTORY.replace("const fn", "const unsafe fn"),
+            PRIVATE_FACTORY.replace("const fn", "#[cfg(unix)] const fn"),
+            PRIVATE_FACTORY.replace("const fn", "#[inline] const fn"),
+            PRIVATE_FACTORY.replace("identity_spec() ->", "identity_spec<T>() ->"),
+            PRIVATE_FACTORY.replace("identity_spec() ->", "identity_spec(x: usize) ->"),
+            PRIVATE_FACTORY.replace("-> SubrSpec", "-> Alias"),
+            PRIVATE_FACTORY.replace(
+                "            crate::",
+                "            let side_effect = 0;\n            crate::",
+            ),
+            PRIVATE_FACTORY.replace("identity_spec();", "self::identity_spec();"),
+            PRIVATE_FACTORY.replace("identity_spec();", "identity_spec::<u8>();"),
+            PRIVATE_FACTORY.replace("identity_spec();", "identity_spec(1);"),
+            PRIVATE_FACTORY.replace("identity_spec();", "elsewhere::identity_spec();"),
+            PRIVATE_FACTORY.replace("crate::emacs_core::subr::world_subr!", "alias!"),
+            "const fn identity_spec() -> SubrSpec { IDENTITY_SUBR }
+             pub static IDENTITY_SUBR: SubrSpec = identity_spec();"
+                .to_owned(),
+            format!("{PRIVATE_FACTORY}\nconst fn identity_spec() -> SubrSpec {{ IDENTITY_SUBR }}"),
+        ] {
+            std::fs::write(root.path().join(STATIC_FILE), &invalid).unwrap();
+            assert!(
+                registration_spec(root.path(), STATIC_REFERENCE).is_err(),
+                "accepted {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn unsupported_provider_calls_and_definitions_fail_closed() {
+        let root = fixture("", PROVIDER);
+        for call in [
+            "alias()",
+            "neovm_eval::emacs_core::builtins::misc_pure::identity_subr_spec(1)",
+            "neovm_eval::emacs_core::builtins::misc_pure::identity_subr_spec::<u8>()",
+            "neovm_eval::emacs_core::builtins::misc_pure::MISSING()",
+            "neovm_eval::emacs_core::builtins::misc_pure::identity_subr_spec().requires_eval_state()",
+        ] {
+            assert!(
+                registration_spec(root.path(), call).is_err(),
+                "accepted {call}"
+            );
+        }
+        for provider in [
+            PROVIDER.replace("pub const fn", "pub fn"),
+            PROVIDER.replace("identity_subr_spec()", "identity_subr_spec(x: usize)"),
+            PROVIDER.replace("#[doc(hidden)]", "#[cfg(unix)]"),
+            PROVIDER.replace("crate::emacs_core::subr::world_subr!", "alias!"),
+            PROVIDER.replace("SubrSpec::new(", "{ let side_effect = 0; SubrSpec::new("),
+            PROVIDER.replace("Some(1)", "Some(MAX)"),
+            PROVIDER.replace("Some(1)", "Some(0)"),
+            PROVIDER.replace("\"identity\"", "NAME"),
+            format!("{PROVIDER}\n{PROVIDER}"),
+            format!("// {}", PROVIDER.replace('\n', "\n// ")),
+            PROVIDER.replace(
+                "            crate::",
+                "            let side_effect = 0;\n            crate::",
+            ),
+        ] {
+            std::fs::write(root.path().join(PROVIDER_FILE), &provider).unwrap();
+            assert!(
+                registration_spec(root.path(), PROVIDER_CALL).is_err(),
+                "accepted {provider}"
+            );
+        }
+        std::fs::write(root.path().join(PROVIDER_FILE), PROVIDER).unwrap();
+        for module in [
+            "#[cfg(unix)] pub mod misc_pure;",
+            "pub use elsewhere as misc_pure;",
+            "#[path = \"elsewhere.rs\"] pub mod misc_pure;",
+            "pub mod misc_pure {}",
+            "pub mod misc_pure; pub mod misc_pure;",
+        ] {
+            std::fs::write(
+                root.path()
+                    .join("crates/neovm-eval/src/emacs_core/lisp/native/builtins/mod.rs"),
+                module,
+            )
+            .unwrap();
+            assert!(
+                registration_spec(root.path(), PROVIDER_CALL).is_err(),
+                "accepted {module}"
+            );
+        }
+    }
+
+    #[test]
+    fn unsupported_static_references_and_definitions_fail_closed() {
+        let root = fixture("", STATIC_DEFINITION);
+        for reference in [
+            "alias",
+            "neovm_eval::emacs_core::builtins::misc_pure::MISSING",
+            "neovm_eval::emacs_core::builtins::misc_pure::IDENTITY_SUBR()",
+            "neovm_eval::emacs_core::builtins::misc_pure::IDENTITY_SUBR::<u8>",
+            "neovm_eval::emacs_core::builtins::misc_pure::<u8>::IDENTITY_SUBR",
+            "neovm_eval::emacs_core::builtins::misc_pure::nested::IDENTITY_SUBR",
+            "neovm_eval::emacs_core::builtins::misc_pure::IDENTITY_SUBR.requires_eval_state()",
+            "(neovm_eval::emacs_core::builtins::misc_pure::IDENTITY_SUBR)",
+            "&neovm_eval::emacs_core::builtins::misc_pure::IDENTITY_SUBR",
+            "const { neovm_eval::emacs_core::builtins::misc_pure::IDENTITY_SUBR }",
+            "::neovm_eval::emacs_core::builtins::misc_pure::IDENTITY_SUBR",
+        ] {
+            assert!(
+                registration_spec(root.path(), reference).is_err(),
+                "accepted {reference}"
+            );
+        }
+        for definition in [
+            STATIC_DEFINITION.replace("pub static", "pub const"),
+            STATIC_DEFINITION.replace("pub static", "static"),
+            STATIC_DEFINITION.replace("pub static", "pub(crate) static"),
+            STATIC_DEFINITION.replace("pub static", "pub static mut"),
+            STATIC_DEFINITION.replace(": SubrSpec", ": Alias"),
+            STATIC_DEFINITION.replace("#[doc(hidden)]", "#[cfg(unix)]"),
+            STATIC_DEFINITION.replace("crate::emacs_core::subr::world_subr!", "alias!"),
+            STATIC_DEFINITION.replace("SubrSpec::new(", "{ let side_effect = 0; SubrSpec::new("),
+            STATIC_DEFINITION.replace("Some(1)", "Some(MAX)"),
+            STATIC_DEFINITION.replace("Some(1)", "Some(0)"),
+            STATIC_DEFINITION.replace("\"identity\"", "NAME"),
+            format!("{STATIC_DEFINITION}\n{STATIC_DEFINITION}"),
+            format!("// {}", STATIC_DEFINITION.replace('\n', "\n// ")),
+            "pub use elsewhere::IDENTITY_SUBR;".to_owned(),
+            "pub static IDENTITY_SUBR: SubrSpec = ALIAS;".to_owned(),
+            "pub static IDENTITY_SUBR: SubrSpec = { ALIAS };".to_owned(),
+            format!("#![cfg(unix)]\n{STATIC_DEFINITION}"),
+        ] {
+            std::fs::write(root.path().join(STATIC_FILE), &definition).unwrap();
+            assert!(
+                registration_spec(root.path(), STATIC_REFERENCE).is_err(),
+                "accepted {definition}"
+            );
+        }
+        std::fs::write(root.path().join(STATIC_FILE), STATIC_DEFINITION).unwrap();
+        for module in [
+            "#[cfg(unix)] pub mod misc_pure;",
+            "pub use elsewhere as misc_pure;",
+            "#[path = \"elsewhere.rs\"] pub mod misc_pure;",
+            "pub mod misc_pure {}",
+            "pub mod misc_pure; pub mod misc_pure;",
+            "pub(crate) mod misc_pure;",
+            "#![cfg(unix)] pub mod misc_pure;",
+        ] {
+            std::fs::write(
+                root.path()
+                    .join("crates/neovm-eval/src/emacs_core/lisp/native/builtins/mod.rs"),
+                module,
+            )
+            .unwrap();
+            assert!(
+                registration_spec(root.path(), STATIC_REFERENCE).is_err(),
+                "accepted {module}"
+            );
+        }
+    }
+
+    #[test]
+    fn core_classification_source_resolves_single_statics_in_original_order() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let source = read(&root, CORE_MANIFEST).unwrap();
+        let (events, _) = manifest_events(&root).unwrap();
+        let direct: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Direct { spec, .. } => Some(spec),
+                _ => None,
+            })
+            .collect();
+        for (name, provider, before, after, min, max) in [
+            (
+                "command-modes",
+                "COMMAND_MODES_SUBR",
+                "char-after",
+                "new-fontset",
+                1,
+                Some(1),
+            ),
+            (
+                "commandp",
+                "COMMANDP_SUBR",
+                "call-interactively",
+                "command-remapping",
+                1,
+                Some(2),
+            ),
+        ] {
+            let call = format!(
+                "ctx.register_subr(neovm_eval::emacs_core::builtins::misc_eval::{provider});"
+            );
+            assert_eq!(
+                source.matches(&call).count(),
+                1,
+                "{name}: source static reference"
+            );
+            let index = direct.iter().position(|spec| spec.name == name).unwrap();
+            assert_eq!(direct.iter().filter(|spec| spec.name == name).count(), 1);
+            assert_eq!(direct[index - 1].name, before);
+            assert_eq!(direct[index + 1].name, after);
+            assert_eq!(
+                (
+                    direct[index].min,
+                    direct[index].max,
+                    direct[index].cfg.as_str()
+                ),
+                (min, max, "always")
+            );
+        }
+    }
+
+    #[test]
+    fn core_completion_source_resolves_single_statics_in_original_order() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let source = read(&root, CORE_MANIFEST).unwrap();
+        let (events, _) = manifest_events(&root).unwrap();
+        let direct: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Direct { spec, .. } => Some(spec),
+                _ => None,
+            })
+            .collect();
+        for (name, provider, before, after) in [
+            (
+                "try-completion",
+                "TRY_COMPLETION_SUBR",
+                "read-variable",
+                "all-completions",
+            ),
+            (
+                "all-completions",
+                "ALL_COMPLETIONS_SUBR",
+                "try-completion",
+                "test-completion",
+            ),
+            (
+                "test-completion",
+                "TEST_COMPLETION_SUBR",
+                "all-completions",
+                "completion--flex-cost-gotoh",
+            ),
+        ] {
+            let call = format!(
+                "ctx.register_subr(neovm_eval::emacs_core::builtins::misc_eval::{provider});"
+            );
+            assert_eq!(
+                source.matches(&call).count(),
+                1,
+                "{name}: source static reference"
+            );
+            let index = direct.iter().position(|spec| spec.name == name).unwrap();
+            assert_eq!(direct.iter().filter(|spec| spec.name == name).count(), 1);
+            assert_eq!(direct[index - 1].name, before);
+            assert_eq!(direct[index + 1].name, after);
+            assert_eq!(
+                (
+                    direct[index].min,
+                    direct[index].max,
+                    direct[index].cfg.as_str()
+                ),
+                (2, Some(3), "always")
+            );
+        }
+    }
+
+    #[test]
+    fn core_identity_event_resolves_the_single_production_descriptor() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let source = read(&root, CORE_MANIFEST).unwrap();
+        assert_eq!(
+            source
+                .matches(&format!("ctx.register_subr({STATIC_REFERENCE});"))
+                .count(),
+            1
+        );
+        let (events, _) = manifest_events(&root).unwrap();
+        let direct: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Direct { spec, .. } => Some(spec),
+                _ => None,
+            })
+            .collect();
+        let index = direct
+            .iter()
+            .position(|spec| spec.name == "identity")
+            .unwrap();
+        assert_eq!(
+            direct.iter().filter(|spec| spec.name == "identity").count(),
+            1
+        );
+        assert_eq!(direct[index - 1].name, "expt");
+        assert_eq!(direct[index + 1].name, "propertize");
+        assert_eq!(
+            (
+                direct[index].min,
+                direct[index].max,
+                direct[index].cfg.as_str()
+            ),
+            (1, Some(1), "always")
+        );
+    }
+
+    #[test]
+    fn core_reverse_event_resolves_the_single_production_descriptor() {
+        const REVERSE_PROVIDER_CALL: &str =
+            "neovm_eval::emacs_core::builtins::misc_pure::REVERSE_SUBR";
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let source = read(&root, CORE_MANIFEST).unwrap();
+        assert_eq!(
+            source
+                .matches(&format!("ctx.register_subr({REVERSE_PROVIDER_CALL});"))
+                .count(),
+            1
+        );
+        let (events, _) = manifest_events(&root).unwrap();
+        let direct: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Direct { spec, .. } => Some(spec),
+                _ => None,
+            })
+            .collect();
+        let index = direct
+            .iter()
+            .position(|spec| spec.name == "reverse")
+            .unwrap();
+        assert_eq!(
+            direct.iter().filter(|spec| spec.name == "reverse").count(),
+            1
+        );
+        assert_eq!(direct[index - 1].name, "bufferp");
+        assert_eq!(direct[index + 1].name, "make-list");
+        assert_eq!(
+            (
+                direct[index].min,
+                direct[index].max,
+                direct[index].cfg.as_str()
+            ),
+            (1, Some(1), "always")
+        );
+    }
+
+    #[test]
+    fn core_subrp_event_resolves_the_single_production_descriptor() {
+        const SUBRP_PROVIDER_CALL: &str = "neovm_eval::emacs_core::builtins::misc_pure::SUBRP_SUBR";
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let source = read(&root, CORE_MANIFEST).unwrap();
+        assert_eq!(
+            source
+                .matches(&format!("ctx.register_subr({SUBRP_PROVIDER_CALL});"))
+                .count(),
+            1
+        );
+        let (events, _) = manifest_events(&root).unwrap();
+        let direct: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Direct { spec, .. } => Some(spec),
+                _ => None,
+            })
+            .collect();
+        let index = direct.iter().position(|spec| spec.name == "subrp").unwrap();
+        assert_eq!(direct.iter().filter(|spec| spec.name == "subrp").count(), 1);
+        assert_eq!(direct[index - 1].name, "upcase-initials-region");
+        assert_eq!(direct[index + 1].name, "*");
+        assert_eq!(
+            (
+                direct[index].min,
+                direct[index].max,
+                direct[index].cfg.as_str()
+            ),
+            (1, Some(1), "always")
+        );
+    }
+
+    #[test]
+    fn core_hash_table_count_event_resolves_the_single_production_descriptor() {
+        const HASH_COUNT_PROVIDER_CALL: &str =
+            "neovm_eval::emacs_core::builtins::collections::HASH_TABLE_COUNT_SUBR";
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let source = read(&root, CORE_MANIFEST).unwrap();
+        assert_eq!(
+            source
+                .matches(&format!("ctx.register_subr({HASH_COUNT_PROVIDER_CALL});"))
+                .count(),
+            1
+        );
+        let (events, _) = manifest_events(&root).unwrap();
+        let direct: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Direct { spec, .. } => Some(spec),
+                _ => None,
+            })
+            .collect();
+        let index = direct
+            .iter()
+            .position(|spec| spec.name == "hash-table-count")
+            .unwrap();
+        assert_eq!(
+            direct
+                .iter()
+                .filter(|spec| spec.name == "hash-table-count")
+                .count(),
+            1
+        );
+        assert_eq!(direct[index - 1].name, "string-to-unibyte");
+        assert_eq!(direct[index + 1].name, "float");
+        assert_eq!(
+            (
+                direct[index].min,
+                direct[index].max,
+                direct[index].cfg.as_str()
+            ),
+            (1, Some(1), "always")
+        );
+    }
+
+    #[test]
+    fn core_string_to_multibyte_source_resolves_the_single_production_descriptor() {
+        const CALL: &str = "neovm_eval::emacs_core::builtins::strings::STRING_TO_MULTIBYTE_SUBR";
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let source = read(&root, CORE_MANIFEST).unwrap();
+        assert_eq!(
+            source
+                .matches(&format!("ctx.register_subr({CALL});"))
+                .count(),
+            1
+        );
+        let (events, _) = manifest_events(&root).unwrap();
+        let direct: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Direct { spec, .. } => Some(spec),
+                _ => None,
+            })
+            .collect();
+        let index = direct
+            .iter()
+            .position(|spec| spec.name == "string-to-multibyte")
+            .unwrap();
+        assert_eq!(
+            direct
+                .iter()
+                .filter(|spec| spec.name == "string-to-multibyte")
+                .count(),
+            1
+        );
+        assert_eq!(direct[index - 1].name, "number-to-string");
+        assert_eq!(direct[index + 1].name, "string-to-unibyte");
+        assert_eq!(
+            (
+                direct[index].min,
+                direct[index].max,
+                direct[index].cfg.as_str()
+            ),
+            (1, Some(1), "always")
+        );
+    }
+
+    #[test]
+    fn core_bufferp_event_resolves_the_single_production_descriptor() {
+        const BUFFERP_PROVIDER_CALL: &str = "neovm_eval::emacs_core::builtins::types::BUFFERP_SUBR";
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let source = read(&root, CORE_MANIFEST).unwrap();
+        assert_eq!(
+            source
+                .matches(&format!("ctx.register_subr({BUFFERP_PROVIDER_CALL});"))
+                .count(),
+            1
+        );
+        let (events, _) = manifest_events(&root).unwrap();
+        let direct: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Direct { spec, .. } => Some(spec),
+                _ => None,
+            })
+            .collect();
+        let index = direct
+            .iter()
+            .position(|spec| spec.name == "bufferp")
+            .unwrap();
+        assert_eq!(
+            direct.iter().filter(|spec| spec.name == "bufferp").count(),
+            1
+        );
+        assert_eq!(direct[index - 1].name, "ash");
+        assert_eq!(direct[index + 1].name, "reverse");
+        assert_eq!(
+            (
+                direct[index].min,
+                direct[index].max,
+                direct[index].cfg.as_str()
+            ),
+            (1, Some(1), "always")
+        );
+    }
+
+    #[test]
+    fn core_number_to_string_source_resolves_the_single_production_descriptor() {
+        const CALL: &str = "neovm_eval::emacs_core::builtins::strings::NUMBER_TO_STRING_SUBR";
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let source = read(&root, CORE_MANIFEST).unwrap();
+        assert_eq!(
+            source
+                .matches(&format!("ctx.register_subr({CALL});"))
+                .count(),
+            1
+        );
+        let (events, _) = manifest_events(&root).unwrap();
+        let direct: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Direct { spec, .. } => Some(spec),
+                _ => None,
+            })
+            .collect();
+        let index = direct
+            .iter()
+            .position(|spec| spec.name == "number-to-string")
+            .unwrap();
+        assert_eq!(
+            direct
+                .iter()
+                .filter(|spec| spec.name == "number-to-string")
+                .count(),
+            1
+        );
+        assert_eq!(direct[index - 1].name, "unibyte-string");
+        assert_eq!(direct[index + 1].name, "string-to-multibyte");
+        assert_eq!(
+            (
+                direct[index].min,
+                direct[index].max,
+                direct[index].cfg.as_str()
+            ),
+            (1, Some(1), "always")
+        );
+    }
+    #[test]
+    fn core_substring_source_resolves_the_single_production_descriptor() {
+        const CALL: &str = "neovm_eval::emacs_core::builtins::strings::SUBSTRING_SUBR";
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        assert_eq!(read(&root, CORE_MANIFEST).unwrap().matches(CALL).count(), 1);
+        let (events, _) = manifest_events(&root).unwrap();
+        let direct: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Direct { spec, .. } => Some(spec),
+                _ => None,
+            })
+            .collect();
+        let index = direct
+            .iter()
+            .position(|spec| spec.name == "substring")
+            .unwrap();
+        assert_eq!(
+            direct
+                .iter()
+                .filter(|spec| spec.name == "substring")
+                .count(),
+            1
+        );
+        assert_eq!(direct[index - 1].name, "make-list");
+        assert_eq!(direct[index + 1].name, "concat");
+        assert_eq!(
+            (
+                direct[index].min,
+                direct[index].max,
+                direct[index].cfg.as_str()
+            ),
+            (1, Some(3), "always")
+        );
+        let home = direct[index]
+            .static_home
+            .as_ref()
+            .expect("real static source home");
+        assert_eq!(
+            (home.module.as_str(), home.static_ident.as_str()),
+            ("strings", "SUBSTRING_SUBR")
+        );
+    }
+    #[test]
+    fn core_make_indirect_buffer_source_resolves_the_single_production_descriptor() {
+        const CALL: &str = "neovm_eval::emacs_core::builtins::misc_eval::MAKE_INDIRECT_BUFFER_SUBR";
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        assert_eq!(read(&root, CORE_MANIFEST).unwrap().matches(CALL).count(), 1);
+        let (events, _) = manifest_events(&root).unwrap();
+        let direct: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Direct { spec, .. } => Some(spec),
+                _ => None,
+            })
+            .collect();
+        let index = direct
+            .iter()
+            .position(|spec| spec.name == "make-indirect-buffer")
+            .unwrap();
+        assert_eq!(
+            direct
+                .iter()
+                .filter(|spec| spec.name == "make-indirect-buffer")
+                .count(),
+            1
+        );
+        assert_eq!(direct[index - 1].name, "get-buffer");
+        assert_eq!(direct[index + 1].name, "get-file-buffer");
+        assert_eq!(
+            (
+                direct[index].min,
+                direct[index].max,
+                direct[index].cfg.as_str()
+            ),
+            (2, Some(4), "always")
+        );
+        let home = direct[index]
+            .static_home
+            .as_ref()
+            .expect("real static source home");
+        assert_eq!(
+            (home.module.as_str(), home.static_ident.as_str()),
+            ("misc_eval", "MAKE_INDIRECT_BUFFER_SUBR")
+        );
+    }
+
+    #[test]
+    fn core_sleep_for_source_resolves_the_single_production_descriptor() {
+        const CALL: &str = "neovm_eval::emacs_core::builtins::misc_eval::SLEEP_FOR_SUBR";
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        assert_eq!(read(&root, CORE_MANIFEST).unwrap().matches(CALL).count(), 1);
+        let (events, _) = manifest_events(&root).unwrap();
+        let direct: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Direct { spec, .. } => Some(spec),
+                _ => None,
+            })
+            .collect();
+        let hits: Vec<_> = direct
+            .iter()
+            .filter(|spec| spec.name == "sleep-for")
+            .collect();
+        assert_eq!(hits.len(), 1, "sleep-for direct declaration multiplicity");
+        assert_eq!(
+            (hits[0].min, hits[0].max, hits[0].cfg.as_str()),
+            (1, Some(2), "always")
+        );
+        let home = hits[0]
+            .static_home
+            .as_ref()
+            .expect("real sleep-for static source home");
+        assert_eq!(
+            (home.module.as_str(), home.static_ident.as_str()),
+            ("misc_eval", "SLEEP_FOR_SUBR")
+        );
+    }
 }

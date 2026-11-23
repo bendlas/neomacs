@@ -1,8 +1,15 @@
+use crate::string_property_snapshot::StringSourceRootScope;
+#[path = "line_number_matrix_capacity_test.rs"]
+mod line_number_matrix_capacity_test;
+
 #[path = "category_word_wrap_test.rs"]
 mod category_word_wrap_test;
 
 #[path = "sparse_fontify_query_test.rs"]
 mod sparse_fontify_query_test;
+
+#[path = "probe_row_engine_test.rs"]
+mod probe_row_engine_test;
 
 /// A surface point in a presentation composed with nothing in motion.
 ///
@@ -67,6 +74,12 @@ fn debug_logging_renders_mode_line_with_ellipsis_across_preview_byte_limit() {
         "DEBUG path must execute"
     );
 }
+
+#[path = "composition_advance_cache_test.rs"]
+mod composition_advance_cache;
+
+#[path = "composition_retry_publication_test.rs"]
+mod composition_retry_publication;
 
 #[path = "../../tests/engine_face_identity_test.rs"]
 mod face_identity;
@@ -1896,6 +1909,9 @@ fn test_window_params() -> WindowParams {
         char_width: 8.0,
         char_height: 16.0,
         window_system: true,
+        glyph_matrix_row_scale: std::num::NonZeroU32::MIN,
+        glyph_matrix_rows: None,
+        smallest_opened_font_height: Some(16),
         font_pixel_size: 14.0,
         image_scale_environment: Default::default(),
         font_ascent: 12.0,
@@ -1934,6 +1950,7 @@ fn test_window_params() -> WindowParams {
         horizontal_scroll_bar: false,
         scroll_bar_pixel_width: 0.0,
         scroll_bar_pixel_height: 0.0,
+        bidi_paragraph_directions: Default::default(),
     }
 }
 
@@ -2232,12 +2249,14 @@ fn render_buffer_text_source_shadow_row(
     ascent_px: f32,
     char_width_px: f32,
 ) -> GlyphRow {
-    let mut source = crate::buffer_source::text_source::BufferTextSourceCursor::new(
+    let mut source = crate::buffer_source::text_source::BufferTextSourceCursor::new_for_window(
         buf_id,
         snapshot,
+        None,
         CharPos0::ZERO,
         line_end,
         RenderFaceRef::FaceId(FaceId::new(0)),
+        StringSourceRootScope::CallbackFree,
     );
     let mut font_metrics = None;
     let mut renderer =
@@ -2263,7 +2282,13 @@ fn render_buffer_text_source_shadow_row(
         DisplayRowPosition::new(0.0, 0),
         DisplayRowMaxX::Bounded(width_px),
     ))
-    .render(&mut renderer, &mut source, &resolver, &mut face_ids)
+    .render(
+        &mut renderer,
+        &mut source,
+        &resolver,
+        &mut face_ids,
+        StringSourceRootScope::CallbackFree,
+    )
     .expect("typed buffer text source row")
     .into_row()
 }
@@ -12586,6 +12611,114 @@ fn layout_frame_rust_renders_line_prefix_through_row_builder() {
 }
 
 #[test]
+fn layout_frame_rust_renders_overlay_line_prefix_like_a_text_property_one() {
+    // GNU reads `line-prefix` through `get_it_property` ->
+    // `Fget_char_property` (overlays first, then text properties), so an
+    // overlay prefix is drawn exactly like a text-property prefix.
+    let (_eval, _buffer, _frame, rows, _cw, _ch) =
+        layout_main_text_rows_with("", |eval, buffer| {
+            eval.buffer_manager_mut().set_current(buffer);
+            eval.eval_str(
+                "(progn
+                   (insert \"A-plain\\n\")
+                   (let ((b (point)))
+                     (insert \"B-overlay-line-prefix\\n\")
+                     (overlay-put (make-overlay b (point)) 'line-prefix \">>>>\"))
+                   (let ((b (point)))
+                     (insert \"C-textprop-line-prefix\\n\")
+                     (put-text-property b (point) 'line-prefix \"####\"))
+                   (goto-char (point-min)))",
+            )
+            .expect("overlay and text-property line-prefix buffer");
+        });
+    let texts: Vec<String> = rows
+        .iter()
+        .map(|row| glyphs_logical_text(&row.glyphs[1]))
+        .collect();
+    let row_containing = |needle: &str| {
+        texts
+            .iter()
+            .find(|text| text.contains(needle))
+            .unwrap_or_else(|| panic!("no row contains {needle:?}: {texts:?}"))
+    };
+
+    assert!(
+        row_containing("A-plain").starts_with("A-plain"),
+        "a line without a prefix stays unprefixed: {texts:?}"
+    );
+    assert!(
+        row_containing("B-overlay-line-prefix").starts_with(">>>>B-overlay-line-prefix"),
+        "an overlay line-prefix must be drawn before its line: {texts:?}"
+    );
+    assert!(
+        row_containing("C-textprop-line-prefix").starts_with("####C-textprop-line-prefix"),
+        "a text-property line-prefix keeps being drawn: {texts:?}"
+    );
+}
+
+#[test]
+fn layout_frame_rust_scopes_overlay_line_prefix_to_its_window_property() {
+    // GNU `get_char_property_and_overlay` skips an overlay whose `window`
+    // property names another window (`overlay_matches_window`), so a
+    // `line-prefix` overlay bound to the left window must not be drawn in a
+    // right window showing the same buffer.
+    let (mut eval, frame_id, buf_id, left_window) =
+        incr_editing_frame("first-line\nsecond-line\n", 800, 600);
+    let right_window = eval
+        .frame_manager_mut()
+        .split_window(
+            frame_id,
+            left_window,
+            neovm_core::window::SplitDirection::Horizontal,
+            buf_id,
+            None,
+            neovm_core::window::SplitPlacement::AfterTarget,
+        )
+        .expect("split window onto the same buffer");
+    eval.buffer_manager_mut().set_current(buf_id);
+    let overlay = eval
+        .eval_str("(let ((o (make-overlay 1 11))) (overlay-put o 'line-prefix \">>>>\") o)")
+        .expect("make line-prefix overlay");
+    eval.eval_form(Value::list(vec![
+        Value::symbol("overlay-put"),
+        Value::list(vec![Value::symbol("quote"), overlay]),
+        Value::list(vec![Value::symbol("quote"), Value::symbol("window")]),
+        Value::make_window(left_window.0),
+    ]))
+    .expect("bind overlay to the left window");
+
+    let mut engine = crate::font::metrics::test_catalog::layout_engine();
+    engine.layout_frame_rust(&mut eval, frame_id);
+    let state = engine
+        .last_frame_display_state
+        .as_ref()
+        .expect("display state");
+    let texts_for = |window: neovm_core::window::WindowId| {
+        enabled_window_row_texts(
+            state
+                .window_matrices
+                .iter()
+                .find(|entry| entry.window_id.get() == window.0 as i64)
+                .expect("window matrix"),
+        )
+    };
+    let left = texts_for(left_window);
+    let right = texts_for(right_window);
+    assert!(
+        left.iter().any(|text| text.starts_with(">>>>first-line")),
+        "the overlay's own window draws its prefix: {left:?}"
+    );
+    assert!(
+        right.iter().any(|text| text.contains("first-line")),
+        "the other window still shows the line: {right:?}"
+    );
+    assert!(
+        !right.iter().any(|text| text.contains(">>>>")),
+        "a window-bound overlay prefix must not leak into another window: {right:?}"
+    );
+}
+
+#[test]
 fn layout_frame_rust_remaps_named_faces_on_line_and_wrap_prefix_strings() {
     use neomacs_display_protocol::types::Color;
 
@@ -22768,7 +22901,13 @@ fn render_buffer_plain_item_source_shadow_row(
         DisplayRowPosition::new(0.0, 0),
         DisplayRowMaxX::Bounded(width_px),
     ))
-    .render(&mut renderer, &mut source, &resolver, &mut face_ids)
+    .render(
+        &mut renderer,
+        &mut source,
+        &resolver,
+        &mut face_ids,
+        StringSourceRootScope::CallbackFree,
+    )
     .expect("ascii item source row")
     .into_row()
 }
@@ -22848,7 +22987,13 @@ fn render_buffer_plain_item_prefix_shadow_row_at(
         start_position,
         DisplayRowMaxX::Bounded(width_px),
     ))
-    .render(&mut renderer, &mut source, &resolver, &mut face_ids)
+    .render(
+        &mut renderer,
+        &mut source,
+        &resolver,
+        &mut face_ids,
+        StringSourceRootScope::CallbackFree,
+    )
     .expect("ascii item prefix shadow row")
     .into_row()
 }
@@ -24429,7 +24574,13 @@ fn assert_segmented_plain_shadow_row(
         DisplayRowPosition::new(0.0, 0),
         DisplayRowMaxX::Bounded(640.0),
     ))
-    .render(&mut renderer, &mut source, &resolver, &mut face_ids)
+    .render(
+        &mut renderer,
+        &mut source,
+        &resolver,
+        &mut face_ids,
+        StringSourceRootScope::Rooted(eval.owned_root_retainer()),
+    )
     .expect("segmented ascii item source row")
     .into_row();
 
@@ -28484,6 +28635,9 @@ fn layout_frame_rust_keeps_changed_margin_marker_among_dense_empty_gutter_overla
             buf.insert(&format!("unchanged line {line}\n"));
         }
         buf.set_buffer_local("display-line-numbers", Value::T);
+        // Keep this margin regression's six-column number field explicit.
+        // GNU xdisp.c:25576-25586 applies this minimum before viewport sizing.
+        buf.set_buffer_local("display-line-numbers-width", Value::fixnum(4));
         buf.goto_emacs_byte_pos(EmacsBytePos::ZERO);
     }
     let install_gutter_overlays = r##"(save-excursion
@@ -38578,3 +38732,82 @@ mod overlay_string_word_wrap_progress_test;
 
 #[path = "divider_corner_review_test.rs"]
 mod divider_corner_review_test;
+
+/// R1 (#702): a window-range overlay view must follow the span the walk
+/// consumes. Invisible overlays (magit-section/hideshow collapse) can make a
+/// window show text far past any fixed visible-char budget; the attempt that
+/// reads past the view must be retried with the whole-buffer view so a
+/// trailing before-string/face still renders.
+#[test]
+fn invisible_growth_past_the_overlay_view_retries_with_the_whole_buffer() {
+    let text: String = (0..4_000)
+        .map(|line| format!("line {line:04} abcdefghij\n"))
+        .collect();
+    let (mut eval, frame, _buf_id, _window) = incr_editing_frame(&text, 800, 600);
+    let mut engine = crate::font::metrics::test_catalog::layout_engine();
+    engine.layout_frame_rust(&mut eval, frame);
+    eval.eval_str("(overlay-put (make-overlay 30 31) 'before-string \"CTRL\")")
+        .unwrap();
+    engine.layout_frame_rust(&mut eval, frame);
+    let ctrl_trace = selected_window_layout_trace(&eval, &engine, frame);
+    let ctrl_body = backend_trace_text_area_text(&ctrl_trace);
+    assert!(
+        ctrl_body.contains("CTRL"),
+        "control before-string missing: {ctrl_body:?}"
+    );
+
+    // Hide about 60 KB of text; the window's visible text now starts around
+    // byte 60000, far past window_start + 4 screenfuls. The trailing overlay
+    // carries both a face and a before-string.
+    eval.eval_str(
+        "(progn
+           (let ((hidden (make-overlay 10 60000)))
+             (overlay-put hidden 'invisible t))
+           (setq i702-trailing (make-overlay 60400 60401))
+           (overlay-put i702-trailing 'face 'bold)
+           (overlay-put i702-trailing 'before-string \"TRAILING\"))",
+    )
+    .unwrap();
+    engine.layout_frame_rust(&mut eval, frame);
+    let trace = selected_window_layout_trace(&eval, &engine, frame);
+    let body = backend_trace_text_area_text(&trace);
+    assert!(
+        body.contains("TRAILING"),
+        "a trailing overlay past the range view was dropped; body={body:?}"
+    );
+
+    // Modifying the trailing overlay must invalidate the retained window, not
+    // leave a stale matrix (the whole-buffer digest covers it).
+    eval.eval_str("(overlay-put i702-trailing 'before-string \"UPDATED\")")
+        .unwrap();
+    engine.layout_frame_rust(&mut eval, frame);
+    let trace = selected_window_layout_trace(&eval, &engine, frame);
+    let body = backend_trace_text_area_text(&trace);
+    assert!(
+        body.contains("UPDATED"),
+        "the changed trailing overlay did not reach the display; body={body:?}"
+    );
+}
+
+/// R1 (#702): a truncated line's overlay past the window edge is outside the
+/// consumed span and must neither render nor force a stale full-buffer answer.
+#[test]
+fn truncated_line_overlay_past_the_window_edge_stays_out_of_the_consumed_span() {
+    let text = format!("{}\n", "x".repeat(5_000));
+    let (mut eval, frame, _buf_id, _window) = incr_editing_frame(&text, 800, 600);
+    let mut engine = crate::font::metrics::test_catalog::layout_engine();
+    eval.eval_str("(setq truncate-lines t)").unwrap();
+    eval.eval_str(
+        "(let ((o (make-overlay 2000 2001)))
+           (overlay-put o 'face 'bold)
+           (overlay-put o 'before-string \"PAST-EDGE\"))",
+    )
+    .unwrap();
+    engine.layout_frame_rust(&mut eval, frame);
+    let trace = selected_window_layout_trace(&eval, &engine, frame);
+    let body = backend_trace_text_area_text(&trace);
+    assert!(
+        !body.contains("PAST-EDGE"),
+        "a truncated line's off-screen overlay rendered; body={body:?}"
+    );
+}

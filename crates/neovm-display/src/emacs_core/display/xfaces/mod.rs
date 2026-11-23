@@ -170,7 +170,7 @@ pub fn init_frame_lisp_faces(frame: &mut crate::window::Frame) {
     for face_name in all_defined_face_names_sorted_by_id_desc().iter() {
         insert_frame_face_hash_entry_if_absent(
             table,
-            Value::symbol(face_name.as_str()),
+            Value::from_sym_id(intern(face_name)),
             make_lisp_face_vector_for_frame(face_name.as_str()),
         );
     }
@@ -202,7 +202,7 @@ pub(crate) fn seed_face_new_frame_defaults_table(table: Value) {
         .filter_map(|face_name| {
             let face_id = face_id_for_name(face_name.as_str())?;
             Some((
-                Value::symbol(face_name.as_str()),
+                Value::from_sym_id(intern(face_name)),
                 Value::cons(Value::fixnum(face_id), make_lisp_face_vector()),
             ))
         })
@@ -231,7 +231,7 @@ pub(crate) fn ensure_face_new_frame_defaults_entry(
     // that made `internal-lisp-face-p` the top self-time hotspot. A genuine miss
     // for the single requested face is still handled by the create-on-miss path
     // below, so dropping the blanket re-seed changes no results.
-    let key = Value::symbol(face_name);
+    let key = Value::from_sym_id(intern(face_name));
     if let Some(entry) = lookup_frame_face_hash_entry(table, key) {
         return Some(entry);
     }
@@ -275,7 +275,7 @@ pub fn remove_face_new_frame_defaults_entry(
     if table.is_hash_table() {
         // Face keys are plain interned symbols; symbols_with_pos is irrelevant.
         let _ = neovm_eval::emacs_core::builtins::collections::builtin_remhash_values(
-            Value::symbol(face_name),
+            Value::from_sym_id(intern(face_name)),
             table,
             false,
         );
@@ -370,8 +370,7 @@ use super::font::{
     is_font_spec, live_frame_designator_in_state, live_frame_font_attribute_fallback,
     opened_font_from_resolved_match, publish_face_attribute_to_frame_parameter,
     replace_alternative_font_family_alist, replace_alternative_font_registry_alist,
-    resolve_font_match, resolve_live_frame_font_request, sync_live_default_face_font_state,
-    sync_live_frame_font_state,
+    resolve_font_match, sync_live_default_face_font_state, sync_live_frame_font_state,
 };
 use neovm_value::error::{Flow, LispCondition, signal, signal_error_with_arg};
 
@@ -981,6 +980,10 @@ thread_local! {
         HeapRegistrySlot::new(FaceAttrState::default());
 }
 
+mod font_detach;
+#[doc(hidden)]
+pub use font_detach::detach_font_registry;
+
 /// Invalidate the cached face-name list after the defined-face set changes.
 fn bump_face_set_generation() {
     FACE_ATTR_STATE.with(|slot| {
@@ -1375,7 +1378,7 @@ fn resolve_face_designator(
             (
                 FaceDesignatorKind::String,
                 ResolvedFaceName(
-                    Value::symbol(&name)
+                    Value::from_sym_id(intern((&name).as_ref()))
                         .as_symbol_id(symbol_mode)
                         .expect("interned face name must be a symbol"),
                 ),
@@ -2060,6 +2063,11 @@ pub(crate) fn realize_default_lisp_face_for_frame(
         return;
     };
     let window_system = frame.effective_window_system();
+    // GNU `realize_default_face` drives `set_lface_from_font` with
+    // `f->default_face_done_p` as FORCE_P (src/xfaces.c:6029).  The first
+    // realization fills only unspecified slots; later realizations replace
+    // every font-derived slot with the opened frame font's value.
+    let default_face_done = frame.default_face_done;
 
     if window_system.is_none() {
         set_lisp_face_vector_attr(vector, LFaceAttr::Family, Value::string("default"));
@@ -2090,13 +2098,21 @@ pub(crate) fn realize_default_lisp_face_for_frame(
             LFaceAttr::Weight,
             LFaceAttr::Slant,
         ] {
-            if frame_has_explicit_default_font_attr(eval, frame_id, attr) {
+            if !default_face_done && frame_has_explicit_default_font_attr(eval, frame_id, attr) {
                 continue;
             }
             let fallback = live_frame_font_attribute_fallback(eval, frame_id, attr);
             if let Some(value) = fallback {
                 set_lisp_face_vector_attr(vector, attr, value);
             }
+        }
+        // `set_lface_from_font` sets the `font` slot regardless of FORCE_P
+        // ("The exception is `font' attribute").
+        if let Some(font) = live_frame_font_attribute_fallback(eval, frame_id, LFaceAttr::Font) {
+            set_lisp_face_vector_attr(vector, LFaceAttr::Font, font);
+        }
+        if let Some(frame) = eval.frame_manager_mut().get_mut(frame_id) {
+            frame.default_face_done = true;
         }
     }
 
@@ -2532,7 +2548,10 @@ pub(crate) fn lookup_frame_lisp_face_vector(
     face_name: &str,
 ) -> Option<Value> {
     let table = eval.frame_manager().get(frame_id)?.face_hash_table();
-    crate::emacs_core::xfaces::lookup_frame_face_hash_entry(table, Value::symbol(face_name))
+    crate::emacs_core::xfaces::lookup_frame_face_hash_entry(
+        table,
+        Value::from_sym_id(intern(face_name)),
+    )
 }
 
 /// Symbol-keyed frame face lookup for callers that already hold the interned
@@ -2648,7 +2667,7 @@ pub(crate) fn ensure_frame_lisp_face_vector(
     ensure_frame_lisp_face_vector_by_symbol(
         eval,
         frame_id,
-        Value::symbol(face_name),
+        Value::from_sym_id(intern(face_name)),
         face_name,
         initial,
     )
@@ -3692,6 +3711,7 @@ pub fn builtin_internal_set_lisp_face_attribute(
         ));
     }
 
+    let mut opened_fonts = Vec::new();
     let mut changed_live_frames = Vec::new();
     {
         let mut apply_set = |defaults_frame: bool| -> Result<(), Flow> {
@@ -3794,6 +3814,48 @@ pub fn builtin_internal_set_lisp_face_attribute(
                 && !is_reset_like_face_attr_value(&canonical_value, symbol_mode)
             {
                 validate_font_face_attr_value(&canonical_value)?;
+                if defaults_frame {
+                    let selected = super::window_cmds::ensure_selected_frame_id(eval);
+                    if eval.frame_manager().get(selected).is_none_or(|frame| {
+                        !FrameFontRealization::for_frame(frame).stores_face_font_attributes()
+                    }) {
+                        // GNU xfaces.c:3671-3698 validates FRAME=t against the
+                        // selected frame, then neither opens nor stores a font
+                        // when that reference frame is a TTY. Reset sentinels
+                        // take the separate storage arm and bypass this gate.
+                        return Ok(());
+                    }
+                }
+            }
+
+            // GNU opens :font after validation and before set_lface_from_font
+            // writes attributes (xfaces.c:3675-3698). Retain the opened object
+            // for publication so a native miss leaves this domain untouched.
+            if canonical_attr == LFaceAttr::Font {
+                for target in font_face_realization_targets(eval, args.get(3))
+                    .into_iter()
+                    .filter(|target| target.defaults_frame() == defaults_frame)
+                {
+                    let resolution = if is_reset_like_face_attr_value(&canonical_value, symbol_mode)
+                    {
+                        super::font::LiveFrameFontResolution {
+                            font_value: canonical_value,
+                        }
+                    } else {
+                        super::font::try_resolve_live_frame_font_request(
+                            eval,
+                            target.reference_frame(),
+                            &canonical_value,
+                        )
+                        .map_err(|unavailable| {
+                            signal(
+                                "error",
+                                vec![Value::string("Font not available"), unavailable.spec],
+                            )
+                        })?
+                    };
+                    opened_fonts.push((target, resolution));
+                }
             }
 
             set_face_override_id(face_id, canonical_attr, canonical_value, defaults_frame);
@@ -3879,11 +3941,9 @@ pub fn builtin_internal_set_lisp_face_attribute(
                 normalize_face_attr_for_set_with_eval(Some(eval), &face_name, attr_name, value)?;
             let mut public_effective_value = canonical_value;
             if canonical_attr == LFaceAttr::Font {
-                let targets = font_face_realization_targets(eval, args.get(3));
                 let mut published_live_override = false;
-                for target in targets {
+                for (target, resolution) in opened_fonts {
                     let frame_id = target.reference_frame();
-                    let resolution = resolve_live_frame_font_request(eval, frame_id, &value);
                     let effective_value = resolution.font_value;
                     set_realized_font_for_target(
                         eval,
@@ -3936,8 +3996,22 @@ pub fn builtin_internal_set_lisp_face_attribute(
                 // GNU handles FRAME=0 recursively, so each frame reopens the
                 // font against its own display metrics after a family, height,
                 // weight, slant, or width change.
+                //
+                // `set_font_frame_param` clears `default_face_done_p` before
+                // `gui_set_font`'s `recompute_basic_faces` (src/xfaces.c:3974),
+                // so that synchronous realization keeps the slot the caller
+                // just set; the completion sets the flag again, and the next
+                // redisplay realization forces the opened font's values
+                // (which is how `:height 100` reads back as 100 until a
+                // redisplay and as PIXEL_TO_POINT(14*10, 100) = 101 after it).
                 for frame_id in changed_live_frames.iter().copied() {
+                    if let Some(frame) = eval.frame_manager_mut().get_mut(frame_id) {
+                        frame.default_face_done = false;
+                    }
                     sync_live_default_face_font_state(eval, frame_id)?;
+                    if let Some(frame) = eval.frame_manager_mut().get_mut(frame_id) {
+                        frame.default_face_done = true;
+                    }
                 }
             }
 
@@ -4240,7 +4314,7 @@ pub fn builtin_internal_get_lisp_face_attribute(
     };
 
     let face = resolve_face_name_for_domain(eval, &args[0], defaults_frame)?;
-    // Keep the queried object. `Value::symbol(name)` would be the current
+    // Keep the queried object. `Value::from_sym_id(intern(name))` would be the current
     // intern, and a miss would insert that other key into the eq table.
     let face_sym = face.symbol();
     let face_is_canonical = neovm_value::intern::is_canonical_id(face.0);
@@ -4399,10 +4473,13 @@ fn resolved_lface_in_frame(
     frame_id: FrameId,
     face_name: &str,
 ) -> Option<(Value, Value)> {
-    let resolved =
-        resolve_face_designator(eval, Value::symbol(face_name), FaceAliasCyclePolicy::Signal)
-            .ok()?
-            .name()?;
+    let resolved = resolve_face_designator(
+        eval,
+        Value::from_sym_id(intern(face_name)),
+        FaceAliasCyclePolicy::Signal,
+    )
+    .ok()?
+    .name()?;
     let name = resolved.symbol();
     // Both tables store the lface vector as the hash value. A non-vector value
     // cannot be compared slot-wise and is not proven equal.
@@ -4630,7 +4707,7 @@ pub(crate) fn builtin_face_list(args: Vec<Value>) -> EvalResult {
     Ok(Value::list(
         all_defined_face_names_sorted_by_id_desc()
             .iter()
-            .map(|name| Value::symbol(name.as_str()))
+            .map(|name| Value::from_sym_id(intern(name)))
             .collect(),
     ))
 }
@@ -5346,7 +5423,10 @@ pub fn builtin_internal_set_font_selection_order(args: Vec<Value>) -> EvalResult
 /// `(internal-set-alternative-font-family-alist ALIST)` -- normalize string
 /// entries to symbols and return the normalized list.
 #[doc(hidden)]
-pub fn builtin_internal_set_alternative_font_family_alist(args: Vec<Value>) -> EvalResult {
+pub fn builtin_internal_set_alternative_font_family_alist(
+    eval: &mut neovm_eval::emacs_core::eval::Context,
+    args: Vec<Value>,
+) -> EvalResult {
     expect_args("internal-set-alternative-font-family-alist", &args, 1)?;
     let entries = proper_list_to_vec_or_listp_error(&args[0])?;
     let mut normalized = Vec::with_capacity(entries.len());
@@ -5358,11 +5438,13 @@ pub fn builtin_internal_set_alternative_font_family_alist(args: Vec<Value>) -> E
         for member in members {
             match member.kind() {
                 ValueKind::String => {
-                    // Issue #131: intern the family name faithfully (real Emacs
-                    // bytes) rather than via the PUA-sentinel storage form.
-                    let sym = neovm_value::intern::intern_lisp_string(
-                        member.as_lisp_string().expect("checked string"),
-                    );
+                    // GNU's setter is `XSETCAR (tail2, Fintern (XCAR (tail2),
+                    // Qnil))' (`src/xfaces.c:5877`): it interns each family
+                    // STRING into `Vobarray', which is why loading faces.el
+                    // makes "Sans Serif" an obarray member. Intern the real
+                    // Emacs bytes (issue #131) and mark the membership the
+                    // same Fintern does.
+                    let sym = eval.obarray_mut().intern_member_lisp_value(member);
                     converted.push(Value::from_sym_id(sym));
                     names.push(sym);
                 }

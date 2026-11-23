@@ -268,7 +268,10 @@ fn params_on_stack(f: &ByteCodeFunction) -> bool {
 /// construction) exactly as the interpreter's `run_frame` seeds it.
 /// Dynamic-binding bytecode (params bound via `varbind`, not on the stack)
 /// still bails.
-pub fn compile_bytecode_function(f: &ByteCodeFunction) -> Result<CompiledLeaf, CompileError> {
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn compile_bytecode_function(
+    f: &ByteCodeFunction,
+) -> Result<CompiledLeaf, CompileError> {
     compile_bytecode_function_with(f, None)
 }
 
@@ -309,7 +312,7 @@ pub(crate) fn jit_profile_path() -> Option<&'static str> {
 /// of `NEOVM_GC_STRESS`/`gc_stress`. Catches deopt-frame-reconstruction bugs (the
 /// riskiest part of speculation) before the optimizing Tier-2 adds more guards.
 pub(crate) fn jit_force_deopt() -> bool {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     if let Some(on) = FORCE_DEOPT_TEST_OVERRIDE.with(|c| c.get()) {
         return on;
     }
@@ -318,7 +321,7 @@ pub(crate) fn jit_force_deopt() -> bool {
     *FORCE.get_or_init(|| std::env::var("NEOVM_JIT_FORCE_DEOPT").as_deref() == Ok("1"))
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static FORCE_DEOPT_TEST_OVERRIDE: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
@@ -326,7 +329,7 @@ thread_local! {
 
 /// Force the J0 every-guard-fails harness on/off for compiles on the current
 /// thread (tests only) — without the process-global environment variable.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn force_deopt_for_test(on: bool) {
     FORCE_DEOPT_TEST_OVERRIDE.with(|c| c.set(Some(on)));
 }
@@ -366,6 +369,34 @@ pub(crate) fn jit_force_slow_spec() -> bool {
         1 => false,
         2 => true,
         _ => read_knob(),
+    }
+}
+
+/// Force the two spec-shim backtrace runs without exporting policy readers.
+/// Restore the prior overrides, including environment-selected `None`, on unwind.
+#[cfg(feature = "test-support")]
+pub(crate) fn spec_shim_policy_scope_for_test(slow: bool) -> impl Drop {
+    struct Restore {
+        direct: Option<bool>,
+        inline: Option<bool>,
+        profit: ProfitGateTestPolicy,
+        slow: Option<bool>,
+        _thread: std::marker::PhantomData<std::rc::Rc<()>>,
+    }
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            replace_direct_call_override_for_test(self.direct);
+            crate::emacs_core::jit::inline::replace_inline_override_for_test(self.inline);
+            replace_profit_gate_for_test(self.profit);
+            FORCE_SLOW_SPEC_TEST_OVERRIDE.with(|slot| slot.set(self.slow));
+        }
+    }
+    Restore {
+        direct: replace_direct_call_override_for_test(Some(false)),
+        inline: crate::emacs_core::jit::inline::replace_inline_override_for_test(Some(false)),
+        profit: replace_profit_gate_for_test(ProfitGateTestPolicy::Bypass),
+        slow: FORCE_SLOW_SPEC_TEST_OVERRIDE.with(|slot| slot.replace(Some(slow))),
+        _thread: std::marker::PhantomData,
     }
 }
 
@@ -795,7 +826,8 @@ pub(crate) fn body_is_call_heavy(ops: &[Op], constants: &[Value]) -> bool {
     calls > arith
 }
 
-pub fn compile_bytecode_function_with(
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn compile_bytecode_function_with(
     f: &ByteCodeFunction,
     obarray: Option<&Obarray>,
 ) -> Result<CompiledLeaf, CompileError> {
@@ -823,13 +855,13 @@ pub(crate) fn compile_bytecode_function_tiered(
 
 /// What a compile is asked to do beyond the body itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CompileRequest {
+pub(crate) struct CompileRequest {
     /// The register allocator policy (`lowering::choose_regalloc`).
     pub(crate) regalloc: lowering::RegallocPolicy,
     /// Compile a body the profitability gate would refuse: the deferred
     /// re-attempt of a call-heavy body that has since proven hot enough to
     /// amortize its compile (`RuntimeState::profit_deferred_heat`).
-    pub bypass_profit_gate: bool,
+    pub(crate) bypass_profit_gate: bool,
     /// Why the compile runs (the `[neovm-jit-*phases]` origin rows).
     pub(crate) origin: super::stats::CompileOrigin,
     /// What the compile is in the tier spine (`tier2`): a T1 entry compile
@@ -893,7 +925,7 @@ pub(crate) fn front_requires_osr_evidence(f: &ByteCodeFunction, request: Compile
 }
 
 /// [`compile_bytecode_function_tiered`] with the full [`CompileRequest`].
-pub fn compile_bytecode_function_requested(
+pub(crate) fn compile_bytecode_function_requested(
     f: &ByteCodeFunction,
     obarray: Option<&Obarray>,
     request: CompileRequest,
@@ -3541,7 +3573,8 @@ pub(crate) fn baseline_needs_rt(ops: &[Op], has_backedge: bool) -> bool {
 /// Heap-store leaves must be lowered with their intended executing heap
 /// installed; they are not portable across heaps or generational modes.
 /// Heapless lowering retains the legacy generation-disabled shape.
-pub fn lower_leaf(
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn lower_leaf(
     ops: &[Op],
     constants: &[Value],
     arity: usize,
@@ -3552,7 +3585,8 @@ pub fn lower_leaf(
 /// [`lower_leaf`] with the function's GNU byte-offset map, needed to resolve
 /// `Op::Switch` jump-table addresses to instruction indices (GNU bytecode
 /// stores byte offsets; natively compiled chunks store indices directly).
-pub fn lower_leaf_with_map(
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn lower_leaf_with_map(
     ops: &[Op],
     constants: &[Value],
     arity: usize,
@@ -3564,7 +3598,8 @@ pub fn lower_leaf_with_map(
 /// [`lower_leaf_with_map`] plus the compiling thread's obarray, enabling
 /// direct-call speculation (constant-symbol callees bound to bytecode get
 /// epoch-validated direct calls; see [`find_spec_sites`]).
-pub fn lower_leaf_full(
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn lower_leaf_full(
     ops: &[Op],
     constants: &[Value],
     arity: usize,
@@ -3604,7 +3639,7 @@ fn mask_dynamic_prefix(constants: &[Value], dynamic_prefix: usize) -> Vec<Value>
 /// mid-execution. The OSR entry checks the header's known-fixnum facts against
 /// the original tagged snapshot before reusing those facts or untagging slot
 /// variables. A failed entry guard resumes at the header without bytecode effects.
-pub fn lower_leaf_full_osr(
+pub(crate) fn lower_leaf_full_osr(
     ops: &[Op],
     constants: &[Value],
     arity: usize,
@@ -3651,7 +3686,7 @@ pub(crate) fn lower_leaf_full_osr_with_opt(
 
 /// Direct IR harness: only test-owned verified plans, with source-derived
 /// guard facts disabled so mutations cannot reuse an obsolete source proof.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn lower_opt_ir_for_test(
     ops: &[Op],
     constants: &[Value],
@@ -4110,12 +4145,12 @@ pub(crate) struct BaselineAotMeta {
     /// VarBind/Unbind/save-* present (the loader's `has_binds`).
     pub has_binds: bool,
     /// condition-case/catch handlers present.
-    pub has_handlers: bool,
+    pub(crate) has_handlers: bool,
     /// R2 increment B2: the `Op::Call` subr/bytecode spec sites baked into this
     /// leaf (in slot order — descriptor position == codegen slot index). Empty when
     /// emitted without a live obarray (CBSym-only, increment A). The descriptor
     /// carries these so the loader can re-classify + arm each runtime `SpecSlot`.
-    pub spec_sites: Vec<super::aot::AotSpecSite>,
+    pub(crate) spec_sites: Vec<super::aot::AotSpecSite>,
 }
 
 /// R2-E (baseline-tier AOT emit): lower a bytecode body through the BASELINE tier
@@ -4233,6 +4268,9 @@ use leaf_builder::build_leaf_fn;
 mod knobs;
 pub(crate) use knobs::*;
 
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) use opt_profile::enter_lists48_osr_profile_for_test;
+
 pub(crate) mod call_census;
 pub(crate) mod call_feedback;
 pub(crate) mod calls;
@@ -4254,6 +4292,8 @@ pub use lowering::inline_cbsym_read_emitted_for_test;
 pub use lowering::*;
 
 mod shims;
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) use shims::var_shim_calls;
 pub use shims::*;
 
 pub(crate) mod sink;
@@ -4290,6 +4330,9 @@ pub(crate) mod resumed_chain;
 pub(crate) mod snapshot;
 pub(crate) mod source_slots;
 pub(crate) mod t2_profile;
+/// Widening-hub: the numeric-feedback TLS scope type held by the authority
+/// handle; the scope itself never crosses the fence.
+pub(crate) use snapshot::NumericFeedbackScope;
 pub(crate) use snapshot::{
     active_numeric_feedback, arith_site_takes_generic, call_site_inlinable_at,
     publish_numeric_feedback, publish_numeric_feedback_vec,
@@ -4329,9 +4372,6 @@ pub(crate) mod heap_inline;
 #[path = "tests/hof_default_front_test.rs"]
 mod hof_default_front_tests;
 #[cfg(test)]
-#[path = "tests/hof_default_semantics_test.rs"]
-mod hof_default_semantics_tests;
-#[cfg(test)]
 #[path = "tests/inline_heap_ops_test.rs"]
 mod inline_heap_ops_tests;
 
@@ -4363,9 +4403,6 @@ mod mir_inline_guards;
 #[path = "tests/mir_named_calls_test.rs"]
 mod mir_named_calls_tests;
 #[cfg(test)]
-#[path = "tests/mir_reach_dead_test.rs"]
-mod mir_reach_dead_tests;
-#[cfg(test)]
 #[path = "tests/observability_test.rs"]
 mod observability_tests;
 #[cfg(test)]
@@ -4383,12 +4420,6 @@ pub use knobs::jit_inline_switch_on;
 #[cfg(feature = "test-support")]
 pub use switch_dispatch::inline_switch_sites_for_test;
 
-#[cfg(test)]
-#[path = "tests/direct_call_test.rs"]
-mod direct_call_tests;
-#[cfg(test)]
-#[path = "tests/direct_self_test.rs"]
-mod direct_self_tests;
 #[cfg(test)]
 #[path = "tests/eq_swp_prefilter_test.rs"]
 mod eq_swp_prefilter_tests;
@@ -4409,9 +4440,6 @@ mod osr_entry_guard_tests;
 mod osr_raw_tests;
 
 #[cfg(test)]
-#[path = "tests/inline_vars_test.rs"]
-mod inline_vars_tests;
-#[cfg(test)]
 #[path = "tests/native_frame_detach_test.rs"]
 mod native_frame_detach_tests;
 #[cfg(test)]
@@ -4430,14 +4458,8 @@ mod source_slot_tests;
 #[path = "tests/spec_gate_test.rs"]
 mod spec_gate_tests;
 #[cfg(test)]
-#[path = "tests/stack_guard_test.rs"]
-mod stack_guard_tests;
-#[cfg(test)]
 #[path = "tests/switch_inline_test.rs"]
 mod switch_inline_tests;
-#[cfg(test)]
-#[path = "tests/tail_calls_test.rs"]
-mod tail_call_tests;
 #[cfg(test)]
 #[path = "tests/compile_test.rs"]
 mod tests;

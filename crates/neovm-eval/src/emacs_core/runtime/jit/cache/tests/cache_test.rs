@@ -3,6 +3,7 @@ use crate::emacs_core::bytecode::ByteCodeFunctionExt;
 use crate::emacs_core::bytecode::opcode::Op;
 use crate::emacs_core::bytecode::value_api::TaggedValueBytecodeExt;
 use crate::emacs_core::jit::RuntimeStateTieringExt;
+use neovm_value::intern::intern;
 use neovm_value::value::{LambdaParams, Value};
 
 fn nullary_fn(ops: Vec<Op>, constants: Vec<Value>) -> ByteCodeFunction {
@@ -52,7 +53,7 @@ fn rejected_body_is_remembered_on_its_runtime() {
         matches!(rt.dispatch_sized(len), Plan::Interpret),
         "the verdict is remembered: no more seam trips"
     );
-    clear();
+    clear_with_serial_receipt().expect("serial jit grace");
     assert!(
         matches!(rt.dispatch_sized(len), Plan::Compiled),
         "the cache forgot its verdicts, so the dispatcher probes again"
@@ -189,6 +190,7 @@ fn retier_unlinks_the_fast_leaf_from_callers_spec_slots() {
 /// for good, as before.
 #[test]
 fn unprofitable_body_is_deferred_then_compiled_once_hot_enough() {
+    crate::test_utils::init_test_tracing();
     use crate::emacs_core::jit::{Plan, force_profit_defer_for_test, hot_threshold};
     if !super::super::compile::jit_profit_gate_on() {
         return; // NEOVM_JIT_PROFIT=off: nothing is ever unprofitable
@@ -196,15 +198,16 @@ fn unprofitable_body_is_deferred_then_compiled_once_hot_enough() {
     let mut ev =
         crate::emacs_core::eval::Context::new_minimal_vm_harness(crate::test_utils::unit_runtime());
     let ctx = &mut ev as *mut crate::emacs_core::eval::Context;
-    // (lambda () (length "abc")): one builtin call, no arithmetic → the gate refuses it.
+    // (lambda () (eval 3)): `eval` stays outside the CBSym intrinsic policy,
+    // so this real builtin call, with no arithmetic, remains unprofitable.
     let body = || {
         nullary_fn(
             vec![
                 Op::Constant(0),
-                Op::CallBuiltinSym(neovm_value::intern::intern("length"), 1),
+                Op::CallBuiltinSym(neovm_value::intern::intern("eval"), 1),
                 Op::Return,
             ],
-            vec![Value::string("abc")],
+            vec![Value::fixnum(3)],
         )
     };
     // Factor 0: the veto — NotCompilable, remembered on the runtime.
@@ -241,9 +244,8 @@ fn unprofitable_body_is_deferred_then_compiled_once_hot_enough() {
     );
     assert_eq!(cache_entry_kind_for_test(id), "deferred");
     // The deferral runs out: the compile runs with the gate bypassed and
-    // the body is cached as compiled. (Its native run's builtin dispatch is
-    // not this test's claim — the minimal harness cannot serve `length`
-    // through the generic shim path — so the run's outcome is not asserted.)
+    // the body is cached as compiled. Native execution's result is separate
+    // from this cache state-machine claim.
     rt.set_heat_for_test(hot_threshold().saturating_mul(4));
     assert!(matches!(rt.dispatch_sized(3), Plan::Compiled));
     let _ = crate::emacs_core::jit::test_support::run_compiled(ctx, &f, Value::NIL, &[]);
@@ -263,6 +265,45 @@ fn unprofitable_body_is_deferred_then_compiled_once_hot_enough() {
         }
     }
     force_profit_defer_for_test(None);
+}
+
+/// H3a made the real `length` declaration available in the minimal harness.
+/// Its CBSym Tier-B call has been exempt from the profitability call count
+/// since R2; it must not masquerade as an unprofitable-body fixture.
+#[test]
+fn length_body_is_tier_b_profitable_and_not_call_heavy() {
+    crate::test_utils::init_test_tracing();
+    use crate::emacs_core::jit::compile::{self, ProfitGateTestPolicy};
+
+    struct RestoreProfitGate(ProfitGateTestPolicy);
+    impl Drop for RestoreProfitGate {
+        fn drop(&mut self) {
+            compile::replace_profit_gate_for_test(self.0);
+        }
+    }
+
+    let ev =
+        crate::emacs_core::eval::Context::new_minimal_vm_harness(crate::test_utils::unit_runtime());
+    let _restore = RestoreProfitGate(compile::replace_profit_gate_for_test(
+        ProfitGateTestPolicy::Enforce,
+    ));
+    let f = nullary_fn(
+        vec![
+            Op::Constant(0),
+            Op::CallBuiltinSym(neovm_value::intern::intern("length"), 1),
+            Op::Return,
+        ],
+        vec![Value::string("abc")],
+    );
+    assert!(matches!(
+        compile::calls::named_builtin_call(&f.ops[1]).map(|call| call.kind),
+        Some(compile::SpecCalleeKind::CbsymTierB)
+    ));
+    assert!(!compile::body_is_call_heavy(&f.ops, &f.constants));
+    let leaf = compile::compile_bytecode_function_with(&f, Some(&ev.obarray))
+        .expect("the original length body passes the enforced profitability gate");
+    assert!(!leaf.profit_gate_bypassed);
+    assert!(!leaf.call_heavy);
 }
 
 /// A baseline leaf that inlined a bit-op records `logand` as an inline
@@ -488,6 +529,7 @@ fn assigns_stable_unique_ids() {
 
 #[test]
 fn runs_with_args_and_rejects_arity_mismatch() {
+    let _harness = crate::test_utils::unit_harness();
     // (lambda (a b) (+ a b)), lexical so params are on the stack.
     let mut f = ByteCodeFunction::new(LambdaParams {
         required: vec![
@@ -549,6 +591,7 @@ fn deopts(obs: &LeafObsSnapshot) -> u64 {
 /// `retired` row; the new leaf starts from zero.
 #[test]
 fn jit_obs_retired_leaf_counts_survive_retier() {
+    let _harness = crate::test_utils::unit_harness();
     // Exact native outcomes: immune to a NEOVM_JIT_FORCE_DEOPT=1 suite run.
     crate::emacs_core::jit::compile::force_deopt_for_test(false);
     if forced_regalloc().is_some() {
@@ -594,6 +637,7 @@ fn jit_obs_retired_leaf_counts_survive_retier() {
 /// totals instead of vanishing.
 #[test]
 fn jit_obs_clear_folds_counts_into_dropped_totals() {
+    let _harness = crate::test_utils::unit_harness();
     let f = unary_add_one();
     let run = |arg: Value| {
         crate::emacs_core::jit::test_support::run_compiled(
@@ -609,7 +653,7 @@ fn jit_obs_clear_folds_counts_into_dropped_totals() {
     let id = f.jit_runtime().compiled_id().expect("compiled");
     let (rows, dropped0) = leaf_report_rows();
     assert!(rows.iter().any(|r| r.id == id));
-    clear();
+    clear_with_serial_receipt().expect("serial jit grace");
     let (rows, dropped) = leaf_report_rows();
     assert!(!rows.iter().any(|r| r.id == id), "cleared");
     assert_eq!(dropped.leaves, dropped0.leaves + 1);
@@ -623,7 +667,7 @@ fn jit_obs_clear_folds_counts_into_dropped_totals() {
 /// only a later whole-cache clear folds those counters into dropped totals.
 #[test]
 fn jit_obs_evict_compiled_retires_osr_counts_until_clear() {
-    clear();
+    clear_with_serial_receipt().expect("serial jit grace");
     let mut leaf = super::super::compile::lower_nullary_leaf(
         &[Op::Constant(0), Op::Nil, Op::Add, Op::Return],
         &[Value::make_int(5)],
@@ -675,14 +719,14 @@ fn jit_obs_evict_compiled_retires_osr_counts_until_clear() {
 
     let mut expected = dropped0;
     expected.add(&observations);
-    clear();
+    clear_with_serial_receipt().expect("serial jit grace");
     let (rows, dropped) = leaf_report_rows();
     assert!(!rows.iter().any(|r| r.id == id));
     assert_eq!(
         dropped, expected,
         "clear folds the retained leaf exactly once"
     );
-    clear();
+    clear_with_serial_receipt().expect("serial jit grace");
     assert_eq!(
         leaf_report_rows().1,
         expected,
@@ -761,18 +805,18 @@ fn a_different_obarray_generation_clears_the_cache() {
     let c = Value::make_int(7);
     let f = nullary_fn(vec![Op::Constant(0), Op::Return], vec![c]);
     let id = compile_and_cache_jit_leaf(&f, Some(&obarray)).expect("compiles");
-    sync_cache_to_obarray(obarray.generation());
+    sync_cache_to_obarray(obarray.generation()).expect("serial jit grace");
     assert!(is_compiled_for_test(id), "same obarray: the leaf stays");
     let other = Obarray::new();
     assert_ne!(other.generation(), obarray.generation());
-    sync_cache_to_obarray(other.generation());
+    sync_cache_to_obarray(other.generation()).expect("serial jit grace");
     assert!(
         !is_compiled_for_test(id),
         "another obarray: the cache is dropped"
     );
     // The next compile pins the new obarray.
     let id = compile_and_cache_jit_leaf(&f, Some(&other)).expect("compiles");
-    sync_cache_to_obarray(other.generation());
+    sync_cache_to_obarray(other.generation()).expect("serial jit grace");
     assert!(is_compiled_for_test(id));
 }
 
@@ -781,6 +825,7 @@ fn a_different_obarray_generation_clears_the_cache() {
 /// among the GC roots: an outer native frame or a spec slot may still run it.
 #[test]
 fn retired_leaf_is_marked_and_its_constants_stay_rooted() {
+    let _harness = crate::test_utils::unit_harness();
     // An exact native result: immune to a NEOVM_JIT_FORCE_DEOPT=1 suite run.
     crate::emacs_core::jit::compile::force_deopt_for_test(false);
     // (lambda () (car '("reloc-root-probe")))  -- a heap constant in reloc_data
@@ -793,7 +838,13 @@ fn retired_leaf_is_marked_and_its_constants_stay_rooted() {
             .expect("runs");
     let id = f.jit_runtime().compiled_id().expect("compiled");
     assert!(is_compiled_for_test(id), "the body compiles");
-    assert!(got.is_some_and(|bits| Value::from_bits(bits).is_string()));
+    assert!(got.is_some_and(|bits| {
+        unsafe {
+            /* SAFETY: the compiled-call Ok word is a real Value's tagged bits */
+            Value::from_bits(bits)
+        }
+        .is_string()
+    }));
     let leaf = compiled_leaf_ptr_for_test(id).expect("cached");
     // SAFETY: the cache holds the leaf (and, after the eviction, its retired list).
     let leaf = unsafe { &*leaf };
@@ -856,7 +907,7 @@ fn lexical_fn(ops: Vec<Op>, constants: Vec<Value>, arity: usize) -> ByteCodeFunc
 /// Install a multi-block bytecode callee (the MIR inliner leaves a call to
 /// it in place): `(lambda (n) (if n (1- n) 0))`.
 fn install_step(ev: &mut crate::emacs_core::eval::Context, name: &str) -> Value {
-    let sym = Value::symbol(name);
+    let sym = Value::from_sym_id(intern(name));
     let step = lexical_fn(
         vec![
             Op::StackRef(0),

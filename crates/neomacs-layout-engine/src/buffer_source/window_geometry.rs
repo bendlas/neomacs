@@ -24,6 +24,11 @@ pub(crate) struct BufferWindowGeometryRequest {
     /// the historical behavior (vscroll shrinks the visible area, if set at all),
     /// so the shift is applied only when this is true.
     window_system: bool,
+    glyph_matrix_body_height_px: i64,
+    glyph_matrix_vscroll_px: i32,
+    glyph_matrix_row_scale: std::num::NonZeroU32,
+    glyph_matrix_rows: Option<usize>,
+    smallest_opened_font_height: Option<u32>,
     top_chrome_rows: usize,
     bottom_chrome_rows: usize,
     char_width: f32,
@@ -58,10 +63,13 @@ pub(crate) struct BufferWindowGeometry {
     pub(crate) char_width: f32,
     pub(crate) char_height: f32,
     pub(crate) max_rows: usize,
-    /// Glyph slots for the body walk. This is `max_rows` when every row is at
-    /// least the frame font, and the pixel box when a shorter face must still
-    /// reach the window bottom. Scroll margin keeps using `max_rows`.
+    /// Owned body storage, independent of physical viewport row budgets.
+    /// GUI storage reserves the semantic desired-matrix capacity; a shorter
+    /// realized face may additionally widen an attempt. Scroll margin keeps
+    /// using `max_rows`.
     pub(crate) matrix_body_rows: usize,
+    /// Semantic total desired-matrix rows for an ordinary GUI viewport.
+    pub(crate) desired_matrix_rows: Option<usize>,
     pub(crate) display_text_row_base: usize,
     pub(crate) display_text_rows: usize,
     pub(crate) bottom_chrome_rows: usize,
@@ -146,7 +154,7 @@ pub(crate) struct BufferWindowLocalDisplayPolicy {
     line_number_major_tick: i32,
     line_number_current_absolute: bool,
     line_number_widen: bool,
-    line_number_min_width: i32,
+    line_number_min_width: Option<i64>,
     prefix_values: DisplayRowPrefixValues,
 }
 
@@ -189,6 +197,11 @@ impl BufferWindowGeometryRequest {
             vscroll,
             kind: params.kind,
             window_system: params.window_system,
+            glyph_matrix_body_height_px: body.height.round() as i64,
+            glyph_matrix_vscroll_px: params.vscroll,
+            glyph_matrix_row_scale: params.glyph_matrix_row_scale,
+            glyph_matrix_rows: params.glyph_matrix_rows,
+            smallest_opened_font_height: params.smallest_opened_font_height,
             top_chrome_rows: usize::from(chrome.tab_line_height > 0.0)
                 + usize::from(chrome.header_line_height > 0.0),
             bottom_chrome_rows: usize::from(chrome.mode_line_height > 0.0),
@@ -221,13 +234,31 @@ impl BufferWindowGeometryRequest {
     }
 
     pub(crate) fn line_number_row_capacity(self) -> usize {
-        // GNU's `maybe_produce_line_number' reserves `lnum_width + 2`
-        // columns: the right-aligned number plus one blank on each side.
-        // `lnum_width` is wide enough for the largest line number that can
-        // appear in the current window, so a tiny buffer in a tall window
-        // still gets the same two-digit gutter GNU displays for visible rows
-        // 1..N.
-        self.base_max_rows()
+        // GNU maybe_produce_line_number uses the complete desired matrix,
+        // including its partial/chrome reserve, even for a tiny buffer.
+        // Viewport rows and source measurement budgets remain independent.
+        if self.window_system {
+            match self.smallest_opened_font_height {
+                // Only a frame with a graphical connection divides pixels by
+                // its display's smallest opened font height. Without one, GNU
+                // `required_matrix_height` falls back to WINDOW_TOTAL_LINES
+                // (src/dispnew.c:1758-1772); dividing by the pre-open sentinel
+                // 1 would reserve one row per body pixel.
+                Some(smallest_opened_font_height) => self.glyph_matrix_rows.unwrap_or_else(|| {
+                    // Pure geometry fixtures have no live window allocation.
+                    // Production snapshots always use the owner's allocated N.
+                    neomacs_display_protocol::required_gui_glyph_matrix_rows(
+                        self.glyph_matrix_body_height_px,
+                        self.glyph_matrix_vscroll_px,
+                        smallest_opened_font_height,
+                        self.glyph_matrix_row_scale,
+                    )
+                }),
+                None => self.base_max_rows(),
+            }
+        } else {
+            self.base_max_rows()
+        }
     }
 
     /// Row capacity of the physical viewport for this window, i.e. the
@@ -261,10 +292,25 @@ impl BufferWindowGeometryRequest {
             } else {
                 max_rows.max(1)
             };
-        // The frame font is the body slot count until a full layout sees a
-        // shorter face at the window start and widens `matrix_body_rows`.
-        // Scroll margin, `max_rows`, and `mode_line_display_row` stay here.
-        let matrix_body_rows = display_text_rows;
+        // GUI allocation follows the complete desired-matrix capacity. Keep
+        // physical scroll/visibility rows and the nominal mode-line position
+        // on the frame-font geometry; capacity is not a viewport budget.
+        // A frame without a graphical connection has no pixel-division
+        // capacity: its walk keeps the line-count budget, and no semantic
+        // exhaustion can arise (GNU WINDOW_TOTAL_LINES branch).
+        let desired_matrix_rows = (self.window_system
+            && self.smallest_opened_font_height.is_some()
+            && !self.kind.is_minibuffer()
+            && self.source_extent == crate::types::WindowSourceExtent::Viewport
+            && self.measurement_rows.is_none()
+            && self.measurement_pixels.is_none())
+        .then(|| self.line_number_row_capacity());
+        let matrix_body_rows = desired_matrix_rows
+            .map(|rows| {
+                rows.saturating_sub(self.top_chrome_rows + self.bottom_chrome_rows)
+                    .max(display_text_rows)
+            })
+            .unwrap_or(display_text_rows);
         let mode_line_display_row = display_text_row_base + display_text_rows;
         // GNU appends line-number glyphs to TEXT_AREA, then advances current_x
         // before producing buffer text.  The matrix therefore spans the whole
@@ -318,6 +364,7 @@ impl BufferWindowGeometryRequest {
             char_height: self.char_height,
             max_rows,
             matrix_body_rows,
+            desired_matrix_rows,
             display_text_row_base,
             display_text_rows,
             bottom_chrome_rows: self.bottom_chrome_rows,
@@ -389,10 +436,19 @@ impl BufferWindowGeometryRequest {
         self,
         local_display_policy: &BufferWindowLocalDisplayPolicy,
         buffer_access: &RustBufferAccess<'_, B>,
+        window_start: i64,
+        point_charpos: i64,
         line_number_cell_width_px: f32,
     ) -> BufferWindowGeometryPlan {
-        let line_number_columns = local_display_policy
-            .line_number_columns(buffer_access, self.line_number_row_capacity());
+        let line_number_columns = local_display_policy.line_number_columns(
+            buffer_access,
+            self.line_number_row_capacity(),
+            window_start,
+            point_charpos,
+            (self.text_width / self.char_width.max(1.0))
+                .floor()
+                .max(0.0) as i64,
+        );
         let line_number_field =
             LineNumberFieldLayout::new(line_number_columns, line_number_cell_width_px);
         let geometry = self.into_geometry(line_number_field);
@@ -425,8 +481,9 @@ impl BufferWindowLocalDisplayPolicy {
                 LayoutVar::DisplayLineNumbersCurrentAbsolute,
             ),
             line_number_widen: buffer_local_bool(buffer, LayoutVar::DisplayLineNumbersWiden),
-            line_number_min_width: buffer_local_int(buffer, LayoutVar::DisplayLineNumbersWidth, 0)
-                as i32,
+            line_number_min_width: buffer_local_value(buffer, LayoutVar::DisplayLineNumbersWidth)
+                .and_then(|value| value.as_fixnum())
+                .filter(|width| *width >= 0),
             prefix_values: DisplayRowPrefixValues::default_values(
                 buffer_local_value(buffer, LayoutVar::LinePrefix),
                 buffer_local_value(buffer, LayoutVar::WrapPrefix),
@@ -438,15 +495,54 @@ impl BufferWindowLocalDisplayPolicy {
         self,
         access: &RustBufferAccess<'_, B>,
         max_rows: usize,
+        window_start: i64,
+        point_charpos: i64,
+        canonical_columns: i64,
     ) -> i32 {
         if !self.line_numbers_enabled() {
             return 0;
         }
-        let total_lines = access.count_lines(0, access.zv()) + 1;
-        let visible_lines = max_rows.max(1) as i64;
-        let digit_count = total_lines.max(visible_lines).max(1).to_string().len() as i32;
-        let min = self.line_number_min_width.max(1);
-        digit_count.max(min) + 2
+        // GNU maybe_produce_line_number bounds the number by the viewport's
+        // matrix rows, even when the buffer ends before that bound. Logical
+        // indices here are zero-based, matching its this_line and pt_lnum.
+        let rows = i64::try_from(max_rows.max(1)).unwrap_or(i64::MAX);
+        let relative = matches!(
+            self.line_number_mode,
+            DisplayLineNumbersMode::Relative | DisplayLineNumbersMode::Visual
+        );
+        let max_number = if relative && !self.line_number_current_absolute {
+            rows.saturating_sub(2)
+        } else {
+            let position = if self.line_number_mode == DisplayLineNumbersMode::Visual {
+                point_charpos
+            } else {
+                window_start
+            };
+            let index = access.count_lines(
+                self.line_number_count_begin(access),
+                access.charpos_to_bytepos(position),
+            );
+            index.saturating_add(rows).saturating_sub(1)
+        };
+        let digits = max_number.max(1).to_string().len() as i64;
+        let minimum = self
+            .line_number_min_width
+            .map(|width| width.clamp(1, canonical_columns.saturating_sub(7).max(1)))
+            .unwrap_or(0);
+        i32::try_from(digits.max(minimum))
+            .unwrap_or(i32::MAX)
+            .saturating_add(2)
+    }
+
+    fn line_number_count_begin<B: LayoutBufferView>(self, access: &RustBufferAccess<'_, B>) -> i64 {
+        if self.line_number_widen
+            || (self.line_number_mode == DisplayLineNumbersMode::Absolute
+                && self.line_number_offset != 0)
+        {
+            0
+        } else {
+            access.begv()
+        }
     }
 
     pub(crate) fn initial_line_numbers<B: LayoutBufferView>(
@@ -456,11 +552,7 @@ impl BufferWindowLocalDisplayPolicy {
         point_charpos: i64,
     ) -> LineNumberRenderState {
         let window_start_byte = access.charpos_to_bytepos(window_start);
-        let begin_byte = if self.line_number_widen {
-            0
-        } else {
-            access.begv()
-        };
+        let begin_byte = self.line_number_count_begin(access);
         let current_line = if self.line_numbers_enabled() {
             access.count_lines(begin_byte, window_start_byte) + 1
         } else {
@@ -526,7 +618,8 @@ impl BufferWindowLocalDisplayPolicy {
             line_number_major_tick: 0,
             line_number_current_absolute: false,
             line_number_widen,
-            line_number_min_width,
+            line_number_min_width: (line_number_min_width >= 0)
+                .then_some(i64::from(line_number_min_width)),
             prefix_values,
         }
     }

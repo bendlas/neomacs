@@ -15,6 +15,7 @@ use crate::emacs_core::eval::Context;
 use crate::emacs_core::eval::subr_abi::SubrValueExt;
 use crate::emacs_core::print::print_value;
 use neovm_value::error::{FlowRef, FlowResultExt};
+use neovm_value::intern::intern;
 use neovm_value::value::LambdaParams;
 
 /// Arm a `signal-hook-function` that records whether a backtrace frame for
@@ -74,7 +75,7 @@ fn params(n: usize) -> LambdaParams {
 }
 
 /// `(lambda (a1..an) (CALLEE a1..an))` through `Op::Call` (GNU `Bcall`).
-fn bcall_fn(callee: &str, nargs: usize) -> ByteCodeFunction {
+fn bcall_fn(callee: &'static str, nargs: usize) -> ByteCodeFunction {
     let mut f = ByteCodeFunction::new(params(nargs));
     f.lexical = true;
     let mut ops = vec![Op::Constant(0)];
@@ -84,7 +85,7 @@ fn bcall_fn(callee: &str, nargs: usize) -> ByteCodeFunction {
     ops.push(Op::Call(nargs as u16));
     ops.push(Op::Return);
     f.ops = ops;
-    f.constants = vec![Value::symbol(callee)].into();
+    f.constants = vec![Value::from_sym_id(intern(callee))].into();
     f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
     f
 }
@@ -321,7 +322,13 @@ fn jit_arith_generic_results_and_frameless_signal() {
     let want = rooted(eval.eval_str("(* (expt 7 60) 12)").unwrap());
     match leaf.call(ctx_ptr, &[big, Value::fixnum(12)]) {
         NativeRun::Ok(bits) => {
-            assert_eq!(print_value(&Value::from_bits(bits)), print_value(&want))
+            assert_eq!(
+                print_value(&unsafe {
+                    /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+                    Value::from_bits(bits)
+                }),
+                print_value(&want)
+            )
         }
         other => panic!("the generic site must answer natively: {other:?}"),
     }

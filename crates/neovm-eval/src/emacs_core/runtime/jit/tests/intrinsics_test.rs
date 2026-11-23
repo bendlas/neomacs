@@ -77,7 +77,10 @@ fn interpret(eval: &mut Context, f: &ByteCodeFunction, args: Vec<Value>) -> Stri
 
 fn native(ctx_ptr: *mut u8, leaf: &CompiledLeaf, args: &[Value], what: &str) -> String {
     match leaf.call(ctx_ptr, args) {
-        NativeRun::Ok(bits) => show(Value::from_bits(bits)),
+        NativeRun::Ok(bits) => show(unsafe {
+            /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+            Value::from_bits(bits)
+        }),
         NativeRun::Signal => flow_text(take_pending_flow().expect("flow stashed")),
         other => panic!("{what} must not leave native code: {other:?}"),
     }
@@ -128,6 +131,7 @@ fn intrinsic_knob_parses() {
 /// With the knob off nothing is emitted: the census stays put.
 #[test]
 fn knob_off_emits_no_intrinsic() {
+    let _harness = crate::test_utils::unit_harness();
     let before: Vec<u64> = Intrinsic::ALL
         .iter()
         .map(|&w| intrinsic_sites_for_test(w))
@@ -285,6 +289,7 @@ fn constant_index_intrinsics_match_their_opcode_arms() {
 /// A dynamic index emits nothing: the site is the leaf call alone.
 #[test]
 fn a_dynamic_index_emits_no_intrinsic() {
+    let _harness = crate::test_utils::unit_harness();
     let sites0 = intrinsic_sites_for_test(Intrinsic::Nth);
     compile_with(
         &opcode_fn(Op::Nth, 2),

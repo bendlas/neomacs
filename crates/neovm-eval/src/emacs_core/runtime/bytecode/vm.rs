@@ -489,12 +489,21 @@ thread_local! {
     static GENERIC_BYTECODE_CLEANUP_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static OPCODE_DISPATCH_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static INLINE_BUILTIN_DIRECT_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+// Widening-hub read (#1888): the arithmetic engagement counter also exists in
+// the test-support build, where the moved tests read it. It stays out of the
+// shipped binary because neovm-eval/test-support is absent from the product
+// feature graph (see the batch commit's unification proof).
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
     static ARITH_INTEGER_FAST_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// TEST-ONLY: direct all-integer answers `Vm::arith_integer_fast` has given
 /// on this thread (engagement evidence for the interpreter and JIT tests).
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
 pub(crate) fn arith_integer_fast_count() -> usize {
     ARITH_INTEGER_FAST_COUNT.with(std::cell::Cell::get)
 }
@@ -953,10 +962,67 @@ enum ResolvedStackCallTarget {
     Generic,
 }
 
+/// The dynamic-state frontiers an iterative frame restores when it finishes.
+///
+/// Both are stack indices read only at frame finish/cleanup, never in the op
+/// loop, so packing them into one word costs no hot-path work and frees the
+/// word [`InterpreterFrame::bytecode_position`] needs: the release frame then
+/// stays one 64-byte cache line. A 32-bit base is unrepresentable in any real
+/// run (a specpdl entry alone is tens of bytes, so 2^32 entries would need
+/// more than the process can address); a checked conversion in every build
+/// pins the invariant on every construction.
 #[derive(Clone, Copy)]
 struct InterpreterFrameCleanup {
-    condition_stack_base: usize,
-    specpdl_base: usize,
+    condition_stack_base: u32,
+    specpdl_base: u32,
+}
+
+impl InterpreterFrameCleanup {
+    /// The driver's entry frame has no caller cleanup frontiers.
+    ///
+    /// Both fields are the typed zero values `new(0, 0)` would compute: the
+    /// checked conversions of literal zero always succeed, and the entry
+    /// frame is a placeholder whose cleanup is never read (frame finish
+    /// returns immediately for `is_entry`). Using the constant keeps the
+    /// outlined, checked constructor for every variable caller frame while
+    /// removing its call from every driver entry.
+    const ENTRY: Self = Self {
+        condition_stack_base: 0,
+        specpdl_base: 0,
+    };
+
+    // Outlined, NOT inlined into `run_loop`: the checked conversions are
+    // invariant guards, not hot work, and inlining them changed the hot
+    // computed-goto dispatch's code shape enough to cost inclist ~18% cycles
+    // at identical instructions (lead #1590). The call happens once per frame
+    // install; the checked conversion stays in every build.
+    #[inline(never)]
+    #[doc(hidden)]
+    fn new(condition_stack_base: usize, specpdl_base: usize) -> Self {
+        // Checked in every build: a base that does not fit the packed word
+        // must never be silently truncated. The bound is unreachable in
+        // practice (a specpdl entry alone is tens of bytes, so 2^32 entries
+        // exceed any addressable heap), so the failure is a loud invariant
+        // break rather than a recoverable interpreter error.
+        Self {
+            condition_stack_base: u32::try_from(condition_stack_base)
+                .expect("an interpreter frame's condition-stack base exceeds the packed word"),
+            specpdl_base: u32::try_from(specpdl_base)
+                .expect("an interpreter frame's specpdl base exceeds the packed word"),
+        }
+    }
+
+    #[inline(always)]
+    #[doc(hidden)]
+    fn condition_stack_base(self) -> usize {
+        self.condition_stack_base as usize
+    }
+
+    #[inline(always)]
+    #[doc(hidden)]
+    fn specpdl_base(self) -> usize {
+        self.specpdl_base as usize
+    }
 }
 
 /// Storage protocol for the Lisp value that keeps an executing bytecode
@@ -1157,10 +1223,11 @@ struct InterpreterFrame {
     frame_base: usize,
     /// The cumulative bytecode-stack position this frame's charge reached
     /// (GNU `bc->fp` / `frame_base + max_stack` in `setup_frame`,
-    /// src/bytecode.c:509-514) is packed in `caller_return` (bits 32..55),
-    /// so the frame stays one 64-byte cache line; the pop derives the
-    /// caller's position by subtracting this frame's own cost, and the
-    /// release is one store.
+    /// src/bytecode.c:509-514): a plain word, so the hot Bcall/Breturn path
+    /// adds, compares and stores it without the packed-word shifts. The
+    /// Context mirror is published from this field only at boundaries that
+    /// can run Lisp or native code (see [`release_bytecode_frame`]).
+    bytecode_position: usize,
     #[cfg(feature = "jit")]
     resume: InterpreterResumePoint,
     #[cfg(not(feature = "jit"))]
@@ -1188,7 +1255,7 @@ struct InterpreterFrame {
 /// The value slot is the consumed function operand, `args_start - 1`: GNU's
 /// `Breturn` stores the result exactly where `Bcall` found the function. The
 /// token's base needs no storage because a callee frame's
-/// `cleanup.specpdl_base` is the specpdl length right after its backtrace
+/// `cleanup.specpdl_base()` is the specpdl length right after its backtrace
 /// push, i.e. `base + 1` ([`BytecodeBacktraceFrame::park_in_frame`] checks
 /// that at every call in debug builds). Only the out-of-line-arguments bit is
 /// left, and a `bc_buf` index never uses usize's high bit (`Vec` allocations
@@ -1200,73 +1267,25 @@ struct InterpreterCallerReturn(usize);
 impl InterpreterCallerReturn {
     #[doc(hidden)]
     pub const OWNED_BACKTRACE_ARGS_FLAG: usize = 1usize << (usize::BITS - 1);
-    /// Shift of the saved bytecode-stack budget this word also carries: the
-    /// remaining budget the callee frame found when it was charged
-    /// (GNU `BC_STACK_SIZE` is 4 MiB, so 24 bits suffice). Restoring it on
-    /// return is one store -- the LIFO release.
-    #[doc(hidden)]
-    pub const POSITION_SHIFT: u32 = 32;
-    #[doc(hidden)]
-    pub const POSITION_BITS: u32 = 24;
-    #[doc(hidden)]
-    pub const POSITION_MASK: usize = ((1usize << Self::POSITION_BITS) - 1) << Self::POSITION_SHIFT;
-    /// The position's domain, before the shift.
-    #[doc(hidden)]
-    pub const POSITION_LIMIT_MASK: usize = (1usize << Self::POSITION_BITS) - 1;
     /// The low bits: the consumed call operand's `bc_buf` index.
     #[doc(hidden)]
-    pub const VALUE_SLOT_MASK: usize = (1usize << Self::POSITION_SHIFT) - 1;
+    pub const VALUE_SLOT_MASK: usize = (1usize << 32) - 1;
 
-    /// A dummy word with no caller and no position: the entry frame of a
-    /// unit-test fixture, and the placeholder `new` builds.  The driver's
-    /// entry frame uses [`Self::entry_at`] instead so its position is read.
+    /// A dummy word with no caller: the entry frame of the driver and of a
+    /// unit-test fixture. The entry frame carries its position in its own
+    /// `bytecode_position` field.
     #[doc(hidden)]
     pub const ENTRY: Self = Self(0);
 
     #[inline(always)]
     #[doc(hidden)]
     pub fn new(value_slot: ConsumedCallOperandRootSlot, owns_backtrace_args: bool) -> Self {
-        Self::with_position(value_slot, owns_backtrace_args, 0)
-    }
-
-    /// [`Self::new`] plus this frame's bytecode-stack position (GNU
-    /// `bc->fp`, src/bytecode.c:509-516); see [`Self::bytecode_position`].
-    #[inline(always)]
-    #[doc(hidden)]
-    pub fn with_position(
-        value_slot: ConsumedCallOperandRootSlot,
-        owns_backtrace_args: bool,
-        bytecode_position: usize,
-    ) -> Self {
         debug_assert_eq!(
             value_slot.0 & !Self::VALUE_SLOT_MASK,
             0,
             "a bc_buf index must fit the continuation's low 32 bits"
         );
-        debug_assert_eq!(
-            bytecode_position & !Self::POSITION_LIMIT_MASK,
-            0,
-            "the bytecode-stack frame position must fit its 24 bits"
-        );
-        Self(
-            value_slot.0
-                | (bytecode_position << Self::POSITION_SHIFT)
-                | (usize::from(owns_backtrace_args) * Self::OWNED_BACKTRACE_ARGS_FLAG),
-        )
-    }
-
-    /// The driver's entry frame: no caller inside the driver, but its
-    /// bytecode-stack position is the one `execute_from_stack_args` charged
-    /// (or the resume path charged).
-    #[inline(always)]
-    #[doc(hidden)]
-    pub fn entry_at(bytecode_position: usize) -> Self {
-        debug_assert_eq!(
-            bytecode_position & !Self::POSITION_LIMIT_MASK,
-            0,
-            "the bytecode-stack frame position must fit its 24 bits"
-        );
-        Self(bytecode_position << Self::POSITION_SHIFT)
+        Self(value_slot.0 | (usize::from(owns_backtrace_args) * Self::OWNED_BACKTRACE_ARGS_FLAG))
     }
 
     #[inline(always)]
@@ -1279,16 +1298,6 @@ impl InterpreterCallerReturn {
     #[doc(hidden)]
     pub fn owns_backtrace_args(self) -> bool {
         self.0 & Self::OWNED_BACKTRACE_ARGS_FLAG != 0
-    }
-
-    /// This frame's bytecode-stack position.  The pop derives its caller's
-    /// position by subtracting this frame's own cost (the declared stack
-    /// depth is immutable in the frame's function object), so the release
-    /// needs no separate saved word.
-    #[inline(always)]
-    #[doc(hidden)]
-    pub fn bytecode_position(self) -> usize {
-        (self.0 & Self::POSITION_MASK) >> Self::POSITION_SHIFT
     }
 }
 
@@ -1914,7 +1923,7 @@ impl InterpreterCallerStack {
             // one reclaim of its parked token.
             backtrace: unsafe {
                 BytecodeBacktraceFrame::reclaim_from_frame(
-                    callee.cleanup.specpdl_base,
+                    callee.cleanup.specpdl_base(),
                     caller_return.owns_backtrace_args(),
                 )
             },
@@ -2566,25 +2575,24 @@ pub(crate) const BC_STACK_POSITION_INITIAL: usize = 0;
 /// the position, that is `position + header <= BC_STACK_SIZE`.
 pub(crate) const BC_STACK_POSITION_LIMIT: usize = BC_STACK_SIZE - BC_FRAME_HEADER_BYTES;
 
-// Compile-time width contract for the continuation word's packed position
-// and for the 64-bit word its shift assumes.  These are type-level
-// guarantees, not debug-build masks: a configuration where the GNU stack
-// limit no longer fits the 24 packed bits, where the word is not 64 bits,
-// or where the packed field would overlap the owned-args flag must fail to
-// compile.
+// Compile-time width contract for the continuation word. The frame position
+// now has its own word, so the continuation keeps only the low-32 value slot
+// and the high owned-args bit. A configuration where the word is not 64 bits
+// or where those fields could overlap must fail to compile; the position's
+// domain is a runtime compare against BC_STACK_POSITION_LIMIT in the charge.
 const _: () = {
     assert!(
-        BC_STACK_POSITION_LIMIT <= InterpreterCallerReturn::POSITION_LIMIT_MASK,
-        "the bytecode-stack frame position must fit its 24 packed bits"
-    );
-    assert!(
         usize::BITS == 64,
-        "the continuation word packs the bytecode position above bit 32"
+        "the continuation word packs the value slot in its low 32 bits and the owned-args flag at bit 63"
     );
     assert!(
-        InterpreterCallerReturn::POSITION_SHIFT + InterpreterCallerReturn::POSITION_BITS
-            < usize::BITS,
-        "the packed position must not overlap the owned-args flag"
+        InterpreterCallerReturn::VALUE_SLOT_MASK
+            < InterpreterCallerReturn::OWNED_BACKTRACE_ARGS_FLAG,
+        "the value slot must not overlap the owned-args flag"
+    );
+    assert!(
+        BC_STACK_POSITION_LIMIT < BC_STACK_POSITION_UNCHARGED,
+        "a real position must stay distinct from the uncharged marker"
     );
 };
 
@@ -2656,8 +2664,8 @@ pub(crate) fn charge_bytecode_frame_bytes(
 /// (src/bytecode.c:509-515), without touching Context: `Some(next)` when the
 /// callee frame fits, `None` when it does not.  The interpreter driver
 /// supplies its frame-local position here, so the hot Bcall check needs no
-/// load from Context; the caller publishes the result with the frame push
-/// (the GNU `bc->fp = fp` store).
+/// load from Context; the callee frame carries the result in its own
+/// `bytecode_position` field (the GNU `bc->fp = fp` state).
 #[inline(always)]
 pub(crate) fn charge_frame_position(caller_position: usize, max_stack: usize) -> Option<usize> {
     let position = caller_position.checked_add(bytecode_frame_bytes(max_stack))?;
@@ -2710,9 +2718,17 @@ mod charge_frame_bytes_test {
     }
 }
 
-/// Release a charge taken by [`charge_bytecode_frame`]: restore the position
-/// the caller had before the frame was charged.  One store; the GNU frame
-/// pop (`bc->fp = fp->saved_fp`, src/bytecode.c:892-900) is the same update.
+/// Publish a bytecode-stack position into the Context mirror: one store.
+///
+/// Two callers use it. The JIT shims release a charge taken by
+/// [`charge_bytecode_frame`] by restoring the position the caller had (GNU's
+/// frame pop, `bc->fp = fp->saved_fp`, src/bytecode.c:892-900). The
+/// interpreter driver `run_loop` publishes the ACTIVE frame's
+/// `bytecode_position` field at every boundary that can run Lisp or native
+/// code (poll, GC/quit safepoint, non-iterative call, signal/unwind,
+/// watcher-driven store, debugger); between boundaries the field is
+/// authoritative and the mirror may be one or more returns behind, which is
+/// exactly GNU's `bc->fp` discipline (GNU updates `bc->fp` on entry/exit only).
 #[inline(always)]
 pub(crate) fn release_bytecode_frame(
     ctx: &mut crate::emacs_core::eval::Context,
@@ -2721,8 +2737,27 @@ pub(crate) fn release_bytecode_frame(
     ctx.bytecode_stack_position = saved_position;
 }
 
+/// Publish the active frame's position before a primitive that can re-enter
+/// Lisp (buffer-change hooks, `word-boundary-function`, callbacks).
+///
+/// Outlined `#[cold] #[inline(never)]` on purpose: inlining this publish into
+/// `run_loop`'s primitive arms moved the hot computed-goto dispatch's code
+/// shape and cost inclist ~18% cycles at IDENTICAL instruction counts (the
+/// peer-hold fix's conservative publish; lead #1590). The registration-time
+/// [`crate::emacs_core::eval::PrimitiveReentry`] decision keeps the call off
+/// every audited-pure primitive's path.
+#[cold]
+#[inline(never)]
+fn publish_primitive_position(ctx: &mut crate::emacs_core::eval::Context, position: usize) {
+    release_bytecode_frame(ctx, position);
+}
+
 impl<'a> crate::emacs_core::hook_runtime::HookRuntime for Vm<'a> {
     fn hook_context(&self) -> &crate::emacs_core::eval::Context {
+        self.ctx
+    }
+
+    fn hook_context_mut(&mut self) -> &mut crate::emacs_core::eval::Context {
         self.ctx
     }
 
@@ -2750,12 +2785,12 @@ impl<'a> crate::emacs_core::hook_runtime::HookRuntime for Vm<'a> {
         )
     }
 
-    fn remove_hook_function_after_error(&mut self, hook_sym: SymId, function: Value) {
+    fn remove_hook_function_after_error(&mut self, hook_sym: SymId, function: Value) -> EvalResult {
         crate::emacs_core::hook_runtime::HookRuntime::remove_hook_function_after_error(
             &mut *self.ctx,
             hook_sym,
             function,
-        );
+        )
     }
 
     fn with_hook_root_scope<T>(
@@ -2906,9 +2941,11 @@ impl<'a> Vm<'a> {
         }
     }
 
-    #[cfg(all(test, feature = "jit"))]
+    // Group-1 drivers compile with feature = "test-support" and cfg(test) off.
+    // Crate-private, so the wider cfg is not a public test-support surface.
+    #[cfg(all(any(test, feature = "test-support"), feature = "jit"))]
     #[doc(hidden)]
-    pub fn force_interpreter_only_for_test(&mut self) {
+    pub(crate) fn force_interpreter_only_for_test(&mut self) {
         self.bytecode_tier_policy = BytecodeTierPolicy::InterpreterOnly;
     }
 
@@ -2922,14 +2959,10 @@ impl<'a> Vm<'a> {
     }
 
     /// Set the current depth and max_depth (inherited from the Context).
-    pub fn set_depth(&mut self, depth: usize, max_depth: usize) {
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    pub(crate) fn set_depth(&mut self, depth: usize, max_depth: usize) {
         self.ctx.depth = depth;
         self.ctx.max_depth = max_depth;
-    }
-
-    /// Get the current depth (to sync back to the Context).
-    pub fn get_depth(&self) -> usize {
-        self.ctx.depth
     }
 
     #[inline(always)]
@@ -2988,7 +3021,7 @@ impl<'a> Vm<'a> {
     #[cold]
     #[inline(never)]
     #[doc(hidden)]
-    pub fn finish_live_bytecode_depth_overflow(
+    fn finish_live_bytecode_depth_overflow(
         &mut self,
         cursor: RunLoopCursor,
         overflow: BytecodeDepthOverflow,
@@ -3034,13 +3067,13 @@ impl<'a> Vm<'a> {
     #[cold]
     #[inline(never)]
     #[doc(hidden)]
-    pub fn check_live_bytecode_call_depth(&mut self) -> Result<(), BytecodeDepthOverflow> {
+    fn check_live_bytecode_call_depth(&mut self) -> Result<(), BytecodeDepthOverflow> {
         self.check_bytecode_call_depth()
     }
 
     #[inline(always)]
     #[doc(hidden)]
-    pub fn check_bytecode_call_depth(&mut self) -> Result<(), BytecodeDepthOverflow> {
+    fn check_bytecode_call_depth(&mut self) -> Result<(), BytecodeDepthOverflow> {
         if self.ctx.max_depth < 100 {
             self.ctx.max_depth = 100;
         }
@@ -3078,7 +3111,7 @@ impl<'a> Vm<'a> {
     /// unwinding the caller's bindings.
     #[inline(always)]
     #[doc(hidden)]
-    pub fn unbind_frame_target(
+    fn unbind_frame_target(
         &mut self,
         target: Result<Option<frame_bindings::FrameUnbindTarget>, frame_bindings::FrameUnbindError>,
     ) -> EvalResult {
@@ -3257,13 +3290,7 @@ impl<'a> Vm<'a> {
     #[doc(hidden)]
     pub fn collect_flow_roots(flow: &Flow, out: &mut Vec<Value>) {
         match flow.kind() {
-            FlowRef::Signal(sig) => {
-                out.push(Value::from_sym_id(sig.symbol));
-                out.extend(sig.data.iter().copied());
-                if let Some(raw) = sig.raw_data {
-                    out.push(raw);
-                }
-            }
+            FlowRef::Signal(sig) => Self::collect_signal_roots(sig, out),
             FlowRef::Throw(thrown) => {
                 out.push(thrown.tag);
                 out.push(thrown.value);
@@ -3275,6 +3302,14 @@ impl<'a> Vm<'a> {
             // Carries only an exit code and a restart flag: no Lisp values to
             // keep alive.
             FlowRef::Shutdown(_) => {}
+        }
+    }
+
+    fn collect_signal_roots(sig: &neovm_value::error::SignalData, out: &mut Vec<Value>) {
+        out.push(Value::from_sym_id(sig.symbol));
+        out.extend(sig.data.iter().copied());
+        if let Some(raw) = sig.raw_data {
+            out.push(raw);
         }
     }
 
@@ -3993,7 +4028,7 @@ impl<'a> Vm<'a> {
     }
 
     #[doc(hidden)]
-    pub fn bind_dynamic_formals_rooted(
+    pub(crate) fn bind_dynamic_formals_rooted(
         &mut self,
         mut cursor: super::function_slots::FormalCursor,
         roots_at: usize,
@@ -4082,6 +4117,24 @@ impl<'a> Vm<'a> {
         Self::can_enter_eager_interpreter_frame_iteratively(func, nargs)
     }
 
+    /// [`Self::can_enter_interpreter_frame_iteratively`] for a caller that
+    /// must not write shared function state: the same answer whenever that
+    /// answer needs no write, and `None` when only initializing the lazy
+    /// admission cell could give it. A parallel owner's call classifier
+    /// (V7) reads this and escapes on `None`; the serial driver keeps the
+    /// probe that initializes.
+    #[inline(never)]
+    #[doc(hidden)]
+    pub fn iterative_admission_if_known(func: &ByteCodeFunction, nargs: usize) -> Option<bool> {
+        match func.peek_lazy_iterative_admission(nargs) {
+            super::chunk::LazyAdmissionPeek::Known(admitted) => Some(admitted),
+            super::chunk::LazyAdmissionPeek::Unknown => None,
+            super::chunk::LazyAdmissionPeek::Eager => Some(
+                Self::can_enter_eager_interpreter_frame_iteratively(func, nargs),
+            ),
+        }
+    }
+
     /// Preserve the eager classifier's exact gates behind a tail-callable
     /// fallback, keeping its decode/verification frame off cached GNU hits.
     #[inline(never)]
@@ -4152,7 +4205,7 @@ impl<'a> Vm<'a> {
     /// subtracting the frame's immutable cost and restores it with one
     /// store.
     #[doc(hidden)]
-    pub fn install_iterative_interpreter_frame(
+    fn install_iterative_interpreter_frame(
         &mut self,
         cursor: &mut StackCursor,
         callee: PreparedInterpreterCallee,
@@ -4250,55 +4303,65 @@ impl<'a> Vm<'a> {
         // register, and handing the frame back by value lets the caller move it
         // into its own fresh slot. The old shape wrote into the caller's slot,
         // which is why entering a call first had to copy the caller out of it.
-        // GNU `setup_frame` publishes the new frame pointer (`bc->fp = fp`,
-        // src/bytecode.c:516) as part of the push.  The Context mirror is
-        // that publish: a native frame that re-enters bytecode (a subr, a
-        // JIT leaf, a signal handler) reads it.  No boundary runs between
-        // this store and the caller's `enter_callee`, so "mirror == active
-        // frame position" holds at every boundary.
-        self.ctx.bytecode_stack_position = bc_position;
+        // GNU `setup_frame` makes the new frame current (`bc->fp = fp`,
+        // src/bytecode.c:516); this frame's own `bytecode_position` field is
+        // that state. No Context store happens here: no Lisp or native code
+        // runs between the push and the callee's first op, and every boundary
+        // that can run one publishes the active frame's field first (see
+        // `release_bytecode_frame` and the `publish` sites in `run_loop`).
         InstalledCalleeFrame(InterpreterFrame {
             function: callee.function,
             code: callee.code,
             frame_base,
+            bytecode_position: bc_position,
             #[cfg(feature = "jit")]
             resume: InterpreterResumePoint::new(0, false),
             #[cfg(not(feature = "jit"))]
             pc: 0,
-            cleanup: InterpreterFrameCleanup {
-                condition_stack_base,
-                specpdl_base,
-            },
-            caller_return: InterpreterCallerReturn::with_position(
-                root_slot,
-                owns_backtrace_args,
-                bc_position,
-            ),
+            cleanup: InterpreterFrameCleanup::new(condition_stack_base, specpdl_base),
+            caller_return: InterpreterCallerReturn::new(root_slot, owns_backtrace_args),
             #[cfg(debug_assertions)]
             entry_lexenv: self.ctx.lexenv,
         })
     }
 
-    #[doc(hidden)]
-    pub fn finish_interpreter_frame(
+    /// [`Self::finish_interpreter_frame`] with the position a NONLOCAL exit
+    /// must publish for this frame's cleanup.
+    ///
+    /// A normal return publishes the caller's position (the frame's own
+    /// position minus its own immutable cost), which is what GNU's `Breturn`
+    /// restores.  A nonlocal exit must instead keep `bc->fp` naming the
+    /// INNERMOST frame through every cleanup: `unwind_to_catch` runs all
+    /// `unbind_to` calls first and collapses `bc->fp`/`lisp_eval_depth` to the
+    /// catch's saved state only afterwards (eval.c:1423-1462), so the let/
+    /// unlet watcher and unwind forms of ANY frame in the chain are charged
+    /// from that one position.  [`Self::complete_interpreter_frame_chain`]
+    /// carries it.
+    fn finish_interpreter_frame_at(
         &mut self,
         frame: &InterpreterFrame,
         is_entry: bool,
         result: EvalResult,
+        unwind_position: Option<usize>,
     ) -> EvalResult {
         if is_entry {
             return result;
         }
         let cleanup = frame.cleanup;
-        // Release this frame's charge by restoring the bytecode-stack frame
-        // position its caller had: the frame's own packed position minus its
-        // own immutable frame cost, one store, and a LIFO restore cannot
-        // drift.  The entry frame's charge belongs to the caller that
-        // entered the driver through execute_from_stack_args.
-        let own_position = frame.caller_return.bytecode_position();
-        let frame_cost = bytecode_frame_bytes(frame.function.code().max_stack.get());
-        debug_assert!(own_position >= frame_cost);
-        release_bytecode_frame(self.ctx, own_position - frame_cost);
+        let own_position = frame.bytecode_position;
+        let published = match unwind_position {
+            Some(position) => position,
+            None => {
+                // The subtraction cannot drift in a LIFO chain.
+                let frame_cost = bytecode_frame_bytes(frame.function.code().max_stack.get());
+                debug_assert!(own_position >= frame_cost);
+                own_position - frame_cost
+            }
+        };
+        // Publish before the cleanup below can run Lisp: unwind forms and
+        // handlers re-enter bytecode through the mirror and charge from the
+        // state GNU's `bc->fp` holds at that moment.
+        release_bytecode_frame(self.ctx, published);
         #[cfg(debug_assertions)]
         debug_assert!(
             lexenv_tail_reachable(self.ctx.lexenv, frame.entry_lexenv),
@@ -4306,8 +4369,8 @@ impl<'a> Vm<'a> {
         );
         self.cleanup_iterative_bytecode_frame(
             result,
-            cleanup.condition_stack_base,
-            cleanup.specpdl_base,
+            cleanup.condition_stack_base(),
+            cleanup.specpdl_base(),
             frame.frame_base,
         )
     }
@@ -4318,15 +4381,29 @@ impl<'a> Vm<'a> {
     /// unwind is represented as data rather than host-stack control flow.
     #[inline(never)]
     #[doc(hidden)]
-    pub fn complete_interpreter_frame_chain(
+    fn complete_interpreter_frame_chain(
         &mut self,
         callers: &mut InterpreterCallerStack,
         aux_stack: &mut InterpreterFrameAuxStack,
         mut result: EvalResult,
     ) -> InterpreterFrameCompletion {
+        // One nonlocal exit runs every frame's cleanup with GNU's `bc->fp`
+        // still naming the INNERMOST frame (eval.c:1423-1462): capture that
+        // frame's own position once, before the first finish, and publish it
+        // for every cleanup in the chain.  A normal return keeps `None` and
+        // publishes each frame's caller position as before.
+        let mut unwind_position: Option<usize> = None;
         loop {
             let outermost = callers.has_no_suspended_callers();
-            result = self.finish_interpreter_frame(callers.active_mut(), outermost, result);
+            if unwind_position.is_none() && matches!(result, Err(_)) {
+                unwind_position = Some(callers.active().bytecode_position);
+            }
+            result = self.finish_interpreter_frame_at(
+                callers.active_mut(),
+                outermost,
+                result,
+                unwind_position,
+            );
 
             let Some(continuation) = callers.leave_callee() else {
                 return InterpreterFrameCompletion::Exit(result);
@@ -4406,7 +4483,7 @@ impl<'a> Vm<'a> {
     /// require the caller to publish before leaving the driver's register
     /// state. Nothing here allocates or reaches a GC safe point.
     #[doc(hidden)]
-    pub fn complete_interpreter_frame_value(
+    fn complete_interpreter_frame_value(
         &mut self,
         cursor: &mut StackCursor,
         callers: &mut InterpreterCallerStack,
@@ -4419,8 +4496,9 @@ impl<'a> Vm<'a> {
 
         // Read everything needed from the ACTIVE frame before popping it: after
         // `leave_callee` the top of the stack is the caller, not this frame.
-        // The release below re-reads the CALLER's own position from its frame
-        // after the pop, so nothing here needs this frame's cost.
+        // Nothing here needs this frame's position: after the pop the caller's
+        // own field is authoritative, and no boundary needs publishing until
+        // it is read at the next driver header or boundary.
         let (cleanup, frame_base) = {
             let current = callers.active();
             (current.cleanup, current.frame_base)
@@ -4437,7 +4515,7 @@ impl<'a> Vm<'a> {
         // Do it before classifying the specpdl state so the slow fallback has
         // exactly the same observable unwind state as the generic path.
         self.ctx
-            .truncate_condition_stack(cleanup.condition_stack_base);
+            .truncate_condition_stack(cleanup.condition_stack_base());
         // GNU `Breturn` tests `backtrace_debug_on_exit` BEFORE its
         // `specpdl_ptr--` (`src/bytecode.c:825-828`) because the debugger's
         // return value replaces the call's.  This return has no way to carry a
@@ -4449,8 +4527,8 @@ impl<'a> Vm<'a> {
         // `Exit` above), and a callee frame's base sits exactly one above the
         // backtrace entry its Bcall pushed -- the invariant its parked token
         // already relies on -- so the subtraction cannot underflow.
-        let returning_frame = cleanup.specpdl_base - 1;
-        if self.ctx.specpdl.len() != cleanup.specpdl_base
+        let returning_frame = cleanup.specpdl_base() - 1;
+        if self.ctx.specpdl.len() != cleanup.specpdl_base()
             || self
                 .ctx
                 .backtrace_frame_wants_debug_on_exit(returning_frame)
@@ -4470,14 +4548,13 @@ impl<'a> Vm<'a> {
         let continuation = callers
             .leave_callee()
             .expect("a suspended caller was proven above");
-        // Release the callee's charge on the fast Breturn path: restore the
-        // mirror to the caller's position, which the caller's own frame packs.
-        // Reading it after the pop replaces the per-return derivation from
-        // this frame's cost (a max_stack load, shift, add and subtract); no
-        // Lisp or GC runs between the pop and this store. The slow path
-        // releases in finish_interpreter_frame before its cleanup can run
-        // Lisp.
-        release_bytecode_frame(self.ctx, callers.active().caller_return.bytecode_position());
+        // No Context release here: after the pop the caller's own
+        // `bytecode_position` field is authoritative, and the driver reloads
+        // it at the next loop header. Nothing between this pop and that
+        // reload can run Lisp or native code; every such boundary publishes
+        // the active frame's field itself (see the publish sites in
+        // `run_loop`). The slow path publishes the caller's position in
+        // finish_interpreter_frame before its cleanup can run Lisp.
         self.leave_bytecode_call_depth();
         // The eligibility gate above asked `backtrace_debug_on_exit` about
         // exactly this index, so the checking pop would ask a second time on
@@ -4510,7 +4587,7 @@ impl<'a> Vm<'a> {
     // install_iterative_interpreter_frame (measured +60 Ir/call outlined).
     #[inline(always)]
     #[doc(hidden)]
-    pub fn dispatch_interpreter_stack_call(
+    fn dispatch_interpreter_stack_call(
         &mut self,
         func_val: Value,
         args_start: usize,
@@ -4607,7 +4684,7 @@ impl<'a> Vm<'a> {
     /// call nor a per-function atomic heat/feedback operation on Bcall.
     #[inline(always)]
     #[doc(hidden)]
-    pub fn dispatch_bytecode_tier(
+    pub(crate) fn dispatch_bytecode_tier(
         &mut self,
         func: &ByteCodeFunction,
         args_start: usize,
@@ -4646,7 +4723,7 @@ impl<'a> Vm<'a> {
     #[cold]
     #[inline(never)]
     #[doc(hidden)]
-    pub fn osr_transfer(
+    fn osr_transfer(
         &mut self,
         func: &ByteCodeFunction,
         frame_base: usize,
@@ -4867,7 +4944,7 @@ impl<'a> Vm<'a> {
 
     #[inline(never)]
     #[doc(hidden)]
-    pub fn run_loop(
+    fn run_loop(
         &mut self,
         entry_func: &ByteCodeFunction,
         frame_base: usize,
@@ -4895,15 +4972,15 @@ impl<'a> Vm<'a> {
             function: InterpreterFunction::new(entry_func),
             code: ActiveCodeView::of(entry_func),
             frame_base,
+            // The charge that entered the driver is already published in the
+            // Context mirror; the entry frame carries the same position.
+            bytecode_position: self.ctx.bytecode_stack_position,
             #[cfg(feature = "jit")]
             resume: InterpreterResumePoint::new(*pc, entry_osr_tried),
             #[cfg(not(feature = "jit"))]
             pc: *pc,
-            cleanup: InterpreterFrameCleanup {
-                condition_stack_base: 0,
-                specpdl_base: 0,
-            },
-            caller_return: InterpreterCallerReturn::entry_at(self.ctx.bytecode_stack_position),
+            cleanup: InterpreterFrameCleanup::ENTRY,
+            caller_return: InterpreterCallerReturn::ENTRY,
             #[cfg(debug_assertions)]
             entry_lexenv: Value::NIL,
         };
@@ -4951,7 +5028,7 @@ impl<'a> Vm<'a> {
     /// `setup_frame`/`Breturn` jumps; the inner loop remains opcode dispatch.
     #[inline(always)]
     #[doc(hidden)]
-    pub fn run_interpreter_driver<const VERIFIED: bool>(
+    fn run_interpreter_driver<const VERIFIED: bool>(
         &mut self,
         callers: &mut InterpreterCallerStack,
         aux_stack: &mut InterpreterFrameAuxStack,
@@ -4999,17 +5076,15 @@ impl<'a> Vm<'a> {
                     current.function,
                     current.frame_base,
                     current.code,
-                    current.caller_return.bytecode_position(),
+                    current.bytecode_position,
                 )
             };
-            // The frame's position is the GNU `bc->fp` of this frame.  The
-            // Context mirror was published when the frame was pushed; the
-            // debug invariant below is the boundary contract (subr/GC/signal/
-            // thread/deopt code reads the mirror, never the local).
-            debug_assert_eq!(
-                self.ctx.bytecode_stack_position, bc_position,
-                "bytecode-stack mirror out of step with the active frame"
-            );
+            // The frame's position is the GNU `bc->fp` of this frame. The
+            // Context mirror tracks it only at boundaries: every point below
+            // that can run Lisp or native code (poll, GC/quit safepoint,
+            // non-iterative call, signal/unwind, debugger) publishes this
+            // local first, so re-entrant code charges from exactly the state
+            // GNU's bc->fp would hold there.
             let func = function.code();
             // GNU reloads `bytestr_data` and `vectorp` from the frame at
             // `Breturn` rather than re-deriving them; the frame carries the
@@ -5257,13 +5332,11 @@ impl<'a> Vm<'a> {
             macro_rules! poll_quit {
                 ($position:expr) => {{
                     // A quit poll can run Lisp (timers, process filters,
-                    // profiler) that re-enters bytecode through the mirror;
-                    // the active frame's position must be the mirror here.
-                    debug_assert_eq!(
-                        self.ctx.bytecode_stack_position, $position,
-                        "bytecode-stack mirror out of step at a quit boundary"
-                    );
+                    // profiler) that re-enters bytecode through the mirror.
+                    // The fast path cannot run Lisp, so only the slow path
+                    // publishes the active frame's position.
                     if !self.ctx.maybe_quit_hot_ok() {
+                        release_bytecode_frame(self.ctx, $position);
                         publish_phase!();
                         match self.ctx.maybe_quit() {
                             Ok(()) => {
@@ -5305,11 +5378,9 @@ impl<'a> Vm<'a> {
                             #[cfg(feature = "jit")]
                             func.jit_runtime().note_loop_work();
                             // A GC/quit safepoint can run Lisp (and thus
-                            // re-enter bytecode through the mirror).
-                            debug_assert_eq!(
-                                self.ctx.bytecode_stack_position, bc_position,
-                                "bytecode-stack mirror out of step at a GC/quit safepoint"
-                            );
+                            // re-enter bytecode through the mirror): publish
+                            // the active frame's position first.
+                            release_bytecode_frame(self.ctx, bc_position);
                             vm_try!(self.ctx.bytecode_branch_maybe_gc_and_quit());
                             // OSR: the loop is hot and this is a backward branch (its
                             // target is the loop header). If the function is OSR-eligible
@@ -5631,6 +5702,11 @@ impl<'a> Vm<'a> {
                         if !self.ctx.try_set_plain_variable(name_id, val)
                             && !self.ctx.try_set_var_cached(name_id, val)
                         {
+                            // The general store notifies variable watchers,
+                            // which run arbitrary Lisp: publish the active
+                            // frame's position first. The plain and cached
+                            // stores above cannot reach a safe point.
+                            release_bytecode_frame(self.ctx, bc_position);
                             let extra = [val];
                             vm_try!(self.with_frame_roots(func, &extra, |vm| {
                                 vm.assign_var_id(name_id, val)
@@ -5660,7 +5736,10 @@ impl<'a> Vm<'a> {
                         let val = stk!().pop().unwrap_or(Value::NIL);
                         let bind_depth = self.ctx.specpdl.len();
                         // vm_try publishes the stack because specbind can run
-                        // variable watchers (arbitrary Lisp).
+                        // variable watchers (arbitrary Lisp); publish the
+                        // active frame's bytecode-stack position for the same
+                        // reason.
+                        release_bytecode_frame(self.ctx, bc_position);
                         vm_try!(self.ctx.try_specbind(name_id, val));
                         aux_stack.current_mut().bind_stack.push(bind_depth);
                     }
@@ -5672,7 +5751,12 @@ impl<'a> Vm<'a> {
                         // Cleanup watcher/unwind-protect exits, and a count the
                         // frame does not own, supersede normal bytecode
                         // execution and re-enter the VM's nonlocal dispatcher
-                        // through the one published-cursor path.
+                        // through the one published-cursor path. Unbinding an
+                        // `unwind-protect` evaluates its cleanup forms and a
+                        // `let` of a watched variable runs its watchers, both
+                        // arbitrary Lisp that re-enters bytecode through the
+                        // mirror: publish the active frame's position first.
+                        release_bytecode_frame(self.ctx, bc_position);
                         let _ = vm_try!(self.unbind_frame_target(target));
                     }
 
@@ -5779,6 +5863,10 @@ impl<'a> Vm<'a> {
                             self.ctx.depth += 1;
                             if self.ctx.depth > self.ctx.max_depth {
                                 if let Err(overflow) = self.check_live_bytecode_call_depth() {
+                                    // The rejected call dispatches its signal,
+                                    // which can run Lisp: publish the still-
+                                    // active caller's position first.
+                                    release_bytecode_frame(self.ctx, bc_position);
                                     let (flow, retired) = self.finish_live_bytecode_depth_overflow(
                                         RunLoopCursor {
                                             operands: cursor,
@@ -5815,6 +5903,10 @@ impl<'a> Vm<'a> {
                             let Some(bc_position_after) =
                                 charge_frame_position(bc_position, callee_code.max_stack.get())
                             else {
+                                // The reject signals: publish the still-active
+                                // caller's position before the signal can run
+                                // Lisp.
+                                release_bytecode_frame(self.ctx, bc_position);
                                 let flow = self.reject_bytecode_frame_for_budget(backtrace);
                                 publish_phase!();
                                 resume_flow!(flow)
@@ -5850,12 +5942,10 @@ impl<'a> Vm<'a> {
                             continue 'frame;
                         }
                         // A non-iterative call (subr, JIT leaf, tier
-                        // dispatcher) can re-enter bytecode through the
-                        // mirror.
-                        debug_assert_eq!(
-                            self.ctx.bytecode_stack_position, bc_position,
-                            "bytecode-stack mirror out of step at a call boundary"
-                        );
+                        // dispatcher, or the debugger) can re-enter bytecode
+                        // through the mirror: publish the active frame's
+                        // position before any of them runs.
+                        release_bytecode_frame(self.ctx, bc_position);
                         let result = if debug_armed {
                             let args: LispArgVec = stk!()[args_start..].iter().copied().collect();
                             vm_try!(self.with_bytecode_call_depth(|vm| {
@@ -5885,6 +5975,9 @@ impl<'a> Vm<'a> {
                                         bc_position,
                                         callee.code().max_stack.get(),
                                     ) else {
+                                        // The reject signals: publish the
+                                        // caller's position before it runs.
+                                        release_bytecode_frame(self.ctx, bc_position);
                                         let flow = self.reject_bytecode_frame_for_budget(backtrace);
                                         resume_flow!(flow)
                                     };
@@ -5934,6 +6027,10 @@ impl<'a> Vm<'a> {
                     Op::Apply(n) => {
                         let n = *n as usize;
                         poll_quit!(bc_position);
+                        // funcall/apply re-enter bytecode through the mirror;
+                        // publish the active frame's position first (the quit
+                        // poll above only publishes on its own slow path).
+                        release_bytecode_frame(self.ctx, bc_position);
                         if n == 0 {
                             let stack_after_call = stk!().len().saturating_sub(1);
                             let func_val = stk!().last().copied().unwrap_or(Value::NIL);
@@ -6121,6 +6218,11 @@ impl<'a> Vm<'a> {
                         // minibuffer lifecycle, so a new Rust `?`/flow path cannot
                         // bypass restoration.
                         publish_phase!();
+                        // The body is evaluated here (`Fprogn`), a Lisp
+                        // re-entry that charges from the mirror: publish the
+                        // active frame's position first, as GNU's bc->fp
+                        // still names this frame during the body.
+                        release_bytecode_frame(self.ctx, bc_position);
                         let root_scope = self.ctx.save_vm_roots();
                         self.push_dynamic_vm_root(progn_form);
                         let body_result = self.ctx.with_unwind_scope(|ctx| {
@@ -6991,6 +7093,11 @@ impl<'a> Vm<'a> {
                         let len = stk!().len();
                         let sym = stk!()[len - 2];
                         let val = stk!()[len - 1];
+                        // GNU `Bset` is `Fset` (`src/bytecode.c:1193-1198`),
+                        // which notifies variable watchers: publish the
+                        // active frame's position before the set can run
+                        // Lisp.
+                        release_bytecode_frame(self.ctx, bc_position);
                         let result = vm_try!(builtins::builtin_set_2(&mut *self.ctx, sym, val));
                         stk!()[len - 2] = result;
                         stk!().pop();
@@ -7125,6 +7232,18 @@ impl<'a> Vm<'a> {
                         // This is the internal representation of a primitive
                         // opcode, never a Bcall specialization. GNU calls the
                         // primitive directly; genuine calls remain Op::Call.
+                        // A primitive opcode can still run Lisp (a buffer
+                        // change runs before/after-change-functions, a word
+                        // motion runs word-boundary-function, ...): publish
+                        // the active frame's position before the primitive,
+                        // as GNU's bc->fp still names this frame. The
+                        // decision is the registration-time reentry policy;
+                        // the publish itself is outlined cold code.
+                        if crate::emacs_core::eval::inline_subr_reentry(name_id)
+                            == crate::emacs_core::eval::PrimitiveReentry::MayRunLisp
+                        {
+                            publish_primitive_position(self.ctx, bc_position);
+                        }
                         let result = vm_try!(
                             self.dispatch_vm_builtin_by_id_from_stack(func, name_id, args_start, n)
                         );
@@ -7148,18 +7267,36 @@ impl<'a> Vm<'a> {
                         use crate::emacs_core::eval::InlineSubrKind;
                         let inline = crate::emacs_core::eval::inline_subr(*sym);
                         let result = match inline.kind {
+                            // The four read-only fast paths cannot run Lisp.
                             InlineSubrKind::Point => vm_try!(self.op_point()),
                             InlineSubrKind::PointMin => vm_try!(self.op_point_min()),
                             InlineSubrKind::PointMax => vm_try!(self.op_point_max()),
                             InlineSubrKind::CurrentBuffer => vm_try!(self.op_current_buffer()),
-                            InlineSubrKind::Direct => vm_try!(Self::call_fixed_builtin_direct(
-                                self.ctx,
-                                inline.function,
-                                *sym,
-                                args_start,
-                                n,
-                            )),
+                            // A registered primitive can run Lisp (insert runs
+                            // the change hooks, forward-word runs its boundary
+                            // function, ...): publish the active frame's
+                            // position first, as GNU's bc->fp still names this
+                            // frame when the primitive runs.
+                            InlineSubrKind::Direct => {
+                                if inline.reentry
+                                    == crate::emacs_core::eval::PrimitiveReentry::MayRunLisp
+                                {
+                                    publish_primitive_position(self.ctx, bc_position);
+                                }
+                                vm_try!(Self::call_fixed_builtin_direct(
+                                    self.ctx,
+                                    inline.function,
+                                    *sym,
+                                    args_start,
+                                    n,
+                                ))
+                            }
                             InlineSubrKind::Generic => {
+                                if inline.reentry
+                                    == crate::emacs_core::eval::PrimitiveReentry::MayRunLisp
+                                {
+                                    publish_primitive_position(self.ctx, bc_position);
+                                }
                                 vm_try!(self.dispatch_call_builtin_sym(func, *sym, args_start, n))
                             }
                         };
@@ -7610,7 +7747,7 @@ impl<'a> Vm<'a> {
     #[doc(hidden)]
     pub fn lookup_var(&mut self, name: &str) -> EvalResult {
         if name.starts_with(':') {
-            return Ok(Value::keyword(name));
+            return Ok(Value::from_kw_id(intern(&format!(":{name}"))));
         }
 
         let name_id = intern(name);
@@ -7645,7 +7782,7 @@ impl<'a> Vm<'a> {
 
         Err(signal(
             LispCondition::VoidVariable,
-            vec![Value::symbol(name)],
+            vec![Value::from_sym_id(intern(name))],
         ))
     }
 
@@ -7679,7 +7816,7 @@ impl<'a> Vm<'a> {
             ConstantWrite::Refused => {
                 return Err(signal(
                     LispCondition::SettingConstant,
-                    vec![Value::symbol(name)],
+                    vec![Value::from_sym_id(intern(name))],
                 ));
             }
         }
@@ -7827,13 +7964,13 @@ impl<'a> Vm<'a> {
                 } else {
                     Err(signal(
                         LispCondition::WrongTypeArgument,
-                        vec![Value::symbol(predicate), *val],
+                        vec![Value::from_sym_id(intern(predicate)), *val],
                     ))
                 }
             }
             _ => Err(signal(
                 LispCondition::WrongTypeArgument,
-                vec![Value::symbol(predicate), *val],
+                vec![Value::from_sym_id(intern(predicate)), *val],
             )),
         }
     }
@@ -8209,7 +8346,7 @@ impl<'a> Vm<'a> {
     /// measured ~22 Ir/call tax the armed path must not pay. Only the cold
     /// defensive deopt fallback below builds a `Vm`.
     #[doc(hidden)]
-    pub fn call_armed_callee_native(
+    pub(crate) fn call_armed_callee_native(
         ctx: &mut crate::emacs_core::eval::Context,
         called: Value,
         callee: Value,
@@ -8301,7 +8438,14 @@ impl<'a> Vm<'a> {
         // falling back to call_for_jit_stack on every call). Counted here rather
         // than in the shared runner below so it stays a count of SPECULATED
         // calls, not of every native-to-native call.
-        #[cfg(any(test, debug_assertions))]
+        //
+        // CFG CONTRACT (RELEASE-TEST-SUPPORT-CFG): the counter's reader is
+        // compiled under `test-support`, which a unified release workspace
+        // test build enables on this LIB while `cfg(test)` and
+        // `debug_assertions` are both off for the dependency. The callee gate
+        // must include `feature = "test-support"` so it stays a superset of
+        // the reader; never narrow the reader instead.
+        #[cfg(any(test, debug_assertions, feature = "test-support"))]
         if leaf.accepts(nargs) {
             crate::emacs_core::jit::compile::SPEC_FAST_CALL_COUNT
                 .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -8325,7 +8469,7 @@ impl<'a> Vm<'a> {
     #[cold]
     #[inline(never)]
     #[doc(hidden)]
-    pub fn run_retained_upgrade_from_spec(
+    pub(crate) fn run_retained_upgrade_from_spec(
         ctx: &mut crate::emacs_core::eval::Context,
         called: Value,
         callee: Value,
@@ -8334,7 +8478,7 @@ impl<'a> Vm<'a> {
         args_ptr: *const i64,
         nargs: usize,
     ) -> Option<crate::emacs_core::jit::cache::NativeCallOutcome> {
-        #[cfg(any(test, debug_assertions))]
+        #[cfg(any(test, debug_assertions, feature = "test-support"))]
         if leaf.accepts(nargs) {
             crate::emacs_core::jit::compile::SPEC_FAST_CALL_COUNT
                 .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -8381,7 +8525,7 @@ impl<'a> Vm<'a> {
     /// native call-args slot), valid for the whole call.
     #[cfg(feature = "jit")]
     #[doc(hidden)]
-    pub fn call_armed_bytecode_value_native(
+    pub(crate) fn call_armed_bytecode_value_native(
         ctx: &mut crate::emacs_core::eval::Context,
         callee: Value,
         args_ptr: *const i64,
@@ -8429,7 +8573,7 @@ impl<'a> Vm<'a> {
     #[cfg(feature = "jit")]
     #[inline(never)]
     #[doc(hidden)]
-    pub fn call_apply_native(
+    pub(crate) fn call_apply_native(
         ctx: &mut crate::emacs_core::eval::Context,
         apply: Value,
         args_ptr: *const i64,
@@ -8568,7 +8712,7 @@ impl<'a> Vm<'a> {
     #[cfg(feature = "jit")]
     #[inline(always)]
     #[doc(hidden)]
-    pub fn run_leaf_native_to_native(
+    pub(crate) fn run_leaf_native_to_native(
         ctx: &mut crate::emacs_core::eval::Context,
         frame_function: Value,
         callee: Value,
@@ -8792,7 +8936,7 @@ impl<'a> Vm<'a> {
     #[cold]
     #[inline(never)]
     #[doc(hidden)]
-    pub fn interp_fallback_native(
+    pub(crate) fn interp_fallback_native(
         ctx_ptr: *mut crate::emacs_core::eval::Context,
         bc: &ByteCodeFunction,
         callee: Value,
@@ -8942,7 +9086,7 @@ impl<'a> Vm<'a> {
     /// or are cold.
     #[inline(never)]
     #[doc(hidden)]
-    pub fn call_function_untraced_from_stack(
+    pub(crate) fn call_function_untraced_from_stack(
         &mut self,
         root: CallableRoot<'_>,
         func_val: Value,
@@ -9088,7 +9232,7 @@ impl<'a> Vm<'a> {
 
     #[inline(never)]
     #[doc(hidden)]
-    pub fn call_resolved_builtin_from_stack_args(
+    pub(crate) fn call_resolved_builtin_from_stack_args(
         ctx: &mut crate::emacs_core::eval::Context,
         func_val: Value,
         args_start: usize,
@@ -9225,7 +9369,7 @@ impl<'a> Vm<'a> {
             (IntegerOp::Unary(op), &[a]) => crate::emacs_core::builtins::integer_unary_fast(op, a),
             _ => None,
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if value.is_some() {
             ARITH_INTEGER_FAST_COUNT.with(|count| count.set(count.get() + 1));
         }
@@ -9629,7 +9773,7 @@ impl<'a> Vm<'a> {
     /// original synchronous VM; no detached World projection is retained.
     #[inline(always)]
     #[doc(hidden)]
-    pub fn resolve_interpreter_stack_call_target(
+    fn resolve_interpreter_stack_call_target(
         &mut self,
         func_val: Value,
         nargs: usize,
@@ -9696,7 +9840,7 @@ impl<'a> Vm<'a> {
     /// cycles, not just instructions, for anything that changes its size.
     #[inline(never)]
     #[doc(hidden)]
-    pub fn resolve_stack_call_target(&mut self, func_val: Value) -> ResolvedStackCallTarget {
+    fn resolve_stack_call_target(&mut self, func_val: Value) -> ResolvedStackCallTarget {
         match func_val.kind() {
             ValueKind::Veclike(VecLikeType::ByteCode) => ResolvedStackCallTarget::ByteCode {
                 callee: ResolvedByteCodeCallee::from_direct_value(func_val),
@@ -9876,7 +10020,7 @@ impl<'a> Vm<'a> {
     #[inline(never)]
     #[allow(clippy::too_many_arguments)] // one per loop local the cold path touches
     #[doc(hidden)]
-    pub fn resume_flow_out_of_line(
+    fn resume_flow_out_of_line(
         &mut self,
         pc_local: &mut usize,
         osr_tried: bool,
@@ -9889,6 +10033,12 @@ impl<'a> Vm<'a> {
         // All successful dispatch stays in run_loop unchanged. The operands of
         // failed pure/builtin opcodes remain on bc_buf; car/cdr popped their
         // operand, whose identity is retained by the wrong-type signal itself.
+        //
+        // Nonlocal flow can run Lisp (`unwind-protect` cleanups, condition
+        // handlers): publish the active frame's position first. Between
+        // boundaries the frame field is authoritative and the mirror may be
+        // a few returns behind, which is GNU's `bc->fp` discipline.
+        release_bytecode_frame(self.ctx, callers.active().bytecode_position);
         let func = callers.active().function.code();
         let flow = match func.executable_ops().get(pc_local.saturating_sub(1)) {
             Some(op @ (Op::Car | Op::Cdr)) => {
@@ -9948,7 +10098,7 @@ impl<'a> Vm<'a> {
     }
 
     #[doc(hidden)]
-    pub fn resume_nonlocal(
+    fn resume_nonlocal(
         &mut self,
         _func: &ByteCodeFunction,
         pc: &mut usize,
@@ -10013,7 +10163,7 @@ impl<'a> Vm<'a> {
                 // GC.  We must root the current frame so values survive
                 // collection.
                 let mut sig_extra = Vec::new();
-                Self::collect_flow_roots(&Flow::signal_boxed(sig.clone()), &mut sig_extra);
+                Self::collect_signal_roots(&sig, &mut sig_extra);
                 let sig = match self.with_frame_roots(_func, &sig_extra, |vm| {
                     vm.ctx.dispatch_signal_if_needed(sig)
                 }) {
@@ -10345,7 +10495,7 @@ impl<'a> Vm<'a> {
                         self.ctx.store_variable_by_name(&sym_name, args[0]);
                     }
                     self.ctx.obarray.make_special(&sym_name);
-                    return Ok(Value::symbol(sym_name));
+                    return Ok(Value::from_sym_id(intern((sym_name).as_ref())));
                 }
                 return Ok(Value::NIL);
             }
@@ -10440,7 +10590,8 @@ impl<'a> Vm<'a> {
         if self.ctx.gc_inhibit_depth > 0 && neovm_value::hashtab::hash_test_parity_enabled() {
             return Ok(Value::NIL);
         }
-        self.ctx.gc_collect_exact();
+        self.ctx.tagged_heap.request_gc_object_counts();
+        self.ctx.gc_collect_exact_flow()?;
         crate::emacs_core::builtins_extra::builtin_garbage_collect_stats()
     }
 
@@ -10913,3 +11064,11 @@ mod arithmetic_shape_boundary_tests;
 #[cfg(test)]
 #[path = "tests/cons_tagged_displacement_test.rs"]
 mod cons_tagged_displacement_tests;
+
+// The cross-crate keyboard-macro test supplies core's canonical constructor.
+// Only this fixture is compiled for dependency test-support builds.
+#[cfg(feature = "test-support")]
+#[path = "tests/vm_kmacro_runtime_fixture.rs"]
+mod kmacro_runtime_fixture;
+#[cfg(feature = "test-support")]
+pub(crate) use kmacro_runtime_fixture::run_vm_kmacro_builtins_use_shared_runtime_state_fixture;

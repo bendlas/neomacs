@@ -17,7 +17,7 @@ use std::ffi::CString;
 #[cfg(target_vendor = "apple")]
 use std::ffi::CStr;
 use std::fs;
-use std::io::{ErrorKind, Seek, SeekFrom, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -33,12 +33,11 @@ use neovm_value::heap_types::LispString;
 
 use neovm_eval::emacs_core::eval::AutoSaveNativeWritePolicy;
 use neovm_eval::emacs_core::eval::Context;
+use neovm_eval::emacs_core::eval::ShutdownPhase;
 use neovm_value::error::{EvalResult, Flow, signal};
 use neovm_value::intern::WellKnown;
 use neovm_value::intern::{intern, resolve_sym};
-use neovm_value::value::{
-    OrderedRuntimeBindingMap, Value, ValueKind, VecLikeType, eq_value, list_to_vec,
-};
+use neovm_value::value::{Value, ValueKind, VecLikeType, eq_value, list_to_vec};
 
 // The pure file-name expansion and file-coding helpers moved to eval data
 // (stage-4 K2 oracleb batch 4); the names the remaining system callers use
@@ -47,12 +46,19 @@ pub use neovm_eval::emacs_core::eval::data::file_coding::{
     WriteCodingFallback, coding_system_value_to_name, decode_file_name_lisp,
     resolve_write_coding_system_symbol,
 };
-pub(crate) use neovm_eval::emacs_core::eval::data::file_name_expand::{
-    current_user_home_bytes, expand_file_name_with_home, expand_user_home_prefix_bytes,
-    home_env_bytes,
+pub(crate) use neovm_eval::emacs_core::eval::data::file_name_expand::current_user_home_bytes;
+pub(crate) use neovm_eval::emacs_core::eval::data::file_name_expand::expand_file_name_lisp_with_home;
+#[doc(hidden)]
+pub use neovm_eval::emacs_core::eval::data::file_name_expand::{
+    default_directory_lisp_in_state, expand_file_name_lisp, resolve_filename_lisp_for_eval,
+    resolve_filename_lisp_in_state,
 };
 pub use neovm_eval::emacs_core::eval::data::file_name_expand::{
     expand_file_name, file_name_absolute_p,
+};
+use neovm_eval::emacs_core::eval::data::file_name_expand::{
+    expand_file_name_bytes_with_home, fallback_root_default_directory, file_name_lisp_from_bytes,
+    lisp_file_name_absolute_system_p,
 };
 
 #[cfg(unix)]
@@ -62,200 +68,15 @@ pub(crate) mod directory_stream;
 // Path operations (pure, no evaluator needed)
 // ===========================================================================
 
-/// Byte-native `expand-file-name` core.
-///
-/// Operates on Emacs internal-encoding bytes so raw eight-bit file-name bytes
-/// survive byte-exactly (GNU keeps file names as Lisp strings; on Unix
-/// ENCODE_FILE / DECODE_FILE are byte-identity).  Path manipulation is
-/// ASCII-structural (`/`, `~`, `.`); non-ASCII byte8 multibyte sequences are
-/// non-special and pass through untouched.  This mirrors
-/// `expand_file_name_with_home_inner` but never round-trips through a
-/// storage-`&str`.
-fn expand_file_name_bytes_with_home(
-    name: &[u8],
-    default_dir: Option<&[u8]>,
-    home_override: Option<&[u8]>,
-    expand_default_dir: bool,
-) -> Vec<u8> {
-    #[cfg(windows)]
-    let name_normalized: Vec<u8> = name
-        .iter()
-        .map(|&b| if b == b'\\' { b'/' } else { b })
-        .collect();
-    #[cfg(windows)]
-    let name: &[u8] = &name_normalized;
-    #[cfg(windows)]
-    let default_dir_normalized: Option<Vec<u8>> = default_dir.map(|dir| {
-        dir.iter()
-            .map(|&b| if b == b'\\' { b'/' } else { b })
-            .collect()
-    });
-    #[cfg(windows)]
-    let default_dir: Option<&[u8]> = default_dir_normalized.as_deref();
-
-    // Handle ~ expansion
-    let expanded: Vec<u8> = if name.starts_with(b"~/") {
-        let mut out = Vec::new();
-        if let Some(home) = home_override {
-            out.extend_from_slice(home);
-        } else if let Some(home) = home_env_bytes() {
-            out.extend_from_slice(&home);
-        } else {
-            out.push(b'~');
-        }
-        out.extend_from_slice(&name[1..]);
-        out
-    } else if name == b"~" {
-        if let Some(home) = home_override {
-            home.to_vec()
-        } else if let Some(home) = home_env_bytes() {
-            home
-        } else {
-            name.to_vec()
-        }
-    } else if let Some((home, rest)) = expand_user_home_prefix_bytes(name) {
-        let mut out = home;
-        out.extend_from_slice(rest);
-        out
-    } else {
-        name.to_vec()
-    };
-
-    let preserve_trailing_slash = expanded.last() == Some(&b'/');
-
-    // If already absolute, just clean it up.
-    if file_name_absolute_bytes_p(&expanded) {
-        let mut cleaned = clean_path_bytes(&expanded);
-        if preserve_trailing_slash && cleaned.last() != Some(&b'/') {
-            cleaned.push(b'/');
-        }
-        return cleaned;
-    }
-
-    // Resolve relative to default_dir or cwd
-    let base: Vec<u8> = if let Some(dir) = default_dir {
-        if expand_default_dir {
-            expand_file_name_bytes_with_home(dir, None, home_override, true)
-        } else {
-            dir.to_vec()
-        }
-    } else {
-        current_dir_bytes()
-    };
-
-    if expanded.is_empty() {
-        let mut cleaned = clean_path_bytes(&base);
-        trim_trailing_slashes_except_roots_bytes(&mut cleaned);
-        return cleaned;
-    }
-
-    let joined = join_file_name_bytes(&base, &expanded);
-    let mut cleaned = clean_path_bytes(&joined);
-    if preserve_trailing_slash && cleaned.last() != Some(&b'/') {
-        cleaned.push(b'/');
-    }
-    cleaned
-}
-
-/// Raw bytes of the current working directory, byte-exact on Unix.
-fn current_dir_bytes() -> Vec<u8> {
-    match std::env::current_dir() {
-        Ok(dir) => {
-            #[cfg(unix)]
-            {
-                dir.as_os_str().as_bytes().to_vec()
-            }
-            #[cfg(not(unix))]
-            {
-                dir.to_string_lossy().into_owned().into_bytes()
-            }
-        }
-        Err(_) => b"/".to_vec(),
-    }
-}
-
-/// Byte-native twin of `join_file_name`.
-fn join_file_name_bytes(base: &[u8], name: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(base.len() + 1 + name.len());
-    out.extend_from_slice(base);
-    if base.last() != Some(&b'/') {
-        out.push(b'/');
-    }
-    out.extend_from_slice(name);
-    out
-}
-
-/// Byte-native twin of `trim_trailing_slashes_except_roots`.
-fn trim_trailing_slashes_except_roots_bytes(path: &mut Vec<u8>) {
-    while path.len() > 1
-        && path.last() == Some(&b'/')
-        && !(path.len() == 2 && path.starts_with(b"//"))
-    {
-        path.pop();
-    }
-}
-
-/// Byte-native twin of `clean_path`.  Resolves `.`/`..` as a spelling-preserving
-/// byte pass (no filesystem / symlink resolution), preserving the leading `//`
-/// root marker and the POSIX superroot spelling exactly like the `&str` version.
-fn clean_path_bytes(bytes: &[u8]) -> Vec<u8> {
-    // One byte of room for the NUL the result's Lisp string appends.
-    let mut out = Vec::with_capacity(bytes.len() + 1);
-    let mut p = 0;
-
-    while p < bytes.len() {
-        if bytes[p] != b'/' {
-            out.push(bytes[p]);
-            p += 1;
-        } else if p + 1 < bytes.len()
-            && bytes[p + 1] == b'.'
-            && (p + 2 == bytes.len() || bytes[p + 2] == b'/')
-        {
-            if out.is_empty() && p + 2 == bytes.len() {
-                out.push(b'/');
-            }
-            p += 2;
-        } else if p + 2 < bytes.len()
-            && bytes[p + 1] == b'.'
-            && bytes[p + 2] == b'.'
-            && !out.is_empty()
-            && (p + 3 == bytes.len() || bytes[p + 3] == b'/')
-        {
-            let mut previous_sep = out.len();
-            while previous_sep > 0 {
-                previous_sep -= 1;
-                if out[previous_sep] == b'/' {
-                    break;
-                }
-            }
-
-            if previous_sep == 0 && out.first() == Some(&b'/') && p + 3 == bytes.len() {
-                out.truncate(1);
-            } else {
-                out.truncate(previous_sep);
-            }
-            p += 3;
-        } else if p + 1 < bytes.len()
-            && bytes[p + 1] == b'/'
-            && (p != 0 || (p + 2 < bytes.len() && bytes[p + 2] == b'/'))
-        {
-            p += 1;
-        } else {
-            out.push(bytes[p]);
-            p += 1;
-        }
-    }
-
-    out
-}
-
 /// Convert a Lisp file-name string to an OS path at the real filesystem boundary.
 ///
 /// The implementation lives in the edit layer, which owns the value-layer
 /// string type this conversion binds; the system layer re-exports it.
 pub use neovm_edit::emacs_core::file_name::lisp_file_name_to_path_buf;
 
+#[cfg(any(test, feature = "test-support"))]
 use neovm_edit::emacs_core::edit_host::EditHost;
+#[cfg(any(test, feature = "test-support"))]
 use neovm_text::emacs_core::text_host::TextHost;
 pub use neovm_value::system_vocab::file_names::substitute_in_file_name;
 use neovm_value::system_vocab::file_names::{
@@ -391,58 +212,39 @@ fn file_truename_lisp(
 
 /// Return the directory part of FILENAME, or None if there is no directory part.
 /// Like Emacs `file-name-directory`: includes the trailing slash.
+///
+/// Test-support adapter over [`lisp_file_name_directory`], the core the
+/// `file-name-directory` builtin calls.  It exists so the moved system tests
+/// can name a production path cross-crate; it holds no file-name logic of its
+/// own (B15-1: the old &str copy was false coverage).
+#[cfg(any(test, feature = "test-support"))]
 pub fn file_name_directory(filename: &str) -> Option<String> {
-    // Emacs: if the filename ends with /, the whole thing is the directory part
-    if filename
-        .as_bytes()
-        .last()
-        .is_some_and(|&byte| file_name_directory_separator_byte(byte))
-    {
-        return if filename.is_empty() {
-            None
-        } else {
-            Some(filename.to_string())
-        };
-    }
-    // Find the last /
-    filename
-        .bytes()
-        .rposition(file_name_directory_separator_byte)
-        .map(|pos| filename[..=pos].to_string())
+    let lisp = file_name_lisp_from_bytes(filename.as_bytes().to_vec(), !filename.is_ascii());
+    lisp_file_name_directory(&lisp).map(|dir| String::from_utf8_lossy(dir.as_bytes()).into_owned())
 }
 
 /// Return the non-directory part of FILENAME.
 /// Like Emacs `file-name-nondirectory`.
+///
+/// Test-support adapter over the production
+/// [`lisp_file_name_nondirectory`] core (B15-1: no duplicated logic).
+#[cfg(any(test, feature = "test-support"))]
 pub fn file_name_nondirectory(filename: &str) -> String {
-    // Emacs: if the filename ends with /, return ""
-    if filename
-        .as_bytes()
-        .last()
-        .is_some_and(|&byte| file_name_directory_separator_byte(byte))
-    {
-        return String::new();
-    }
-    match filename
-        .bytes()
-        .rposition(file_name_directory_separator_byte)
-    {
-        Some(pos) => filename[pos + 1..].to_string(),
-        None => filename.to_string(),
-    }
+    let lisp = file_name_lisp_from_bytes(filename.as_bytes().to_vec(), !filename.is_ascii());
+    String::from_utf8_lossy(lisp_file_name_nondirectory(&lisp).as_bytes()).into_owned()
 }
 
 /// Return the extension of FILENAME.
 /// When PERIOD is nil, returns extension without the leading dot, or nil if missing.
 /// Return FILENAME as a directory name (must end in `/`).
 /// Like Emacs `file-name-as-directory`.
+///
+/// Test-support adapter over the production
+/// [`lisp_file_name_as_directory`] core (B15-1: no duplicated logic).
+#[cfg(any(test, feature = "test-support"))]
 pub fn file_name_as_directory(filename: &str) -> String {
-    if filename.is_empty() {
-        "./".to_string()
-    } else if filename.ends_with('/') {
-        filename.to_string()
-    } else {
-        format!("{filename}/")
-    }
+    let lisp = file_name_lisp_from_bytes(filename.as_bytes().to_vec(), !filename.is_ascii());
+    String::from_utf8_lossy(lisp_file_name_as_directory(&lisp).as_bytes()).into_owned()
 }
 
 /// Return directory FILENAME in file-name form (without trailing slash).
@@ -467,27 +269,29 @@ pub fn directory_file_name(filename: &str) -> String {
 /// Concatenate file name components with separator insertion between
 /// non-empty components, skipping empty components.
 /// Like Emacs `file-name-concat` after filtering nil/empty args.
+///
+/// Test-support adapter over the production [`file_name_concat_lisp`] core
+/// (B15-1: no duplicated logic).
+#[cfg(any(test, feature = "test-support"))]
 pub fn file_name_concat(parts: &[&str]) -> String {
-    let mut iter = parts.iter().copied().filter(|s| !s.is_empty());
-    let Some(first) = iter.next() else {
-        return String::new();
-    };
-
-    let mut out = first.to_string();
-    for part in iter {
-        if !out.ends_with('/') {
-            out.push('/');
-        }
-        out.push_str(part);
-    }
-    out
+    let lisp_parts: Vec<_> = parts
+        .iter()
+        .map(|part| file_name_lisp_from_bytes(part.as_bytes().to_vec(), !part.is_ascii()))
+        .collect();
+    let refs: Vec<_> = lisp_parts.iter().collect();
+    String::from_utf8_lossy(file_name_concat_lisp(&refs).as_bytes()).into_owned()
 }
 
 /// Return true if NAME is a directory name (ends with a directory separator).
+///
+/// Test-support adapter over the production `directory-name-p` builtin
+/// (B15-1: no duplicated logic).
+#[cfg(any(test, feature = "test-support"))]
 pub fn directory_name_p(name: &str) -> bool {
-    name.as_bytes()
-        .last()
-        .is_some_and(|&byte| file_name_directory_separator_byte(byte))
+    matches!(
+        builtin_directory_name_p(vec![Value::string(name)]),
+        Ok(value) if value.is_truthy()
+    )
 }
 
 fn file_name_directory_separator_byte(byte: u8) -> bool {
@@ -526,57 +330,15 @@ pub fn file_exists_p(filename: &str) -> bool {
 }
 
 /// Return true if FILENAME is readable.
+#[cfg(any(test, feature = "test-support"))]
 pub fn file_readable_p(filename: &str) -> bool {
     file_readable_path(Path::new(filename))
-}
-
-/// Return true if FILENAME is writable.
-pub fn file_writable_p(filename: &str) -> bool {
-    file_writable_path(Path::new(filename))
-}
-
-/// Return true if FILENAME is an accessible directory.
-pub fn file_accessible_directory_p(filename: &str) -> bool {
-    let path = Path::new(filename);
-    if !path.is_dir() {
-        return false;
-    }
-
-    #[cfg(unix)]
-    {
-        let Ok(c_path) = CString::new(filename) else {
-            return false;
-        };
-        let mode = libc::R_OK | libc::X_OK;
-        unsafe { libc::access(c_path.as_ptr(), mode) == 0 }
-    }
-
-    #[cfg(not(unix))]
-    {
-        return fs::read_dir(path).is_ok();
-    }
-}
-
-/// Return true if FILENAME is executable by the current process.
-pub fn file_executable_p(filename: &str) -> bool {
-    #[cfg(unix)]
-    {
-        let Ok(c_path) = CString::new(filename) else {
-            return false;
-        };
-        unsafe { libc::access(c_path.as_ptr(), libc::X_OK) == 0 }
-    }
-
-    #[cfg(not(unix))]
-    {
-        return Path::new(filename).exists();
-    }
 }
 
 /// Return true if FILENAME is currently locked by Emacs lockfiles.
 ///
 /// NeoVM currently does not implement lockfile probing, so this returns nil.
-pub fn file_locked_p(_filename: &neovm_value::heap_types::LispString) -> bool {
+pub(crate) fn file_locked_p(_filename: &neovm_value::heap_types::LispString) -> bool {
     false
 }
 
@@ -626,49 +388,37 @@ fn file_system_info_path(path: &Path) -> std::io::Result<(i64, i64, i64)> {
 }
 
 /// Return true if FILENAME is a directory.
+///
+/// Test-support adapter over the production [`file_directory_path`] core the
+/// `file-directory-p` builtin calls (B15-1: no duplicated logic).
+#[cfg(any(test, feature = "test-support"))]
 pub fn file_directory_p(filename: &str) -> bool {
-    Path::new(filename).is_dir()
+    file_directory_path(Path::new(filename))
 }
 
 /// Return true if FILENAME is a regular file.
+///
+/// Test-support adapter over the production [`file_regular_path`] core the
+/// `file-regular-p` builtin calls (B15-1: no duplicated logic).
+#[cfg(any(test, feature = "test-support"))]
 pub fn file_regular_p(filename: &str) -> bool {
-    Path::new(filename).is_file()
+    file_regular_path(Path::new(filename))
 }
 
 /// Return true if FILENAME is a symbolic link.
 /// Return true if FILENAME is a symbolic link. Used by predicates that
 /// only need a yes/no answer (e.g. internal helpers); the public
 /// `file-symlink-p` builtin returns the link target instead.
+///
+/// Test-support adapter over the production [`file_symlink_target_lisp`]
+/// core the `file-symlink-p` builtin calls (B15-1: no duplicated logic).
+#[cfg(any(test, feature = "test-support"))]
 pub fn file_symlink_p(filename: &str) -> bool {
-    match fs::symlink_metadata(filename) {
-        Ok(meta) => meta.file_type().is_symlink(),
-        Err(_) => false,
-    }
+    let lisp = file_name_lisp_from_bytes(filename.as_bytes().to_vec(), !filename.is_ascii());
+    file_symlink_target_lisp(&lisp).is_some()
 }
 
-/// Return the symbolic link target of FILENAME as a String, mirroring
-/// GNU Emacs `Ffile_symlink_p` (`fileio.c:3160`):
-///
-///   "Return non-nil if file FILENAME is the name of a symbolic link.
-///    The value is the link target, as a string.
-///    Return nil if FILENAME does not exist or is not a symbolic link,
-///    or there was trouble determining whether the file is a symbolic link.
-///    This function does not check whether the link target exists."
-///
-/// The returned target is whatever the OS `readlink` syscall produces;
-/// it may be relative.  We do NOT canonicalize it (GNU's
-/// `emacs_readlinkat` likewise does not).
-pub fn file_symlink_target(filename: &str) -> Option<String> {
-    let meta = fs::symlink_metadata(filename).ok()?;
-    if !meta.file_type().is_symlink() {
-        return None;
-    }
-    fs::read_link(filename)
-        .ok()
-        .map(|p| p.to_string_lossy().into_owned())
-}
-
-pub fn file_symlink_target_lisp(
+pub(crate) fn file_symlink_target_lisp(
     filename: &neovm_value::heap_types::LispString,
 ) -> Option<neovm_value::heap_types::LispString> {
     let path = lisp_file_name_to_path_buf(filename);
@@ -679,33 +429,6 @@ pub fn file_symlink_target_lisp(
     fs::read_link(&path)
         .ok()
         .map(|target| path_to_lisp_file_name(&target))
-}
-
-/// Return true if FILENAME is on a case-insensitive filesystem.
-pub fn file_name_case_insensitive_p(filename: &str) -> bool {
-    file_name_case_insensitive_path(Path::new(filename))
-}
-
-/// Return true if FILE1 has a newer modification time than FILE2.
-pub fn file_newer_than_file_p(file1: &str, file2: &str) -> bool {
-    let meta1 = match fs::metadata(file1) {
-        Ok(meta) => meta,
-        Err(_) => return false,
-    };
-    let meta2 = match fs::metadata(file2) {
-        Ok(meta) => meta,
-        Err(_) => return true,
-    };
-
-    let mtime1 = match meta1.modified() {
-        Ok(time) => time,
-        Err(_) => return false,
-    };
-    let mtime2 = match meta2.modified() {
-        Ok(time) => time,
-        Err(_) => return true,
-    };
-    mtime1 > mtime2
 }
 
 fn file_newer_than_file_path(file1: &Path, file2: &Path) -> bool {
@@ -733,12 +456,13 @@ fn file_newer_than_file_path(file1: &Path, file2: &Path) -> bool {
 // File I/O operations
 // ===========================================================================
 
-/// Read the contents of FILENAME as a UTF-8 string.
-pub fn read_file_contents(filename: &str) -> std::io::Result<String> {
-    fs::read_to_string(filename)
-}
-
 /// Write CONTENT to FILENAME, optionally appending.
+///
+/// Test-support adapter over the production opening/writing core
+/// [`write_bytes_to_file_with_mode`] that `write-region` uses (`write_region`
+/// calls it with its encoded bytes); the helper only skips the coding step,
+/// so it is not a parallel writer implementation (B15-1).
+#[cfg(any(test, feature = "test-support"))]
 pub fn write_string_to_file(content: &str, filename: &str, append: bool) -> std::io::Result<()> {
     let mode = if append {
         FileWriteMode::Append
@@ -774,44 +498,38 @@ enum FileWriteMode {
 /// distinct prevents the reporting path from being accidentally coupled to
 /// the buffer-visiting path.
 enum WriteRegionVisit {
-    ReportOnly(LispString),
-    Visit(LispString),
-    Quiet(LispString),
+    ReportOnly(Value),
+    Visit(Value),
+    Quiet(Value),
 }
 
 impl WriteRegionVisit {
-    fn from_lisp(
-        eval: &mut Context,
-        argument: Value,
-        output_file: &LispString,
-    ) -> Result<Self, Flow> {
+    fn from_lisp(eval: &mut Context, argument: Value, output_file: Value) -> Result<Self, Flow> {
         Ok(if argument.is_t() {
-            Self::Visit(output_file.clone())
+            Self::Visit(output_file)
         } else if argument.is_string() {
-            // GNU expands a string VISIT before handler dispatch and before
-            // selecting the default lock name, just as it expands FILENAME.
+            // Keep the actual canonical result, including its identity, for
+            // the default lock name and visiting-state completion.
             let expanded = builtin_expand_file_name(eval, vec![argument, Value::NIL])?;
             eval.push_specpdl_root(expanded);
-            let visited =
-                resolve_filename_lisp_for_eval(eval, &expect_lisp_string_strict(&expanded)?);
-            root_native_string_properties(eval, &visited);
-            Self::Visit(visited)
+            let _ = eval.expect_lisp_string(expanded)?;
+            Self::Visit(expanded)
         } else if argument.is_nil() {
-            Self::ReportOnly(output_file.clone())
+            Self::ReportOnly(output_file)
         } else {
-            Self::Quiet(output_file.clone())
+            Self::Quiet(output_file)
         })
     }
 
-    pub fn file_name(&self) -> &LispString {
+    pub fn file_name(&self) -> Value {
         match self {
-            Self::ReportOnly(file) | Self::Visit(file) | Self::Quiet(file) => file,
+            Self::ReportOnly(file) | Self::Visit(file) | Self::Quiet(file) => *file,
         }
     }
 
-    fn visited_file(&self) -> Option<&LispString> {
+    fn visited_file(&self) -> Option<Value> {
         match self {
-            Self::Visit(file) => Some(file),
+            Self::Visit(file) => Some(*file),
             Self::ReportOnly(_) | Self::Quiet(_) => None,
         }
     }
@@ -1139,20 +857,12 @@ fn directory_files_with_decoder(
     Ok(result)
 }
 
-/// Create directory DIR.  If PARENTS is true, create parent directories as needed.
-pub fn make_directory(dir: &str, parents: bool) -> std::io::Result<()> {
-    if parents {
-        fs::create_dir_all(dir)
-    } else {
-        fs::create_dir(dir)
-    }
-}
-
 // ===========================================================================
 // File management
 // ===========================================================================
 
 /// Delete FILENAME.
+#[cfg(any(test, feature = "test-support"))]
 pub fn delete_file(filename: &str) -> std::io::Result<()> {
     unlink_file_path(Path::new(filename))
 }
@@ -1162,7 +872,8 @@ pub fn delete_file(filename: &str) -> std::io::Result<()> {
 /// Windows needs an explicit policy boundary because Rust's standard-library
 /// deletion intentionally bypasses the read-only attribute, whereas GNU
 /// clears that attribute first and exposes the change to file notifications.
-fn unlink_file_path(path: &Path) -> std::io::Result<()> {
+#[doc(hidden)]
+pub fn unlink_file_path(path: &Path) -> std::io::Result<()> {
     std::cfg_select! {
         windows => crate::emacs_core::w32::filesystem::unlink(path),
         _ => fs::remove_file(path),
@@ -1170,6 +881,7 @@ fn unlink_file_path(path: &Path) -> std::io::Result<()> {
 }
 
 /// Rename file FROM to TO.
+#[cfg(any(test, feature = "test-support"))]
 pub fn rename_file(from: &str, to: &str) -> std::io::Result<()> {
     rename_path_with_cross_device_fallback(Path::new(from), Path::new(to), true, |from, to| {
         fs::rename(from, to)
@@ -1293,11 +1005,6 @@ pub fn copy_file(from: &str, to: &str) -> std::io::Result<()> {
     fs::copy(from, to).map(|_| ())
 }
 
-/// Create an additional name (hard link) from OLDNAME to NEWNAME.
-pub fn add_name_to_file(oldname: &str, newname: &str) -> std::io::Result<()> {
-    fs::hard_link(oldname, newname)
-}
-
 // ===========================================================================
 // File attributes
 // ===========================================================================
@@ -1384,23 +1091,8 @@ fn expect_lisp_filename_string_strict(
     Ok(string)
 }
 
-fn file_name_lisp_from_bytes(
-    bytes: Vec<u8>,
-    multibyte: bool,
-) -> neovm_value::heap_types::LispString {
-    if multibyte {
-        neovm_value::heap_types::LispString::from_emacs_bytes(bytes)
-    } else {
-        neovm_value::heap_types::LispString::from_unibyte(bytes)
-    }
-}
-
 fn empty_file_name_lisp_string() -> neovm_value::heap_types::LispString {
     neovm_value::heap_types::LispString::from_unibyte(Vec::new())
-}
-
-fn fallback_root_default_directory() -> neovm_value::heap_types::LispString {
-    neovm_value::heap_types::LispString::from_utf8("/")
 }
 
 fn invalid_file_name_handler_result() -> Flow {
@@ -1426,24 +1118,6 @@ fn file_name_handler_string_or_error(result: Value) -> EvalResult {
     } else {
         Err(invalid_file_name_handler_result())
     }
-}
-
-fn expand_file_name_result_multibyte(
-    name: &neovm_value::heap_types::LispString,
-    default_directory: &neovm_value::heap_types::LispString,
-) -> bool {
-    let mut multibyte = name.is_multibyte();
-    let defdir_multibyte = default_directory.is_multibyte();
-    if multibyte != defdir_multibyte {
-        if multibyte {
-            if name.is_ascii() || !default_directory.is_ascii() {
-                multibyte = false;
-            }
-        } else if name.is_ascii() {
-            multibyte = true;
-        }
-    }
-    multibyte
 }
 
 fn file_name_concat_result_multibyte(parts: &[&neovm_value::heap_types::LispString]) -> bool {
@@ -1531,7 +1205,10 @@ fn lisp_file_name_normalize_directory_separators(
     filename: &neovm_value::heap_types::LispString,
 ) -> neovm_value::heap_types::LispString {
     if !filename.as_bytes().contains(&b'\\') {
-        return filename.clone();
+        // GNU's Ffile_name_directory always builds a fresh string
+        // (`make_specified_string`), so text properties on the input never
+        // reach the result. A clone would carry them.
+        return file_name_lisp_from_bytes(filename.as_bytes().to_vec(), filename.is_multibyte());
     }
     let mut bytes = filename.as_bytes().to_vec();
     for byte in &mut bytes {
@@ -1546,7 +1223,9 @@ fn lisp_file_name_normalize_directory_separators(
 fn lisp_file_name_normalize_directory_separators(
     filename: &neovm_value::heap_types::LispString,
 ) -> neovm_value::heap_types::LispString {
-    filename.clone()
+    // Ffile_name_directory allocates (`make_specified_string`); do not leak
+    // the input's text properties through a clone.
+    file_name_lisp_from_bytes(filename.as_bytes().to_vec(), filename.is_multibyte())
 }
 
 fn lisp_file_name_nondirectory(
@@ -1564,7 +1243,11 @@ fn lisp_file_name_nondirectory(
         .rposition(|&byte| file_name_directory_separator_byte(byte))
     {
         Some(pos) => file_name_lisp_from_bytes(bytes[pos + 1..].to_vec(), filename.is_multibyte()),
-        None => filename.clone(),
+        // GNU's Ffile_name_nondirectory returns `make_specified_string`,
+        // a fresh property-free string even when there is no separator.
+        // `filename.clone()` would carry the input's text properties (the
+        // company-c-headers `directory` property leak).
+        None => file_name_lisp_from_bytes(bytes.to_vec(), filename.is_multibyte()),
     }
 }
 
@@ -1575,7 +1258,9 @@ fn lisp_file_name_as_directory(
         return file_name_lisp_from_bytes(b"./".to_vec(), filename.is_multibyte());
     }
     if filename.as_bytes().ends_with(b"/") {
-        return filename.clone();
+        // Ffile_name_as_directory allocates; text properties on the input
+        // must not reach the result.
+        return file_name_lisp_from_bytes(filename.as_bytes().to_vec(), filename.is_multibyte());
     }
     let mut bytes = filename.as_bytes().to_vec();
     bytes.push(b'/');
@@ -1588,7 +1273,8 @@ fn lisp_directory_file_name(
 ) -> neovm_value::heap_types::LispString {
     let bytes = filename.as_bytes();
     if bytes.is_empty() {
-        return filename.clone();
+        // Fdirectory_file_name allocates a fresh string.
+        return file_name_lisp_from_bytes(Vec::new(), filename.is_multibyte());
     }
     #[cfg(windows)]
     if matches!(bytes, [drive, b':', b'/', rest @ ..]
@@ -1598,7 +1284,9 @@ fn lisp_directory_file_name(
     }
     if bytes.iter().all(|&byte| byte == b'/') {
         return if bytes.len() == 2 {
-            filename.clone()
+            // Fdirectory_file_name allocates; "//" stays "//" but without
+            // the input's text properties.
+            file_name_lisp_from_bytes(bytes.to_vec(), filename.is_multibyte())
         } else {
             file_name_lisp_from_bytes(vec![b'/'], filename.is_multibyte())
         };
@@ -1608,44 +1296,6 @@ fn lisp_directory_file_name(
         .rposition(|&byte| byte != b'/')
         .map_or(0, |pos| pos + 1);
     file_name_lisp_from_bytes(bytes[..trimmed_len].to_vec(), filename.is_multibyte())
-}
-
-#[doc(hidden)]
-pub fn expand_file_name_lisp(
-    name: &neovm_value::heap_types::LispString,
-    default_directory: Option<&neovm_value::heap_types::LispString>,
-) -> neovm_value::heap_types::LispString {
-    expand_file_name_lisp_with_home(name, default_directory, None)
-}
-
-/// Byte-faithful file-name expansion with an explicit HOME snapshot.
-///
-/// Process executable lookup uses this form because GNU `openp` expands every
-/// search candidate through `Fexpand_file_name`, whose `~` resolution observes
-/// the dynamically bound Lisp `process-environment`, not Rust's host
-/// environment.  Keeping HOME explicit also prevents callers from growing
-/// their own partial tilde-expansion rules.
-pub(crate) fn expand_file_name_lisp_with_home(
-    name: &neovm_value::heap_types::LispString,
-    default_directory: Option<&neovm_value::heap_types::LispString>,
-    home_directory: Option<&[u8]>,
-) -> neovm_value::heap_types::LispString {
-    let default_directory = default_directory
-        .cloned()
-        .unwrap_or_else(fallback_root_default_directory);
-    // Operate on the Emacs-internal-encoding bytes, like the rest of the
-    // `_lisp` file-name family, so raw eight-bit file-name bytes round-trip
-    // byte-exactly (no storage-String detour).
-    let result = expand_file_name_bytes_with_home(
-        name.as_bytes(),
-        Some(default_directory.as_bytes()),
-        home_directory,
-        true,
-    );
-    file_name_lisp_from_bytes(
-        result,
-        expand_file_name_result_multibyte(name, &default_directory),
-    )
 }
 
 /// HOME for `expand-file-name`, as Emacs-internal-encoding bytes to feed the
@@ -1664,23 +1314,6 @@ pub(crate) fn home_directory_for_expand_file_name(eval: &Context) -> Option<Vec<
         return Some(home.as_bytes().to_vec());
     }
     current_user_home_bytes()
-}
-
-#[cfg(windows)]
-fn lisp_file_name_absolute_system_p(filename: &neovm_value::heap_types::LispString) -> bool {
-    let bytes = filename.as_bytes();
-    // A tilde-prefixed name is "absolute" per `file-name-absolute-p` but still
-    // needs ~-expansion (cf. GNU `file_name_absolute_no_tilde_p`). If we treat it
-    // as already-resolved, `resolve_filename_lisp_in_state` returns `~` verbatim,
-    // so e.g. `directory-files "~"` (startup.el's init-file probe) opens a literal
-    // "~" and fails with "Opening directory ~". Exclude tilde, matching the Unix
-    // branch (which only treats a leading `/` as system-absolute).
-    bytes.first() != Some(&b'~') && file_name_absolute_bytes_p(bytes)
-}
-
-#[cfg(not(windows))]
-fn lisp_file_name_absolute_system_p(filename: &neovm_value::heap_types::LispString) -> bool {
-    filename.as_bytes().first() == Some(&b'/')
 }
 
 #[allow(dead_code)] // grandfathered when dead_code lint was enabled; delete or wire up
@@ -2117,6 +1750,41 @@ fn make_temp_name_suffix() -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+// GNU fileio.c:1301-1371 returns the current working NAME only when the
+// absolute spelling needs no normalization. Equal output bytes do not imply
+// this path: Unix /.. is normalized into a fresh string with the same bytes.
+fn expand_file_name_can_return_working_name(bytes: &[u8]) -> bool {
+    #[cfg(windows)]
+    {
+        // DOS_NT additionally handles drive/UNC, /: escape, separator and
+        // downcase rules. Keep the existing allocating Windows native path;
+        // a Unix spelling predicate cannot establish its identity contract.
+        let _ = bytes;
+        false
+    }
+    #[cfg(not(windows))]
+    {
+        if bytes.first() != Some(&b'/') {
+            return false;
+        }
+        for (index, byte) in bytes.iter().enumerate() {
+            if *byte != b'/' {
+                continue;
+            }
+            let rest = &bytes[index + 1..];
+            if rest == b"."
+                || rest.starts_with(b"./")
+                || rest == b".."
+                || rest.starts_with(b"../")
+                || (rest.first() == Some(&b'/') && (index != 0 || rest.get(1) == Some(&b'/')))
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 /// `(expand-file-name NAME &optional DEFAULT-DIRECTORY)` — falls back
 /// to dynamic `default-directory` when DEFAULT-DIRECTORY is omitted
 /// or nil.
@@ -2132,80 +1800,163 @@ pub fn builtin_expand_file_name(eval: &mut Context, args: Vec<Value>) -> EvalRes
             ],
         ));
     }
-    let name_lisp = expect_lisp_filename_string_strict(&args[0])?;
-    let default_arg = args.get(1).copied().unwrap_or(Value::NIL);
-    let operation = Value::symbol("expand-file-name");
-    let name_handler = find_file_name_handler_lisp_for_eval(eval, &name_lisp, operation);
-    if !name_handler.is_nil() {
-        let result = eval.funcall_general(
-            name_handler,
-            vec![operation, Value::heap_string(name_lisp), default_arg],
-        )?;
-        return file_name_handler_string_or_error(result);
-    }
+    let mut roots = NativeFileRoots::enter(eval);
+    let result = {
+        let eval = roots.context();
+        (|| {
+            let mut name = args[0];
+            let default_arg = args.get(1).copied().unwrap_or(Value::NIL);
+            eval.push_specpdl_root(name);
+            eval.push_specpdl_root(default_arg);
+            // GNU checks the original input before any handler. A handler's
+            // returned string is type-checked, not revalidated as an input.
+            expect_lisp_filename_string_strict(&name)?;
+            let operation = Value::symbol("expand-file-name");
+            eval.push_specpdl_root(operation);
+            let name_handler = {
+                let string = eval.expect_lisp_string(name)?;
+                find_file_name_handler_lisp_for_eval(eval, string, operation)
+            };
+            if !name_handler.is_nil() {
+                eval.push_specpdl_root(name_handler);
+                let result =
+                    eval.funcall_general(name_handler, vec![operation, name, default_arg])?;
+                return file_name_handler_string_or_error(result);
+            }
 
-    let default_dir_value = if let Some(arg) = args.get(1) {
-        match arg.kind() {
-            ValueKind::Nil => implicit_default_directory_value_for_expand_file_name(eval)?,
-            ValueKind::String => *arg,
-            _ => Value::heap_string(fallback_root_default_directory()),
-        }
-    } else {
-        implicit_default_directory_value_for_expand_file_name(eval)?
+            let mut default_dir = if default_arg.is_nil() {
+                implicit_default_directory_value_for_expand_file_name(eval)?
+            } else if default_arg.is_string() {
+                default_arg
+            } else {
+                Value::heap_string(fallback_root_default_directory())
+            };
+            eval.push_specpdl_root(default_dir);
+            expect_lisp_filename_string_strict(&default_dir)?;
+            // GNU's recursion guard compares the selected objects, not their
+            // contents. Keep both Values alive if default expansion calls Lisp.
+            let default_dir_eq_name = eq_value(&default_dir, &name);
+            let default_handler = {
+                let string = eval.expect_lisp_string(default_dir)?;
+                find_file_name_handler_lisp_for_eval(eval, string, operation)
+            };
+            if !default_handler.is_nil() {
+                eval.push_specpdl_root(default_handler);
+                let result =
+                    eval.funcall_general(default_handler, vec![operation, name, default_dir])?;
+                return file_name_handler_string_or_error(result);
+            }
+
+            let default_dir_is_absolute = {
+                let string = eval.expect_lisp_string(default_dir)?;
+                lisp_file_name_absolute_system_p(string)
+            };
+            if !default_dir_is_absolute && !default_dir_eq_name {
+                default_dir = builtin_expand_file_name(eval, vec![default_dir, Value::NIL])?;
+                eval.push_specpdl_root(default_dir);
+                expect_lisp_filename_string_strict(&default_dir)?;
+                let default_handler = {
+                    let string = eval.expect_lisp_string(default_dir)?;
+                    find_file_name_handler_lisp_for_eval(eval, string, operation)
+                };
+                if !default_handler.is_nil() {
+                    eval.push_specpdl_root(default_handler);
+                    let result =
+                        eval.funcall_general(default_handler, vec![operation, name, default_dir])?;
+                    return file_name_handler_string_or_error(result);
+                }
+            }
+
+            // GNU harmonizes storage kinds only after all directory/handler
+            // phases. Re-read live Values: a recursive default handler may
+            // have changed NAME since the original input check.
+            let (name_multibyte, name_ascii, directory_multibyte, directory_ascii) = {
+                let name_string = eval.expect_lisp_string(name)?;
+                let directory_string = eval.expect_lisp_string(default_dir)?;
+                (
+                    name_string.is_multibyte(),
+                    name_string.is_ascii(),
+                    directory_string.is_multibyte(),
+                    directory_string.is_ascii(),
+                )
+            };
+            if name_multibyte != directory_multibyte {
+                if name_multibyte {
+                    if name_ascii || !directory_ascii {
+                        let bytes = eval.expect_lisp_string(name)?.as_bytes().to_vec();
+                        name = Value::heap_string(file_name_lisp_from_bytes(bytes, false));
+                        eval.push_specpdl_root(name);
+                    } else {
+                        let bytes = eval.expect_lisp_string(default_dir)?.as_bytes().to_vec();
+                        default_dir = Value::heap_string(file_name_lisp_from_bytes(bytes, true));
+                        eval.push_specpdl_root(default_dir);
+                    }
+                } else if name_ascii {
+                    let bytes = eval.expect_lisp_string(name)?.as_bytes().to_vec();
+                    name = Value::heap_string(file_name_lisp_from_bytes(bytes, true));
+                    eval.push_specpdl_root(name);
+                } else {
+                    let bytes = eval.expect_lisp_string(default_dir)?.as_bytes().to_vec();
+                    default_dir = Value::heap_string(file_name_lisp_from_bytes(bytes, false));
+                    eval.push_specpdl_root(default_dir);
+                }
+            }
+
+            let (bytes, multibyte) = {
+                let name_string = eval.expect_lisp_string(name)?;
+                let directory_string = eval.expect_lisp_string(default_dir)?;
+                // The input was checked before callbacks. GNU's native scan
+                // stops at a NUL that later callback mutation may introduce;
+                // a fast return still preserves the complete working object.
+                let name_bytes = name_string
+                    .as_bytes()
+                    .split(|byte| *byte == 0)
+                    .next()
+                    .unwrap_or_default();
+                if expand_file_name_can_return_working_name(name_bytes) {
+                    return Ok(name);
+                }
+                let home_dir = home_directory_for_expand_file_name(eval);
+                (
+                    expand_file_name_bytes_with_home(
+                        name_bytes,
+                        Some(directory_string.as_bytes()),
+                        home_dir.as_deref(),
+                        false,
+                    ),
+                    name_string.is_multibyte(),
+                )
+            };
+            let result = Value::heap_string(file_name_lisp_from_bytes(bytes, multibyte));
+            eval.push_specpdl_root(result);
+            #[cfg(not(windows))]
+            {
+                // A newly canonical spelling can acquire a handler even
+                // though NAME and its default directory had none. Windows
+                // retains its old allocating path until its distinct native
+                // fast-return conditions and this dispatch are ported together.
+                let result_handler = {
+                    let string = eval.expect_lisp_string(result)?;
+                    find_file_name_handler_lisp_for_eval(eval, string, operation)
+                };
+                if !result_handler.is_nil() {
+                    eval.push_specpdl_root(result_handler);
+                    let handled =
+                        eval.funcall_general(result_handler, vec![operation, result, default_dir])?;
+                    return file_name_handler_string_or_error(handled);
+                }
+            }
+            Ok(result)
+        })()
     };
-    let default_dir_lisp = expect_lisp_filename_string_strict(&default_dir_value)?;
-    // GNU's `Fexpand_file_name` guards this recursion with object identity.
-    // The allocator canonicalizes empty strings per storage kind just like GNU,
-    // so the ordinary `eq` operation covers the empty-name case too.
-    let default_dir_eq_name = eq_value(&default_dir_value, &args[0]);
-    let default_handler = find_file_name_handler_lisp_for_eval(eval, &default_dir_lisp, operation);
-    if !default_handler.is_nil() {
-        let result = eval.funcall_general(
-            default_handler,
-            vec![operation, Value::heap_string(name_lisp), default_dir_value],
-        )?;
-        return file_name_handler_string_or_error(result);
-    }
-
-    let default_dir_lisp =
-        if !lisp_file_name_absolute_system_p(&default_dir_lisp) && !default_dir_eq_name {
-            let expanded = builtin_expand_file_name(eval, vec![default_dir_value, Value::NIL])?;
-            expect_lisp_filename_string_strict(&expanded)?
-        } else {
-            default_dir_lisp
-        };
-    let default_handler = find_file_name_handler_lisp_for_eval(eval, &default_dir_lisp, operation);
-    if !default_handler.is_nil() {
-        let result = eval.funcall_general(
-            default_handler,
-            vec![
-                operation,
-                Value::heap_string(name_lisp),
-                Value::heap_string(default_dir_lisp),
-            ],
-        )?;
-        return file_name_handler_string_or_error(result);
-    }
-
-    let home_dir = home_directory_for_expand_file_name(eval);
-    // Expand on Emacs-internal-encoding bytes so raw eight-bit file-name bytes
-    // survive byte-exactly (no storage-String round-trip).
-    let result = expand_file_name_bytes_with_home(
-        name_lisp.as_bytes(),
-        Some(default_dir_lisp.as_bytes()),
-        home_dir.as_deref(),
-        false,
-    );
-    let result_multibyte = expand_file_name_result_multibyte(&name_lisp, &default_dir_lisp);
-    Ok(Value::heap_string(file_name_lisp_from_bytes(
-        result,
-        result_multibyte,
-    )))
+    drop(roots);
+    result
 }
 
 /// (make-temp-name PREFIX) -> string
 #[doc(hidden)]
-pub fn builtin_make_temp_name(
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn builtin_make_temp_name(
     eval: &neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -2223,7 +1974,7 @@ pub fn builtin_make_temp_name(
 
 /// (next-read-file-uses-dialog-p) -> nil
 #[doc(hidden)]
-pub fn builtin_next_read_file_uses_dialog_p(args: Vec<Value>) -> EvalResult {
+pub(crate) fn builtin_next_read_file_uses_dialog_p(args: Vec<Value>) -> EvalResult {
     expect_args("next-read-file-uses-dialog-p", &args, 0)?;
     Ok(Value::NIL)
 }
@@ -2237,7 +1988,7 @@ pub(crate) fn builtin_unhandled_file_name_directory(args: Vec<Value>) -> EvalRes
 
 /// (unhandled-file-name-directory FILENAME) -> directory string
 #[doc(hidden)]
-pub fn builtin_unhandled_file_name_directory_eval(
+pub(crate) fn builtin_unhandled_file_name_directory_eval(
     eval: &mut Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -2357,7 +2108,8 @@ pub(crate) fn builtin_file_truename(eval: &mut Context, args: Vec<Value>) -> Eva
 
 /// (file-name-directory FILENAME) -> string or nil
 #[doc(hidden)]
-pub fn builtin_file_name_directory(eval: &mut Context, args: Vec<Value>) -> EvalResult {
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn builtin_file_name_directory(eval: &mut Context, args: Vec<Value>) -> EvalResult {
     if let Some(result) = dispatch_file_handler(eval, "file-name-directory", &args)? {
         return Ok(file_name_handler_string_or_nil(result));
     }
@@ -2371,7 +2123,8 @@ pub fn builtin_file_name_directory(eval: &mut Context, args: Vec<Value>) -> Eval
 
 /// (file-name-nondirectory FILENAME) -> string
 #[doc(hidden)]
-pub fn builtin_file_name_nondirectory(eval: &mut Context, args: Vec<Value>) -> EvalResult {
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn builtin_file_name_nondirectory(eval: &mut Context, args: Vec<Value>) -> EvalResult {
     if let Some(result) = dispatch_file_handler(eval, "file-name-nondirectory", &args)? {
         return file_name_handler_string_or_error(result);
     }
@@ -2382,7 +2135,8 @@ pub fn builtin_file_name_nondirectory(eval: &mut Context, args: Vec<Value>) -> E
 
 /// (file-name-as-directory FILENAME) -> string
 #[doc(hidden)]
-pub fn builtin_file_name_as_directory(eval: &mut Context, args: Vec<Value>) -> EvalResult {
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn builtin_file_name_as_directory(eval: &mut Context, args: Vec<Value>) -> EvalResult {
     if let Some(result) = dispatch_file_handler(eval, "file-name-as-directory", &args)? {
         return file_name_handler_string_or_error(result);
     }
@@ -2404,7 +2158,8 @@ pub fn builtin_directory_file_name(eval: &mut Context, args: Vec<Value>) -> Eval
 
 /// (file-name-concat DIRECTORY &rest COMPONENTS) -> string
 #[doc(hidden)]
-pub fn builtin_file_name_concat(args: Vec<Value>) -> EvalResult {
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn builtin_file_name_concat(args: Vec<Value>) -> EvalResult {
     expect_min_args("file-name-concat", &args, 1)?;
 
     let mut parts: Vec<neovm_value::heap_types::LispString> = Vec::new();
@@ -2435,7 +2190,8 @@ pub fn builtin_file_name_concat(args: Vec<Value>) -> EvalResult {
 
 /// (file-name-absolute-p FILENAME) -> t or nil
 #[doc(hidden)]
-pub fn builtin_file_name_absolute_p(args: Vec<Value>) -> EvalResult {
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn builtin_file_name_absolute_p(args: Vec<Value>) -> EvalResult {
     expect_args("file-name-absolute-p", &args, 1)?;
     let filename = expect_lisp_string_strict(&args[0])?;
     Ok(Value::bool_val(file_name_absolute_bytes_p(
@@ -2445,7 +2201,8 @@ pub fn builtin_file_name_absolute_p(args: Vec<Value>) -> EvalResult {
 
 /// (directory-name-p NAME) -> t or nil
 #[doc(hidden)]
-pub fn builtin_directory_name_p(args: Vec<Value>) -> EvalResult {
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn builtin_directory_name_p(args: Vec<Value>) -> EvalResult {
     expect_args("directory-name-p", &args, 1)?;
     let name = expect_lisp_string_strict(&args[0])?;
     Ok(Value::bool_val(name.as_bytes().last().is_some_and(
@@ -2455,7 +2212,8 @@ pub fn builtin_directory_name_p(args: Vec<Value>) -> EvalResult {
 
 /// (substitute-in-file-name FILENAME) -> string
 #[doc(hidden)]
-pub fn builtin_substitute_in_file_name(eval: &mut Context, args: Vec<Value>) -> EvalResult {
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn builtin_substitute_in_file_name(eval: &mut Context, args: Vec<Value>) -> EvalResult {
     expect_args("substitute-in-file-name", &args, 1)?;
     let filename = expect_lisp_string_strict(&args[0])?;
 
@@ -2492,21 +2250,6 @@ pub fn builtin_substitute_in_file_name(eval: &mut Context, args: Vec<Value>) -> 
     } else {
         Ok(result)
     }
-}
-
-/// GNU's `BVAR (current_buffer, directory)` -- `default-directory` is
-/// `DEFVAR_PER_BUFFER` (`src/buffer.c:5392`), so there is no global to fall
-/// back to. The obarray fallback this used to end with could never fire: the
-/// name is installed as a `LispFwdType::BufferObj` forwarder, whose buffer-less
-/// `load()` is `None` by construction. Ledger 196.
-#[doc(hidden)]
-pub fn default_directory_lisp_in_state(
-    vars: VariableView<'_>,
-    _dynamic: &[OrderedRuntimeBindingMap],
-    buffers: &neovm_edit::buffer::BufferManager,
-) -> Option<neovm_value::heap_types::LispString> {
-    vars.value_in_buffer_by_name(buffers.current_buffer(), "default-directory")
-        .and_then(|val| val.as_lisp_string().cloned())
 }
 
 #[allow(dead_code)] // grandfathered when dead_code lint was enabled; delete or wire up
@@ -2548,29 +2291,6 @@ fn implicit_default_directory_value_for_expand_file_name(eval: &mut Context) -> 
     let absdir = invocation_directory_absolute_value_for_eval(eval)
         .unwrap_or_else(|| Value::heap_string(fallback_root_default_directory()));
     builtin_expand_file_name(eval, vec![value, absdir])
-}
-
-#[doc(hidden)]
-pub fn resolve_filename_lisp_in_state(
-    vars: VariableView<'_>,
-    dynamic: &[OrderedRuntimeBindingMap],
-    buffers: &neovm_edit::buffer::BufferManager,
-    filename: &neovm_value::heap_types::LispString,
-) -> neovm_value::heap_types::LispString {
-    if lisp_file_name_absolute_system_p(filename) {
-        return filename.clone();
-    }
-    let default_dir = default_directory_lisp_in_state(vars, dynamic, buffers)
-        .unwrap_or_else(fallback_root_default_directory);
-    expand_file_name_lisp(filename, Some(&default_dir))
-}
-
-#[doc(hidden)]
-pub fn resolve_filename_lisp_for_eval(
-    eval: &Context,
-    filename: &neovm_value::heap_types::LispString,
-) -> neovm_value::heap_types::LispString {
-    resolve_filename_lisp_in_state(eval.variables(), &[], &eval.edit.buffers, filename)
 }
 
 #[cfg_attr(feature = "test-support", visibility::make(pub))]
@@ -2789,7 +2509,7 @@ fn maybe_dispatch_resolved_file_handler(
     second_lookup: Option<&neovm_value::heap_types::LispString>,
     mut call_args: Vec<Value>,
 ) -> Result<Option<Value>, Flow> {
-    let operation_sym = Value::symbol(operation_name);
+    let operation_sym = Value::from_sym_id(intern(operation_name));
     if let Some(first) = first_lookup {
         let handler = find_file_name_handler_lisp_for_eval(eval, first, operation_sym);
         if !handler.is_nil() {
@@ -3227,9 +2947,8 @@ fn set_file_times_path(
     }
 }
 
-#[allow(dead_code)] // grandfathered when dead_code lint was enabled; delete or wire up
-#[cfg_attr(feature = "test-support", visibility::make(pub))]
-fn delete_file_compat(filename: &str) -> Result<(), Flow> {
+#[cfg(feature = "test-support")]
+pub fn delete_file_compat(filename: &str) -> Result<(), Flow> {
     match delete_file(filename) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
@@ -3247,7 +2966,8 @@ fn delete_file_compat_path(path: &Path, path_value: Value) -> Result<(), Flow> {
 
 /// `(access-file FILENAME STRING)`
 #[doc(hidden)]
-pub fn builtin_access_file(eval: &mut Context, args: Vec<Value>) -> EvalResult {
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn builtin_access_file(eval: &mut Context, args: Vec<Value>) -> EvalResult {
     expect_args("access-file", &args, 2)?;
     expect_lisp_string_strict(&args[0])?;
     let expanded = builtin_expand_file_name(eval, vec![args[0], Value::NIL])?;
@@ -3289,7 +3009,8 @@ pub fn builtin_file_exists_p(eval: &mut Context, args: Vec<Value>) -> EvalResult
 /// `(file-readable-p FILENAME)` — resolves FILENAME against
 /// dynamic/default `default-directory`.
 #[doc(hidden)]
-pub fn builtin_file_readable_p(eval: &mut Context, args: Vec<Value>) -> EvalResult {
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn builtin_file_readable_p(eval: &mut Context, args: Vec<Value>) -> EvalResult {
     expect_args("file-readable-p", &args, 1)?;
     let filename = expect_lisp_string_strict(&args[0])?;
     let filename = expand_file_name_lisp_for_file_predicate(eval, &filename)?;
@@ -3303,7 +3024,8 @@ pub fn builtin_file_readable_p(eval: &mut Context, args: Vec<Value>) -> EvalResu
 
 /// `(file-writable-p FILENAME)`
 #[doc(hidden)]
-pub fn builtin_file_writable_p(eval: &mut Context, args: Vec<Value>) -> EvalResult {
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn builtin_file_writable_p(eval: &mut Context, args: Vec<Value>) -> EvalResult {
     expect_args("file-writable-p", &args, 1)?;
     let filename = expect_lisp_string_strict(&args[0])?;
     let filename = expand_file_name_lisp_for_file_predicate(eval, &filename)?;
@@ -3317,7 +3039,11 @@ pub fn builtin_file_writable_p(eval: &mut Context, args: Vec<Value>) -> EvalResu
 
 /// `(file-accessible-directory-p FILENAME)`
 #[doc(hidden)]
-pub fn builtin_file_accessible_directory_p(eval: &mut Context, args: Vec<Value>) -> EvalResult {
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn builtin_file_accessible_directory_p(
+    eval: &mut Context,
+    args: Vec<Value>,
+) -> EvalResult {
     expect_args("file-accessible-directory-p", &args, 1)?;
     let filename = expect_lisp_string_strict(&args[0])?;
     let filename = expand_file_name_lisp_for_file_predicate(eval, &filename)?;
@@ -3333,7 +3059,8 @@ pub fn builtin_file_accessible_directory_p(eval: &mut Context, args: Vec<Value>)
 
 /// `(file-executable-p FILENAME)`
 #[doc(hidden)]
-pub fn builtin_file_executable_p(eval: &mut Context, args: Vec<Value>) -> EvalResult {
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn builtin_file_executable_p(eval: &mut Context, args: Vec<Value>) -> EvalResult {
     expect_args("file-executable-p", &args, 1)?;
     let filename = expect_lisp_string_strict(&args[0])?;
     let filename = expand_file_name_lisp_for_file_predicate(eval, &filename)?;
@@ -3374,7 +3101,7 @@ const ACL_SUPPORT: AclSupport = if cfg!(target_vendor = "apple") {
 /// signals `wrong-type-argument`), dispatches the file-name handler, then asks
 /// the C library for the extended ACL and returns its textual form.
 #[doc(hidden)]
-pub fn builtin_file_acl(eval: &mut Context, args: Vec<Value>) -> EvalResult {
+pub(crate) fn builtin_file_acl(eval: &mut Context, args: Vec<Value>) -> EvalResult {
     expect_args("file-acl", &args, 1)?;
     if ACL_SUPPORT == AclSupport::Absent {
         return Ok(Value::NIL);
@@ -3393,7 +3120,7 @@ pub fn builtin_file_acl(eval: &mut Context, args: Vec<Value>) -> EvalResult {
 /// expands FILENAME (type-checking it), dispatches the handler, then converts
 /// ACL-STRING to an ACL and applies it.
 #[doc(hidden)]
-pub fn builtin_set_file_acl(eval: &mut Context, args: Vec<Value>) -> EvalResult {
+pub(crate) fn builtin_set_file_acl(eval: &mut Context, args: Vec<Value>) -> EvalResult {
     expect_args("set-file-acl", &args, 2)?;
     if ACL_SUPPORT == AclSupport::Absent {
         return Ok(Value::NIL);
@@ -3573,7 +3300,7 @@ mod apple_acl {
 /// `(file-locked-p FILENAME)`
 #[allow(dead_code)] // grandfathered when dead_code lint was enabled; delete or wire up
 #[doc(hidden)]
-pub fn builtin_file_locked_p(eval: &mut Context, args: Vec<Value>) -> EvalResult {
+pub(crate) fn builtin_file_locked_p(eval: &mut Context, args: Vec<Value>) -> EvalResult {
     if let Some(result) = dispatch_file_handler(eval, "file-locked-p", &args)? {
         return Ok(result);
     }
@@ -3586,7 +3313,7 @@ pub fn builtin_file_locked_p(eval: &mut Context, args: Vec<Value>) -> EvalResult
 /// `(file-selinux-context FILENAME)` — stub returning a four-element
 /// nil list, matching GNU's "no SELinux on this system" shape.
 #[doc(hidden)]
-pub fn builtin_file_selinux_context(eval: &mut Context, args: Vec<Value>) -> EvalResult {
+pub(crate) fn builtin_file_selinux_context(eval: &mut Context, args: Vec<Value>) -> EvalResult {
     if let Some(result) = dispatch_file_handler(eval, "file-selinux-context", &args)? {
         return Ok(result);
     }
@@ -3609,7 +3336,7 @@ pub fn builtin_file_selinux_context(eval: &mut Context, args: Vec<Value>) -> Eva
 /// no-SELinux build, native local files fall through to nil, but handlers still
 /// observe the expanded filename and original context argument.
 #[doc(hidden)]
-pub fn builtin_set_file_selinux_context(eval: &mut Context, args: Vec<Value>) -> EvalResult {
+pub(crate) fn builtin_set_file_selinux_context(eval: &mut Context, args: Vec<Value>) -> EvalResult {
     expect_args("set-file-selinux-context", &args, 2)?;
     let filename = expect_lisp_string_strict(&args[0])?;
     let absname = builtin_expand_file_name(eval, vec![Value::heap_string(filename), Value::NIL])?;
@@ -3628,7 +3355,8 @@ pub fn builtin_set_file_selinux_context(eval: &mut Context, args: Vec<Value>) ->
 
 /// `(file-system-info FILENAME)`
 #[doc(hidden)]
-pub fn builtin_file_system_info(eval: &mut Context, args: Vec<Value>) -> EvalResult {
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn builtin_file_system_info(eval: &mut Context, args: Vec<Value>) -> EvalResult {
     if let Some(result) = dispatch_file_handler(eval, "file-system-info", &args)? {
         return Ok(result);
     }
@@ -3652,7 +3380,8 @@ pub fn builtin_file_system_info(eval: &mut Context, args: Vec<Value>) -> EvalRes
 
 /// `(file-directory-p FILENAME)`
 #[doc(hidden)]
-pub fn builtin_file_directory_p(eval: &mut Context, args: Vec<Value>) -> EvalResult {
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn builtin_file_directory_p(eval: &mut Context, args: Vec<Value>) -> EvalResult {
     expect_args("file-directory-p", &args, 1)?;
     let filename = expand_and_dir_to_file_lisp_for_file_predicate(
         eval,
@@ -3670,7 +3399,8 @@ pub fn builtin_file_directory_p(eval: &mut Context, args: Vec<Value>) -> EvalRes
 /// against dynamic/default `default-directory`.
 /// `(file-regular-p FILENAME)`
 #[doc(hidden)]
-pub fn builtin_file_regular_p(eval: &mut Context, args: Vec<Value>) -> EvalResult {
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn builtin_file_regular_p(eval: &mut Context, args: Vec<Value>) -> EvalResult {
     expect_args("file-regular-p", &args, 1)?;
     let filename = expand_and_dir_to_file_lisp_for_file_predicate(
         eval,
@@ -3692,7 +3422,8 @@ pub fn builtin_file_regular_p(eval: &mut Context, args: Vec<Value>) -> EvalResul
 /// §10.3) which was a data-type bug — code that uses the result as a
 /// path was always broken because it got `t` instead of a string.
 #[doc(hidden)]
-pub fn builtin_file_symlink_p(eval: &mut Context, args: Vec<Value>) -> EvalResult {
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn builtin_file_symlink_p(eval: &mut Context, args: Vec<Value>) -> EvalResult {
     expect_args("file-symlink-p", &args, 1)?;
     let filename = expect_lisp_string_strict(&args[0])?;
     let filename = expand_file_name_lisp_for_file_predicate(eval, &filename)?;
@@ -3707,7 +3438,11 @@ pub fn builtin_file_symlink_p(eval: &mut Context, args: Vec<Value>) -> EvalResul
 
 /// `(file-name-case-insensitive-p FILENAME)`
 #[doc(hidden)]
-pub fn builtin_file_name_case_insensitive_p(eval: &mut Context, args: Vec<Value>) -> EvalResult {
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn builtin_file_name_case_insensitive_p(
+    eval: &mut Context,
+    args: Vec<Value>,
+) -> EvalResult {
     expect_args("file-name-case-insensitive-p", &args, 1)?;
     expect_lisp_string_strict(&args[0])?;
     let expanded = builtin_expand_file_name(eval, vec![args[0], Value::NIL])?;
@@ -3724,7 +3459,8 @@ pub fn builtin_file_name_case_insensitive_p(eval: &mut Context, args: Vec<Value>
 
 /// `(file-newer-than-file-p FILE1 FILE2)`
 #[doc(hidden)]
-pub fn builtin_file_newer_than_file_p(eval: &mut Context, args: Vec<Value>) -> EvalResult {
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn builtin_file_newer_than_file_p(eval: &mut Context, args: Vec<Value>) -> EvalResult {
     expect_args("file-newer-than-file-p", &args, 2)?;
     let file1 = expand_and_dir_to_file_lisp_for_eval(eval, &expect_lisp_string_strict(&args[0])?);
     let file2 = expand_and_dir_to_file_lisp_for_eval(eval, &expect_lisp_string_strict(&args[1])?);
@@ -3749,7 +3485,8 @@ pub fn builtin_file_newer_than_file_p(eval: &mut Context, args: Vec<Value>) -> E
 /// `(file-modes FILENAME &optional FLAG)` — returns the file's
 /// mode bits as an integer, or nil if FILENAME is missing.
 #[doc(hidden)]
-pub fn builtin_file_modes(eval: &mut Context, args: Vec<Value>) -> EvalResult {
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn builtin_file_modes(eval: &mut Context, args: Vec<Value>) -> EvalResult {
     expect_min_args("file-modes", &args, 1)?;
     if args.len() > 2 {
         return Err(signal(
@@ -3777,7 +3514,8 @@ pub fn builtin_file_modes(eval: &mut Context, args: Vec<Value>) -> EvalResult {
 
 /// `(set-file-modes FILENAME MODE &optional FLAG)`
 #[doc(hidden)]
-pub fn builtin_set_file_modes(eval: &mut Context, args: Vec<Value>) -> EvalResult {
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn builtin_set_file_modes(eval: &mut Context, args: Vec<Value>) -> EvalResult {
     expect_min_args("set-file-modes", &args, 2)?;
     if args.len() > 3 {
         return Err(signal(
@@ -3809,7 +3547,8 @@ pub fn builtin_set_file_modes(eval: &mut Context, args: Vec<Value>) -> EvalResul
 
 /// `(set-file-times FILENAME &optional TIME FLAG)`
 #[doc(hidden)]
-pub fn builtin_set_file_times(eval: &mut Context, args: Vec<Value>) -> EvalResult {
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn builtin_set_file_times(eval: &mut Context, args: Vec<Value>) -> EvalResult {
     expect_min_args("set-file-times", &args, 1)?;
     if args.len() > 3 {
         return Err(signal(
@@ -3902,7 +3641,8 @@ fn validate_set_visited_file_modtime_arg(arg: &Value) -> Result<(), Flow> {
 
 /// `(visited-file-modtime)` — return the buffer's recorded modtime.
 #[doc(hidden)]
-pub fn builtin_visited_file_modtime(eval: &mut Context, args: Vec<Value>) -> EvalResult {
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn builtin_visited_file_modtime(eval: &mut Context, args: Vec<Value>) -> EvalResult {
     expect_max_args("visited-file-modtime", &args, 0)?;
     let buf = eval
         .edit
@@ -3920,7 +3660,11 @@ pub fn builtin_visited_file_modtime(eval: &mut Context, args: Vec<Value>) -> Eva
 /// `(verify-visited-file-modtime &optional BUFFER)` — check if file
 /// on disk matches the buffer's recorded modtime.
 #[doc(hidden)]
-pub fn builtin_verify_visited_file_modtime(eval: &mut Context, args: Vec<Value>) -> EvalResult {
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn builtin_verify_visited_file_modtime(
+    eval: &mut Context,
+    args: Vec<Value>,
+) -> EvalResult {
     expect_max_args("verify-visited-file-modtime", &args, 1)?;
     // GNU fileio.c:6129 `decode_buffer (buf)`: BUF, not the current buffer,
     // is the one whose recorded modtime is compared.  filelock.c:605 passes
@@ -3994,7 +3738,8 @@ pub fn builtin_verify_visited_file_modtime(eval: &mut Context, args: Vec<Value>)
 /// `(set-visited-file-modtime &optional TIME-LIST)` — set buffer's
 /// modtime from the file on disk or from explicit timestamp.
 #[doc(hidden)]
-pub fn builtin_set_visited_file_modtime(eval: &mut Context, args: Vec<Value>) -> EvalResult {
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn builtin_set_visited_file_modtime(eval: &mut Context, args: Vec<Value>) -> EvalResult {
     expect_max_args("set-visited-file-modtime", &args, 1)?;
 
     if let Some(arg) = args.first()
@@ -4111,7 +3856,8 @@ pub fn builtin_set_visited_file_modtime(eval: &mut Context, args: Vec<Value>) ->
 
 /// (set-default-file-modes MODE) -> nil
 #[doc(hidden)]
-pub fn builtin_set_default_file_modes(args: Vec<Value>) -> EvalResult {
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn builtin_set_default_file_modes(args: Vec<Value>) -> EvalResult {
     expect_args("set-default-file-modes", &args, 1)?;
     init_default_file_mode_mask();
     let mode = expect_fixnum(&args[0])?;
@@ -4126,7 +3872,8 @@ pub fn builtin_set_default_file_modes(args: Vec<Value>) -> EvalResult {
 
 /// (default-file-modes) -> integer
 #[doc(hidden)]
-pub fn builtin_default_file_modes(args: Vec<Value>) -> EvalResult {
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn builtin_default_file_modes(args: Vec<Value>) -> EvalResult {
     expect_args("default-file-modes", &args, 0)?;
     init_default_file_mode_mask();
     let mask = DEFAULT_FILE_MODE_MASK.load(Ordering::Relaxed) as i64;
@@ -4165,7 +3912,8 @@ pub(crate) fn builtin_delete_file(eval: &mut Context, args: Vec<Value>) -> EvalR
 /// `(delete-file-internal FILENAME)` — internal primitive used by
 /// the elisp `delete-file` wrapper.
 #[doc(hidden)]
-pub fn builtin_delete_file_internal(eval: &mut Context, args: Vec<Value>) -> EvalResult {
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn builtin_delete_file_internal(eval: &mut Context, args: Vec<Value>) -> EvalResult {
     if let Some(result) = dispatch_file_handler(eval, "delete-file", &args)? {
         return Ok(result);
     }
@@ -4181,7 +3929,11 @@ pub fn builtin_delete_file_internal(eval: &mut Context, args: Vec<Value>) -> Eva
 
 /// `(delete-directory-internal DIRECTORY)`
 #[doc(hidden)]
-pub fn builtin_delete_directory_internal(eval: &mut Context, args: Vec<Value>) -> EvalResult {
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn builtin_delete_directory_internal(
+    eval: &mut Context,
+    args: Vec<Value>,
+) -> EvalResult {
     expect_args("delete-directory-internal", &args, 1)?;
     let directory = expect_lisp_string_strict(&args[0])?;
     let resolved = lisp_directory_file_name(&resolve_filename_lisp_for_eval(eval, &directory));
@@ -4225,7 +3977,8 @@ pub(crate) fn builtin_delete_directory(eval: &mut Context, args: Vec<Value>) -> 
 
 /// `(make-symbolic-link TARGET LINKNAME &optional OK-IF-EXISTS)`
 #[doc(hidden)]
-pub fn builtin_make_symbolic_link(eval: &mut Context, args: Vec<Value>) -> EvalResult {
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn builtin_make_symbolic_link(eval: &mut Context, args: Vec<Value>) -> EvalResult {
     expect_min_args("make-symbolic-link", &args, 2)?;
     if args.len() > 3 {
         return Err(signal(
@@ -4311,7 +4064,8 @@ pub fn builtin_make_symbolic_link(eval: &mut Context, args: Vec<Value>) -> EvalR
 
 /// `(rename-file FROM TO &optional OK-IF-EXISTS)`
 #[doc(hidden)]
-pub fn builtin_rename_file(eval: &mut Context, args: Vec<Value>) -> EvalResult {
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn builtin_rename_file(eval: &mut Context, args: Vec<Value>) -> EvalResult {
     expect_min_args("rename-file", &args, 2)?;
     if args.len() > 3 {
         return Err(signal(
@@ -4429,7 +4183,8 @@ impl CopyTimestampPolicy {
 
 /// `(copy-file FROM TO &optional OK-IF-EXISTS KEEP-TIME PRESERVE-UID-GID PRESERVE-PERMISSIONS)`
 #[doc(hidden)]
-pub fn builtin_copy_file(eval: &mut Context, args: Vec<Value>) -> EvalResult {
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn builtin_copy_file(eval: &mut Context, args: Vec<Value>) -> EvalResult {
     expect_min_args("copy-file", &args, 2)?;
     if args.len() > 6 {
         return Err(signal(
@@ -4528,7 +4283,8 @@ pub fn builtin_copy_file(eval: &mut Context, args: Vec<Value>) -> EvalResult {
 
 /// `(add-name-to-file OLDNAME NEWNAME &optional OK-IF-EXISTS)`
 #[doc(hidden)]
-pub fn builtin_add_name_to_file(eval: &mut Context, args: Vec<Value>) -> EvalResult {
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn builtin_add_name_to_file(eval: &mut Context, args: Vec<Value>) -> EvalResult {
     expect_min_args("add-name-to-file", &args, 2)?;
     if args.len() > 3 {
         return Err(signal(
@@ -4590,15 +4346,31 @@ pub fn builtin_add_name_to_file(eval: &mut Context, args: Vec<Value>) -> EvalRes
 /// `make-directory` level via Qmake_directory; we mirror that so
 /// callers that go through the internal entry point still see the
 /// handler.
-#[doc(hidden)]
-pub fn builtin_make_directory_internal(eval: &mut Context, args: Vec<Value>) -> EvalResult {
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn builtin_make_directory_internal(eval: &mut Context, args: Vec<Value>) -> EvalResult {
     if let Some(result) = dispatch_file_handler(eval, "make-directory", &args)? {
         return Ok(result);
     }
     expect_args("make-directory-internal", &args, 1)?;
     let dir = expect_lisp_string_strict(&args[0])?;
     let resolved = resolve_filename_lisp_for_eval(eval, &dir);
-    fs::create_dir(lisp_file_name_to_path_buf(&resolved)).map_err(|e| {
+    let path = lisp_file_name_to_path_buf(&resolved);
+    let created = {
+        // GNU passes `0777 & ~auto_saving_dir_umask` to mkdir; the umask is
+        // the owner slab's `native_fileio_dir_umask`, zero outside the
+        // list-file directory-creation window.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let mode = 0o777 & !eval.auto_saving_dir_umask();
+            std::fs::DirBuilder::new().mode(mode).create(&path)
+        }
+        #[cfg(not(unix))]
+        {
+            fs::create_dir(&path)
+        }
+    };
+    created.map_err(|e| {
         signal_file_action_error_value(e, "Creating directory", Value::heap_string(resolved))
     })?;
     Ok(Value::NIL)
@@ -4607,7 +4379,8 @@ pub fn builtin_make_directory_internal(eval: &mut Context, args: Vec<Value>) -> 
 /// `(find-file-name-handler FILENAME OPERATION)` — public elisp
 /// surface for the [`find_file_name_handler`] dispatch helper.
 #[doc(hidden)]
-pub fn builtin_find_file_name_handler(eval: &mut Context, args: Vec<Value>) -> EvalResult {
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn builtin_find_file_name_handler(eval: &mut Context, args: Vec<Value>) -> EvalResult {
     expect_args("find-file-name-handler", &args, 2)?;
     let filename = match args[0].kind() {
         ValueKind::String => args[0]
@@ -4808,7 +4581,7 @@ pub fn dispatch_file_handler(
     let Some(filename) = eval.lisp_string(*first) else {
         return Ok(None);
     };
-    let operation_sym = Value::symbol(operation_name);
+    let operation_sym = Value::from_sym_id(intern(operation_name));
     let handler = find_file_name_handler_lisp_for_eval(eval, filename, operation_sym);
     if handler.is_nil() {
         return Ok(None);
@@ -4865,7 +4638,8 @@ pub fn expand_file_operation(
 
 /// `(directory-files DIRECTORY &optional FULL MATCH NOSORT COUNT)`
 #[doc(hidden)]
-pub fn builtin_directory_files(eval: &mut Context, args: Vec<Value>) -> EvalResult {
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn builtin_directory_files(eval: &mut Context, args: Vec<Value>) -> EvalResult {
     expect_min_args("directory-files", &args, 1)?;
     if args.len() > 5 {
         return Err(signal(
@@ -5837,12 +5611,15 @@ impl PreparedWriteRegion {
         let result = (|| {
             // GNU conses each newly selected annotation buffer onto the front,
             // so cleanup visits the most recent buffer first and the original
-            // buffer last (`src/fileio.c:5804-5819`).
+            // buffer last (`src/fileio.c:5804-5819`).  Each switch is
+            // `Fset_buffer`, never `record_buffer`: saving must not reorder
+            // `Vbuffer_alist`, which only the window display path
+            // (`set_window_buffer`, `window.c:582`) reorders.
             for buffer in self.annotation_buffers.iter().rev().copied() {
                 if eval.edit.buffers.get(buffer).is_none() {
                     continue;
                 }
-                eval.switch_current_buffer(buffer)?;
+                eval.set_current_buffer_unrecorded(buffer)?;
                 let function =
                     eval.visible_variable_value_or_nil("write-region-post-annotation-function");
                 if neovm_eval::emacs_core::builtins::value_is_function(eval, function) {
@@ -5856,26 +5633,26 @@ impl PreparedWriteRegion {
     }
 }
 
-// A native write can run arbitrary handlers and annotation callbacks. Keep
-// its root suffix scoped through Flow returns and Rust panic without an
+// A native file operation can run arbitrary handlers and annotation callbacks.
+// Keep its root suffix scoped through Flow returns and Rust panic without an
 // escaping Context pointer or a new evaluator interface.
-struct NativeWriteRoots<'owner> {
+pub(super) struct NativeFileRoots<'owner> {
     eval: &'owner mut Context,
     mark: neovm_eval::emacs_core::eval::SpecpdlRootScopeState,
 }
 
-impl<'owner> NativeWriteRoots<'owner> {
-    fn enter(eval: &'owner mut Context) -> Self {
+impl<'owner> NativeFileRoots<'owner> {
+    pub(super) fn enter(eval: &'owner mut Context) -> Self {
         let mark = eval.save_specpdl_roots();
         Self { eval, mark }
     }
 
-    fn context(&mut self) -> &mut Context {
+    pub(super) fn context(&mut self) -> &mut Context {
         self.eval
     }
 }
 
-impl Drop for NativeWriteRoots<'_> {
+impl Drop for NativeFileRoots<'_> {
     fn drop(&mut self) {
         self.eval.restore_specpdl_roots(self.mark);
     }
@@ -6471,7 +6248,8 @@ fn decide_auto_coding_for_empty_insert_file_contents<'a>(
 /// at point. Returns a list of `(FILENAME LENGTH)`. Mirrors GNU's
 /// `Finsert_file_contents` (`src/fileio.c`).
 #[doc(hidden)]
-pub fn builtin_insert_file_contents(
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn builtin_insert_file_contents(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -6582,42 +6360,66 @@ pub fn builtin_insert_file_contents(
         }
     }
 
-    let contents_bytes = match fs::read(lisp_file_name_to_path_buf(&resolved)) {
-        Ok(contents) => contents,
-        Err(err) => {
-            if visit {
-                let _ = eval
-                    .edit
-                    .buffers
-                    .set_buffer_file_name(current_id, Value::heap_string(resolved.clone()));
-                let _ = eval
-                    .edit
-                    .buffers
-                    .set_buffer_modified_flag(current_id, false);
-                // GNU src/fileio.c:4194-4208: a file it was told to VISIT but
-                // could not open still records a modtime --
-                // `mtime = time_error_value (save_errno)` -- and only signals
-                // after storing it (src/fileio.c:5307-5313).  That is why
-                // `find-file' of a NEW file leaves `visited-file-modtime' at
-                // -1 rather than 0, and why the first change to that buffer
-                // records `(t . -1)'.
-                if let Some(buf) = eval.edit.buffers.get_mut(current_id) {
-                    buf.set_visited_file_modtime(VisitedFileModtime::from_open_error(&err));
-                    buf.set_modtime_size(None);
-                }
-                if empty_undo_list_p {
+    let contents_bytes = {
+        // Only a failed open completes the failed VISIT bookkeeping. GNU
+        // rejects directories after fstat, before that completion path.
+        let mut file = match fs::File::open(lisp_file_name_to_path_buf(&resolved)) {
+            Ok(file) => file,
+            Err(err) => {
+                if visit {
                     let _ = eval
                         .edit
                         .buffers
-                        .configure_buffer_undo_list(current_id, Value::NIL);
+                        .set_buffer_file_name(current_id, Value::heap_string(resolved.clone()));
+                    let _ = eval
+                        .edit
+                        .buffers
+                        .set_buffer_modified_flag(current_id, false);
+                    // GNU src/fileio.c:4194-4208: a file it was told to VISIT but
+                    // could not open still records a modtime --
+                    // `mtime = time_error_value (save_errno)` -- and only signals
+                    // after storing it (src/fileio.c:5307-5313).  That is why
+                    // `find-file' of a NEW file leaves `visited-file-modtime' at
+                    // -1 rather than 0, and why the first change to that buffer
+                    // records `(t . -1)'.
+                    if let Some(buf) = eval.edit.buffers.get_mut(current_id) {
+                        buf.set_visited_file_modtime(VisitedFileModtime::from_open_error(&err));
+                        buf.set_modtime_size(None);
+                    }
+                    if empty_undo_list_p {
+                        let _ = eval
+                            .edit
+                            .buffers
+                            .configure_buffer_undo_list(current_id, Value::NIL);
+                    }
                 }
+                return Err(signal_file_action_error_value(
+                    err,
+                    "Opening input file",
+                    Value::heap_string(resolved.clone()),
+                ));
             }
-            return Err(signal_file_action_error_value(
+        };
+        let metadata = file.metadata().map_err(|err| {
+            signal_file_action_error_value(
                 err,
-                "Opening input file",
+                "Input file status",
+                Value::heap_string(resolved.clone()),
+            )
+        })?;
+        if metadata.is_dir() {
+            return Err(signal_file_action_error_value(
+                std::io::Error::from_raw_os_error(libc::EISDIR),
+                "Read error",
                 Value::heap_string(resolved.clone()),
             ));
         }
+        let mut contents = Vec::new();
+        file.read_to_end(&mut contents).map_err(|err| {
+            signal_file_action_error_value(err, "Read error", Value::heap_string(resolved.clone()))
+        })?;
+        // Close the handle before decoding and Lisp callbacks, as fs::read did.
+        contents
     };
     let file_len = contents_bytes.len() as i64;
 
@@ -6736,7 +6538,10 @@ pub fn builtin_insert_file_contents(
 
     // GNU `insert-file-contents' sets `last-coding-system-used' before
     // `after-insert-file-set-coding' derives `buffer-file-coding-system'.
-    eval.set_variable("last-coding-system-used", Value::symbol(&contents.coding));
+    eval.set_variable(
+        "last-coding-system-used",
+        Value::from_sym_id(intern((&contents.coding).as_ref())),
+    );
 
     let inserted_char_count = run_after_insert_file_pipeline(
         eval,
@@ -7187,7 +6992,8 @@ fn select_write_region_coding_system(
 /// nil, writes the entire buffer. Mirrors GNU `Fwrite_region`
 /// (`src/fileio.c`).
 #[doc(hidden)]
-pub fn builtin_write_region(
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn builtin_write_region(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -7195,7 +7001,7 @@ pub fn builtin_write_region(
     expect_max_args("write-region", &args, 7)?;
     // The complete native write owns these roots: annotation collection,
     // coding selection and post-annotation cleanup can all call Lisp/GC.
-    let mut roots = NativeWriteRoots::enter(eval);
+    let mut roots = NativeFileRoots::enter(eval);
     let eval = roots.context();
     for argument in &args {
         eval.push_specpdl_root(*argument);
@@ -7215,9 +7021,10 @@ pub fn builtin_write_region(
     let result = write_region_without_handler(
         restriction.context(),
         &args,
+        call.filename,
         call.resolved,
         call.visit,
-        call.default_lock_name,
+        call.lock_name,
         call.mustbenew_is_excl,
     );
     restriction.finish(result)
@@ -7227,9 +7034,10 @@ pub fn builtin_write_region(
 // the canonical file-name-handler boundary without consulting the mutable
 // Lisp write-region function cell. All auto-save targets use this same entry.
 struct WriteRegionCall {
+    filename: Value,
     resolved: LispString,
     visit: WriteRegionVisit,
-    default_lock_name: LispString,
+    lock_name: Value,
     mustbenew_is_excl: bool,
 }
 
@@ -7248,12 +7056,20 @@ fn prepare_write_region_call(eval: &mut Context, args: &[Value]) -> Result<Write
         barf_or_query_if_file_exists(eval, &resolved, false, "overwrite", true, true)?;
     }
     let visit =
-        WriteRegionVisit::from_lisp(eval, args.get(4).copied().unwrap_or(Value::NIL), &resolved)?;
-    let default_lock_name = visit.file_name().clone();
+        WriteRegionVisit::from_lisp(eval, args.get(4).copied().unwrap_or(Value::NIL), expanded)?;
+    // GNU selects LOCKNAME before the handler, annotation and coding phases.
+    // An explicit object is neither expanded nor reconstructed.
+    let lock_name = args
+        .get(5)
+        .copied()
+        .filter(|name| !name.is_nil())
+        .unwrap_or_else(|| visit.file_name());
+    eval.push_specpdl_root(lock_name);
     Ok(WriteRegionCall {
+        filename: expanded,
         resolved,
         visit,
-        default_lock_name,
+        lock_name,
         mustbenew_is_excl,
     })
 }
@@ -7264,7 +7080,13 @@ fn dispatch_write_region_handler(
     call: &WriteRegionCall,
 ) -> Result<Option<Value>, Flow> {
     let operation = Value::symbol("write-region");
-    let mut handler = find_file_name_handler_lisp_for_eval(eval, &call.resolved, operation);
+    // VISIT expansion and overwrite confirmation can mutate FILENAME. GNU
+    // selects its handler from the live Value after those callbacks; the
+    // separate native-path snapshot is not the handler's authority.
+    let mut handler = {
+        let filename = eval.expect_lisp_string(call.filename)?;
+        find_file_name_handler_lisp_for_eval(eval, filename, operation)
+    };
     // GNU's fallback lookup uses the original string VISIT argument; its
     // expanded value is retained separately for LOCKNAME and visiting state.
     if handler.is_nil()
@@ -7282,10 +7104,8 @@ fn dispatch_write_region_handler(
     full_args.push(operation);
     full_args.extend_from_slice(args);
     full_args.resize(8, Value::NIL);
-    full_args[3] = Value::heap_string(call.resolved.clone());
-    if full_args[6].is_nil() {
-        full_args[6] = Value::heap_string(call.default_lock_name.clone());
-    }
+    full_args[3] = call.filename;
+    full_args[6] = call.lock_name;
     let result = eval.funcall_general(handler, full_args)?;
     // GNU's handled branch still commits visiting state in whatever buffer
     // the handler leaves current. Errors/original throws leave before here.
@@ -7296,16 +7116,13 @@ fn dispatch_write_region_handler(
     Ok(Some(result))
 }
 
-fn finish_write_region_visit(eval: &mut Context, current: BufferId, visited: &LispString) {
+fn finish_write_region_visit(eval: &mut Context, current: BufferId, visited: Value) {
     let _ = eval.edit.buffers.set_buffer_modified_flag(current, false);
     if let Some(buffer) = eval.edit.buffers.get_mut(current) {
         let saved_size = i64::try_from(buffer.total_char_len().get()).unwrap_or(i64::MAX);
         buffer.set_buffer_local("buffer-saved-size", Value::fixnum(saved_size));
     }
-    let _ = eval
-        .edit
-        .buffers
-        .set_buffer_file_name(current, Value::heap_string(visited.clone()));
+    let _ = eval.edit.buffers.set_buffer_file_name(current, visited);
 }
 
 /// The native half of `write-region`, run inside the caller's
@@ -7313,9 +7130,10 @@ fn finish_write_region_visit(eval: &mut Context, current: BufferId, visited: &Li
 fn write_region_without_handler(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: &[Value],
+    filename: Value,
     resolved: LispString,
     visit: WriteRegionVisit,
-    default_lock_name: LispString,
+    lock_name: Value,
     mustbenew_is_excl: bool,
 ) -> EvalResult {
     let symbol_mode = eval.symbol_mode();
@@ -7403,7 +7221,7 @@ fn write_region_without_handler(
         prepared.source.coding_buffer(),
         coding_from,
         coding_to,
-        Value::heap_string(resolved.clone()),
+        filename,
     )?;
     let encoded =
         neovm_text::encoding::encode_file_region_in_context(eval, content, coding_system)?;
@@ -7412,17 +7230,10 @@ fn write_region_without_handler(
     // keeps that lock scoped to the native open/write/close operation.  The
     // buffer may already own the lock from its first modification; re-locking
     // our own file is intentionally idempotent.
-    let lock_name = match args.get(5) {
-        Some(value) if !value.is_nil() => {
-            resolve_filename_lisp_for_eval(eval, &expect_lisp_string_strict(value)?)
-        }
-        _ => default_lock_name,
-    };
-    root_native_string_properties(eval, &lock_name);
     let file_locked = if native_auto_save_active(eval) {
         false
     } else {
-        super::filelock::lock_file(eval, &lock_name)?;
+        super::filelock::lock_file(eval, lock_name)?;
         true
     };
 
@@ -7442,11 +7253,7 @@ fn write_region_without_handler(
             // `get_file_errno_data` then handles errno specially: a MUSTBENEW
             // =`excl` collision is EEXIST -> `(file-already-exists "File exists"
             // FILENAME)` (action omitted), ENOENT -> `file-missing`, etc.
-            signal_file_action_error_value(
-                err,
-                "Opening output file",
-                Value::heap_string(resolved.clone()),
-            )
+            signal_file_action_error_value(err, "Opening output file", filename)
         })?;
 
         // fsync after write unless write-region-inhibit-fsync is non-nil.
@@ -7454,31 +7261,17 @@ fn write_region_without_handler(
             .visible_variable_value_or_nil("write-region-inhibit-fsync")
             .is_truthy();
         if !native_auto_save_active(eval) && !inhibit_fsync {
-            file.sync_all().map_err(|err| {
-                signal_file_action_error_value(
-                    err,
-                    "Writing to",
-                    Value::heap_string(resolved.clone()),
-                )
-            })?;
+            file.sync_all()
+                .map_err(|err| signal_file_action_error_value(err, "Writing to", filename))?;
         }
         drop(file);
 
         let visiting_modtime = if visit.visited_file().is_some() {
-            let meta = std::fs::metadata(&resolved_path).map_err(|err| {
-                signal_file_action_error_value(
-                    err,
-                    "Writing to",
-                    Value::heap_string(resolved.clone()),
-                )
-            })?;
-            let mtime = meta.modified().map_err(|err| {
-                signal_file_action_error_value(
-                    err,
-                    "Writing to",
-                    Value::heap_string(resolved.clone()),
-                )
-            })?;
+            let meta = std::fs::metadata(&resolved_path)
+                .map_err(|err| signal_file_action_error_value(err, "Writing to", filename))?;
+            let mtime = meta
+                .modified()
+                .map_err(|err| signal_file_action_error_value(err, "Writing to", filename))?;
             let timestamp =
                 UnixTimestamp::try_from(mtime).map_err(|TimestampError::OutOfRange| {
                     crate::emacs_core::timefns::time_error_overflow()
@@ -7508,7 +7301,7 @@ fn write_region_without_handler(
     // cleanup errors. Preserve the primary write error first, then the post
     // annotation error, if cleanup also fails.
     let unlock_result = if file_locked {
-        super::filelock::unlock_file(eval, &lock_name)
+        super::filelock::unlock_file(eval, lock_name)
     } else {
         Ok(Value::NIL)
     };
@@ -7522,8 +7315,8 @@ fn write_region_without_handler(
     // GNU5836 reads the flag AFTER annotation/cleanup callbacks.
     let auto_saving_into_visited_file =
         native_auto_save_active(eval) && buffer_file_is_auto_save_file(eval, current_id);
-    if let Some(visit_path) = visit.visited_file().cloned() {
-        finish_write_region_visit(eval, current_id, &visit_path);
+    if let Some(visit_path) = visit.visited_file() {
+        finish_write_region_visit(eval, current_id, visit_path);
         if let Some((sec, nsec, size)) = visiting_modtime
             && let Some(buf) = eval.edit.buffers.get_mut(current_id)
         {
@@ -7541,7 +7334,7 @@ fn write_region_without_handler(
                 .buffers
                 .set_buffer_modified_flag(current_id, false);
         }
-        super::filelock::unlock_file(eval, &lock_name)?;
+        super::filelock::unlock_file(eval, lock_name)?;
     }
 
     eval.set_variable(
@@ -7555,104 +7348,11 @@ fn write_region_without_handler(
             eval,
             &[
                 Value::string(completion.message_format()),
-                Value::heap_string(visit.file_name().clone()),
+                visit.file_name(),
             ],
         )?;
     }
     Ok(Value::NIL)
-}
-
-/// (find-file-noselect FILENAME &optional NOWARN RAWFILE) -> buffer
-///
-/// Read file FILENAME into a buffer and return the buffer.
-/// If a buffer visiting FILENAME already exists, return it.
-/// Does not select the buffer.
-#[allow(dead_code)] // grandfathered when dead_code lint was enabled; delete or wire up
-#[cfg_attr(feature = "test-support", visibility::make(pub))]
-pub(crate) fn builtin_find_file_noselect(
-    eval: &mut neovm_eval::emacs_core::eval::Context,
-    args: Vec<Value>,
-) -> EvalResult {
-    expect_min_args("find-file-noselect", &args, 1)?;
-    expect_max_args("find-file-noselect", &args, 4)?;
-    let abs_path = resolve_filename_lisp_for_eval(eval, &expect_lisp_string_strict(&args[0])?);
-    let abs_path_buf = lisp_file_name_to_path_buf(&abs_path);
-    let rawfile = args.get(2).is_some_and(|value| !value.is_nil());
-
-    // Check if there's already a buffer visiting this file
-    for buf_id in eval.edit.buffers.buffer_list() {
-        if let Some(buf) = eval.edit.buffers.get(buf_id)
-            && buf
-                .file_name_value()
-                .as_lisp_string()
-                .is_some_and(|name| name == &abs_path)
-        {
-            return Ok(Value::make_buffer(buf_id));
-        }
-    }
-
-    // Derive buffer name from file name.  Buffer names are display strings, so
-    // a lossy decode of the file-name bytes is acceptable here.
-    let buf_name =
-        neovm_value::emacs_char::to_utf8_lossy(lisp_file_name_nondirectory(&abs_path).as_bytes());
-    let unique_name = eval.edit.buffers.generate_new_buffer_name(&buf_name);
-    let buf_id = eval.edit.buffers.create_buffer(&unique_name);
-
-    let saved_current = eval.edit.buffers.current_buffer_id();
-    let open_result = (|| -> EvalResult {
-        eval.switch_current_buffer(buf_id)?;
-
-        let visit_error = if file_exists_path(&abs_path_buf) {
-            builtin_insert_file_contents(
-                eval,
-                vec![Value::heap_string(abs_path.clone()), Value::T],
-            )?;
-            let _ = eval
-                .edit
-                .buffers
-                .goto_buffer_emacs_byte_pos(buf_id, EmacsBytePos::new(0));
-            Value::NIL
-        } else {
-            Value::T
-        };
-
-        let _ = eval
-            .edit
-            .buffers
-            .set_buffer_file_name(buf_id, Value::heap_string(abs_path.clone()));
-        let truename = file_truename_lisp(&abs_path, None)?;
-        let _ = eval
-            .edit
-            .buffers
-            .set_buffer_file_truename(buf_id, Value::heap_string(truename));
-        if let Some(default_directory) = lisp_file_name_directory(&abs_path) {
-            let _ = eval.edit.buffers.set_buffer_local_property(
-                buf_id,
-                "default-directory",
-                Value::heap_string(default_directory),
-            );
-        }
-        let _ = eval.edit.buffers.set_buffer_modified_flag(buf_id, false);
-
-        // GNU `find-file-noselect-1` routes normal visits through
-        // `after-find-file`, which applies major-mode detection,
-        // file-local variables, and `find-file-hook`. Plain
-        // `Context::new()` test evaluators don't load that Lisp yet,
-        // so only call it when the runtime has it installed.
-        if !rawfile && eval.obarray().symbol_function("after-find-file").is_some() {
-            let warn = Value::bool_val(args.get(1).is_none_or(|value| value.is_nil()));
-            let _ =
-                eval.funcall_general(Value::symbol("after-find-file"), vec![visit_error, warn])?;
-        }
-
-        Ok(Value::make_buffer(buf_id))
-    })();
-
-    if let Some(prev_id) = saved_current {
-        eval.restore_current_buffer_if_live(prev_id);
-    }
-
-    open_result
 }
 
 // ===========================================================================
@@ -7844,7 +7544,7 @@ fn auto_save_1(eval: &mut Context) -> Result<(), Flow> {
         Value::NIL,
         Value::NIL,
     ];
-    let mut roots = NativeWriteRoots::enter(eval);
+    let mut roots = NativeFileRoots::enter(eval);
     let eval = roots.context();
     for argument in &args {
         eval.push_specpdl_root(*argument);
@@ -8035,10 +7735,74 @@ fn auto_save_error(eval: &mut Context, flow: &Flow) -> Result<(), Flow> {
 /// `(do-auto-save &optional NO-MESSAGE CURRENT)` -> nil
 ///
 /// Auto-save all buffers that need it.
+/// Open GNU's `auto-save-list-file-name` stream (`Fdo_auto_save`,
+/// `fileio.c:6367-6392`).
+///
+/// The name is expanded; while `run-hooks` is non-nil ("Don't try to create
+/// the directory when shutting down Emacs", `fileio.c:6375`) a missing
+/// parent directory is made with `(make-directory DIR 'parents)` under
+/// `auto_saving_dir_umask` 077 -- errors swallowed by
+/// `internal_condition_case_1` (`fileio.c:6379-6383`) -- and the file is
+/// truncate-created, like `fopen (listfile, "w")`.  A non-string variable,
+/// a signaling expand, or an open failure gives `None`: GNU's `NULL`
+/// stream, which silently disables pass-0 recording.  Closing happens at
+/// drop, which runs on every exit from `builtin_do_auto_save` like GNU's
+/// `do_auto_save_unwind`.
+fn open_auto_save_list_file_stream(eval: &mut Context) -> Result<Option<std::fs::File>, Flow> {
+    let name = eval
+        .builtin_var_value_by_name("auto-save-list-file-name")
+        .and_then(|value| value.as_lisp_string().cloned());
+    let Some(name) = name else {
+        return Ok(None);
+    };
+    // GNU `Fexpand_file_name (Vauto_save_list_file_name, Qnil)` is NOT under
+    // the condition-case: a signaling name propagates out of `do-auto-save`.
+    let listfile = builtin_expand_file_name(eval, vec![Value::heap_string(name), Value::NIL])?;
+    let Some(listfile) = listfile.as_lisp_string().cloned() else {
+        return Ok(None);
+    };
+    // GNU gates the directory creation on `Vrun_hooks' (`fileio.c:6374`):
+    // an internal C flag holding the symbol `run-hooks', nil only while
+    // `shut_down_emacs' runs and during early startup.  It is NOT the
+    // Elisp `run-hooks' variable -- `let'-binding that changes nothing.
+    // `ShutdownPhase::Dying' is Neomacs' name for the shut-down state.
+    if eval.shutdown_phase != ShutdownPhase::Dying {
+        let dir = eval
+            .funcall_general(
+                Value::symbol("file-name-directory"),
+                vec![Value::heap_string(listfile.clone())],
+            )
+            .ok()
+            .filter(|value| !value.is_nil());
+        let dir_exists = dir
+            .as_ref()
+            .map(|dir| {
+                eval.funcall_general(Value::symbol("file-directory-p"), vec![dir.clone()])
+                    .map(|value| value.is_truthy())
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false);
+        if !dir_exists && let Some(dir) = dir {
+            // `do_auto_save_make_dir' (fileio.c:6297-6306): 077 around the
+            // funcall, cleared on the normal return and by `do_auto_save_eh'
+            // (:6308-6313) on error -- a funcall returns Flow errors instead
+            // of longjmping, so this clear covers both arms.
+            eval.replace_auto_saving_dir_umask(0o77);
+            let made = eval.funcall_general(Value::symbol("make-directory"), vec![dir, Value::T]);
+            eval.replace_auto_saving_dir_umask(0);
+            // Any error leaves the umask cleared and the walk continues
+            // without the directory.
+            let _ = made;
+        }
+    }
+    Ok(std::fs::File::create(lisp_file_name_to_path_buf(&listfile)).ok())
+}
+
 /// If NO-MESSAGE is non-nil, suppress the "Auto-saving..." message.
 /// If CURRENT is non-nil, only auto-save the current buffer.
 #[doc(hidden)]
-pub fn builtin_do_auto_save(
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn builtin_do_auto_save(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: Vec<Value>,
 ) -> EvalResult {
@@ -8087,178 +7851,226 @@ pub fn builtin_do_auto_save(
     let mut native_scope = AutoSaveNativeScope::enter(eval);
     let eval = native_scope.context();
 
-    // Collect buffer ids to process
-    let buffer_ids: Vec<neovm_edit::buffer::BufferId> = if current_only {
-        eval.edit.buffers.current_buffer_id().into_iter().collect()
-    } else {
-        eval.edit.buffers.buffer_list()
-    };
+    // GNU opens the auto-save list stream after the hook and before the
+    // passes (`fileio.c:6367-6392`); the unwind closes it on every exit.
+    let mut list_file_stream = open_auto_save_list_file_stream(eval)?;
 
-    for buf_id in buffer_ids {
-        // Gather info from the buffer (immutable borrow)
-        let (auto_save_name, file_name, content_len, buffer_name, saved_size) = {
-            let Some(buf) = eval.edit.buffers.get(buf_id) else {
+    // GNU `Fdo_auto_save` walks the LIVE buffer alist twice
+    // (`fileio.c:6402`): pass 0 saves every buffer whose auto-save file
+    // name has no `write-region' file-name-handler -- pure C writes in
+    // GNU, so no Lisp runs -- and pass 1 saves every still-eligible buffer
+    // (`fileio.c:6438-6440`: the handler gate applies only in pass 0),
+    // including handler buffers whose `write-region' dispatch may run
+    // arbitrary Lisp. Handler Lisp only
+    // ever observes a completed handler-less pass: a buffer it kills was
+    // saved first (if it was handler-less), and a buffer it appends is
+    // visited by the still-running pass 1. `FOR_EACH_LIVE_BUFFER`
+    // (`buffer.h:1329`) follows retained cons links; neither a Vec
+    // snapshot nor a seen-set implements that walk, so reuse the
+    // kill-emacs unlock walk's cursor (`BufferListCursor`,
+    // `command_loop.rs`).
+    let write_region = Value::symbol("write-region");
+    for do_handled_files in [false, true] {
+        let cursor = eval.edit.buffers.buffer_list_cursor();
+        for buf_id in cursor {
+            // GNU records every pass-0 visit that has an auto-save name in
+            // the list stream FIRST (`fileio.c:6409-6426`): before the
+            // current-only, indirect, modification, saved-size and handler
+            // gates.  A handler-routed, unmodified or indirect buffer is
+            // still recorded; a buffer without an auto-save name never is.
+            // The entry is the visited file name (or an empty line) and the
+            // auto-save name, and write errors are ignored like GNU's
+            // unchecked `fwrite'/`putc'.
+            if !do_handled_files
+                && let Some(stream) = list_file_stream.as_mut()
+                && let Some(buf) = eval.edit.buffers.get(buf_id)
+                && let Some(name) = buf.auto_save_file_name_lisp_string()
+            {
+                let visited = buf.file_name_lisp_string();
+                let _ = stream.write_all(visited.map(|f| f.as_bytes()).unwrap_or_default());
+                let _ = stream.write_all(b"\n");
+                let _ = stream.write_all(name.as_bytes());
+                let _ = stream.write_all(b"\n");
+            }
+            // GNU fileio.c:6409-6411 checks CURRENT-ONLY against the buffer
+            // current at each visit -- the hook may have changed it -- never
+            // against an entry snapshot.
+            if current_only && eval.edit.buffers.current_buffer_id() != Some(buf_id) {
                 continue;
+            }
+            // Gather info from the buffer (immutable borrow)
+            let (auto_save_name, file_name, content_len, buffer_name, saved_size) = {
+                let Some(buf) = eval.edit.buffers.get(buf_id) else {
+                    continue;
+                };
+
+                // Skip indirect buffers
+                if buf.base_buffer().is_some() {
+                    continue;
+                }
+
+                // GNU requires `save_length` to be a fixnum >= 0
+                // (`fileio.c:6436-6437`): a negative value is the shrink-a-lot
+                // disable, cleared only by a real save, and a non-fixnum
+                // disables saving the same way.  GNU has no space-name skip:
+                // internal buffers reach this gate only when something gave
+                // them an auto-save name.
+                let saved_size = buf
+                    .get_buffer_local("buffer-saved-size")
+                    .and_then(|value| value.as_fixnum());
+                if !saved_size.is_some_and(|n| n >= 0) {
+                    continue;
+                }
+
+                // Buffer must be modified since last auto-save
+                // (modified_tick > autosave_modified_tick means unsaved changes)
+                if buf.autosave_modified_tick() >= buf.modified_tick() {
+                    continue;
+                }
+
+                // Buffer must actually be modified
+                if !buf.is_modified() {
+                    continue;
+                }
+
+                // GNU fileio.c:6408 gates every buffer on
+                // `STRINGP (BVAR (b, auto_save_file_name))' before anything
+                // else: a buffer with no auto-save name is skipped -- never
+                // written, and never NAMED here.  Naming is `auto-save-mode's
+                // job (lisp/files.el); do-auto-save only reads the field.  The
+                // Rust subr used to invent `#*buffer*#' names for file-less
+                // buffers (DIVERGENCES.md 152), which made buffer-modified-p
+                // answer `autosaved' where GNU answers t.
+                let auto_name = buf.auto_save_file_name_lisp_string().cloned();
+                if auto_name.is_none() {
+                    continue;
+                }
+                let visit_name = buf.file_name_lisp_string().cloned();
+                (
+                    auto_name,
+                    visit_name,
+                    // GNU `save_length` is `Z - BEG` in characters
+                    // (`fileio.c:6481`), not the byte length of the auto-save file.
+                    buf.total_char_len().get() as i64,
+                    buf.name_value(),
+                    saved_size,
+                )
             };
 
-            // Skip internal buffers (name starts with space)
-            if buf.name_starts_with_space() {
+            // GNU auto_save_1 always passes auto_save_file_name to Fwrite_region.
+            // auto-save-visited-file-name changes VISIT (lambda/t), not this name.
+            // The name also selects the pass (`fileio.c:6438-6440`): only pass
+            // without handlers skips a buffer whose auto-save name has a
+            // `write-region' handler. Pass 1 re-examines every still-eligible
+            // buffer, including handler-less buffers created during pass 0's
+            // saves, so a late buffer is not left unsaved.
+            let Some(auto_save_name) = auto_save_name else {
+                continue;
+            };
+            let has_write_region_handler =
+                !find_file_name_handler_lisp_for_eval(eval, &auto_save_name, write_region).is_nil();
+            if !do_handled_files && has_write_region_handler {
                 continue;
             }
 
-            // Skip indirect buffers
-            if buf.base_buffer().is_some() {
+            // GNU `fileio.c:6446-6448`: a recent failure (recorded when the
+            // attempt itself took more than 60 s) skips this buffer for 1200 s.
+            // The time lives on the buffer (`buffer.h`), not in a process map.
+            let now = auto_save_unix_secs();
+            let failure = eval
+                .edit
+                .buffers
+                .get(buf_id)
+                .map(|buf| buf.auto_save_failure_time())
+                .unwrap_or(0);
+            if auto_save_failure_blocks(failure, now) {
                 continue;
             }
 
-            // GNU skips the buffer unless `save_length` is a fixnum >= 0
-            // (`fileio.c:6436-6437`). A negative value is the shrink-a-lot
-            // disable, cleared only by a real save.
-            let saved_size = buf
-                .get_buffer_local("buffer-saved-size")
-                .and_then(|value| value.as_fixnum());
-            if saved_size.is_some_and(|n| n < 0) {
+            // Shrink-a-lot (`fileio.c:6450-6474`) runs before the progress
+            // line and does not count as a save. `4*(Z-BEG) < 3*save_length`
+            // is `(growth_factor) * size < (growth_factor - 1) * save_length`
+            // with `growth_factor = 4` and `Z - BEG` in characters. A non-nil
+            // NO-MESSAGE skips the whole conjunction, so the save proceeds and
+            // `save_length` is not -1.
+            // GNU `set_buffer_internal (b)` (`fileio.c:6453`) happens before
+            // the shrink test and stays in effect through that arm. The
+            // shrink `continue` does not restore `old`. `old` is restored
+            // only after a real save (`:6482`). The variable read therefore
+            // sees b's buffer-local value (`:6454`).
+            eval.set_current_buffer_unrecorded(buf_id)?;
+            let include_big_deletions = eval
+                .builtin_var_value_by_name("auto-save-include-big-deletions")
+                .is_some_and(|value| value.is_truthy());
+            let shrunk = !include_big_deletions
+                && saved_size.is_some_and(|saved| saved > 5000)
+                && saved_size.is_some_and(|saved| (content_len as i128) * 4 < (saved as i128) * 3)
+                && file_name.is_some()
+                && !no_message;
+            if shrunk {
+                auto_save_disable_for_shrink(
+                    eval,
+                    buf_id,
+                    buffer_name,
+                    raise_at_entry,
+                    raise_after_hook,
+                )?;
                 continue;
             }
 
-            // Buffer must be modified since last auto-save
-            // (modified_tick > autosave_modified_tick means unsaved changes)
-            if buf.autosave_modified_tick() >= buf.modified_tick() {
-                continue;
+            // GNU makes the buffer current, runs `auto_save_1` under
+            // `internal_condition_case (auto_save_1, Qt, auto_save_error)`, marks
+            // the buffer auto-saved whether or not that succeeded, and selects
+            // OLD again (`set_buffer_internal`, src/fileio.c:6453 and 6478-6482).
+            // A `file-modes` handler therefore runs in the buffer being
+            // auto-saved.  An error while reading the visited file's modes (a
+            // stat failing with EACCES, a handler signaling) or while writing
+            // abandons this buffer's write and is reported as a warning; the pass
+            // goes on with the next buffer, and this one is not retried before
+            // its next change.
+            eval.set_current_buffer_unrecorded(buf_id)?;
+            // GNU prints the progress line once, before the first attempt,
+            // including an attempt that then signals (`fileio.c:6476-6478`).
+            if !auto_saved && !no_message {
+                auto_save_say(eval, "Auto-saving...");
             }
-
-            // Buffer must actually be modified
-            if !buf.is_modified() {
-                continue;
-            }
-
-            // GNU fileio.c:6408 gates every buffer on
-            // `STRINGP (BVAR (b, auto_save_file_name))' before anything
-            // else: a buffer with no auto-save name is skipped -- never
-            // written, and never NAMED here.  Naming is `auto-save-mode's
-            // job (lisp/files.el); do-auto-save only reads the field.  The
-            // Rust subr used to invent `#*buffer*#' names for file-less
-            // buffers (DIVERGENCES.md 152), which made buffer-modified-p
-            // answer `autosaved' where GNU answers t.
-            let auto_name = buf.auto_save_file_name_lisp_string().cloned();
-            if auto_name.is_none() {
-                continue;
-            }
-            let visit_name = buf.file_name_lisp_string().cloned();
-            (
-                auto_name,
-                visit_name,
-                // GNU `save_length` is `Z - BEG` in characters
-                // (`fileio.c:6481`), not the byte length of the auto-save file.
-                buf.total_char_len().get() as i64,
-                buf.name_value(),
-                saved_size,
-            )
-        };
-
-        // GNU auto_save_1 always passes auto_save_file_name to Fwrite_region.
-        // auto-save-visited-file-name changes VISIT (lambda/t), not this name.
-        let Some(_auto_save_name) = auto_save_name else {
-            continue;
-        };
-
-        // GNU `fileio.c:6446-6448`: a recent failure (recorded when the
-        // attempt itself took more than 60 s) skips this buffer for 1200 s.
-        // The time lives on the buffer (`buffer.h`), not in a process map.
-        let now = auto_save_unix_secs();
-        let failure = eval
-            .edit
-            .buffers
-            .get(buf_id)
-            .map(|buf| buf.auto_save_failure_time())
-            .unwrap_or(0);
-        if auto_save_failure_blocks(failure, now) {
-            continue;
-        }
-
-        // Shrink-a-lot (`fileio.c:6450-6474`) runs before the progress
-        // line and does not count as a save. `4*(Z-BEG) < 3*save_length`
-        // is `(growth_factor) * size < (growth_factor - 1) * save_length`
-        // with `growth_factor = 4` and `Z - BEG` in characters. A non-nil
-        // NO-MESSAGE skips the whole conjunction, so the save proceeds and
-        // `save_length` is not -1.
-        // GNU `set_buffer_internal (b)` (`fileio.c:6453`) happens before
-        // the shrink test and stays in effect through that arm. The
-        // shrink `continue` does not restore `old`. `old` is restored
-        // only after a real save (`:6482`). The variable read therefore
-        // sees b's buffer-local value (`:6454`).
-        eval.set_current_buffer_unrecorded(buf_id)?;
-        let include_big_deletions = eval
-            .builtin_var_value_by_name("auto-save-include-big-deletions")
-            .is_some_and(|value| value.is_truthy());
-        let shrunk = !include_big_deletions
-            && saved_size.is_some_and(|saved| saved > 5000)
-            && saved_size.is_some_and(|saved| (content_len as i128) * 4 < (saved as i128) * 3)
-            && file_name.is_some()
-            && !no_message;
-        if shrunk {
-            auto_save_disable_for_shrink(
-                eval,
-                buf_id,
-                buffer_name,
-                raise_at_entry,
-                raise_after_hook,
-            )?;
-            continue;
-        }
-
-        // GNU makes the buffer current, runs `auto_save_1` under
-        // `internal_condition_case (auto_save_1, Qt, auto_save_error)`, marks
-        // the buffer auto-saved whether or not that succeeded, and selects
-        // OLD again (`set_buffer_internal`, src/fileio.c:6453 and 6478-6482).
-        // A `file-modes` handler therefore runs in the buffer being
-        // auto-saved.  An error while reading the visited file's modes (a
-        // stat failing with EACCES, a handler signaling) or while writing
-        // abandons this buffer's write and is reported as a warning; the pass
-        // goes on with the next buffer, and this one is not retried before
-        // its next change.
-        eval.set_current_buffer_unrecorded(buf_id)?;
-        // GNU prints the progress line once, before the first attempt,
-        // including an attempt that then signals (`fileio.c:6476-6478`).
-        if !auto_saved && !no_message {
-            auto_save_say(eval, "Auto-saving...");
-        }
-        let before_secs = auto_save_unix_secs();
-        let result = match auto_save_1(eval) {
-            Err(flow) if flow.is_signal() => {
-                auto_save_error_occurred = true;
-                auto_save_error(eval, &flow)
-            }
-            other => other,
-        };
-        // GNU `internal_condition_case` (`fileio.c:6478`) returns only when
-        // `auto_save_1` or `auto_save_error` returns. A signal from the
-        // handler (`ring_bell`, `display-warning`) leaves `Fdo_auto_save`
-        // before the mark, the `save_length` store, and `set_buffer_internal
-        // (old)` (`:6479-6482`). The failure-time store at `:6488` is in
-        // that same tail.
-        result?;
-        let _ = eval.edit.buffers.set_buffer_auto_saved(buf_id);
-        if let Some(buf) = eval.edit.buffers.get_mut(buf_id) {
-            let saved_size = buf.total_char_len().get() as i64;
-            buf.set_buffer_local("buffer-saved-size", Value::fixnum(saved_size));
-        }
-        // GNU restores `old` after a handler that returned (`fileio.c:6482`).
-        // The shrink arm never gets here.
-        if let Some(old_buffer) = old_buffer {
-            eval.restore_current_buffer_if_live(old_buffer);
-        }
-        // GNU `fileio.c:6488-6489`: an attempt that spans more than 60 s
-        // is treated as an NFS timeout and suppresses retries for 1200 s.
-        // A fast success does not clear a previous timestamp. Lisp
-        // `set-buffer-auto-saved` and `clear-buffer-auto-save-failure` do.
-        let after_secs = auto_save_unix_secs();
-        if let Some(recorded) = auto_save_failure_time_after_attempt(before_secs, after_secs) {
+            let before_secs = auto_save_unix_secs();
+            let result = match auto_save_1(eval) {
+                Err(flow) if flow.is_signal() => {
+                    auto_save_error_occurred = true;
+                    auto_save_error(eval, &flow)
+                }
+                other => other,
+            };
+            // GNU `internal_condition_case` (`fileio.c:6478`) returns only when
+            // `auto_save_1` or `auto_save_error` returns. A signal from the
+            // handler (`ring_bell`, `display-warning`) leaves `Fdo_auto_save`
+            // before the mark, the `save_length` store, and `set_buffer_internal
+            // (old)` (`:6479-6482`). The failure-time store at `:6488` is in
+            // that same tail.
+            result?;
+            let _ = eval.edit.buffers.set_buffer_auto_saved(buf_id);
             if let Some(buf) = eval.edit.buffers.get_mut(buf_id) {
-                buf.set_auto_save_failure_time(recorded);
+                let saved_size = buf.total_char_len().get() as i64;
+                buf.set_buffer_local("buffer-saved-size", Value::fixnum(saved_size));
             }
+            // GNU restores `old` after a handler that returned (`fileio.c:6482`).
+            // The shrink arm never gets here.
+            if let Some(old_buffer) = old_buffer {
+                eval.restore_current_buffer_if_live(old_buffer);
+            }
+            // GNU `fileio.c:6488-6489`: an attempt that spans more than 60 s
+            // is treated as an NFS timeout and suppresses retries for 1200 s.
+            // A fast success does not clear a previous timestamp. Lisp
+            // `set-buffer-auto-saved` and `clear-buffer-auto-save-failure` do.
+            let after_secs = auto_save_unix_secs();
+            if let Some(recorded) = auto_save_failure_time_after_attempt(before_secs, after_secs) {
+                if let Some(buf) = eval.edit.buffers.get_mut(buf_id) {
+                    buf.set_auto_save_failure_time(recorded);
+                }
+            }
+            auto_saved = true;
         }
-        auto_saved = true;
     }
 
     // GNU `Fdo_auto_save` ends with `record_auto_save`, regardless of whether
@@ -8280,6 +8092,28 @@ pub fn builtin_do_auto_save(
     }
 
     Ok(Value::NIL)
+}
+
+/// The production auto-save upcall: the exact canonical `do-auto-save` body.
+///
+/// Eval's shutdown and command-loop boundaries reach this through the
+/// eval-owned `AutoSaveHooks` table, which core installs at construction.
+/// The Lisp arguments arrive with absent optionals already resolved to nil.
+fn canonical_do_auto_save(
+    eval: &mut neovm_eval::emacs_core::eval::Context,
+    no_message: Value,
+    current: Value,
+) -> EvalResult {
+    builtin_do_auto_save(eval, vec![no_message, current])
+}
+
+static CANONICAL_AUTO_SAVE_HOOKS: neovm_eval::emacs_core::eval::auto_save_hooks::AutoSaveHooks =
+    neovm_eval::emacs_core::eval::auto_save_hooks::AutoSaveHooks::new(canonical_do_auto_save);
+
+/// The one canonical auto-save descriptor core publishes in its eval hook set.
+pub fn canonical_auto_save_hooks()
+-> &'static neovm_eval::emacs_core::eval::auto_save_hooks::AutoSaveHooks {
+    &CANONICAL_AUTO_SAVE_HOOKS
 }
 
 // ===========================================================================
@@ -8370,3 +8204,7 @@ mod auto_save_failure_time_tests {
         assert_eq!(auto_save_failure_time_after_attempt(50, 10), None);
     }
 }
+
+#[cfg(test)]
+#[path = "tests/write_coding_choice_test.rs"]
+mod write_coding_choice_test;

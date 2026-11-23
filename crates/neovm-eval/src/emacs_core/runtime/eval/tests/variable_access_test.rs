@@ -18,7 +18,7 @@ fn eval(ev: &mut Context, src: &str) -> String {
 }
 
 fn context(projected: bool) -> Context {
-    let mut ev = Context::new();
+    let mut ev = Context::new(crate::test_utils::unit_runtime());
     eval(
         &mut ev,
         "(progn (defvar tva-v 5)
@@ -50,7 +50,7 @@ fn a_dormant_context_reads_and_writes_canonical_storage() {
         assert_eq!(eval(&mut ev, "tva-v"), "6");
         assert_eq!(canonical(&mut ev, "tva-v"), "6");
         assert!(ev.variables().boundp_by_name("tva-v"));
-        ev.makunbound_variable(intern("tva-v"));
+        eval(&mut ev, "(makunbound \'tva-v)");
         assert_eq!(eval(&mut ev, "(boundp 'tva-v)"), "nil");
         assert_eq!(show(ev.default_value_only_by_name("tva-v")), "void");
     }
@@ -86,7 +86,7 @@ fn writes_under_a_binding_stay_the_owner_s() {
     ev.store_variable_by_name("tva-v", Value::fixnum(8));
     assert_eq!(eval(&mut ev, "tva-v"), "8");
     assert_eq!(canonical(&mut ev, "tva-v"), "5");
-    ev.makunbound_variable(intern("tva-v"));
+    eval(&mut ev, "(makunbound \'tva-v)");
     assert_eq!(eval(&mut ev, "(boundp 'tva-v)"), "nil");
     assert_eq!(canonical(&mut ev, "tva-v"), "5");
     ev.unbind_to(count);
@@ -116,7 +116,7 @@ fn buffer_reads_answer_the_owner_local_binding() {
     let count = ev.specpdl.len();
     ev.try_specbind(intern("tva-auto"), Value::fixnum(11))
         .expect("bind the local");
-    let buffer = ev.buffers.current_buffer();
+    let buffer = ev.edit.buffers.current_buffer();
     assert_eq!(
         show(ev.variables().value_in_buffer(buffer, intern("tva-auto"))),
         "11"
@@ -127,7 +127,7 @@ fn buffer_reads_answer_the_owner_local_binding() {
     );
     assert_eq!(show(ev.variables().default_value(intern("tva-auto"))), "5");
     ev.unbind_to(count);
-    let buffer = ev.buffers.current_buffer();
+    let buffer = ev.edit.buffers.current_buffer();
     assert_eq!(
         show(ev.variables().value_in_buffer(buffer, intern("tva-auto"))),
         "6"

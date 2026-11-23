@@ -4,7 +4,8 @@ use super::super::frame_layout::{
 use super::super::image_catalog::{AsyncImageCatalog, wait_for_image_metadata};
 use super::super::tty_frontend::{TtyPopupDisplayHost, TtyTerminalHost};
 use super::super::tty_init::{
-    default_controlling_tty_name, detect_tty_background_mode, should_enable_live_tty_io,
+    default_controlling_tty_name, detect_tty_background_mode, initial_tty_fatal_checks_apply,
+    should_enable_live_tty_io,
 };
 use super::super::{
     BOOTSTRAP_CORE_FEATURES, BootstrapDisplayConfig, DumpImageKind, EarlyCliAction, FontSizing,
@@ -52,7 +53,7 @@ use neovm_core::emacs_core::display_host::{
 };
 use neovm_core::emacs_core::error::EvalError;
 use neovm_core::emacs_core::eval::{
-    PopupMenuEntry, PopupMenuRequest, ShaderSurfaceLanguage, ShaderSurfaceUniformInit,
+    DisplayHost, PopupMenuEntry, PopupMenuRequest, ShaderSurfaceLanguage, ShaderSurfaceUniformInit,
     VideoResolveRequest, VideoResolveSource, WebKitResolveRequest, WebKitResolveSource,
 };
 use neovm_core::emacs_core::image_catalog::{AxisSize, ImageRotation, ImageSizeSpec};
@@ -93,6 +94,19 @@ mod platform_fonts;
 #[path = "frame_snapshot_policy_test.rs"]
 mod frame_snapshot_policy;
 
+/// The synthetic display every GUI startup fixture bootstraps.
+///
+/// A fixture models a session that started on this display, so the frame's
+/// `display` parameter, the Lisp `DISPLAY` environment and the native host's
+/// connection identity must all agree with it.
+fn gui_display_identity() -> neomacs_display_protocol::GraphicalDisplayIdentity {
+    neomacs_display_protocol::GraphicalDisplayIdentity::named(
+        neomacs_display_protocol::GraphicalBackend::X11,
+        ":42",
+    )
+    .expect("constant synthetic display name")
+}
+
 fn gui_display() -> BootstrapDisplayConfig {
     let observation = neomacs_display_protocol::DisplayObservation::X11(
         neomacs_display_protocol::X11DisplayObservation::new(
@@ -104,11 +118,7 @@ fn gui_display() -> BootstrapDisplayConfig {
     bootstrap_gui_display_config(
         Interactivity::Interactive,
         gui_frame_font_scale_from_observation(observation),
-        neomacs_display_protocol::GraphicalDisplayIdentity::named(
-            neomacs_display_protocol::GraphicalBackend::X11,
-            ":42",
-        )
-        .unwrap(),
+        gui_display_identity(),
     )
 }
 
@@ -1617,6 +1627,163 @@ fn synchronous_window_end_uses_the_final_source_buffer_identity() {
     );
 }
 
+#[test]
+fn synchronous_window_end_fontification_message_reenters_geometry_preparation() {
+    use neovm_core::emacs_core::eval::data::window_layout_query::WindowLayoutQueryAdapter;
+    use std::cell::Cell;
+
+    let _policy = neovm_core::emacs_core::eval::RedisplayHookPolicyGuard::gnu();
+    let (mut eval, _buffer_id, frame_id, window_id) = initialized_redisplay_test_frame(
+        "query-fontification-message",
+        800,
+        320,
+        "query fontification message fixture\n",
+        80,
+    );
+    {
+        let frame = eval.frame_manager_mut().get_mut(frame_id).expect("frame");
+        frame.set_window_system(Some(Value::symbol("neo")));
+        frame.visibility = FrameVisibility::Visible;
+        assert!(!frame.initial);
+    }
+    assert!(!eval.noninteractive());
+    assert!(eval.gnu_redisplay_hooks_policy_enabled());
+    super::super::frame_layout::install_frame_snapshot_fn(&mut eval);
+    eval.redisplay_fn = Some(Box::new(move |eval| {
+        if let Some(prepared) = super::super::frame_layout::layout_frame_display_state(
+            eval,
+            frame_id,
+            super::super::frame_layout::FrameLayoutPurpose::Redisplay,
+        ) {
+            let _ = prepared
+                .activate(eval)
+                .expect("activate frontend redisplay");
+        }
+    }));
+    eval.eval_str(
+        "(setq inhibit-redisplay nil inhibit-message nil
+               set-message-function nil clear-message-function nil)",
+    )
+    .expect("permit interactive echo geometry preparation");
+    eval.eval_str("(redisplay t)")
+        .expect("warm the real frontend presentation before installing the fontifier");
+    let mini_window = eval
+        .frame_manager()
+        .get(frame_id)
+        .expect("frame")
+        .minibuffer_window
+        .expect("graphical frame has a minibuffer window");
+    let mini_height_before = eval
+        .frame_manager()
+        .get(frame_id)
+        .and_then(|frame| frame.find_window(mini_window))
+        .expect("committed minibuffer window")
+        .bounds()
+        .height;
+
+    // Forward both real frontend callbacks. Positive counts distinguish this
+    // path from an unavailable adapter or a message suppressed before sizing.
+    let preparations = Rc::new(Cell::new(0usize));
+    let observed_preparations = preparations.clone();
+    let mut canonical_prepare = eval
+        .redisplay_prepare_fn
+        .take()
+        .expect("the frontend must install its geometry preparer");
+    eval.redisplay_prepare_fn = Some(Box::new(move |eval, request| {
+        observed_preparations.set(observed_preparations.get() + 1);
+        canonical_prepare(eval, request)
+    }));
+    let mut take = eval.take_window_layout_query();
+    let original = take.take_previous();
+    take.put_previous(WindowLayoutQueryAdapter::Unavailable);
+    eval.restore_window_layout_query(take);
+    let WindowLayoutQueryAdapter::Ready(mut canonical_query) = original else {
+        panic!("the real frontend layout-query adapter must be installed");
+    };
+    let queries = Rc::new(Cell::new(0usize));
+    let observed_queries = queries.clone();
+    eval.install_window_layout_query_handler(move |eval, frame, window, scope| {
+        observed_queries.set(observed_queries.get() + 1);
+        canonical_query(eval, frame, window, scope)
+    })
+    .expect("wrap the canonical query without replacing its geometry");
+
+    // This bare Context has no subr.el macros. Use the primitive expansion
+    // of `unless` so a missing macro cannot abort the callback before message.
+    eval.eval_str(
+        r#"(progn
+             (setq qf-once nil qf-calls 0 qf-message 'not-called qf-query-error nil)
+             (set (make-local-variable 'fontification-functions)
+                  (list (lambda (_start)
+                          (setq qf-calls (1+ qf-calls))
+                          (if qf-once nil
+                            (setq qf-once t)
+                            (put-text-property (point-min) (point-max) 'fontified t)
+                            (let ((inhibit-redisplay nil))
+                              (setq qf-message
+                                    (condition-case err
+                                        (list 'ok (message "query fontify"))
+                                      (error (list 'error (error-message-string err))))))))))
+             (goto-char (point-max))
+             (insert "stale query\n")
+             (goto-char (point-min))
+             (put-text-property (point-min) (point-max) 'fontified nil))"#,
+    )
+    .expect("arm a once-only message from a real fontification callback");
+    eval.frame_manager_mut()
+        .get_mut(frame_id)
+        .and_then(|frame| frame.find_window_mut(window_id))
+        .expect("query window")
+        .invalidate_window_end();
+    let witness = eval
+        .eval_str(
+            r#"(progn
+                 (setq qf-end
+                       (condition-case err
+                           (window-end nil t)
+                         (error (setq qf-query-error (error-message-string err)) nil)))
+                 (list qf-once (> qf-calls 0) qf-message
+                       (integerp qf-end) qf-query-error (current-message)))"#,
+        )
+        .expect("capture message and outer query errors before fontification demotes them");
+    let witness = print_value_with_eval(&eval, &witness);
+    let mini_height_after = eval
+        .frame_manager()
+        .get(frame_id)
+        .and_then(|frame| frame.find_window(mini_window))
+        .expect("minibuffer survives the query callback")
+        .bounds()
+        .height;
+    assert_eq!(
+        mini_height_after, mini_height_before,
+        "same-height message must retain committed mini geometry: {witness}"
+    );
+    assert!(queries.get() > 0, "the real query must run: {witness}");
+    assert!(
+        eval.eval_str("(and qf-once (> qf-calls 0))")
+            .expect("fontification callback witness")
+            .is_truthy(),
+        "the query must invoke the fontifier: {witness}"
+    );
+    assert!(
+        preparations.get() > 0,
+        "the message must enter the real geometry preparer: {witness}"
+    );
+    // Attested GNU 31.1 accepts this same-height message while its stack-local
+    // window-end iterator runs. Capture the result inside the fontifier so
+    // later safe-call error demotion cannot conceal a Lisp-visible failure.
+    assert!(
+        eval.eval_str(
+            r#"(and (equal qf-message '(ok "query fontify"))
+                    (integerp qf-end) (null qf-query-error)
+                    (<= (point-min) qf-end) (<= qf-end (point-max)))"#,
+        )
+        .expect("inspect the captured callback and query results")
+        .is_truthy(),
+        "message-time geometry preparation must complete during the synchronous query: {witness}"
+    );
+}
+
 fn test_image_catalog(
     cmd_tx: &neomacs_display_runtime::thread_comm::RenderCommandSender,
     image_metadata: SharedImageRenderState,
@@ -1639,6 +1806,441 @@ fn image_catalog_reports_renderer_owned_cache_bytes() {
     image_state.publish_cache_usage(neomacs_display_protocol::ImageCacheUsage::new(4_096, 768));
 
     assert_eq!(catalog.cached_size_bytes(), 4_864);
+}
+
+/// A full command channel must not let the usage acknowledgement overtake the
+/// wholesale clear it is supposed to observe: invalidation commands take the
+/// ordered (never deferred) path, so the read after clear-all is post-clear.
+#[test]
+fn clear_image_cache_usage_read_stays_post_clear_with_a_full_command_channel() {
+    use neomacs_display_protocol::{ImageCacheUsage, ImageId};
+    use neomacs_display_runtime::thread_comm::RenderCommandSender;
+    use neovm_core::emacs_core::image_catalog::ImageInvalidation;
+
+    let (cmd_tx, cmd_rx) =
+        RenderCommandSender::bounded(std::num::NonZeroUsize::new(1).expect("non-zero capacity"));
+    let image_state = Arc::new(neomacs_display_runtime::render_thread::ImageRenderState::default());
+    image_state.mark_renderer_ready();
+    let catalog = test_image_catalog(&cmd_tx, Arc::clone(&image_state));
+    image_state.publish_cache_usage(ImageCacheUsage::new(4_096, 0));
+
+    // Fill the single slot: the clearance below cannot be queued immediately
+    // and must wait for room instead of taking the decoder deferral path.
+    cmd_tx
+        .send(RenderCommand::Asset(AssetCommand::ImageRetire {
+            image: ImageId::new(9_999),
+        }))
+        .expect("pre-fill the command channel");
+
+    let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let order_for_thread = Arc::clone(&order);
+    let state_for_thread = Arc::clone(&image_state);
+    let drainer = std::thread::spawn(move || {
+        // Let the invalidation observe the channel full, then drain in order.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        while let Ok(command) = cmd_rx.recv_timeout(std::time::Duration::from_millis(500)) {
+            match command {
+                RenderCommand::Asset(AssetCommand::ClearImageCache { .. }) => {
+                    order_for_thread.lock().expect("order lock").push("clear");
+                    state_for_thread.publish_cache_usage(ImageCacheUsage::default());
+                }
+                RenderCommand::Asset(AssetCommand::PublishImageCacheUsage { ack }) => {
+                    order_for_thread.lock().expect("order lock").push("publish");
+                    let _ = ack.try_send(());
+                    break;
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let _ = catalog.invalidate(ImageInvalidation::All);
+    assert_eq!(
+        catalog.cached_size_bytes(),
+        0,
+        "the read after clear-all must be post-clear even when the channel was full"
+    );
+    drainer.join().expect("fake render thread");
+    assert_eq!(
+        *order.lock().expect("order lock"),
+        vec!["clear", "publish"],
+        "the publish must be processed after the wholesale clear"
+    );
+}
+
+/// A render thread that stalls past the old bounded ordering wait must not
+/// leak a pre-clear cache size.  GNU frees the cache on the caller's thread,
+/// so `clear-image-cache` followed by `image-cache-size` is 0 even when the
+/// renderer is slow; the read has to wait for the clear it issued to be
+/// executed and answer from that committed state.
+#[test]
+fn clear_image_cache_read_waits_out_a_stalled_render_thread() {
+    use neomacs_display_protocol::{ImageCacheUsage, ImageId};
+    use neomacs_display_runtime::thread_comm::RenderCommandSender;
+    use neovm_core::emacs_core::image_catalog::ImageInvalidation;
+
+    let (cmd_tx, cmd_rx) =
+        RenderCommandSender::bounded(std::num::NonZeroUsize::new(1).expect("non-zero capacity"));
+    let image_state = Arc::new(neomacs_display_runtime::render_thread::ImageRenderState::default());
+    image_state.mark_renderer_ready();
+    let catalog = test_image_catalog(&cmd_tx, Arc::clone(&image_state));
+    image_state.publish_cache_usage(ImageCacheUsage::new(4_096, 0));
+    cmd_tx
+        .send(RenderCommand::Asset(AssetCommand::ImageRetire {
+            image: ImageId::new(9_999),
+        }))
+        .expect("pre-fill the command channel");
+
+    let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let order_for_thread = Arc::clone(&order);
+    let state_for_thread = Arc::clone(&image_state);
+    let drainer = std::thread::spawn(move || {
+        // Stall well past the old bounded ordering wait; a read that answers
+        // from the stale snapshot instead of waiting shows up as 4096.
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        while let Ok(command) = cmd_rx.recv_timeout(std::time::Duration::from_secs(2)) {
+            match command {
+                RenderCommand::Asset(AssetCommand::ClearImageCache { .. }) => {
+                    order_for_thread.lock().expect("order lock").push("clear");
+                    state_for_thread.publish_cache_usage(ImageCacheUsage::default());
+                }
+                RenderCommand::Asset(AssetCommand::PublishImageCacheUsage { ack }) => {
+                    order_for_thread.lock().expect("order lock").push("publish");
+                    let _ = ack.try_send(());
+                    break;
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let _ = catalog.invalidate(ImageInvalidation::All);
+    assert_eq!(
+        catalog.cached_size_bytes(),
+        0,
+        "a read after clear-all must be post-clear even when the render thread stalls past the old bound"
+    );
+    drainer.join().expect("fake render thread");
+    assert_eq!(
+        *order.lock().expect("order lock"),
+        vec!["clear", "publish"],
+        "the publish must be processed after the wholesale clear"
+    );
+}
+
+/// Early init: `clear-image-cache` then `image-cache-size` before the
+/// renderer has a GPU. The renderer owns no image bytes yet, so the read must
+/// answer from the catalog's own post-clear accounting instead of waiting for
+/// a publish from a renderer that is itself waiting on first-frame readiness.
+#[test]
+fn clear_image_cache_read_before_gpu_startup_does_not_wait_for_the_renderer() {
+    use neomacs_display_protocol::ImageCacheUsage;
+    use neomacs_display_runtime::thread_comm::RenderCommandSender;
+    use neovm_core::emacs_core::image_catalog::ImageInvalidation;
+
+    let (cmd_tx, cmd_rx) = RenderCommandSender::unbounded();
+    let image_state = Arc::new(neomacs_display_runtime::render_thread::ImageRenderState::default());
+    // A pre-clear total from the stale snapshot must not leak out while the
+    // renderer has no GPU.
+    image_state.publish_cache_usage(ImageCacheUsage::new(4_096, 0));
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let state_for_catalog = Arc::clone(&image_state);
+    let sender_for_catalog = cmd_tx.clone();
+    let reader = std::thread::spawn(move || {
+        let catalog = test_image_catalog(&sender_for_catalog, state_for_catalog);
+        let _ = catalog.invalidate(ImageInvalidation::All);
+        let _ = done_tx.send(catalog.cached_size_bytes());
+    });
+    // Nobody drains `cmd_rx`: before the GPU exists the read must not wait on
+    // a renderer answer that cannot come.
+    let result = done_rx.recv_timeout(std::time::Duration::from_secs(2));
+    assert_eq!(
+        result,
+        Ok(0),
+        "a cache read before GPU startup must not wait for the renderer"
+    );
+    drop(cmd_rx);
+    drop(reader);
+}
+
+/// A renderer that exits with the usage acknowledgement still queued must not
+/// leave the evaluator blocked forever: crossbeam retains a buffered command
+/// while the evaluator's sender clones live, so the ack sender would never
+/// drop. The read must stop on the renderer-exit signal and answer with the
+/// known post-clear total, never the pre-clear snapshot.
+#[test]
+fn clear_image_cache_read_stops_when_the_renderer_exits_with_the_ack_queued() {
+    use neomacs_display_protocol::ImageCacheUsage;
+    use neomacs_display_runtime::thread_comm::RenderCommandSender;
+    use neovm_core::emacs_core::image_catalog::ImageInvalidation;
+
+    // The production channel is the bounded array flavor; that is the flavor
+    // whose buffered messages survive a receiver drop while sender clones
+    // remain.
+    let (cmd_tx, cmd_rx) =
+        RenderCommandSender::bounded(std::num::NonZeroUsize::new(64).expect("non-zero capacity"));
+    let image_state = Arc::new(neomacs_display_runtime::render_thread::ImageRenderState::default());
+    image_state.mark_renderer_ready();
+    image_state.publish_cache_usage(ImageCacheUsage::new(4_096, 0));
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let state_for_catalog = Arc::clone(&image_state);
+    let sender_for_catalog = cmd_tx.clone();
+    let reader = std::thread::spawn(move || {
+        let catalog = test_image_catalog(&sender_for_catalog, state_for_catalog);
+        let _ = catalog.invalidate(ImageInvalidation::All);
+        let _ = done_tx.send(catalog.cached_size_bytes());
+    });
+    // Wait until the read has queued the clear and its publish.
+    for _ in 0..400 {
+        if cmd_rx.len() >= 2 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(
+        cmd_rx.len() >= 2,
+        "the read did not queue its publish behind the clear"
+    );
+    // The renderer exits without answering and its receiver goes away; the
+    // evaluator's sender clone (inside the catalog) keeps the queued ack
+    // alive, which is exactly the hang this row pins.
+    image_state.mark_renderer_exited();
+    drop(cmd_rx);
+
+    let result = done_rx.recv_timeout(std::time::Duration::from_secs(2));
+    assert_eq!(
+        result,
+        Ok(0),
+        "a cache read must stop when the renderer exits with its ack queued"
+    );
+    drop(reader);
+}
+
+/// Named Invariant-7 exception: a PARTIAL invalidation (here an animation
+/// retire) followed by renderer exit. The post-invalidation total exists only
+/// in the renderer's published accounting, so without the renderer the
+/// catalog returns the last published total -- never a fabricated zero --
+/// and keeps the pending flag for a later retry once the renderer can answer.
+#[test]
+fn partial_invalidation_read_on_renderer_exit_is_a_named_invariant_7_exception() {
+    use neomacs_display_protocol::ImageCacheUsage;
+    use neomacs_display_runtime::thread_comm::RenderCommandSender;
+
+    let (cmd_tx, cmd_rx) =
+        RenderCommandSender::bounded(std::num::NonZeroUsize::new(64).expect("non-zero capacity"));
+    let image_state = Arc::new(neomacs_display_runtime::render_thread::ImageRenderState::default());
+    image_state.mark_renderer_ready();
+    image_state.publish_cache_usage(ImageCacheUsage::new(4_096, 0));
+
+    let (queued_tx, queued_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let state_for_catalog = Arc::clone(&image_state);
+    let sender_for_catalog = cmd_tx.clone();
+    let reader = std::thread::spawn(move || {
+        let catalog = test_image_catalog(&sender_for_catalog, state_for_catalog);
+        // A real animation sequence must exist for `invalidate_animation` to
+        // admit a retire; a headerless data source registers one without
+        // needing the renderer.
+        let request = ImageResolveRequest {
+            spec: test_image_spec_identity("invariant-7"),
+            source: ImageResolveSource::Data(ImageDataSource::Isolated(EncodedBytes::new(
+                b"not an image".to_vec(),
+            ))),
+            identity: test_file_image_identity("invariant-7"),
+            size: ImageSizeSpec::new(AxisSize::AtMost(50), AxisSize::AtMost(50)),
+            rotation: ImageRotation::None,
+            colors: ImageColorContext::default(),
+            mask: Default::default(),
+            frame: ImageFrameIndex::new(3),
+            animation: ImageAnimationPolicy::disabled(),
+            realization: Default::default(),
+        };
+        let _ = unbounded_lookup(&catalog, request);
+        let _ = catalog.invalidate_animation(ImageAnimationInvalidation::All);
+        let _ = queued_tx.send(());
+        let _ = done_tx.send(catalog.cached_size_bytes());
+    });
+    queued_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("the retire was admitted");
+    // Give the read time to queue its publish behind the retire: on the
+    // pre-fix product that is the command whose ack can never arrive.
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    image_state.mark_renderer_exited();
+    drop(cmd_rx);
+
+    let result = done_rx.recv_timeout(std::time::Duration::from_secs(2));
+    assert_eq!(
+        result,
+        Ok(4_096),
+        "a partial invalidation read on renderer exit must return the last published total"
+    );
+    drop(reader);
+}
+
+/// Clear, then a source that never becomes drawable, then the renderer exits:
+/// GNU charges nothing for a non-drawable source, so the clear's known zero
+/// stands. A post-clear load that actually becomes READY is the separate
+/// evaluator-ledger case and must invalidate the zero.
+#[test]
+fn clear_then_failed_load_then_renderer_exit_is_zero() {
+    use neomacs_display_protocol::ImageCacheUsage;
+    use neomacs_display_runtime::thread_comm::RenderCommandSender;
+    use neovm_core::emacs_core::image_catalog::ImageInvalidation;
+
+    let (cmd_tx, cmd_rx) =
+        RenderCommandSender::bounded(std::num::NonZeroUsize::new(64).expect("non-zero capacity"));
+    let image_state = Arc::new(neomacs_display_runtime::render_thread::ImageRenderState::default());
+    image_state.mark_renderer_ready();
+    image_state.publish_cache_usage(ImageCacheUsage::new(4_096, 0));
+
+    let (queued_tx, queued_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let state_for_catalog = Arc::clone(&image_state);
+    let sender_for_catalog = cmd_tx.clone();
+    let reader = std::thread::spawn(move || {
+        let catalog = test_image_catalog(&sender_for_catalog, state_for_catalog);
+        let _ = catalog.invalidate(ImageInvalidation::All);
+        let request = ImageResolveRequest {
+            spec: test_image_spec_identity("after-clear-load"),
+            source: ImageResolveSource::Data(ImageDataSource::Isolated(EncodedBytes::new(
+                b"not an image".to_vec(),
+            ))),
+            identity: test_file_image_identity("after-clear-load"),
+            size: ImageSizeSpec::new(AxisSize::AtMost(50), AxisSize::AtMost(50)),
+            rotation: ImageRotation::None,
+            colors: ImageColorContext::default(),
+            mask: Default::default(),
+            frame: ImageFrameIndex::new(3),
+            animation: ImageAnimationPolicy::disabled(),
+            realization: Default::default(),
+        };
+        let _ = unbounded_lookup(&catalog, request);
+        let _ = queued_tx.send(());
+        let _ = done_tx.send(catalog.cached_size_bytes());
+    });
+    queued_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("the clear and load were admitted");
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    image_state.mark_renderer_exited();
+    drop(cmd_rx);
+
+    let result = done_rx.recv_timeout(std::time::Duration::from_secs(2));
+    assert_eq!(
+        result,
+        Ok(0),
+        "a non-drawable load after a clear charges nothing in GNU, so the clear's zero stands"
+    );
+    drop(reader);
+}
+
+/// A whole-cache clear issued after the renderer exited: the renderer-owned
+/// cache is gone with the renderer, so the known post-clear zero is the answer,
+/// never the last pre-clear total.
+#[test]
+fn clear_after_renderer_exit_reports_the_known_post_clear_zero() {
+    use neomacs_display_protocol::ImageCacheUsage;
+    use neomacs_display_runtime::thread_comm::RenderCommandSender;
+    use neovm_core::emacs_core::image_catalog::ImageInvalidation;
+
+    let (cmd_tx, cmd_rx) =
+        RenderCommandSender::bounded(std::num::NonZeroUsize::new(64).expect("non-zero capacity"));
+    let image_state = Arc::new(neomacs_display_runtime::render_thread::ImageRenderState::default());
+    image_state.mark_renderer_ready();
+    image_state.publish_cache_usage(ImageCacheUsage::new(4_096, 0));
+    let catalog = test_image_catalog(&cmd_tx, Arc::clone(&image_state));
+    image_state.mark_renderer_exited();
+    drop(cmd_rx);
+
+    let _ = catalog.invalidate(ImageInvalidation::All);
+    assert_eq!(
+        catalog.cached_size_bytes(),
+        0,
+        "a clear issued after renderer exit must report the known zero, not the stale total"
+    );
+}
+
+/// A load admitted after a whole-cache clear that becomes READY charges bytes,
+/// so it must invalidate the clear's known zero. The renderer-gone path that
+/// would otherwise answer 0 must instead fall back to the last published
+/// total. `clear_then_failed_load_then_renderer_exit_is_zero` pins the
+/// complementary non-drawable case: there the zero stands.
+#[test]
+fn post_clear_ready_load_invalidates_the_known_zero() {
+    use neomacs_display_protocol::ImageCacheUsage;
+    use neomacs_display_runtime::thread_comm::RenderCommandSender;
+    use neovm_core::emacs_core::image_catalog::ImageInvalidation;
+
+    // Control: a clear alone keeps the known zero even with the renderer gone.
+    {
+        let (cmd_tx, cmd_rx) =
+            RenderCommandSender::bounded(std::num::NonZeroUsize::new(64).expect("capacity"));
+        let image_state =
+            Arc::new(neomacs_display_runtime::render_thread::ImageRenderState::default());
+        image_state.mark_renderer_ready();
+        image_state.publish_cache_usage(ImageCacheUsage::new(4_096, 0));
+        let catalog = test_image_catalog(&cmd_tx, Arc::clone(&image_state));
+        let _ = catalog.invalidate(ImageInvalidation::All);
+        image_state.mark_renderer_exited();
+        drop(cmd_rx);
+        assert_eq!(
+            catalog.cached_size_bytes(),
+            0,
+            "control: a clear with no later ready load is the known zero"
+        );
+    }
+
+    let (cmd_tx, cmd_rx) =
+        RenderCommandSender::bounded(std::num::NonZeroUsize::new(64).expect("capacity"));
+    let image_state = Arc::new(neomacs_display_runtime::render_thread::ImageRenderState::default());
+    image_state.mark_renderer_ready();
+    image_state.publish_cache_usage(ImageCacheUsage::new(4_096, 0));
+    let catalog = test_image_catalog(&cmd_tx, Arc::clone(&image_state));
+
+    let _ = catalog.invalidate(ImageInvalidation::All);
+    let request = ImageResolveRequest {
+        spec: test_image_spec_identity("after-clear-ready"),
+        source: ImageResolveSource::Data(ImageDataSource::Isolated(EncodedBytes::new(
+            b"not an image".to_vec(),
+        ))),
+        identity: test_file_image_identity("after-clear-ready"),
+        size: ImageSizeSpec::new(AxisSize::AtMost(50), AxisSize::AtMost(50)),
+        rotation: ImageRotation::None,
+        colors: ImageColorContext::default(),
+        mask: Default::default(),
+        frame: ImageFrameIndex::new(3),
+        animation: ImageAnimationPolicy::disabled(),
+        realization: Default::default(),
+    };
+    let ImageLookup::Pending(pending) = unbounded_lookup(&catalog, request.clone()) else {
+        panic!("headerless source lookup should be pending");
+    };
+    image_state.publish_terminal(
+        pending.load(),
+        ImageDecodeTerminal::Ready(ResolvedImageMetadata::layout_is_image_pixels(
+            25,
+            50,
+            0x12_34_56,
+            false,
+            Default::default(),
+        )),
+    );
+    let ImageLookup::Ready(_) = unbounded_lookup(&catalog, request) else {
+        panic!("the post-clear load should be ready");
+    };
+    // The renderer's published total now includes the post-clear image.
+    image_state.publish_cache_usage(ImageCacheUsage::new(4_096, 0));
+    image_state.mark_renderer_exited();
+    drop(cmd_rx);
+
+    assert_eq!(
+        catalog.cached_size_bytes(),
+        4_096,
+        "a post-clear READY load invalidates the known zero; the read must use the published total"
+    );
 }
 
 #[test]
@@ -2391,7 +2993,75 @@ fn raw_dump_loadup_invocation_owns_mode_and_build_argv() {
     );
 }
 
+/// Stand-in native connection for the GUI startup fixtures.
+///
+/// Production's `PrimaryWindowDisplayHost` owns the display connection the
+/// process really opened; a test evaluator has none. GNU's
+/// `window-system-initialization` still calls `x-open-connection` for the
+/// display the session started on, and since the admission rule in
+/// `builtin_x_open_connection` requires the host to own that connection, the
+/// fixture must supply it or startup aborts before the behaviours under test
+/// run.
+struct StartupGuiDisplayHost {
+    identity: neomacs_display_protocol::GraphicalDisplayIdentity,
+}
+
+impl DisplayHost for StartupGuiDisplayHost {
+    fn graphical_connection_identity(
+        &self,
+        display: Option<&str>,
+    ) -> Result<Option<neomacs_display_protocol::GraphicalDisplayIdentity>, String> {
+        match display {
+            // pgtk's nil display opens the owned default (src/pgtkfns.c:2140).
+            None | Some("") => Ok(Some(self.identity.clone())),
+            Some(name) if name == self.identity.terminal_name() => Ok(Some(self.identity.clone())),
+            Some(name) => Err(format!(
+                "synthetic startup display {} refused foreign display {name}",
+                self.identity.terminal_name()
+            )),
+        }
+    }
+
+    fn realize_gui_frame(&mut self, _request: GuiFrameHostRequest) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn resize_gui_frame(&mut self, _request: GuiFrameHostRequest) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// Give a GUI startup fixture the display connection its bootstrap declares.
+fn install_synthetic_startup_display(eval: &mut Context) {
+    let identity = gui_display_identity();
+    // GNU resolves DISPLAY from `process-environment` first
+    // (src/callproc.c:1716-1746), so the ambient value would otherwise win
+    // over the frame's synthetic display and x-open-connection would ask for
+    // a foreign name, which the host correctly refuses.
+    eval.eval_str(&format!(
+        r#"(setenv "DISPLAY" "{}")"#,
+        identity.terminal_name()
+    ))
+    .expect("pin the fixture's synthetic display in process-environment");
+    eval.set_variable("x-display-name", Value::string(identity.terminal_name()));
+    eval.set_display_host(Box::new(StartupGuiDisplayHost { identity }));
+}
+
+/// A real frame for the configure_gnu_startup_state tests. A frame object
+/// exists only for a created frame (make_frame refuses an id the registry
+/// never minted), so these tests cannot pass a made-up FrameId.
+fn startup_state_test_frame(eval: &mut Context) -> FrameId {
+    let buffer = eval
+        .buffer_manager()
+        .current_buffer()
+        .expect("current buffer")
+        .id();
+    eval.frame_manager_mut()
+        .create_frame("startup-state", 800, 600, buffer)
+}
+
 fn bootstrap_runtime_gui_frame(eval: &mut Context) -> FrameId {
+    install_synthetic_startup_display(eval);
     load_neomacs_gui_term_layer(eval);
     let _bootstrap = bootstrap_buffers(eval, 960, 640, gui_display());
     eval.frame_manager()
@@ -2503,6 +3173,7 @@ fn opening_gui_frame_adoption_does_not_push_stale_window_size() {
          native_window_ids: Default::default(),
          x11_backend: false,
         last_window_titles: Mutex::new(std::collections::HashMap::new()),
+        display_identity: None,
         font_metrics: None,
         primary_window_size: shared_primary_window_size(1600, 1800),
         image_catalog: test_image_catalog(&cmd_tx, Arc::new(ImageRenderState::default())),
@@ -2519,6 +3190,7 @@ fn opening_gui_frame_adoption_does_not_push_stale_window_size() {
     neovm_core::emacs_core::DisplayHost::realize_gui_frame(
         &mut host,
         GuiFrameHostRequest {
+            resize_request_id: None,
             frame_id: FrameId(0x100000001),
             width: 960,
             height: 640,
@@ -2588,6 +3260,7 @@ fn opening_gui_frame_adoption_applies_fullscreen_mode() {
          native_window_ids: Default::default(),
          x11_backend: false,
         last_window_titles: Mutex::new(std::collections::HashMap::new()),
+        display_identity: None,
         font_metrics: None,
         primary_window_size: shared_primary_window_size(1600, 1800),
         image_catalog: test_image_catalog(&cmd_tx, Arc::new(ImageRenderState::default())),
@@ -2604,6 +3277,7 @@ fn opening_gui_frame_adoption_applies_fullscreen_mode() {
     neovm_core::emacs_core::DisplayHost::realize_gui_frame(
         &mut host,
         GuiFrameHostRequest {
+            resize_request_id: None,
             frame_id: FrameId(0x100000001),
             width: 960,
             height: 640,
@@ -2654,6 +3328,7 @@ fn primary_display_host_destroy_gui_frame_routes_primary_and_secondary_windows()
             (FrameId(0x100000001), LispString::from_utf8("primary")),
             (FrameId(0x100000002), LispString::from_utf8("secondary")),
         ])),
+        display_identity: None,
         font_metrics: None,
         primary_window_size: shared_primary_window_size(1600, 1800),
         image_catalog: test_image_catalog(&cmd_tx, Arc::new(ImageRenderState::default())),
@@ -2708,6 +3383,7 @@ fn primary_display_host_popup_menu_routes_primary_and_secondary_frames() {
          native_window_ids: Default::default(),
          x11_backend: false,
         last_window_titles: Mutex::new(std::collections::HashMap::new()),
+        display_identity: None,
         font_metrics: None,
         primary_window_size: shared_primary_window_size(1600, 1800),
         image_catalog: test_image_catalog(&cmd_tx, Arc::new(ImageRenderState::default())),
@@ -2796,6 +3472,7 @@ fn primary_image_catalog_lookup_returns_pending_without_waiting_for_render_threa
          native_window_ids: Default::default(),
          x11_backend: false,
         last_window_titles: Mutex::new(std::collections::HashMap::new()),
+        display_identity: None,
         font_metrics: None,
         primary_window_size: shared_primary_window_size(1600, 1800),
         image_catalog: test_image_catalog(&cmd_tx, Arc::clone(&image_metadata)),
@@ -2835,8 +3512,6 @@ fn primary_image_catalog_lookup_returns_pending_without_waiting_for_render_threa
     let ImageLookup::Pending(image) = lookup else {
         panic!("new image lookup should be pending");
     };
-    assert_eq!(image.placement().width(), 50);
-    assert_eq!(image.placement().height(), 50);
     match cmd_rx.try_recv().expect("queued image load") {
         RenderCommand::Asset(AssetCommand::ImageLoadFile { size, frame, .. }) => {
             assert_eq!(
@@ -2847,18 +3522,64 @@ fn primary_image_catalog_lookup_returns_pending_without_waiting_for_render_threa
         }
         other => panic!("expected ImageLoadFile, got {other:?}"),
     }
+    // The load token is the pending identity. The slot's layout is the header
+    // probe's separate subject -- it may settle between the two lookups -- so
+    // this assertion is on the token, not on the whole pending image.
+    let duplicate = unbounded_lookup(&host.image_catalog, request.clone());
+    let ImageLookup::Pending(duplicate) = duplicate else {
+        panic!("duplicate lookup should stay pending");
+    };
     assert_eq!(
-        unbounded_lookup(&host.image_catalog, request.clone()),
-        ImageLookup::Pending(image.clone()),
-        "duplicate lookup should reuse the same pending image"
+        duplicate.load(),
+        image.load(),
+        "duplicate lookup should reuse the same pending load token"
     );
     assert!(
         cmd_rx.try_recv().is_err(),
         "duplicate lookup must not enqueue a second decode"
     );
+}
+
+/// The pending slot's layout is the header's subject, not the token's: a live
+/// header probe may settle it at any point during another lookup. Assert the
+/// layout update deterministically instead: a source with no readable header
+/// keeps the placeholder, and this test publishes the decode-completion
+/// terminal itself (the render thread would in a live session), so neither
+/// side races the assertion.
+#[test]
+fn primary_image_catalog_pending_layout_updates_when_the_decode_completes() {
+    let (cmd_tx, _cmd_rx) = neomacs_display_runtime::thread_comm::RenderCommandSender::unbounded();
+    let image_metadata = Arc::new(ImageRenderState::default());
+    let catalog = test_image_catalog(&cmd_tx, Arc::clone(&image_metadata));
+    let request = ImageResolveRequest {
+        spec: test_image_spec_identity("pending-layout"),
+        source: ImageResolveSource::Data(ImageDataSource::Isolated(EncodedBytes::new(
+            b"not an image".to_vec(),
+        ))),
+        identity: test_file_image_identity("pending-layout"),
+        size: ImageSizeSpec::new(AxisSize::AtMost(50), AxisSize::AtMost(50)),
+        rotation: ImageRotation::None,
+        colors: ImageColorContext::default(),
+        mask: Default::default(),
+        frame: ImageFrameIndex::new(3),
+        animation: ImageAnimationPolicy::disabled(),
+        realization: Default::default(),
+    };
+
+    let lookup = unbounded_lookup(&catalog, request.clone());
+    let ImageLookup::Pending(pending) = lookup else {
+        panic!("headerless source lookup should be pending");
+    };
+    assert_eq!(pending.placement().width(), 50);
+    assert_eq!(pending.placement().height(), 50);
+    assert_eq!(
+        unbounded_lookup(&catalog, request.clone()),
+        ImageLookup::Pending(pending.clone()),
+        "a headerless pending lookup keeps the placeholder and its token"
+    );
 
     image_metadata.publish_terminal(
-        image.load(),
+        pending.load(),
         ImageDecodeTerminal::Ready(ResolvedImageMetadata::layout_is_image_pixels(
             25,
             50,
@@ -2868,7 +3589,7 @@ fn primary_image_catalog_lookup_returns_pending_without_waiting_for_render_threa
         )),
     );
 
-    let ImageLookup::Ready(image) = unbounded_lookup(&host.image_catalog, request) else {
+    let ImageLookup::Ready(image) = unbounded_lookup(&catalog, request) else {
         panic!("decoded image lookup should be ready");
     };
     assert_eq!(image.metadata.layout.dimensions(), (25, 50));
@@ -2979,6 +3700,7 @@ fn primary_image_catalog_does_not_block_on_render_command_backpressure() {
              native_window_ids: Default::default(),
              x11_backend: false,
             last_window_titles: Mutex::new(std::collections::HashMap::new()),
+            display_identity: None,
             font_metrics: None,
             primary_window_size: shared_primary_window_size(1600, 1800),
             image_catalog: test_image_catalog(
@@ -3045,6 +3767,7 @@ fn primary_image_catalog_does_not_wait_for_renderer_metadata_lock() {
          native_window_ids: Default::default(),
          x11_backend: false,
         last_window_titles: Mutex::new(std::collections::HashMap::new()),
+        display_identity: None,
         font_metrics: None,
         primary_window_size: shared_primary_window_size(1600, 1800),
         image_catalog: test_image_catalog(&cmd_tx, Arc::clone(&image_metadata)),
@@ -3116,6 +3839,7 @@ fn primary_display_host_expands_tilde_in_image_file_before_render_command() {
          native_window_ids: Default::default(),
          x11_backend: false,
         last_window_titles: Mutex::new(std::collections::HashMap::new()),
+        display_identity: None,
         font_metrics: None,
         primary_window_size: shared_primary_window_size(1600, 1800),
         image_catalog: test_image_catalog(&cmd_tx, Arc::new(ImageRenderState::default())),
@@ -3211,6 +3935,7 @@ fn primary_display_host_resolve_image_sync_returns_cached_decode_failure_promptl
          native_window_ids: Default::default(),
          x11_backend: false,
         last_window_titles: Mutex::new(std::collections::HashMap::new()),
+        display_identity: None,
         font_metrics: None,
         primary_window_size: shared_primary_window_size(1600, 1800),
         image_catalog: test_image_catalog(&cmd_tx, Arc::clone(&image_metadata)),
@@ -3308,6 +4033,7 @@ fn primary_display_host_request_video_reuses_supported_handle_or_reports_unavail
          native_window_ids: Default::default(),
          x11_backend: false,
         last_window_titles: Mutex::new(std::collections::HashMap::new()),
+        display_identity: None,
         font_metrics: None,
         primary_window_size: shared_primary_window_size(1600, 1800),
         image_catalog: test_image_catalog(&cmd_tx, Arc::new(ImageRenderState::default())),
@@ -3408,6 +4134,7 @@ fn primary_display_host_request_video_uri_preserves_supported_source_or_reports_
          native_window_ids: Default::default(),
          x11_backend: false,
         last_window_titles: Mutex::new(std::collections::HashMap::new()),
+        display_identity: None,
         font_metrics: None,
         primary_window_size: shared_primary_window_size(1600, 1800),
         image_catalog: test_image_catalog(&cmd_tx, Arc::new(ImageRenderState::default())),
@@ -3471,6 +4198,7 @@ fn primary_display_host_video_session_lifecycle_respects_compiled_capability() {
          native_window_ids: Default::default(),
          x11_backend: false,
         last_window_titles: Mutex::new(std::collections::HashMap::new()),
+        display_identity: None,
         font_metrics: None,
         primary_window_size: shared_primary_window_size(1600, 1800),
         image_catalog: test_image_catalog(&cmd_tx, Arc::new(ImageRenderState::default())),
@@ -3567,6 +4295,7 @@ fn primary_display_host_request_webkit_queues_create_and_load_once_with_stable_i
          native_window_ids: Default::default(),
          x11_backend: false,
         last_window_titles: Mutex::new(std::collections::HashMap::new()),
+        display_identity: None,
         font_metrics: None,
         primary_window_size: shared_primary_window_size(1600, 1800),
         image_catalog: test_image_catalog(&cmd_tx, Arc::new(ImageRenderState::default())),
@@ -3625,6 +4354,7 @@ fn primary_display_host_preserves_file_navigation_as_a_typed_path() {
          native_window_ids: Default::default(),
          x11_backend: false,
         last_window_titles: Mutex::new(std::collections::HashMap::new()),
+        display_identity: None,
         font_metrics: None,
         primary_window_size: shared_primary_window_size(1600, 1800),
         image_catalog: test_image_catalog(&cmd_tx, Arc::new(ImageRenderState::default())),
@@ -3673,6 +4403,7 @@ fn primary_display_host_xwidget_lifecycle_uses_explicit_xwidget_id() {
          native_window_ids: Default::default(),
          x11_backend: false,
         last_window_titles: Mutex::new(std::collections::HashMap::new()),
+        display_identity: None,
         font_metrics: None,
         primary_window_size: shared_primary_window_size(1600, 1800),
         image_catalog: test_image_catalog(&cmd_tx, Arc::new(ImageRenderState::default())),
@@ -3751,6 +4482,7 @@ fn bootstrap_gui_frame_adoption_routes_future_resizes_to_primary_window() {
          native_window_ids: Default::default(),
          x11_backend: false,
         last_window_titles: Mutex::new(std::collections::HashMap::new()),
+        display_identity: None,
         font_metrics: None,
         primary_window_size: shared_primary_window_size(843, 489),
         image_catalog: test_image_catalog(&cmd_tx, Arc::new(ImageRenderState::default())),
@@ -3823,6 +4555,7 @@ fn primary_window_resize_does_not_wait_for_host_acknowledgement() {
          native_window_ids: Default::default(),
          x11_backend: false,
         last_window_titles: Mutex::new(std::collections::HashMap::new()),
+        display_identity: None,
         font_metrics: None,
         primary_window_size: Arc::clone(&shared),
         image_catalog: test_image_catalog(&cmd_tx, Arc::new(ImageRenderState::default())),
@@ -3840,6 +4573,7 @@ fn primary_window_resize_does_not_wait_for_host_acknowledgement() {
     neovm_core::emacs_core::DisplayHost::resize_gui_frame(
         &mut host,
         GuiFrameHostRequest {
+            resize_request_id: None,
             frame_id: FrameId(0x100000001),
             width: 1068,
             height: 1386,
@@ -3897,6 +4631,7 @@ fn primary_window_display_host_forwards_visual_config_to_renderer() {
          native_window_ids: Default::default(),
          x11_backend: false,
         last_window_titles: Mutex::new(std::collections::HashMap::new()),
+        display_identity: None,
         font_metrics: None,
         primary_window_size: shared_primary_window_size(843, 489),
         image_catalog: test_image_catalog(&cmd_tx, Arc::new(ImageRenderState::default())),
@@ -3941,6 +4676,7 @@ fn primary_window_display_host_forwards_chrome_controls_to_renderer() {
         primary_frame: PrimaryFrame::Adopted(FrameId(0x100000001)),
         gui_startup: None,
         last_window_titles: Mutex::new(std::collections::HashMap::new()),
+        display_identity: None,
         font_metrics: None,
         primary_window_size: shared_primary_window_size(843, 489),
         image_catalog: test_image_catalog(&cmd_tx, Arc::new(ImageRenderState::default())),
@@ -4023,6 +4759,7 @@ fn primary_window_display_host_round_trips_clipboard_requests_through_renderer()
          native_window_ids: Default::default(),
          x11_backend: false,
         last_window_titles: Mutex::new(std::collections::HashMap::new()),
+        display_identity: None,
         font_metrics: None,
         primary_window_size: shared_primary_window_size(843, 489),
         image_catalog: test_image_catalog(&cmd_tx, Arc::new(ImageRenderState::default())),
@@ -4099,6 +4836,7 @@ fn redisplay_title_sync_formats_frame_title_format_for_primary_window() {
          native_window_ids: Default::default(),
          x11_backend: false,
         last_window_titles: Mutex::new(std::collections::HashMap::new()),
+        display_identity: None,
         font_metrics: None,
         primary_window_size: shared_primary_window_size(843, 489),
         image_catalog: test_image_catalog(&cmd_tx, Arc::new(ImageRenderState::default())),
@@ -4152,6 +4890,7 @@ fn frame_host_title_formats_the_restored_runtime_system_name() {
          native_window_ids: Default::default(),
          x11_backend: false,
         last_window_titles: Mutex::new(std::collections::HashMap::new()),
+        display_identity: None,
         font_metrics: None,
         primary_window_size: shared_primary_window_size(843, 489),
         image_catalog: test_image_catalog(&cmd_tx, Arc::new(ImageRenderState::default())),
@@ -4750,6 +5489,7 @@ fn cl_generic_context_dispatch_uses_neo_window_system_method() {
 fn pdump_preserves_neo_term_generic_methods() {
     let mut eval = create_bootstrap_evaluator_cached_with_features(&["neomacs"])
         .expect("cached bootstrap evaluator");
+    install_synthetic_startup_display(&mut eval);
     load_neomacs_gui_term_layer(&mut eval);
 
     let pre = eval
@@ -4796,8 +5536,8 @@ fn neo_preload_binds_command_q_like_gnu_on_darwin() {
         .eval_str(
             r#"
         ;; GNU's NS port installs this binding in the dump
-        ;; (lisp/term/ns-win.el:141). The AppKit Quit redirect feeds s-q
-        ;; into the input transport, so the darwin branch must bind it.
+        ;; (lisp/term/ns-win.el:141), independently of the application's
+        ;; ns-power-off event binding (ns-win.el:195).
         (let ((system-type 'darwin)
               (original (lookup-key global-map [?\s-q])))
           (unwind-protect
@@ -4811,6 +5551,39 @@ fn neo_preload_binds_command_q_like_gnu_on_darwin() {
         .unwrap_or_else(|err| format!("{err:?}"));
 
     assert_eq!(rendered, "(t)");
+}
+
+#[test]
+fn neo_preload_ns_power_off_is_non_key_and_independent_of_super_q() {
+    let mut eval = create_bootstrap_evaluator_cached_with_features(&["neomacs"])
+        .expect("cached bootstrap evaluator");
+    let rendered = eval
+        .eval_str(
+            r#"
+        ;; GNU installs two independent bindings (ns-win.el:141,195), and
+        ;; marks only ns-power-off as non-key (ns-win.el:177; keymap.el:798).
+        (let ((system-type 'darwin)
+              (original-q (lookup-key global-map [?\s-q]))
+              (original-power (lookup-key global-map [ns-power-off]))
+              (original-mark (get 'ns-power-off 'non-key-event)))
+          (unwind-protect
+              (progn
+                (load "term/neo-preload.el" nil t)
+                (let ((before (key-binding [ns-power-off])))
+                  (global-set-key [?\s-q] #'ignore)
+                  (list (eq before #'save-buffers-kill-emacs)
+                        (eq (key-binding [ns-power-off]) #'save-buffers-kill-emacs)
+                        (eq (key-binding [?\s-q]) #'ignore)
+                        (eq (get 'ns-power-off 'non-key-event) t))))
+            (define-key global-map [?\s-q] original-q)
+            (define-key global-map [ns-power-off] original-power)
+            (put 'ns-power-off 'non-key-event original-mark)))
+        "#,
+        )
+        .map(|value| print_value_with_eval(&eval, &value))
+        .unwrap_or_else(|err| format!("{err:?}"));
+
+    assert_eq!(rendered, "(t t t t)");
 }
 
 #[test]
@@ -4839,6 +5612,7 @@ fn neo_win_registers_neo_display_format() {
 fn neo_window_system_initialization_preserves_gnu_clipboard_policy_and_user_customization() {
     let mut eval = create_bootstrap_evaluator_cached_with_features(&["neomacs"])
         .expect("cached bootstrap evaluator");
+    install_synthetic_startup_display(&mut eval);
 
     let rendered = eval
         .eval_str(
@@ -5181,7 +5955,8 @@ fn configure_gnu_startup_state_marks_batch_mode_noninteractive() {
         no_build_details: false,
         rows_query_admission: neomacs_layout_engine::RowsQueryAdmission::Off,
     };
-    configure_gnu_startup_state(&mut eval, FrameId(9), &startup);
+    let frame = startup_state_test_frame(&mut eval);
+    configure_gnu_startup_state(&mut eval, frame, &startup);
 
     assert_eq!(
         eval.default_value_only_by_name("noninteractive"),
@@ -5213,7 +5988,8 @@ fn configure_gnu_startup_state_marks_batch_mode_noninteractive() {
 fn configure_gnu_startup_state_seeds_command_line_args_left_for_gnu_startup() {
     let mut eval = neovm_core::emacs_core::eval_hook_installers::new_context();
     let startup = gui_startup_with_args(&["-Q", "-l", "/tmp/demo.el"]);
-    configure_gnu_startup_state(&mut eval, FrameId(42), &startup);
+    let frame = startup_state_test_frame(&mut eval);
+    configure_gnu_startup_state(&mut eval, frame, &startup);
 
     assert_eq!(
         eval.default_value_only_by_name("command-line-args-left"),
@@ -5257,7 +6033,7 @@ fn bootstrap_buffers_seed_frame_with_renderer_metrics() {
 #[test]
 fn startup_dimensions_gui_matches_gnu_default_text_grid() {
     let metrics = bootstrap_frame_metrics();
-    let (width, height) = startup_dimensions(FrontendKind::Gui, metrics, false);
+    let (width, height) = startup_dimensions(FrontendKind::Gui, metrics, false, false);
     // GNU's default GUI frame is 80 text columns wide and 35 counted text rows
     // tall (its frame-height is deterministically one less than the nominal 36-row
     // geometry). The requested window reserves the scroll bar + both 8px fringes on
@@ -5282,7 +6058,19 @@ fn startup_dimensions_gui_matches_gnu_default_text_grid() {
 fn startup_dimensions_noninteractive_tty_matches_gnu_initial_frame() {
     let metrics = bootstrap_frame_metrics_for_frontend(FrontendKind::Tty);
     assert_eq!(
-        startup_dimensions(FrontendKind::Tty, metrics, true),
+        startup_dimensions(FrontendKind::Tty, metrics, true, false),
+        (80, 25)
+    );
+}
+
+#[test]
+fn startup_dimensions_daemon_skips_the_initial_tty_fatal_checks() {
+    let metrics = bootstrap_frame_metrics_for_frontend(FrontendKind::Tty);
+    assert!(!initial_tty_fatal_checks_apply(false, true));
+    assert!(!initial_tty_fatal_checks_apply(true, false));
+    assert!(initial_tty_fatal_checks_apply(false, false));
+    assert_eq!(
+        startup_dimensions(FrontendKind::Tty, metrics, false, true),
         (80, 25)
     );
 }
@@ -6676,6 +7464,7 @@ fn gnu_startup_next_line_moves_point_on_live_gui_frame() {
         primary_frame: PrimaryFrame::Adopted(frame_id),
         gui_startup: None,
         last_window_titles: Mutex::new(std::collections::HashMap::new()),
+        display_identity: None,
         font_metrics: None,
         primary_window_size: shared_primary_window_size(960, 640),
         image_catalog: test_image_catalog(&cmd_tx, Arc::new(ImageRenderState::default())),
@@ -7308,6 +8097,7 @@ fn primary_display_host_reports_quality_policy_frame_shader_suppression() {
          native_window_ids: Default::default(),
          x11_backend: false,
         last_window_titles: Mutex::new(std::collections::HashMap::new()),
+        display_identity: None,
         font_metrics: None,
         primary_window_size: shared_primary_window_size(1600, 900),
         image_catalog: test_image_catalog(&cmd_tx, Arc::new(ImageRenderState::default())),
@@ -7393,6 +8183,7 @@ fn primary_display_host_routes_typed_terminal_requests_to_the_renderer() {
          native_window_ids: Default::default(),
          x11_backend: false,
         last_window_titles: Mutex::new(std::collections::HashMap::new()),
+        display_identity: None,
         font_metrics: None,
         primary_window_size: shared_primary_window_size(1600, 900),
         image_catalog: test_image_catalog(&cmd_tx, Arc::new(ImageRenderState::default())),
@@ -7651,7 +8442,8 @@ fn configure_gnu_startup_state_applies_explicit_no_build_details() {
     let mut eval = neovm_core::emacs_core::eval_hook_installers::new_context();
     let mut startup = gui_startup();
     startup.no_build_details = true;
-    configure_gnu_startup_state(&mut eval, FrameId(42), &startup);
+    let frame = startup_state_test_frame(&mut eval);
+    configure_gnu_startup_state(&mut eval, frame, &startup);
     assert_eq!(
         eval.default_value_only_by_name("build-details"),
         Some(Value::NIL)

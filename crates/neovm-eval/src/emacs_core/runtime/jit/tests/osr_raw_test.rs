@@ -1,6 +1,7 @@
 use super::*;
 use crate::emacs_core::bytecode::ByteCodeFunctionExt;
 use crate::emacs_core::eval::Context;
+use neovm_value::intern::intern;
 use neovm_value::value::LambdaParams;
 
 fn raw_loop(ops: Vec<Op>) -> ByteCodeFunction {
@@ -172,7 +173,10 @@ fn osr_raw_switch_backedges_root_heap_payloads_and_preserve_quit_cadence() {
         assert_eq!(bytecode_branch_poll_count(), polls);
         assert!(ctx.tagged_heap.gc_collections() >= before + polls);
         assert_eq!(ctx.jit_root_stack_top, 0);
-        let mut list = Value::from_bits(bits);
+        let mut list = unsafe {
+            /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+            Value::from_bits(bits)
+        };
         for expected in 1..=n {
             assert!(list.is_cons(), "missing cell {expected}");
             assert_eq!(list.cons_car(), Value::make_int(expected));
@@ -295,7 +299,7 @@ fn osr_raw_varref_preserves_loop_slots_on_inline_and_fallback_reads() {
         f.lexical = true;
         f.constants = vec![
             Value::make_int(0),
-            Value::symbol(name),
+            Value::from_sym_id(intern(name)),
             Value::make_int(1024),
         ]
         .into();
@@ -332,7 +336,10 @@ fn osr_raw_varref_preserves_loop_slots_on_inline_and_fallback_reads() {
             panic!("{name}: {result:?}")
         };
         assert_eq!(
-            crate::emacs_core::print::print_value(&Value::from_bits(bits)),
+            crate::emacs_core::print::print_value(&unsafe {
+                /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+                Value::from_bits(bits)
+            }),
             format!("(0 {})", 1024 * value)
         );
         assert_eq!(

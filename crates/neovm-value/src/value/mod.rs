@@ -20,7 +20,7 @@ use std::str::FromStr;
 use std::sync::OnceLock;
 
 use num_enum::{IntoPrimitive, TryFromPrimitive};
-use rustc_hash::{FxHashMap, FxHasher};
+use rustc_hash::FxHasher;
 use strum::{EnumString, IntoStaticStr};
 
 use self::buffer_vocab::BufferId;
@@ -64,6 +64,10 @@ pub(crate) mod hook_publication;
 
 pub(crate) use bytecode_semantics::bytecode_semantics;
 pub mod flow_vocab;
+mod hash_mutation;
+#[doc(hidden)]
+pub use hash_mutation::HashTableWrite;
+pub(crate) use hash_mutation::HydratedHashTable;
 #[doc(hidden)]
 pub mod jit_runtime;
 pub mod positions;
@@ -133,7 +137,7 @@ pub use crate::tagged::value::ValueKind;
 /// pairs variables positionally with new arg values. A `HashMap` loses
 /// insertion order and causes wrong variable-to-value bindings.
 #[derive(Debug, Clone)]
-pub struct OrderedSymMap {
+pub(crate) struct OrderedSymMap {
     entries: Vec<(SymId, Value)>,
 }
 
@@ -162,52 +166,6 @@ impl OrderedSymMap {
         }
     }
 
-    pub fn with_capacity(cap: usize) -> Self {
-        Self {
-            entries: Vec::with_capacity(cap),
-        }
-    }
-
-    pub fn get(&self, key: &SymId) -> Option<&Value> {
-        self.entries
-            .iter()
-            .rev()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v)
-    }
-
-    pub fn insert(&mut self, key: SymId, value: Value) {
-        if let Some(entry) = self.entries.iter_mut().rev().find(|(k, _)| *k == key) {
-            entry.1 = value;
-        } else {
-            self.entries.push((key, value));
-        }
-    }
-
-    pub fn contains_key(&self, key: &SymId) -> bool {
-        self.entries.iter().any(|(k, _)| k == key)
-    }
-
-    pub fn values(&self) -> impl Iterator<Item = &Value> {
-        self.entries.iter().map(|(_, v)| v)
-    }
-
-    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut Value> {
-        self.entries.iter_mut().map(|(_, v)| v)
-    }
-
-    pub fn iter(&self) -> impl Iterator<Item = (&SymId, &Value)> {
-        self.entries.iter().map(|(k, v)| (k, v))
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
     /// Reconstruct from a vec of entries (for pdump load).
     #[allow(dead_code)] // grandfathered when dead_code lint was enabled; delete or wire up
     pub(crate) fn from_entries(entries: Vec<(SymId, Value)>) -> Self {
@@ -222,10 +180,6 @@ pub enum RuntimeBindingValue {
 }
 
 impl RuntimeBindingValue {
-    pub fn bound(value: Value) -> Self {
-        Self::Bound(value)
-    }
-
     pub fn as_value(self) -> Option<Value> {
         match self {
             Self::Bound(value) => Some(value),
@@ -233,7 +187,7 @@ impl RuntimeBindingValue {
         }
     }
 
-    pub fn as_ref(&self) -> Option<&Value> {
+    pub(crate) fn as_ref(&self) -> Option<&Value> {
         match self {
             Self::Bound(value) => Some(value),
             Self::Void => None,
@@ -275,7 +229,7 @@ impl OrderedRuntimeBindingMap {
         self.get_binding(key).and_then(RuntimeBindingValue::as_ref)
     }
 
-    pub fn get_binding(&self, key: &SymId) -> Option<&RuntimeBindingValue> {
+    pub(crate) fn get_binding(&self, key: &SymId) -> Option<&RuntimeBindingValue> {
         self.entries
             .iter()
             .rev()
@@ -287,16 +241,12 @@ impl OrderedRuntimeBindingMap {
         self.insert_binding(key, RuntimeBindingValue::Bound(value));
     }
 
-    pub fn insert_binding(&mut self, key: SymId, value: RuntimeBindingValue) {
+    pub(crate) fn insert_binding(&mut self, key: SymId, value: RuntimeBindingValue) {
         if let Some(entry) = self.entries.iter_mut().rev().find(|(k, _)| *k == key) {
             entry.1 = value;
         } else {
             self.entries.push((key, value));
         }
-    }
-
-    pub fn set_void(&mut self, key: SymId) {
-        self.insert_binding(key, RuntimeBindingValue::Void);
     }
 
     pub fn contains_key(&self, key: &SymId) -> bool {
@@ -374,14 +324,25 @@ pub fn note_bytecode_data_access() {
     BYTECODE_DATA_ACCESS_COUNT.with(|count| count.set(count.get() + 1));
 }
 
+/// Charge one allocation-counter slot. Thread-local by design: the counters
+/// are drained on the thread that allocated. The symbol registry and the
+/// interval tree allocate outside the tagged heap, so they call this directly.
 #[inline(always)]
-fn add_wrapping(counter: MemoryUseCountSlot, delta: u64) {
+pub(crate) fn add_wrapping(counter: MemoryUseCountSlot, delta: u64) {
     THREAD_LOCAL_ALLOCATION_COUNTS.with(|counts| {
         let mut values = counts.get();
         let slot = counter.index();
         values[slot] = values[slot].wrapping_add(delta);
         counts.set(values);
     });
+}
+
+/// This mutator's allocation counts that have not been drained into its
+/// `MutatorGcState` yet, for a heap-side reader that already holds the heap
+/// and cannot take [`Value::memory_use_counts_snapshot`]'s `with_tagged_heap`.
+#[inline]
+pub(crate) fn thread_local_allocation_counts() -> [u64; MEMORY_USE_COUNT_LEN] {
+    THREAD_LOCAL_ALLOCATION_COUNTS.with(|counts| counts.get())
 }
 
 fn as_neovm_int(value: u64) -> i64 {
@@ -429,9 +390,6 @@ fn string_text_props(value: Value) -> Option<&'static TextPropertyTable> {
 /// no side table to clear anymore.
 pub fn reset_string_text_properties() {}
 
-/// String text property GC roots are traced from `StringObj` during heap mark.
-pub fn collect_string_text_prop_gc_roots(_roots: &mut Vec<Value>) {}
-
 pub fn set_string_text_properties_table_for_value(value: Value, table: TextPropertyTable) {
     if table.is_empty() {
         // Normalize "no properties" to a NULL interval pointer instead of
@@ -476,7 +434,7 @@ pub fn mutate_string_text_properties<R>(
 }
 
 pub fn clear_string_text_properties_for_value(value: Value) {
-    let _ = mutate::with_lisp_string_mut(value, |s| s.clear_intervals());
+    let _ = mutate::clear_string_intervals(value);
 }
 
 pub fn string_has_text_property_interval_tree(value: Value) -> bool {
@@ -662,17 +620,6 @@ pub struct StringTextPropertyRun {
     pub plist: Value,
 }
 
-/// Snapshot of a cons cell's car and cdr values (legacy compatibility).
-pub struct ConsSnapshot {
-    pub car: Value,
-    pub cdr: Value,
-}
-
-/// Allocate a fresh float identity (stub — float identity is pointer-based).
-pub fn next_float_id() -> u32 {
-    0
-}
-
 // ---------------------------------------------------------------------------
 // LambdaData, LambdaParams
 // ---------------------------------------------------------------------------
@@ -805,7 +752,7 @@ impl LambdaData {
     ///
     /// Layout: [arglist, body, env, depth, docstring, interactive]
     /// All slots are GC-managed Values.
-    pub fn to_closure_slots(&self) -> Vec<Value> {
+    pub(crate) fn to_closure_slots(&self) -> Vec<Value> {
         // Slot 0: arglist as Lisp list
         let arglist = lambda_params_to_value(&self.params);
 
@@ -894,6 +841,27 @@ impl Clone for LispHashTable {
 pub struct HashTableEntry {
     pub key: Value,
     pub value: Value,
+}
+
+/// Stack-only description of materialized backing, excluding parked entries.
+/// Byte conversion stays in one place and is unnecessary for unchanged edits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HashTableStorageCapacities {
+    index: usize,
+    slots: usize,
+    free_slots: usize,
+}
+
+impl HashTableStorageCapacities {
+    pub(crate) fn materialized_bytes(self) -> usize {
+        self.index
+            .saturating_mul(size_of::<hash_index::IndexEntry>())
+            .saturating_add(
+                self.slots
+                    .saturating_mul(size_of::<Option<HashTableEntry>>()),
+            )
+            .saturating_add(self.free_slots.saturating_mul(size_of::<usize>()))
+    }
 }
 
 /// Compact backing store for a Lisp hash table.
@@ -1038,6 +1006,10 @@ impl std::ops::Index<&HashKey> for HashTableStorage {
     fn index(&self, key: &HashKey) -> &Self::Output {
         self.get(key).expect("no entry found for key")
     }
+}
+
+fn vec_storage_bytes<T>(values: &Vec<T>) -> usize {
+    values.capacity().saturating_mul(size_of::<T>())
 }
 
 impl HashTableStorage {
@@ -1403,19 +1375,10 @@ impl HashTableStorage {
         self.index.insert_new(hash, hash_key, slot);
     }
 
-    /// `get_mut` counterpart of [`Self::get_by_value`].
-    pub fn get_mut_by_value(
-        &mut self,
-        value: Value,
-        test: HashTableTest,
-        symbols_with_pos_enabled: bool,
-    ) -> Option<&mut Value> {
-        let slot = self.slot_by_value(value, test, symbols_with_pos_enabled)?;
-        self.slot_value_mut(slot)
-    }
-
     /// `remove` counterpart of [`Self::get_by_value`].
-    pub fn remove_by_value(
+    #[cfg(any(test, feature = "test-support"))]
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    pub(crate) fn remove_by_value(
         &mut self,
         value: Value,
         test: HashTableTest,
@@ -1439,14 +1402,7 @@ impl HashTableStorage {
         else {
             return Ok(None);
         };
-        let removed = self
-            .index
-            .remove_matching(hash, |entry| entry.slot == slot)
-            .expect("the entry just found is in the index");
-        // The removed key is what `forget_user_hash` needs to keep the memo
-        // maps from going stale.
-        self.forget_user_hash(&removed.key);
-        Ok(self.remove_slot(slot))
+        Ok(self.remove_found(hash, slot))
     }
 
     pub fn get_mut(&mut self, key: &HashKey) -> Option<&mut Value> {
@@ -1497,15 +1453,7 @@ impl HashTableStorage {
     }
 
     fn alloc_slot(&mut self, key: Value, value: Value) -> usize {
-        if let Some(slot) = self.free_slots.pop() {
-            debug_assert!(self.slots[slot].is_none());
-            self.slots[slot] = Some(HashTableEntry { key, value });
-            slot
-        } else {
-            let slot = self.slots.len();
-            self.slots.push(Some(HashTableEntry { key, value }));
-            slot
-        }
+        self.alloc_slot_with_growth(key, value, &mut |_| {})
     }
 
     pub fn insert(&mut self, hash_key: HashKey, key: Value, value: Value) -> Option<Value> {
@@ -1521,7 +1469,7 @@ impl HashTableStorage {
         None
     }
 
-    pub fn insert_replacing_key(
+    pub(crate) fn insert_replacing_key(
         &mut self,
         hash_key: HashKey,
         key: Value,
@@ -1555,13 +1503,29 @@ impl HashTableStorage {
         Some(entry.value)
     }
 
+    // Keep the complete clear's field effects visible to the completion
+    // guard. The index can recover usable capacity while the Vecs retain it.
+    #[inline(always)]
     pub fn clear(&mut self) {
         self.switch_plan.invalidate();
         self.index.clear();
         self.slots.clear();
         self.free_slots.clear();
-        self.user_hashes.clear();
-        self.user_buckets.clear();
+        if !self.user_hashes.is_empty() || !self.user_buckets.is_empty() {
+            Self::clear_user_hash_maps(&mut self.user_hashes, &mut self.user_buckets);
+        }
+    }
+
+    /// Custom-test memo maps are disjoint from the paced backing. Keep their
+    /// recursive key drops out of the ordinary clear's fixed-capacity wrapper.
+    #[cold]
+    #[inline(never)]
+    fn clear_user_hash_maps(
+        hashes: &mut rustc_hash::FxHashMap<HashKey, i64>,
+        buckets: &mut rustc_hash::FxHashMap<i64, smallvec::SmallVec<[HashKey; 1]>>,
+    ) {
+        hashes.clear();
+        buckets.clear();
     }
 
     /// What the user-defined hash function answered for `key`, if it has been
@@ -1624,7 +1588,7 @@ impl HashTableStorage {
         self.user_hashes.keys().cloned().collect()
     }
 
-    pub fn reserve(&mut self, additional: usize) {
+    pub(crate) fn reserve(&mut self, additional: usize) {
         self.index.reserve(additional);
         self.slots.reserve(additional);
     }
@@ -1716,7 +1680,8 @@ impl HashTableStorage {
     /// Remove every entry `keep(key, value)` rejects, in index order (the
     /// order [`Self::remove`] over [`Self::iter`] would free the slots in),
     /// without re-hashing or cloning a key.
-    pub fn retain_entries(&mut self, mut keep: impl FnMut(Value, Value) -> bool) {
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    pub(crate) fn retain_entries(&mut self, mut keep: impl FnMut(Value, Value) -> bool) {
         // Never a store for the weak tables the GC sweeps: they are never
         // planned. Here so a storage-level removal is safe on its own.
         self.switch_plan.invalidate();
@@ -1766,48 +1731,26 @@ impl HashTableStorage {
         });
     }
 
-    pub fn replace_pointer_key(&mut self, old_ptr: usize, new_ptr: usize, new_key: Value) {
-        // A user-test table never reaches here: both call sites guard on an
-        // `Eq`/`Eql` test, and a `define-hash-table-test` table is created
-        // with `Equal`. That matters because re-keying an entry in place
-        // would strand its old `HashKey` in `user_buckets`. Enforce the
-        // guarantee rather than rely on it.
-        debug_assert!(
-            self.user_hashes.is_empty(),
-            "replace_pointer_key on a table carrying user hashes would strand a bucket entry"
-        );
-        let Some(removed) = self.index.remove_key(&HashKey::Ptr(old_ptr)) else {
-            return;
-        };
-        let key = HashKey::Ptr(new_ptr);
-        self.index.insert_new(fx_hash_key(&key), key, removed.slot);
-        self.slots[removed.slot]
-            .as_mut()
-            .expect("hash index points to an empty entry slot")
-            .key = new_key;
-    }
-
     #[cfg_attr(feature = "test-support", visibility::make(pub))]
     pub(crate) fn known_storage_bytes(&self) -> usize {
-        self.index
-            .capacity()
-            .saturating_mul(size_of::<hash_index::IndexEntry>())
-            .saturating_add(
-                self.pending
-                    .as_deref()
-                    .map_or(0, |p| p.capacity())
-                    .saturating_mul(size_of::<(HashKey, Value, Option<Value>)>()),
-            )
-            .saturating_add(
-                self.slots
-                    .capacity()
-                    .saturating_mul(size_of::<Option<HashTableEntry>>()),
-            )
-            .saturating_add(
-                self.free_slots
-                    .capacity()
-                    .saturating_mul(size_of::<usize>()),
-            )
+        self.materialized_storage_bytes()
+            .saturating_add(self.pending.as_deref().map_or(0, vec_storage_bytes))
+    }
+
+    /// Runtime backing, excluding parked decoded image entries. GNU thaws
+    /// hash/index/next arrays eagerly and counts key/value storage on growth;
+    /// Neo materializes its index and slots together on first access.
+    pub(crate) fn materialized_storage_bytes(&self) -> usize {
+        self.materialized_storage_capacities().materialized_bytes()
+    }
+
+    #[inline]
+    pub(crate) fn materialized_storage_capacities(&self) -> HashTableStorageCapacities {
+        HashTableStorageCapacities {
+            index: self.index.capacity(),
+            slots: self.slots.capacity(),
+            free_slots: self.free_slots.capacity(),
+        }
     }
 
     /// What a proof-2 sealed edit charges its owner for growth (§4 Rev R3):
@@ -1935,14 +1878,6 @@ pub enum HashTableWeakness {
 impl HashTableWeakness {
     pub fn from_gnu_code(code: u8) -> Option<Self> {
         Self::try_from(code).ok()
-    }
-
-    pub fn option_from_gnu_code(code: u8) -> Option<Option<Self>> {
-        if code == 0 {
-            Some(None)
-        } else {
-            Self::from_gnu_code(code).map(Some)
-        }
     }
 
     pub fn gnu_code(self) -> u8 {
@@ -2460,9 +2395,8 @@ impl LispHashTable {
     /// size, not a Rust capacity. Zero grows to 6; sizes through 64 grow by
     /// 4x; larger sizes grow by 2x. Backing maps grow with inserted entries.
     ///
-    /// `pub(crate)` so the restricted Lisp overlap can grow a table without
-    /// naming the evaluator. neovm-eval keeps its own copy of this policy.
-    #[cfg(any(test, feature = "test-support"))]
+    /// Shared by the typed serial writer and restricted Lisp without naming
+    /// the evaluator. The unrestricted evaluator path keeps the same policy.
     pub(crate) fn maybe_resize_for_insert(&mut self, inserting_new_key: bool) {
         if !inserting_new_key {
             return;
@@ -2580,10 +2514,6 @@ impl LispHashTable {
         self.data.slot_count()
     }
 
-    pub fn replace_pointer_key(&mut self, old_ptr: usize, new_ptr: usize, new_key: Value) {
-        self.data.replace_pointer_key(old_ptr, new_ptr, new_key);
-    }
-
     /// Rebuild from insertion-ordered `(hash_key, value, key_snapshot)`
     /// triples: one insert (one hash) per entry, no temporary maps. The
     /// pdump loader's path — its dump format stores entries pre-sorted.
@@ -2611,39 +2541,16 @@ impl LispHashTable {
 
     /// True when parked dump entries have not been hydrated yet.
     #[inline]
-    pub fn needs_hydration(&self) -> bool {
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    pub(crate) fn needs_hydration(&self) -> bool {
         self.data.pending_entries().is_some()
     }
 
     /// Build `index`/`slots` from parked dump entries. Idempotent.
     #[cold]
-    pub fn hydrate_pending(&mut self) {
+    pub(crate) fn hydrate_pending(&mut self) {
         if let Some(entries) = self.data.take_pending() {
             self.rebuild_from_ordered_entries(entries);
-        }
-    }
-
-    pub fn rebuild_from_parts(
-        &mut self,
-        values: FxHashMap<HashKey, Value>,
-        key_snapshots: FxHashMap<HashKey, Value>,
-        insertion_order: Vec<HashKey>,
-    ) {
-        self.data.clear();
-        self.data.reserve(values.len());
-        for hash_key in insertion_order {
-            let Some(value) = values.get(&hash_key).copied() else {
-                continue;
-            };
-            let key = key_snapshots.get(&hash_key).copied().unwrap_or(value);
-            self.insert(hash_key, key, value);
-        }
-        for (hash_key, value) in values {
-            if self.data.contains_key(&hash_key) {
-                continue;
-            }
-            let key = key_snapshots.get(&hash_key).copied().unwrap_or(value);
-            self.insert(hash_key, key, value);
         }
     }
 
@@ -2669,8 +2576,26 @@ pub fn build_hash_table_literal_value(
         table.user_cmp_function = None;
         table.user_hash_function = None;
         for (key_value, val_value) in entries {
-            let key = key_value.to_hash_key(&table.test);
-            table.insert(key, key_value, val_value);
+            // Membership is decided by the live key object (as `puthash`
+            // does), not by the stored key: a budgeted stored key can share a
+            // truncated prefix with an unequal key.
+            match table
+                .data
+                .try_probe_for_insert(key_value, table.test, false)
+            {
+                Ok(HashProbe::Found(slot)) => {
+                    if let Some(stored) = table.data.slot_value_mut(slot) {
+                        *stored = val_value;
+                    }
+                }
+                Ok(HashProbe::Absent(hash)) => {
+                    let key = key_value.to_hash_key_for_insert(table.test, false);
+                    table.data.insert_absent(hash, key, key_value, val_value);
+                }
+                // Literal tables have no user hash/comparison function, so
+                // the probe has nothing to signal.
+                Err(_) => {}
+            }
         }
     });
     table_value
@@ -2729,9 +2654,8 @@ impl IntoSymbol for &ProducerSymbolName {
             "nil" => Value::NIL,
             "t" => Value::T,
             name => {
-                // Match the &str constructor's observable accounting and
-                // keyword tag even when the producer avoids another intern.
-                add_wrapping(MemoryUseCountSlot::Symbols, 1);
+                // Symbol accounting is per allocated symbol, charged by the
+                // registry; naming an existing symbol allocates nothing.
                 if name.starts_with(':') {
                     TaggedValue::from_kw_id(self.symbol)
                 } else {
@@ -2748,30 +2672,27 @@ impl IntoSymbol for SymId {
     }
 }
 
-impl IntoSymbol for &str {
+impl IntoSymbol for &'static str {
     fn into_symbol(self) -> Value {
         if self == "nil" {
             Value::NIL
         } else if self == "t" {
             Value::T
         } else if self.starts_with(':') {
-            add_wrapping(MemoryUseCountSlot::Symbols, 1);
             TaggedValue::from_kw_id(intern(self))
         } else {
-            add_wrapping(MemoryUseCountSlot::Symbols, 1);
             TaggedValue::from_sym_id(intern(self))
         }
     }
 }
 
-// A fixed DEFSYM identity keeps the string constructor's observable symbol
-// accounting. The table's compile-time checks exclude nil, t and keyword
-// spellings, so the tag is always a plain canonical symbol; no runtime name
-// inspection is needed (or possible to get wrong).
+// A fixed DEFSYM identity is already allocated; the registry charged it when
+// the symbol id was created. The table's compile-time checks exclude nil, t
+// and keyword spellings, so the tag is always a plain canonical symbol; no
+// runtime name inspection is needed (or possible to get wrong).
 impl IntoSymbol for crate::intern::WellKnown {
     #[inline]
     fn into_symbol(self) -> Value {
-        add_wrapping(MemoryUseCountSlot::Symbols, 1);
         TaggedValue::from_sym_id(self.id())
     }
 }
@@ -2783,30 +2704,6 @@ impl IntoSymbol for &crate::intern::WellKnown {
     }
 }
 
-impl IntoSymbol for String {
-    fn into_symbol(self) -> Value {
-        self.as_str().into_symbol()
-    }
-}
-
-impl IntoSymbol for &String {
-    fn into_symbol(self) -> Value {
-        self.as_str().into_symbol()
-    }
-}
-
-impl IntoSymbol for &&str {
-    fn into_symbol(self) -> Value {
-        (*self).into_symbol()
-    }
-}
-
-impl IntoSymbol for &&String {
-    fn into_symbol(self) -> Value {
-        self.as_str().into_symbol()
-    }
-}
-
 fn canonical_keyword_name(name: &str) -> String {
     if name.starts_with(':') {
         name.to_owned()
@@ -2814,6 +2711,23 @@ fn canonical_keyword_name(name: &str) -> String {
         format!(":{name}")
     }
 }
+
+/// Sentinel for a stored structural key whose node budget was exhausted.
+///
+/// `Cycle` is already reserved for structural back-references, and
+/// `switch_plan::flatten` rejects every `Cycle` (a plan needs exact keys), so
+/// this value can never be treated as a real key by an exact-key consumer.
+/// An index of `u32::MAX` cannot arise from a real back-reference: it would
+/// require more than four billion objects on the path.
+pub(crate) const TRUNCATED_KEY_CYCLE: u32 = u32::MAX;
+
+/// Node budget for the structural key stored beside an equal-table entry.
+///
+/// The stored key feeds iteration, dumping and switch-plan compilation; it is
+/// not what decides equal-table membership.  Ordinary keys are far below this
+/// bound; a shared DAG's unfolded key tree stops here instead of expanding
+/// exponentially with depth.
+const EQUAL_KEY_NODE_BUDGET: usize = 4096;
 
 // ---------------------------------------------------------------------------
 // Convenience constructors on TaggedValue
@@ -2825,27 +2739,17 @@ impl TaggedValue {
         s.into_symbol()
     }
 
-    /// Create a symbol by interning a name string, with nil/t/keyword canonicalization.
-    pub fn make_symbol(s: impl AsRef<str>) -> Self {
-        s.as_ref().into_symbol()
-    }
-
-    /// Create a keyword by interning a canonical `:name` symbol.
-    pub fn keyword(s: impl AsRef<str>) -> Self {
-        add_wrapping(MemoryUseCountSlot::Symbols, 1);
+    /// Create a keyword by interning a canonical `:name` symbol. The registry
+    /// charges the symbol counter when the spelling is new; a hit is free.
+    pub fn keyword(s: &'static str) -> Self {
         TaggedValue::from_kw_id(intern(&canonical_keyword_name(s.as_ref())))
     }
 
     /// Wrap an existing interned keyword symbol id.
     ///
     /// Callers must only pass SymIds whose canonical names already start with `:`.
-    pub fn keyword_id(id: SymId) -> Self {
+    pub(crate) fn keyword_id(id: SymId) -> Self {
         TaggedValue::from_kw_id(id)
-    }
-
-    /// Create a keyword by interning a name string.
-    pub fn make_keyword(s: impl AsRef<str>) -> Self {
-        Self::keyword(s)
     }
 
     /// Convert bool to Value (T or NIL).
@@ -3103,6 +3007,13 @@ impl TaggedValue {
         with_tagged_heap(|h| h.alloc_record(values))
     }
 
+    /// Allocate a native tree-sitter node with private, GC-traced slots.
+    /// Ordinary Lisp records cannot acquire this pseudovector type.
+    #[doc(hidden)]
+    pub fn make_treesit_node(values: Vec<Value>) -> Self {
+        with_tagged_heap(|h| h.alloc_treesit_node(values))
+    }
+
     /// Allocate an opaque opened-font pseudovector (`PVEC_FONT`).
     #[doc(hidden)]
     pub fn make_font(data: FontObjectData) -> Self {
@@ -3128,11 +3039,6 @@ impl TaggedValue {
     /// Allocate a macro. Converts LambdaData to a Value vector for GC safety.
     pub fn make_macro(data: LambdaData) -> Self {
         with_tagged_heap(|h| h.alloc_macro_from_data(data))
-    }
-
-    /// Allocate a macro from already-validated GNU closure slots.
-    pub fn make_macro_with_slots(slots: Vec<Value>) -> Self {
-        with_tagged_heap(|h| h.alloc_macro(slots))
     }
 
     /// Allocate a hash table.
@@ -3226,16 +3132,50 @@ impl TaggedValue {
         })
     }
 
-    /// Allocate a frame reference.
+    /// Return the frame object for `id`.
+    ///
+    /// Frame creation ([`Self::mint_frame`]) is the only mint. A missing
+    /// registry entry means the frame was reclaimed or never created. This
+    /// lookup does not allocate and does not reinsert.
     pub fn make_frame(id: u64) -> Self {
+        with_tagged_heap(|h| match h.frame_value(id) {
+            Some(value) => value,
+            None => {
+                tracing::error!(
+                    frame_id = id,
+                    "make_frame refused a missing frame id; a missing registry entry means the frame was reclaimed or never existed"
+                );
+                debug_assert!(
+                    false,
+                    "make_frame({id}) on a missing frame registry entry (reclaimed or never existed)"
+                );
+                Value::NIL
+            }
+        })
+    }
+
+    /// The frame object when the registry still has `id`.
+    ///
+    /// Unlike [`Self::make_frame`], a missing entry returns `None` and does
+    /// not assert. Callers that can observe a deleted id use this so a
+    /// reclaimed id never reaches the refusal. A structure that keeps the id
+    /// must root the returned object or clear the id at delete.
+    pub fn registered_frame(id: u64) -> Option<Self> {
+        with_tagged_heap(|h| h.frame_value(id))
+    }
+
+    /// Mint the heap object for a frame at the moment the frame is created.
+    ///
+    /// Idempotent: an id that is already registered returns that object.
+    /// [`Self::make_frame`] is the later lookup and never mints.
+    pub fn mint_frame(id: u64) -> Self {
         with_tagged_heap(|h| {
             if let Some(value) = h.frame_value(id) {
-                value
-            } else {
-                let value = h.alloc_frame(id);
-                h.register_frame_value(id, value);
-                value
+                return value;
             }
+            let value = h.alloc_frame(id);
+            h.register_frame_value(id, value);
+            value
         })
     }
 
@@ -3288,11 +3228,6 @@ impl TaggedValue {
         with_tagged_heap(|h| {
             h.alloc_xwidget(type_, title, buffer, width, height, xwidget_id, webview_id)
         })
-    }
-
-    /// Allocate a GNU-shaped xwidget view object.
-    pub fn make_xwidget_view(model: Value, window: Value) -> Self {
-        with_tagged_heap(|h| h.alloc_xwidget_view(model, window))
     }
 
     /// Allocate a bool-vector of `nbits` bits from `words` (`⌈nbits/64⌉`
@@ -3351,6 +3286,7 @@ impl TaggedValue {
                 | VecLikeType::Obarray
                 | VecLikeType::Terminal
                 | VecLikeType::WindowConfiguration
+                | VecLikeType::TsNode
                 | VecLikeType::Subr
                 | VecLikeType::Xwidget
                 | VecLikeType::XwidgetView
@@ -3416,7 +3352,7 @@ impl TaggedValue {
 
     /// Check if this is a timer.
     #[inline]
-    pub fn is_timer(self) -> bool {
+    pub(crate) fn is_timer(self) -> bool {
         self.veclike_type() == Some(VecLikeType::Timer)
     }
 
@@ -3452,7 +3388,8 @@ impl TaggedValue {
 
     /// Check if this is a GC-managed shader-surface handle.
     #[inline]
-    pub fn is_surface_handle(self) -> bool {
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    pub(crate) fn is_surface_handle(self) -> bool {
         self.veclike_type() == Some(VecLikeType::SurfaceHandle)
     }
 
@@ -3476,11 +3413,6 @@ impl TaggedValue {
     pub fn as_runtime_string_owned(self) -> Option<String> {
         self.as_lisp_string()
             .map(|string| crate::emacs_char::to_utf8_lossy(string.as_bytes()))
-    }
-
-    /// Access the heap string via a closure.
-    pub fn with_str<R>(self, f: impl FnOnce(&str) -> R) -> Option<R> {
-        self.as_utf8_str().map(f)
     }
 
     /// Borrow the `LispString` for a string value, for no longer than the
@@ -3662,19 +3594,9 @@ impl TaggedValue {
         }
     }
 
-    /// Mutate closure slots through the centralized tagged-runtime write path.
-    pub fn with_closure_slots_mut<R>(self, f: impl FnOnce(&mut Vec<Value>) -> R) -> Option<R> {
-        mutate::with_closure_slots_mut(self, f)
-    }
-
     /// Replace the entire closure slot vector through the centralized write path.
     pub fn replace_closure_slots(self, slots: Vec<Value>) -> bool {
         mutate::replace_closure_slots(self, slots)
-    }
-
-    /// Update a single closure slot through the centralized write path.
-    pub fn set_closure_slot(self, index: usize, value: Value) -> bool {
-        mutate::set_closure_slot(self, index, value)
     }
 
     fn closure_parsed_params_cell(self) -> Option<&'static OnceLock<LambdaParams>> {
@@ -3779,12 +3701,6 @@ impl TaggedValue {
         })
     }
 
-    /// Get the pointer address as a unique identity for a string value.
-    /// Used for text property operations.
-    pub fn str_ptr_key(self) -> Option<usize> {
-        self.as_string_ptr().map(|p| p as usize)
-    }
-
     /// Get the buffer ID from a buffer value.
     pub fn as_buffer_id(self) -> Option<BufferId> {
         if self.is_buffer() {
@@ -3880,11 +3796,6 @@ impl TaggedValue {
         }
     }
 
-    /// Mutate xwidget-view data through the centralized tagged-runtime write path.
-    pub fn with_xwidget_view_mut<R>(self, f: impl FnOnce(&mut XwidgetViewObj) -> R) -> Option<R> {
-        mutate::with_xwidget_view_mut(self, f)
-    }
-
     /// Get the marker data from a marker value.
     pub fn as_marker_data(self) -> Option<&'static crate::heap_types::LispMarker> {
         if self.is_marker() {
@@ -3951,7 +3862,8 @@ impl TaggedValue {
     /// tagged-vector encoding answers false; `boolvec::is_bool_vector` asks
     /// about both.
     #[inline]
-    pub fn is_bool_vector_obj(self) -> bool {
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    pub(crate) fn is_bool_vector_obj(self) -> bool {
         self.veclike_type() == Some(VecLikeType::BoolVector)
     }
 
@@ -3969,7 +3881,11 @@ impl TaggedValue {
     /// Mutate packed bits through the centralized collection journal.
     /// Bool-vectors contain no Lisp references and need no GC pointer barrier.
     #[inline]
-    pub fn with_bool_vector_mut<R>(self, f: impl FnOnce(&mut BoolVectorObj) -> R) -> Option<R> {
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    pub(crate) fn with_bool_vector_mut<R>(
+        self,
+        f: impl FnOnce(&mut BoolVectorObj) -> R,
+    ) -> Option<R> {
         mutate::with_bool_vector_mut(self, f)
     }
 
@@ -4037,6 +3953,21 @@ impl TaggedValue {
         }
     }
 
+    /// Borrow the private GC-traced slots of a native tree-sitter node.
+    /// This does not establish backend freshness or parser liveness.
+    #[doc(hidden)]
+    pub fn as_treesit_node_data(self) -> Option<&'static LispValueSlice> {
+        let header = self.as_veclike_ptr()?;
+        if unsafe { (*header).type_tag } == VecLikeType::TsNode {
+            // SAFETY: TsNode allocations share the RecordObj storage layout,
+            // selected here only after checking their intrinsic header tag.
+            let ptr = header as *const RecordObj;
+            Some(unsafe { LispValueSlice::from_slice((*ptr).data.as_slice()) })
+        } else {
+            None
+        }
+    }
+
     /// Borrow the typed native payload of an opened-font pseudovector.
     #[doc(hidden)]
     pub fn as_font_data(self) -> Option<&'static FontObjectData> {
@@ -4075,15 +4006,6 @@ impl TaggedValue {
         mutate::set_record_slot(self, index, value)
     }
 
-    /// Replace the contents of either a vector or record.
-    pub fn replace_vectorlike_sequence_data(self, values: Vec<Value>) -> bool {
-        match self.veclike_type() {
-            Some(VecLikeType::Vector) => self.replace_vector_data(values),
-            Some(VecLikeType::Record) => self.replace_record_data(values),
-            _ => false,
-        }
-    }
-
     /// Get hash table reference.
     #[inline]
     pub fn as_hash_table(self) -> Option<&'static LispHashTable> {
@@ -4115,6 +4037,9 @@ impl TaggedValue {
         if with_tagged_heap(|heap| heap.tagged_heap_generational_enabled()) {
             note_heap_write(self, HeapWriteKind::HashTableData);
         }
+        // SAFETY: this cold serial path owns the initialized table until
+        // hydration completes and the caller publishes its shared reference.
+        let _storage_charge = unsafe { crate::tagged::gc::SerialHashTableStorageCharge::new(ptr) };
         // SAFETY: as_hash_table has checked the type and holds no reference
         // to the payload until this pre-publication hydration has completed.
         unsafe { (*ptr).table.hydrate_pending() };
@@ -4137,7 +4062,9 @@ impl TaggedValue {
         f: impl FnOnce(&mut LispHashTable) -> R,
     ) -> Option<R> {
         // SAFETY: the caller supplies the same inactive-mutation contract.
-        unsafe { mutate::with_hash_table_mut_inactive(self, f) }
+        // Generic mutation meters the verified payload; sealed/typed owners
+        // retain the shared unmetered body and their own allocation reporters.
+        unsafe { mutate::with_hash_table_mut_inactive_metered(self, f) }
     }
 
     /// Active mutation accessor for a caller that has already dispatched.
@@ -4151,7 +4078,9 @@ impl TaggedValue {
     }
 
     /// Replace the entire contents of a hash table value.
-    pub fn replace_hash_table(self, table: LispHashTable) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    pub(crate) fn replace_hash_table(self, table: LispHashTable) -> bool {
         self.with_hash_table_mut(|current| *current = table)
             .is_some()
     }
@@ -4186,6 +4115,7 @@ impl TaggedValue {
     /// production — see `mutate::with_bytecode_data_mut_for_test` for the
     /// invariant this gate enforces.
     #[cfg(any(test, feature = "test-support"))]
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
     pub(crate) fn with_bytecode_data_mut_for_test<R>(
         self,
         f: impl FnOnce(&mut crate::tagged::bytecode::chunk::ByteCodeFunction) -> R,
@@ -4193,9 +4123,25 @@ impl TaggedValue {
         mutate::with_bytecode_data_mut_for_test(self, f)
     }
 
-    /// Mutate string data through the centralized tagged-runtime write path.
+    /// Fixture-only unrestricted string edits through the tagged write path.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn with_lisp_string_mut<R>(self, f: impl FnOnce(&mut LispString) -> R) -> Option<R> {
         mutate::with_lisp_string_mut(self, f)
+    }
+
+    /// Edit only the string's existing byte extent through its write barrier.
+    pub fn with_string_bytes_mut<R>(self, f: impl FnOnce(&mut [u8]) -> R) -> Option<R> {
+        mutate::with_string_bytes_mut(self, f)
+    }
+
+    /// Clear contents without permitting arbitrary backing replacement.
+    pub fn clear_string_contents(self) -> bool {
+        mutate::clear_string_contents(self)
+    }
+
+    /// Pin published bytecode storage without replacing an owned backing.
+    pub fn pin_string_immovable(self) -> bool {
+        mutate::pin_string_immovable(self)
     }
 
     /// See [`mutate::set_string_byte_same_char_count`].
@@ -4221,8 +4167,43 @@ impl TaggedValue {
         }
     }
 
+    /// Structural `equal` key with a hard node budget.
+    ///
+    /// See [`Self::to_equal_key_depth_budgeted`]: the walk emits
+    /// [`TRUNCATED_KEY_CYCLE`] once `max_nodes` key nodes have been built.
+    pub fn to_equal_key_bounded(
+        &self,
+        max_nodes: usize,
+        symbols_with_pos_enabled: bool,
+    ) -> HashKey {
+        let mut budget = max_nodes;
+        self.to_equal_key_depth_budgeted(0, &mut Vec::new(), symbols_with_pos_enabled, &mut budget)
+    }
+
+    /// The materialized key filed beside a new entry of a table with `test`.
+    ///
+    /// An equal table decides membership with `equal_value_hash` plus a live
+    /// `equal`; the stored key exists for iteration, dumping and switch
+    /// plans.  It is therefore budgeted: a shared DAG can otherwise unfold
+    /// into an exponential key tree at insertion.  Exact-key consumers reject
+    /// a truncated key, and every ordinary key is unchanged.
+    pub fn to_hash_key_for_insert(
+        self,
+        test: HashTableTest,
+        symbols_with_pos_enabled: bool,
+    ) -> HashKey {
+        match test {
+            HashTableTest::Equal => {
+                self.to_equal_key_bounded(EQUAL_KEY_NODE_BUDGET, symbols_with_pos_enabled)
+            }
+            HashTableTest::Eq | HashTableTest::Eql => {
+                self.to_hash_key_swp(&test, symbols_with_pos_enabled)
+            }
+        }
+    }
+
     /// EQ hash key with optional symbol-with-pos transparency.
-    pub fn to_eq_key_swp(&self, symbols_with_pos_enabled: bool) -> HashKey {
+    pub(crate) fn to_eq_key_swp(&self, symbols_with_pos_enabled: bool) -> HashKey {
         if symbols_with_pos_enabled && self.is_symbol_with_pos() {
             let sym = self.as_symbol_with_pos_sym().unwrap();
             return sym.to_eq_key();
@@ -4231,7 +4212,7 @@ impl TaggedValue {
     }
 
     /// EQL hash key with optional symbol-with-pos transparency.
-    pub fn to_eql_key_swp(&self, symbols_with_pos_enabled: bool) -> HashKey {
+    pub(crate) fn to_eql_key_swp(&self, symbols_with_pos_enabled: bool) -> HashKey {
         if symbols_with_pos_enabled && self.is_symbol_with_pos() {
             let sym = self.as_symbol_with_pos_sym().unwrap();
             return sym.to_eql_key();
@@ -4304,9 +4285,36 @@ impl TaggedValue {
         seen: &mut Vec<usize>,
         symbols_with_pos_enabled: bool,
     ) -> HashKey {
+        let mut budget = usize::MAX;
+        self.to_equal_key_depth_budgeted(depth, seen, symbols_with_pos_enabled, &mut budget)
+    }
+
+    /// [`Self::to_equal_key_depth_swp`] with a hard node budget.
+    ///
+    /// A structural key unfolds a DAG into a tree, so its size is exponential
+    /// in depth even though the object graph is small.  GNU bounds its equal
+    /// hash (`SXHASH_MAX_DEPTH`/`SXHASH_MAX_LEN`); the stored key used for
+    /// iteration, dumping and switch plans had no such bound, so a 30-level
+    /// shared pair of conses expands to 2^30 key nodes.  Once `budget` is
+    /// exhausted the walk emits [`TRUNCATED_KEY_CYCLE`], which exact-key
+    /// consumers (the switch plan) reject.  Equal-table membership is decided
+    /// by `equal_value_hash` plus a live `equal`, so truncation cannot change
+    /// a lookup answer.
+    #[doc(hidden)]
+    pub fn to_equal_key_depth_budgeted(
+        self,
+        depth: usize,
+        seen: &mut Vec<usize>,
+        symbols_with_pos_enabled: bool,
+        budget: &mut usize,
+    ) -> HashKey {
         if depth > 200 {
             return self.to_eq_key();
         }
+        if *budget == 0 {
+            return HashKey::Cycle(TRUNCATED_KEY_CYCLE);
+        }
+        *budget -= 1;
         match self.kind() {
             ValueKind::Nil => HashKey::Nil,
             ValueKind::T => HashKey::True,
@@ -4318,18 +4326,20 @@ impl TaggedValue {
             ValueKind::Veclike(VecLikeType::SymbolWithPos) => {
                 let swp = self.as_symbol_with_pos().unwrap();
                 if symbols_with_pos_enabled {
-                    return swp.sym.to_equal_key_depth_swp(
+                    return swp.sym.to_equal_key_depth_budgeted(
                         depth + 1,
                         seen,
                         symbols_with_pos_enabled,
+                        budget,
                     );
                 }
                 HashKey::SymbolWithPos(
                     Box::new(swp.sym.to_eq_key()),
-                    Box::new(swp.pos.to_equal_key_depth_swp(
+                    Box::new(swp.pos.to_equal_key_depth_budgeted(
                         depth + 1,
                         seen,
                         symbols_with_pos_enabled,
+                        budget,
                     )),
                 )
             }
@@ -4346,8 +4356,18 @@ impl TaggedValue {
                 seen.push(ptr);
                 let car = self.cons_car();
                 let cdr = self.cons_cdr();
-                let car_key = car.to_equal_key_depth_swp(depth + 1, seen, symbols_with_pos_enabled);
-                let cdr_key = cdr.to_equal_key_depth_swp(depth + 1, seen, symbols_with_pos_enabled);
+                let car_key = car.to_equal_key_depth_budgeted(
+                    depth + 1,
+                    seen,
+                    symbols_with_pos_enabled,
+                    budget,
+                );
+                let cdr_key = cdr.to_equal_key_depth_budgeted(
+                    depth + 1,
+                    seen,
+                    symbols_with_pos_enabled,
+                    budget,
+                );
                 seen.pop();
                 HashKey::EqualCons(Box::new(car_key), Box::new(cdr_key))
             }
@@ -4360,6 +4380,7 @@ impl TaggedValue {
                     kind,
                     VecLikeType::Vector
                         | VecLikeType::Record
+                        | VecLikeType::TsNode
                         | VecLikeType::CharTable
                         | VecLikeType::SubCharTable
                 ) =>
@@ -4375,10 +4396,11 @@ impl TaggedValue {
                 keys.push(HashKey::Text(view.hash_tag().into()));
                 view.append_shape_hash_keys(&mut keys);
                 for index in 0..view.len() {
-                    keys.push(view.slot(index).to_equal_key_depth_swp(
+                    keys.push(view.slot(index).to_equal_key_depth_budgeted(
                         depth + 1,
                         seen,
                         symbols_with_pos_enabled,
+                        budget,
                     ));
                 }
                 seen.pop();
@@ -4392,10 +4414,11 @@ impl TaggedValue {
                         overlay.buffer.map(|buffer| buffer.0),
                         start,
                         end,
-                        overlay.plist.to_equal_key_depth_swp(
+                        overlay.plist.to_equal_key_depth_budgeted(
                             depth + 1,
                             seen,
                             symbols_with_pos_enabled,
+                            budget,
                         ),
                     )))
                 } else {
@@ -4413,6 +4436,7 @@ impl TaggedValue {
                     depth + 1,
                     seen,
                     symbols_with_pos_enabled,
+                    budget,
                 );
                 seen.pop();
                 key
@@ -4428,6 +4452,7 @@ impl TaggedValue {
                     depth + 1,
                     seen,
                     crate::tagged::SymbolMode::from(symbols_with_pos_enabled),
+                    budget,
                 );
                 seen.pop();
                 key
@@ -4452,6 +4477,12 @@ impl TaggedValue {
             as_neovm_int(counts[MemoryUseCountSlot::Intervals.index()]),
             as_neovm_int(counts[MemoryUseCountSlot::Strings.index()]),
         ]
+    }
+
+    /// Return the live cons-cell count for `(garbage-collect)` statistics.
+    #[doc(hidden)]
+    pub fn cons_live_count_snapshot() -> i64 {
+        with_tagged_heap(|heap| heap.cons_live_count_exact() as i64)
     }
 }
 
@@ -4520,21 +4551,6 @@ fn bool_vectors_equal(left: Value, right: Value) -> bool {
 pub fn equal_value(left: &Value, right: &Value, depth: usize) -> bool {
     let mut seen = None;
     equal_value_inner(left, right, depth, &mut seen, false, EqualKind::Plain)
-}
-
-/// `equal-including-properties` — structural comparison that also compares
-/// string text-property intervals.  This mirrors GNU Emacs `internal_equal`
-/// carrying its comparison mode recursively into compound objects.
-pub fn equal_value_including_properties(left: &Value, right: &Value, depth: usize) -> bool {
-    let mut seen = None;
-    equal_value_inner(
-        left,
-        right,
-        depth,
-        &mut seen,
-        false,
-        EqualKind::IncludingProperties,
-    )
 }
 
 /// `equal` — structural comparison with optional symbol-with-pos transparency.
@@ -4633,11 +4649,16 @@ impl EqualSeenPair {
 /// GNU `internal_equal_1` treats normal vectors, records, char tables, and
 /// sub-char-tables as structural pseudovectors.  Their Rust layouts differ,
 /// so exposing one typed view keeps the two equality engines on the same
-/// exhaustive layout mapping without materializing temporary vectors.
+/// exhaustive layout mapping without materializing temporary vectors. Native
+/// tree-sitter wrappers retain their existing private slot equality here; this
+/// does not expose their slots through ordinary Lisp record or sequence APIs.
 #[derive(Clone, Copy)]
 pub(crate) enum StructuralPseudovectorView<'a> {
     Vector(&'a [Value]),
     Record(&'a [Value]),
+    // Keep the existing private wrapper slot equality/hash contract while
+    // excluding nodes from ordinary record access and cross-type equality.
+    TsNode(&'a [Value]),
     CharTable(&'a CharTableObj),
     SubCharTable(&'a SubCharTableObj),
 }
@@ -4651,6 +4672,9 @@ impl StructuralPseudovectorView<'_> {
             VecLikeType::Record => value
                 .as_record_data()
                 .map(|slots| Self::Record(slots.as_slice())),
+            VecLikeType::TsNode => value
+                .as_treesit_node_data()
+                .map(|slots| Self::TsNode(slots.as_slice())),
             VecLikeType::CharTable => value.as_char_table_obj().map(Self::CharTable),
             VecLikeType::SubCharTable => value.as_sub_char_table_obj().map(Self::SubCharTable),
             _ => None,
@@ -4660,7 +4684,8 @@ impl StructuralPseudovectorView<'_> {
     fn same_shape(self, other: Self) -> bool {
         match (self, other) {
             (Self::Vector(left), Self::Vector(right))
-            | (Self::Record(left), Self::Record(right)) => left.len() == right.len(),
+            | (Self::Record(left), Self::Record(right))
+            | (Self::TsNode(left), Self::TsNode(right)) => left.len() == right.len(),
             (Self::CharTable(left), Self::CharTable(right)) => {
                 left.extras.len() == right.extras.len()
             }
@@ -4675,7 +4700,7 @@ impl StructuralPseudovectorView<'_> {
 
     pub(crate) fn len(self) -> usize {
         match self {
-            Self::Vector(slots) | Self::Record(slots) => slots.len(),
+            Self::Vector(slots) | Self::Record(slots) | Self::TsNode(slots) => slots.len(),
             Self::CharTable(table) => 4 + CHAR_TABLE_TOP_SLOTS + table.extras.len(),
             Self::SubCharTable(table) => table.contents.len(),
         }
@@ -4683,7 +4708,7 @@ impl StructuralPseudovectorView<'_> {
 
     pub(crate) fn slot(self, index: usize) -> Value {
         match self {
-            Self::Vector(slots) | Self::Record(slots) => slots[index],
+            Self::Vector(slots) | Self::Record(slots) | Self::TsNode(slots) => slots[index],
             Self::CharTable(table) => match index {
                 0 => table.defalt.get(),
                 1 => table.parent.get(),
@@ -4703,6 +4728,7 @@ impl StructuralPseudovectorView<'_> {
         match self {
             Self::Vector(_) => "#<vector>",
             Self::Record(_) => "#<record>",
+            Self::TsNode(_) => "#<treesit-node>",
             Self::CharTable(_) => "#<char-table>",
             Self::SubCharTable(_) => "#<sub-char-table>",
         }
@@ -4846,6 +4872,7 @@ pub fn equal_value_inner(
         }
         VecLikeType::Vector
         | VecLikeType::Record
+        | VecLikeType::TsNode
         | VecLikeType::CharTable
         | VecLikeType::SubCharTable => {
             let (Some(left_view), Some(right_view)) = (
@@ -5160,6 +5187,7 @@ pub fn try_equal_value_inner(
         }
         VecLikeType::Vector
         | VecLikeType::Record
+        | VecLikeType::TsNode
         | VecLikeType::CharTable
         | VecLikeType::SubCharTable => {
             let (Some(left_view), Some(right_view)) = (
@@ -5234,6 +5262,7 @@ fn closure_to_equal_key(
     depth: usize,
     seen: &mut Vec<usize>,
     symbol_mode: crate::tagged::SymbolMode,
+    budget: &mut usize,
 ) -> HashKey {
     let symbols_with_pos_enabled = match symbol_mode {
         crate::tagged::SymbolMode::Bare => false,
@@ -5249,12 +5278,14 @@ fn closure_to_equal_key(
 
     let mut slots = vec![
         HashKey::Text("lambda".into()),
-        arglist.to_equal_key_depth_swp(depth + 1, seen, symbols_with_pos_enabled),
+        arglist.to_equal_key_depth_budgeted(depth + 1, seen, symbols_with_pos_enabled, budget),
         value.closure_body_value().map_or(HashKey::Nil, |body| {
-            body.to_equal_key_depth_swp(depth + 1, seen, symbols_with_pos_enabled)
+            body.to_equal_key_depth_budgeted(depth + 1, seen, symbols_with_pos_enabled, budget)
         }),
         match value.closure_env().unwrap_or(None) {
-            Some(env) => env.to_equal_key_depth_swp(depth + 1, seen, symbols_with_pos_enabled),
+            Some(env) => {
+                env.to_equal_key_depth_budgeted(depth + 1, seen, symbols_with_pos_enabled, budget)
+            }
             None => HashKey::Text("dynamic".into()),
         },
     ];
@@ -5267,7 +5298,12 @@ fn closure_to_equal_key(
         // string value (valid UTF-8 -> text key, eight-bit -> eq key) instead of
         // the retired storage form, whose in-Unicode sentinels would collide a
         // real Private-Use glyph with a raw byte in the equal hash key.
-        let doc = doc_value.to_equal_key_depth_swp(depth + 1, seen, symbols_with_pos_enabled);
+        let doc = doc_value.to_equal_key_depth_budgeted(
+            depth + 1,
+            seen,
+            symbols_with_pos_enabled,
+            budget,
+        );
         slots.push(doc);
     }
 
@@ -5846,12 +5882,6 @@ pub(crate) fn lexenv_binding_symbol_value(sym_id: SymId) -> Value {
     TaggedValue::from_sym_id(sym_id)
 }
 
-/// Look up symbol value in a cons-alist lexenv.
-pub fn lexenv_lookup(lexenv: Value, sym_id: SymId) -> Option<Value> {
-    let cell = lexenv_assq(lexenv, sym_id)?;
-    Some(unsafe { cons_cdr_unchecked(cons_ptr_unchecked(cell)) })
-}
-
 /// Return true if the lexical environment contains a bare-symbol declaration
 /// marking SYM_ID as locally special/dynamic.
 pub fn lexenv_declares_special(lexenv: Value, sym_id: SymId) -> bool {
@@ -5890,12 +5920,6 @@ unsafe fn cons_cdr_unchecked(ptr: *const ConsCell) -> Value {
 /// Mutate a binding in place: set cdr of the `(sym . val)` cons cell.
 pub fn lexenv_set(cell: Value, value: Value) {
     cell.set_cdr(value);
-}
-
-/// Prepend a `(sym . val)` binding onto a lexenv alist. Returns the new head.
-pub fn lexenv_prepend(lexenv: Value, sym_id: SymId, val: Value) -> Value {
-    let binding = Value::make_cons(lexenv_binding_symbol_value(sym_id), val);
-    Value::make_cons(binding, lexenv)
 }
 
 // ---------------------------------------------------------------------------
@@ -5977,5 +6001,39 @@ impl HashTableStorage {
     #[cfg_attr(feature = "test-support", visibility::make(pub))]
     pub(crate) fn switch_epoch(&self) -> u64 {
         self.switch_epoch
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod b13_test_hooks {
+    use super::*;
+    impl TaggedValue {
+        pub(crate) fn replace_vectorlike_sequence_data(self, values: Vec<Value>) -> bool {
+            match self.veclike_type() {
+                Some(VecLikeType::Vector) => self.replace_vector_data(values),
+                Some(VecLikeType::Record) => self.replace_record_data(values),
+                _ => false,
+            }
+        }
+    }
+    impl HashTableStorage {
+        pub(crate) fn get_mut_by_value(
+            &mut self,
+            value: Value,
+            test: HashTableTest,
+            symbols_with_pos_enabled: bool,
+        ) -> Option<&mut Value> {
+            let slot = self.slot_by_value(value, test, symbols_with_pos_enabled)?;
+            self.slot_value_mut(slot)
+        }
+    }
+    impl HashTableWeakness {
+        pub(crate) fn option_from_gnu_code(code: u8) -> Option<Option<Self>> {
+            if code == 0 {
+                Some(None)
+            } else {
+                Self::from_gnu_code(code).map(Some)
+            }
+        }
     }
 }

@@ -379,6 +379,17 @@ impl Drop for OwnedStringDataGuard<'_> {
     }
 }
 
+struct FixedStringBytesGuard<'a> {
+    string: &'a mut LispString,
+    byte_len: usize,
+}
+
+impl Drop for FixedStringBytesGuard<'_> {
+    fn drop(&mut self) {
+        self.string.recompute_size(self.byte_len);
+    }
+}
+
 // Read only by the JIT's inline string paths.
 #[cfg_attr(not(feature = "jit"), allow(dead_code))]
 impl LispString {
@@ -418,6 +429,7 @@ impl LispString {
 
 impl LispString {
     /// The character count bits of the encoded size word.
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
     pub(crate) const CHARACTER_COUNT_MASK: usize = !StringCharacterCountFlags::all().bits();
 
     // -- Constructors --------------------------------------------------------
@@ -564,6 +576,16 @@ impl LispString {
         self.replace_owned_payload(payload);
     }
 
+    /// Materialize borrowed bytes for a published mutation. The caller owns
+    /// allocation accounting; detached builders continue to use ensure_owned.
+    pub(crate) fn materialize_owned_storage(&mut self) -> usize {
+        if self.storage_capacity != 0 {
+            return 0;
+        }
+        self.ensure_owned();
+        self.storage_capacity
+    }
+
     #[cfg_attr(feature = "test-support", visibility::make(pub))]
     fn owned_data_guard(&mut self) -> OwnedStringDataGuard<'_> {
         self.ensure_owned();
@@ -591,9 +613,8 @@ impl LispString {
     /// mutator anyway — harmless floating garbage at worst. No-op (one
     /// thread-local load) unless a concurrent mark is active.
     ///
-    /// The `mutate.rs` wrappers (`with_string_text_props_mut` /
-    /// `with_lisp_string_mut`) remain the required route for PUBLISHED strings:
-    /// they additionally maintain the dump remembered set and dirty-owner
+    /// The typed `mutate.rs` wrappers remain the required route for PUBLISHED
+    /// strings: they additionally maintain the dump remembered set and dirty-owner
     /// tracking for the owner value, which this value-only barrier cannot.
     fn note_interval_preimage_for_satb(&self) {
         if !crate::tagged::gc::concurrent_mark_active() {
@@ -1002,7 +1023,8 @@ impl LispString {
     }
 
     /// True for GNU's `size_byte == -3`: unibyte bytes that must not move.
-    pub fn is_immovable(&self) -> bool {
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    pub(crate) fn is_immovable(&self) -> bool {
         self.size_byte == SIZE_BYTE_UNIBYTE_IMMOVABLE
     }
 
@@ -1057,7 +1079,8 @@ impl LispString {
         !self.intervals.load(Ordering::Acquire).is_null()
     }
 
-    pub fn clear_intervals(&mut self) {
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    pub(crate) fn clear_intervals(&mut self) {
         // SATB (enforced): log the children being dropped BEFORE unlinking —
         // a concurrently-claimed interval-free string is never re-traced this
         // cycle, so this log is the only thing keeping the dropped children
@@ -1124,10 +1147,17 @@ impl LispString {
     /// Pinned bytecode storage stays in place for this mutation; GNU's unibyte
     /// conversion then demotes its marker. Borrowed dump or static bytes receive
     /// a separate zero payload.
-    /// Published owners must use the `with_lisp_string_mut` mutation wrapper.
+    /// Published owners must use the `clear_string_contents` mutation wrapper.
     #[doc(hidden)]
     pub fn clear_contents_to_unibyte(&mut self) {
+        self.clear_contents_to_unibyte_allocation();
+    }
+
+    /// Return newly allocated storage so a published owner can bill the
+    /// operation without observing backing identities around an in-place edit.
+    pub(crate) fn clear_contents_to_unibyte_allocation(&mut self) -> usize {
         let len = self.sbytes();
+        let mut allocated = 0;
         self.clear_intervals();
         if len != 0 || self.is_multibyte() {
             if self.storage_capacity != 0
@@ -1142,11 +1172,13 @@ impl LispString {
                 replacement.truncate(len);
                 self.erase_owned_payload();
                 self.replace_owned_payload(replacement);
+                allocated = self.storage_capacity;
             }
             self.size = len;
             self.size_byte = SIZE_BYTE_UNIBYTE_NORMAL;
         }
         note_string_bytes_changed();
+        allocated
     }
 
     /// Mutable text-property interval tree attached to this string.
@@ -1154,10 +1186,10 @@ impl LispString {
     /// SATB enforcement lives inside `ensure_intervals` (the pre-mutation
     /// child values are logged), so no caller can drop interval children
     /// unlogged. PUBLISHED strings must still be mutated via the `mutate.rs`
-    /// wrappers (`with_string_text_props_mut` / `with_lisp_string_mut`), which
-    /// also maintain the dump remembered set + dirty-owner tracking for the
-    /// OWNER value; direct calls are only appropriate on strings not yet
-    /// reachable from the Lisp graph (fresh locals under construction).
+    /// typed wrappers, which also maintain the dump remembered set and
+    /// dirty-owner tracking for the OWNER value. Direct calls are only
+    /// appropriate on strings not yet reachable from the Lisp graph (fresh
+    /// locals under construction).
     pub fn intervals_mut(&mut self) -> &mut TextPropertyTable {
         self.ensure_intervals()
     }
@@ -1226,6 +1258,15 @@ impl LispString {
         self.storage_capacity
     }
 
+    /// Copy the identity of a published owned allocation for GC charging.
+    /// Capacity distinguishes in-place resizing; the address distinguishes
+    /// same-capacity replacement, including empty buffers whose byte slice
+    /// uses the shared empty-slice pointer. Borrowed bytes own no allocation.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn owned_storage_identity(&self) -> Option<(usize, usize)> {
+        (self.storage_capacity != 0).then_some((self.data as usize, self.storage_capacity))
+    }
+
     pub(crate) fn has_owned_storage(&self) -> bool {
         self.storage_capacity != 0
     }
@@ -1249,7 +1290,8 @@ impl LispString {
     /// makes. [`Self::mutate_bytes`] would pop and re-push the trailing NUL
     /// and recount a multibyte string's characters (a scan of the whole
     /// string per `aset`).
-    pub fn set_byte_same_char_count(&mut self, byte_pos: usize, byte: u8) {
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    pub(crate) fn set_byte_same_char_count(&mut self, byte_pos: usize, byte: u8) {
         debug_assert!(byte_pos < self.sbytes(), "byte position in range");
         debug_assert!(
             !self.is_multibyte() || (byte < 0x80 && self.as_bytes()[byte_pos] < 0x80),
@@ -1261,6 +1303,25 @@ impl LispString {
         self.ensure_owned();
         // SAFETY: owned storage holds `sbytes() + 1` initialized bytes.
         unsafe { *(self.data as *mut u8).add(byte_pos) = byte };
+    }
+
+    /// Edit an existing byte extent without exposing capacity or its NUL.
+    /// Restore cached character counts even when the caller unwinds.
+    pub(crate) fn mutate_fixed_bytes<R>(&mut self, f: impl FnOnce(&mut [u8]) -> R) -> R {
+        if self.is_rodata() {
+            self.size_byte = SIZE_BYTE_UNIBYTE_NORMAL;
+        }
+        self.ensure_owned();
+        let byte_len = self.sbytes();
+        let guard = FixedStringBytesGuard {
+            string: self,
+            byte_len,
+        };
+        // SAFETY: owned storage has byte_len + 1 initialized bytes, and this
+        // exclusive loan excludes the trailing NUL and cannot grow the backing.
+        let bytes =
+            unsafe { std::slice::from_raw_parts_mut(guard.string.data as *mut u8, byte_len) };
+        f(bytes)
     }
 
     pub fn mutate_bytes<R>(&mut self, f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
@@ -1671,7 +1732,7 @@ pub enum OverlaySerialSource {
 /// is atomic so the World is ready for several mutators; ordering between
 /// distinct serials only needs the atomic read-modify-write, hence `Relaxed`.
 #[derive(Debug, Default)]
-pub struct OverlaySerialCounter(std::sync::atomic::AtomicU64);
+pub(crate) struct OverlaySerialCounter(std::sync::atomic::AtomicU64);
 
 impl OverlaySerialCounter {
     pub const fn new() -> Self {
@@ -1681,7 +1742,7 @@ impl OverlaySerialCounter {
     /// Issue the next creation serial. The counter stores the last issued
     /// value; a `fetch_add` therefore yields the successor.
     #[inline]
-    pub fn mint(&self) -> OverlaySerial {
+    pub(crate) fn mint(&self) -> OverlaySerial {
         let next = self
             .0
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -1809,7 +1870,7 @@ impl MarkerBuffer {
     }
 
     #[inline]
-    pub const fn is_attached(self) -> bool {
+    pub(crate) const fn is_attached(self) -> bool {
         self.0.is_some()
     }
 
@@ -1841,10 +1902,10 @@ const MARKER_LINK_LAST_POSITION_VALID: usize = 0b010;
 const MARKER_LINK_CHAINED: usize = 0b100;
 
 impl MarkerLink {
-    pub const NONE: Self = Self(0);
+    pub(crate) const NONE: Self = Self(0);
 
     #[inline]
-    pub fn from_ptr(next: *mut crate::tagged::header::MarkerObj) -> Self {
+    pub(crate) fn from_ptr(next: *mut crate::tagged::header::MarkerObj) -> Self {
         debug_assert_eq!(
             next as usize & MARKER_LINK_FLAG_BITS,
             0,
@@ -1854,7 +1915,7 @@ impl MarkerLink {
     }
 
     #[inline]
-    pub const fn next_ptr(self) -> *mut crate::tagged::header::MarkerObj {
+    pub(crate) const fn next_ptr(self) -> *mut crate::tagged::header::MarkerObj {
         (self.0 & !MARKER_LINK_FLAG_BITS) as *mut _
     }
 
@@ -1881,7 +1942,7 @@ impl MarkerLink {
     }
 
     #[inline]
-    pub fn with_next(self, next: *mut crate::tagged::header::MarkerObj) -> Self {
+    pub(crate) fn with_next(self, next: *mut crate::tagged::header::MarkerObj) -> Self {
         debug_assert_eq!(
             next as usize & MARKER_LINK_FLAG_BITS,
             0,
@@ -1891,7 +1952,7 @@ impl MarkerLink {
     }
 
     #[inline]
-    pub const fn with_insertion_type(self, value: bool) -> Self {
+    pub(crate) const fn with_insertion_type(self, value: bool) -> Self {
         if value {
             Self(self.0 | MARKER_LINK_INSERTION_TYPE)
         } else {
@@ -1900,7 +1961,7 @@ impl MarkerLink {
     }
 
     #[inline]
-    pub const fn with_last_position_valid(self, value: bool) -> Self {
+    pub(crate) const fn with_last_position_valid(self, value: bool) -> Self {
         if value {
             Self(self.0 | MARKER_LINK_LAST_POSITION_VALID)
         } else {
@@ -1909,7 +1970,7 @@ impl MarkerLink {
     }
 
     #[inline]
-    pub const fn with_chained(self, value: bool) -> Self {
+    pub(crate) const fn with_chained(self, value: bool) -> Self {
         if value {
             Self(self.0 | MARKER_LINK_CHAINED)
         } else {

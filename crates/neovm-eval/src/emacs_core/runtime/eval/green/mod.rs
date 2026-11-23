@@ -33,6 +33,7 @@ pub use api::{green_make_thread, green_world};
 pub(crate) use bootstrap::GreenBootstrap;
 #[cfg(debug_assertions)]
 pub(crate) use bootstrap::debug_assert_native_tables_open;
+pub(crate) use carried::SourceWorldCarriers;
 pub(crate) use scheduler::{ConditionId, MutexId, ThreadKey, Wait};
 #[doc(hidden)]
 pub use switch::{GreenSeat, SelectTurn};
@@ -66,21 +67,15 @@ pub(crate) struct GreenRuntime {
     pub(super) outgoing_constant_error:
         std::cell::Cell<Option<(ThreadKey, neovm_value::intern::SymId)>>,
     /// The bounded carrier OS-thread pool (S-track). Carriers share its
-    /// `Arc` while idle; it owns every carrier's join handle. Visible to the
-    /// Green module and its children only, matching `CarrierPool`.
+    /// `Arc` while idle; each live slot owns that carrier's join handle.
+    /// Visible to the Green module and its children only, matching
+    /// `CarrierPool`.
     carriers: carrier::CarrierPool,
 
     /// The standard case table, one for every thread as in GNU:
     /// `set-standard-case-table` sets it here, and each thread installs it
     /// as it resumes.
     pub(super) standard_case_table: std::cell::Cell<Option<neovm_value::value::Value>>,
-    /// An error signalled into a thread before it first ran, as
-    /// `(SYMBOL, DATA)`: held from its start to its first switch, as GNU
-    /// `post_acquire_global_lock` raises nothing while a thread has no
-    /// handlers.
-    pub(super) deferred_errors: std::cell::RefCell<
-        rustc_hash::FxHashMap<ThreadKey, (neovm_value::value::Value, neovm_value::value::Value)>,
-    >,
 }
 
 impl std::fmt::Debug for GreenRuntime {
@@ -128,10 +123,6 @@ impl GreenRuntime {
         }
         if let Some(state) = self.owner_carried.borrow().as_ref() {
             state.trace_roots(visit);
-        }
-        for (symbol, data) in self.deferred_errors.borrow().values() {
-            visit(*symbol);
-            visit(*data);
         }
     }
 }
@@ -220,7 +211,6 @@ impl Context {
             owner_carried: Default::default(),
             standard_case_table: std::cell::Cell::new(self.cached_standard_case_table),
             outgoing_constant_error: std::cell::Cell::new(None),
-            deferred_errors: Default::default(),
             carriers: carrier::CarrierPool::new(),
         }));
         Ok(baton)
@@ -278,6 +268,111 @@ impl Context {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+fn main_native_wait_observation(
+    event: scheduler::MainNativeWaitEvent,
+) -> super::MainNativeWaitObservation {
+    match event {
+        scheduler::MainNativeWaitEvent::Released => super::MainNativeWaitObservation::Released,
+        scheduler::MainNativeWaitEvent::PhysicalBlockEntered => {
+            super::MainNativeWaitObservation::PhysicalBlockEntered
+        }
+        scheduler::MainNativeWaitEvent::PhysicalBlockReturned => {
+            super::MainNativeWaitObservation::PhysicalBlockReturned
+        }
+        scheduler::MainNativeWaitEvent::Reacquired => super::MainNativeWaitObservation::Reacquired,
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Context {
+    /// Copied owner-park count. The registry stays inside Green.
+    pub(crate) fn parked_owner_len_for_test(&self) -> usize {
+        self.with_green_runtime(|runtime| runtime.parked.borrow().len())
+    }
+
+    /// Whether every parked owner and host record is gone.
+    pub(crate) fn parked_owners_empty_for_test(&self) -> bool {
+        self.with_green_runtime(|runtime| runtime.parked.borrow().is_empty())
+    }
+
+    /// Whether main's owner batch is parked.
+    pub(crate) fn parked_contains_main_for_test(&self) -> bool {
+        self.with_green_runtime(|runtime| runtime.parked.borrow().contains_key(&ThreadKey::Main))
+    }
+
+    /// Park this owner as runnable. `Wait` stays crate-private.
+    pub(crate) fn green_park_runnable_for_test(&mut self) -> Result<(), super::Flow> {
+        self.green_park(Wait::Runnable)
+    }
+
+    /// Start Green threads. The start-error enum stays crate-private.
+    pub(crate) fn start_green_threads_for_test(&mut self) -> Result<(), String> {
+        self.start_green_threads()
+            .map_err(|error| error.to_string())
+    }
+
+    /// Copied main-native wait log. The scheduler vec stays crate-private.
+    pub(crate) fn main_native_wait_events_for_test(&self) -> Vec<super::MainNativeWaitObservation> {
+        self.with_green_runtime(|runtime| {
+            runtime
+                .control
+                .main_native_events_for_test()
+                .into_iter()
+                .map(main_native_wait_observation)
+                .collect()
+        })
+    }
+
+    /// Install the fixture GC handshake and forward the worker thread id.
+    ///
+    /// The completion sender stored on the service stays the private
+    /// `FixtureGcCompleted` channel. This helper forwards only the worker id
+    /// the re-homed test compares.
+    pub(crate) fn install_host_fixture_completion_for_test(
+        &self,
+        sender: std::sync::mpsc::Sender<std::thread::ThreadId>,
+        count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let (inner, incoming) = std::sync::mpsc::channel();
+        self.with_green_runtime(|runtime| {
+            runtime
+                .parked
+                .borrow_mut()
+                .services
+                .install_fixture_completion(inner, count);
+        });
+        std::thread::spawn(move || {
+            if let Ok(completed) = incoming.recv() {
+                let _ = sender.send(completed.worker);
+            }
+        });
+    }
+
+    /// Finish the fixture GC the same way the host-service primitive does.
+    /// A stage error becomes the same `error` signal the eval test built.
+    pub(crate) fn finish_host_fixture_gc_for_test(&self) -> Result<(), super::Flow> {
+        self.with_green_runtime(|runtime| runtime.parked.borrow_mut().services.finish_fixture_gc())
+            .map_err(|error| {
+                neovm_value::error::signal(
+                    "error",
+                    vec![neovm_value::value::Value::string(error.to_string())],
+                )
+            })
+    }
+}
+
+#[cfg(test)]
+impl Context {
+    /// Carrier pool `(slot count, join-handle count)`.
+    ///
+    /// `cfg(test)` only. The test-support build does not call it, and
+    /// `CarrierPool::counts_for_test` is not part of that feature.
+    pub(crate) fn carrier_pool_counts_for_test(&self) -> (usize, usize) {
+        self.with_green_runtime(|runtime| runtime.carriers.counts_for_test())
+    }
+}
+
 #[cfg(test)]
 #[path = "../tests/green_owner_test.rs"]
 mod tests;
@@ -287,16 +382,16 @@ mod tests;
 mod switch_tests;
 
 #[cfg(test)]
-#[path = "../tests/green_p15_condition_wait_test.rs"]
-mod p15_condition_wait_tests;
-
-#[cfg(test)]
 #[path = "../tests/green_p15_completion_test.rs"]
 mod p15_completion_tests;
 
 #[cfg(test)]
 #[path = "../tests/carrier_pool_test.rs"]
 mod carrier_pool_tests;
+
+#[cfg(all(test, feature = "perf-probes"))]
+#[path = "../tests/baton_cost_micro_test.rs"]
+mod baton_cost_micro_tests;
 
 // This child bounds its virtual address space through Linux /proc and
 // setrlimit; portable refusal injection lives in the GC unit-test family.
@@ -335,3 +430,16 @@ mod jit_inline2_tests;
 #[cfg(test)]
 #[path = "../tests/green_signal_depth_test.rs"]
 mod signal_depth_tests;
+
+#[cfg(test)]
+#[path = "../tests/green_host_refusal_test.rs"]
+mod host_refusal_tests;
+
+// Approved private fixtures; core supplies the canonical runtime factory.
+#[cfg(feature = "test-support")]
+#[path = "../tests/green_switch_class_b_driver.rs"]
+mod green_switch_class_b_driver;
+#[cfg(feature = "test-support")]
+pub(crate) use green_switch_class_b_driver::run_a_sim_worlds_waits_never_slice_fixture;
+#[cfg(feature = "test-support")]
+pub(crate) use green_switch_class_b_driver::run_fd_readiness_wakes_a_green_select_while_a_peer_yields_fixture;

@@ -40,8 +40,7 @@ fn heat_saturates_without_wrapping() {
     let rt = Runtime::new();
     // Seed near the ceiling, then bump past it; must clamp, not wrap to cold.
     for _ in 0..3 {
-        rt.heat
-            .store(u32::MAX - 1, std::sync::atomic::Ordering::Relaxed);
+        rt.set_heat_for_test(u32::MAX - 1);
         let _ = rt.dispatch();
         assert_eq!(rt.heat(), u32::MAX);
         let _ = rt.dispatch();
@@ -87,8 +86,7 @@ fn loop_work_saturates_without_wrapping() {
         return;
     }
     let rt = Runtime::new();
-    rt.heat
-        .store(u32::MAX - 1, std::sync::atomic::Ordering::Relaxed);
+    rt.set_heat_for_test(u32::MAX - 1);
     rt.note_loop_work();
     assert_eq!(rt.heat(), u32::MAX);
     rt.note_loop_work();
@@ -149,7 +147,7 @@ fn rejected_body_interprets_without_a_cache_probe_until_the_cache_clears() {
     // Heat still accrues (OSR's `is_hot` is unaffected by the verdict).
     assert!(rt.is_hot());
     // The cache forgets: so must we.
-    super::cache::clear();
+    super::cache::clear_with_serial_receipt().expect("serial jit grace");
     assert!(matches!(rt.dispatch(), Plan::Compiled));
     assert!(matches!(rt.dispatch_sized(1), Plan::Compiled));
     // A grown patched prefix evicts the leaf and the verdict with it.
@@ -380,6 +378,7 @@ fn record_numeric_reports_change() {
 /// classifier share.
 #[test]
 fn numeric_feedback_of_operands_classifies() {
+    let _harness = crate::test_utils::unit_harness();
     use neovm_value::value::Value;
     let fix = Value::make_int(3);
     let flo = Value::make_float(1.5);
@@ -500,19 +499,5 @@ fn reopt_setters_reopen_disarm_and_clear() {
     assert!(
         matches!(rt.dispatch(), Plan::Interpret),
         "no longer prewarmed: the deferral holds"
-    );
-}
-
-/// The function-cell observer is process state; every path that installs the
-/// byte-code semantics hook must install it too. The runtime-startup harness
-/// restores a pdump image (`pdump_reconstruct`), not `Context::new_inner`: the
-/// observer first landed only in the constructor, and every image-restored
-/// process silently lost redefinition pinning and inline eviction.
-#[test]
-fn a_restored_bootstrap_context_installs_the_function_cell_observer() {
-    let _ev = crate::test_utils::runtime_startup_context();
-    assert!(
-        neovm_value::symbol::function_cell_observer().is_some(),
-        "the pdump restore path must install the function-cell observer"
     );
 }

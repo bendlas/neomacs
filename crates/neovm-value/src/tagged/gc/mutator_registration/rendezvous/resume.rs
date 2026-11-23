@@ -1,9 +1,9 @@
 //! One-shot owner image restoration, serialized with request admission.
 
+use super::sync::atomic::Ordering;
 use std::fmt;
 use std::marker::PhantomData;
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
 
 #[cfg(any(test, feature = "test-support"))]
 use super::super::a8_probes;
@@ -53,7 +53,7 @@ impl fmt::Debug for ResumeGcImageFailure<'_, '_> {
 }
 
 impl<'era> Mutator<'era> {
-    pub fn begin_restore(
+    pub(crate) fn begin_restore(
         &mut self,
         native: bool,
     ) -> Result<ResumeGcImage<'_, 'era>, RendezvousError> {
@@ -148,6 +148,11 @@ impl<'era> Mutator<'era> {
                     if let Some(hook) = self.protocol.hooks.take_restore_wait() {
                         hook();
                     }
+                    #[cfg(any(test, feature = "test-support"))]
+                    if let Some(hook) = crate::tagged::gc::mutator_registration::test_fences::take_restore_gate_hook_for_test()
+                    {
+                        hook();
+                    }
                     // The predicate mutex is released by Condvar. No entry,
                     // image, or allocation loan survives across this wait.
                     gate = wait(registry, gate)?;
@@ -197,7 +202,8 @@ impl<'era> Mutator<'era> {
         }
     }
 
-    pub fn leave_native(&mut self) -> Result<u64, RendezvousError> {
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    pub(crate) fn leave_native(&mut self) -> Result<u64, RendezvousError> {
         let image = self.begin_restore(true)?;
         let epoch = image.epoch();
         image.apply_wait().map_err(|failure| failure.reason)?;

@@ -31,7 +31,7 @@ pub struct HashTestGcInhibitAccounting {
     /// Resolved only when GC-maybe first needs the saved entry operands.
     pub(crate) threshold_at_start: Option<std::num::NonZeroUsize>,
     pub(crate) entry_threshold_bytes: usize,
-    pub(crate) entry_percentage_scaled: Option<std::num::NonZeroU64>,
+    pub(crate) entry_percentage: Option<f64>,
     pub(crate) threshold_overridden: bool,
     pub(crate) memory_full: bool,
     pub(crate) startup_ceiling: bool,
@@ -307,6 +307,7 @@ fn emacs_sxhash_obj(value: &Value, depth: usize, symbol_mode: SymbolMode) -> Opt
         ValueKind::Cons => Some(emacs_sxhash_list(value, depth, symbol_mode)),
         ValueKind::Veclike(VecLikeType::Vector)
         | ValueKind::Veclike(VecLikeType::Record)
+        | ValueKind::Veclike(VecLikeType::TsNode)
         | ValueKind::Veclike(VecLikeType::CharTable)
         | ValueKind::Veclike(VecLikeType::SubCharTable) => {
             emacs_sxhash_structural_pseudovector(value, depth, symbol_mode)
@@ -435,15 +436,20 @@ fn hash_value_for_equal(
             hash_value_for_equal(&pair_car, hasher, depth + 1, symbol_mode);
             hash_value_for_equal(&pair_cdr, hasher, depth + 1, symbol_mode);
         }
-        ValueKind::Veclike(VecLikeType::Vector) | ValueKind::Veclike(VecLikeType::Record) => {
+        ValueKind::Veclike(VecLikeType::Vector)
+        | ValueKind::Veclike(VecLikeType::Record)
+        | ValueKind::Veclike(VecLikeType::TsNode) => {
             8_u8.hash(hasher);
             // Records aren't `is_vector()`, so as_vector_data() returns None for
             // them -- fall back to as_record_data() (mirrors GNU sxhash hashing a
             // record's slots like a vector). Previously this unwrap() panicked on
-            // any record / cl-defstruct, aborting the whole process.
+            // any record / cl-defstruct, aborting the whole process. Native
+            // tree-sitter wrappers keep that private slot hash after gaining
+            // their own opaque header; ordinary record access stays closed.
             let items = value
                 .as_vector_data()
                 .or_else(|| value.as_record_data())
+                .or_else(|| value.as_treesit_node_data())
                 .unwrap()
                 .clone();
             items.len().hash(hasher);
@@ -1004,8 +1010,8 @@ impl HashTestGcInhibitAccounting {
     }
     #[inline]
     #[doc(hidden)]
-    pub fn entry_percentage_scaled(&self) -> &Option<std::num::NonZeroU64> {
-        &self.entry_percentage_scaled
+    pub fn entry_percentage(&self) -> Option<f64> {
+        self.entry_percentage
     }
     #[inline]
     #[doc(hidden)]
@@ -1037,7 +1043,7 @@ impl HashTestGcInhibitAccounting {
         collector_threshold_at_start: usize,
         threshold_at_start: Option<std::num::NonZeroUsize>,
         entry_threshold_bytes: usize,
-        entry_percentage_scaled: Option<std::num::NonZeroU64>,
+        entry_percentage: Option<f64>,
         threshold_overridden: bool,
         memory_full: bool,
         startup_ceiling: bool,
@@ -1048,7 +1054,7 @@ impl HashTestGcInhibitAccounting {
             collector_threshold_at_start,
             threshold_at_start,
             entry_threshold_bytes,
-            entry_percentage_scaled,
+            entry_percentage,
             threshold_overridden,
             memory_full,
             startup_ceiling,

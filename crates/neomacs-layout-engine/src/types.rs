@@ -311,6 +311,9 @@ pub struct WindowParams {
     /// Whether to wrap at word boundaries
     pub word_wrap: bool,
     pub word_wrap_policy: neovm_core::window::WordWrapPolicy,
+    /// The displayed buffer's paragraph direction (GNU
+    /// `it->paragraph_embedding`, `src/xdisp.c:3600-3611`).
+    pub bidi_paragraph_directions: crate::bidi::ParagraphDirections,
     /// Tab width in columns
     pub tab_width: i32,
     /// Custom tab stop positions (column numbers), from tab-stop-list buffer-local.
@@ -355,6 +358,14 @@ pub struct WindowParams {
     pub char_height: f32,
     /// Whether the containing frame is a real window-system frame.
     pub window_system: bool,
+    /// GNU desired-matrix row scale owned by this live window.
+    pub glyph_matrix_row_scale: std::num::NonZeroU32,
+    pub glyph_matrix_rows: Option<usize>,
+    /// Captured display-connection minimum, shared by capacity and freshness.
+    /// `None` on frames without a graphical connection: GNU's
+    /// `required_matrix_height` then uses `WINDOW_TOTAL_LINES`, never a
+    /// pixel division by a sentinel font height (src/dispnew.c:1758).
+    pub smallest_opened_font_height: Option<u32>,
     /// Font pixel size
     pub font_pixel_size: f32,
     /// Immutable GNU image-scaling facts inherited from the containing frame.

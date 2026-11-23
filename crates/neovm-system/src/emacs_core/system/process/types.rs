@@ -9,6 +9,7 @@ use super::*;
 use neovm_eval::host_effect::wake::{
     ControlDestination, ControlNudge, ControlNudgeOutcome, NotificationLatch,
 };
+use neovm_value::intern::intern;
 use neovm_value::tagged::value::SymbolMode;
 
 use super::NetworkSocketIo;
@@ -1122,7 +1123,7 @@ impl ProcessDecodedRun {
 /// Deriving it at read time, as this type does, is that same function with no
 /// cache left to invalidate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ProcessOutputSink {
+pub(crate) enum ProcessOutputSink {
     /// The internal default filter is inserting into a live UNIBYTE buffer, so
     /// character-code conversion is dropped and only the EOL conversion of the
     /// resolved coding survives.
@@ -1163,7 +1164,7 @@ impl ProcessOutputSink {
 /// (`setup_process_coding_systems`, :8380-8400, which does not consult
 /// `fast-read-process-output' at all), this says whether the decode happens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ProcessReadBranch {
+pub(crate) enum ProcessReadBranch {
     /// `read_and_insert_process_output` (src/process.c:6459-6460) reached with a
     /// LIVE buffer to insert into, which is where `fast-read-process-output'
     /// and the default filter send a read (:6557-6558).
@@ -1411,6 +1412,37 @@ pub(super) fn pending_process_output_run(
 pub(super) fn process_read_buffer_len(proc: &Process) -> usize {
     proc.readmax.clamp(1, READ_PROCESS_OUTPUT_MAX_CEILING)
 }
+
+/// GNU `create_process` enlarges the child's stdout pipe to the process's
+/// `readmax` (`src/process.c:2223-2227`) so that a single `read_process_output`
+/// read can fill the whole `read-process-output-max` buffer.
+///
+/// Linux caps a pipe at 64 KiB by default.  Without this, a consumer that
+/// raises `read-process-output-max` (consult sets it to 1 MiB for its async
+/// pipeline) still gets one process-filter call per 64 KiB instead of one per
+/// buffer: for the same `rg` output, consult's filter, refresh and vertico
+/// re-filtering run 16 times as often, which is the difference between a
+/// bounded search and an unusably slow, memory-hungry one (#625).
+///
+/// GNU ignores both `fcntl` results: the pipe is usable at its old size, and
+/// requests above `/proc/sys/fs/pipe-max-size` are allowed to fail.  Platforms
+/// without `F_SETPIPE_SZ` keep the default capacity in GNU too.
+#[cfg(all(unix, any(target_os = "linux", target_os = "android")))]
+fn enlarge_child_output_pipe<F: std::os::unix::io::AsRawFd>(pipe: &F, readmax: usize) {
+    let fd = pipe.as_raw_fd();
+    // SAFETY: `fd` is an open pipe descriptor owned by `pipe`, and both
+    // commands only inspect/resize that pipe's capacity; neither retains the
+    // descriptor.  Both results are ignored, exactly as GNU ignores them.
+    let current = unsafe { libc::fcntl(fd, libc::F_GETPIPE_SZ) };
+    // GNU's condition is `readmax > fcntl (fd, F_GETPIPE_SZ)` with no success
+    // test, so a failed query (-1) still attempts the resize; keep that shape.
+    if readmax as i64 > current as i64 {
+        unsafe { libc::fcntl(fd, libc::F_SETPIPE_SZ, readmax as libc::c_int) };
+    }
+}
+
+#[cfg(not(all(unix, any(target_os = "linux", target_os = "android"))))]
+fn enlarge_child_output_pipe<F>(_pipe: &F, _readmax: usize) {}
 
 #[cfg_attr(feature = "test-support", visibility::make(pub))]
 pub(super) fn update_process_adaptive_read_buffering(
@@ -2716,26 +2748,26 @@ pub(super) fn serial_expect_fixnum(value: Value) -> Result<i64, Flow> {
 }
 
 pub(super) fn serial_value_eq_symbol(value: Value, symbol: &str) -> bool {
-    neovm_value::value::eq_value(&value, &Value::symbol(symbol))
+    neovm_value::value::eq_value(&value, &Value::from_sym_id(intern(symbol)))
 }
 
-/// GNU `serial_open`, src/sysdep.c:2980-2990, plus its error boundary.
+/// GNU `serial_open`, src/sysdep.c:2980-2990 (termios) / src/w32.c:11098
+/// (COM handle), plus its error boundary.
 ///
-/// `report_file_error ("Opening serial port", port)` (:2984) is the same
-/// errno classification every other failed open in Emacs gets, so a missing
-/// device is `file-missing`, an unreadable one is `permission-denied` and
-/// everything else is `file-error` -- all three measured against GNU 31.0.90.
+/// The two sources disagree on the error SHAPE, so the boundary is the sys
+/// layer's: sysdep.c's `report_file_error ("Opening serial port", port)`
+/// (:2984) is the errno classification every other failed open in Emacs gets
+/// (a missing device is `file-missing`, an unreadable one is
+/// `permission-denied`, anything else is `file-error` -- all three measured
+/// against GNU 31.0.90), while w32.c raises plain `error ("Could not open
+/// %s", port)` (:11102).
 pub(super) fn open_serial_port(
     port: Value,
     port_name: &LispString,
 ) -> Result<sys::SerialPort, Flow> {
-    sys::SerialPort::open(&lisp_string_to_os_string(port_name)).map_err(|err| {
-        signal_file_errno(
-            "Opening serial port",
-            port,
-            err.raw_os_error().unwrap_or(libc::EIO),
-        )
-    })
+    let port_os = lisp_string_to_os_string(port_name);
+    sys::SerialPort::open(&port_os)
+        .map_err(|failure| failure.into_lisp_error(port, &port_os.to_string_lossy()))
 }
 
 /// GNU `serial_configure`, src/sysdep.c:3151-3309: the keyword half, run in the
@@ -2769,15 +2801,7 @@ pub(super) fn configure_serial_device(
     match outcome {
         Ok(()) => Ok(childp),
         Err(sys::SerialConfigureFailure::Settings(flow)) => Err(flow),
-        Err(sys::SerialConfigureFailure::Device { step, errno }) => {
-            // GNU names the failing call and passes `Qnil` as the file name for
-            // both (src/sysdep.c:3165-3166, :3304-3305).
-            let message = match step {
-                sys::SerialConfigureStep::ReadAttributes => "Failed tcgetattr",
-                sys::SerialConfigureStep::WriteAttributes => "Failed tcsetattr",
-            };
-            Err(signal_file_errno(message, Value::NIL, errno))
-        }
+        Err(sys::SerialConfigureFailure::Device(failure)) => Err(failure.into_lisp_error()),
     }
 }
 
@@ -3949,7 +3973,6 @@ pub(super) fn unbound_unix_datagram_socket(
     Ok(socket.into())
 }
 
-use super::GreenSelectHandle;
 use super::child_status::{
     ObservedProcess, Recording, STATUS_NOTIFY_STAMPED, STATUS_NOTIFY_WALKS, SweepableChild,
     UnrecordedStatusRead, UpdateStatusSite, record_status_notify_visits,
@@ -4266,8 +4289,6 @@ pub trait SystemProcessExt {
     );
 
     // Methods declared beside their state files (A3b-3).
-    fn prepare_green_main_wait(&self, deadline: Instant) -> MainNativePreparation;
-    fn green_select_handle(&self) -> Option<GreenSelectHandle>;
     /// GNU `handle_child_signal`'s `FOR_EACH_PROCESS` arm (src/process.c:
     /// 7734-7763), run at a safe point instead of in the handler.
     ///
@@ -4307,6 +4328,14 @@ pub trait SystemProcessExt {
     /// retired -- the analogue of `get_process` having answered `nil` before
     /// any of these sites was reached.
     fn observe(&mut self, site: UpdateStatusSite, id: ProcessId) -> Option<ObservedProcess<'_>>;
+    /// GNU's `handle_child_signal` body for ONE child, run at an observation
+    /// because this port has no SIGCHLD handler: the per-pid
+    /// `child_status_changed` probe and the record, never the notification.
+    fn reap_observed_child(&mut self, id: ProcessId);
+    /// The ProcessId whose live child has OS pid PID, if this World owns it.
+    /// `process-attributes` and a numeric `signal-process` start from an OS
+    /// pid; GNU's handler reached the process by `p->pid`.
+    fn process_with_os_pid(&self, pid: i64) -> Option<ProcessId>;
     /// Read a Lisp-visible status at one of the enumerated holes, WITHOUT
     /// GNU's recording having been made here.
     ///
@@ -4333,6 +4362,40 @@ pub trait SystemProcessExt {
     /// a split `:stderr` pipe, which is created BEFORE the process that owns
     /// it and therefore notified AFTER it (ledger 54).
     fn processes_with_unnotified_status_change(&self) -> Vec<ProcessId>;
+}
+
+/// Drop read interest for skipping adaptive-read channels for one wait.
+///
+/// The poller is level-triggered, so leaving a readable skipped fd
+/// registered makes `poller.wait` return immediately and the service loop
+/// spins. Child-status and write sources stay registered: GNU `FD_CLR`s
+/// only the process channel (src/process.c:5701). A filter of `t` is
+/// already out of the read set; restoring interest must not put it back.
+///
+/// These are free functions because [`ProcessManager`] lives in `neovm-eval`
+/// and the poller registration lives on [`SystemProcessExt`].
+pub(crate) fn suspend_skipping_adaptive_reads(processes: &ProcessManager) -> Vec<ProcessId> {
+    let ids = processes.skipping_adaptive_read_ids();
+    for &id in &ids {
+        let accepts = processes.get(id).is_some_and(process_filter_accepts_output);
+        if accepts {
+            processes.set_process_output_read_interest(id, false);
+        }
+    }
+    ids
+}
+
+/// Put suspended read fds back and clear the skip flags. GNU clears
+/// `read_output_skip` before `pselect` returns, so the next pass reads
+/// whatever arrived during the one shared delay (src/process.c:5702-5709).
+pub(crate) fn restore_skipping_adaptive_reads(processes: &mut ProcessManager, ids: &[ProcessId]) {
+    for &id in ids {
+        let accepts = processes.get(id).is_some_and(process_filter_accepts_output);
+        if accepts {
+            processes.set_process_output_read_interest(id, true);
+        }
+    }
+    processes.clear_adaptive_read_skips(ids);
 }
 
 impl SystemProcessExt for ProcessManager {
@@ -4472,7 +4535,11 @@ impl SystemProcessExt for ProcessManager {
 
         // EOF/EIO removed this PTY from the read set independently of its
         // filter. A filter change must not rearm a drain-only descriptor.
+        // Nor may anything rearm a stopped connection: GNU adds a read
+        // descriptor only while `p->command' is not t (src/process.c:1393-1397,
+        // :3751, :6166) and `continue-process' clears it first.
         let enabled = enabled
+            && !process_stopped_for_io(proc)
             && proc
                 .live_io
                 .pty_reader
@@ -4888,6 +4955,7 @@ impl SystemProcessExt for ProcessManager {
         // die from SIGPIPE.
         let requested_stderr_pipe_id = process_value_to_id(&proc.stderrproc);
         let default_directory = proc.default_directory.clone();
+        let readmax = proc.readmax;
         let _ = proc;
         let mut stderr_transfer = self.take_stderr_pipe_writer(id, requested_stderr_pipe_id);
 
@@ -4909,6 +4977,8 @@ impl SystemProcessExt for ProcessManager {
         } else {
             let (reader, writer) = os_pipe::pipe()
                 .map_err(|error| format!("Failed to create child output pipe: {error}"))?;
+            // GNU enlarges the child's stdout pipe before forking it.
+            enlarge_child_output_pipe(&reader, readmax);
             let stderr_writer = writer
                 .try_clone()
                 .map_err(|error| format!("Failed to duplicate child output pipe: {error}"))?;
@@ -4955,7 +5025,12 @@ impl SystemProcessExt for ProcessManager {
 
         let stdout = match shared_output_reader {
             Some(reader) => Some(ChildOutputReader::Shared(reader)),
-            None => child.stdout.take().map(ChildOutputReader::Stdout),
+            // A separate `:stderr` leaves stdout on the pipe `Command::spawn`
+            // created; enlarge it here, where its read end first exists.
+            None => child.stdout.take().map(|stdout| {
+                enlarge_child_output_pipe(&stdout, readmax);
+                ChildOutputReader::Stdout(stdout)
+            }),
         };
 
         // Register stdout with the poller where the platform exposes child
@@ -5271,6 +5346,31 @@ impl SystemProcessExt for ProcessManager {
         }
 
         Ok(outcome)
+    }
+
+    fn reap_observed_child(&mut self, id: ProcessId) {
+        // GNU's handler runs at SIGCHLD delivery; a port without a walk-capable
+        // handler can only latch the delivery, so reap only after one. An
+        // observation before the delivery sees the stale status, exactly as
+        // GNU's observation does, which is what keeps a caller's await loop
+        // entering its wait (ledger 180's sentinel-in-the-let shape).
+        if !crate::emacs_core::os_signal::child_signal_seen() {
+            return;
+        }
+        if self
+            .processes
+            .get(&id)
+            .is_some_and(|proc| SweepableChild::of(id, proc).is_some())
+        {
+            self.check_child_status_change(id);
+        }
+    }
+
+    fn process_with_os_pid(&self, pid: i64) -> Option<ProcessId> {
+        let pid = u32::try_from(pid).ok()?;
+        self.processes.iter().find_map(|(id, proc)| {
+            (proc.live_io.child.pid_if_unreaped() == Some(pid)).then_some(*id)
+        })
     }
 
     /// Poll one child-status transition and stage it for sentinel delivery.
@@ -5899,7 +5999,13 @@ impl SystemProcessExt for ProcessManager {
         let Some(proc) = self.processes.get_mut(&id) else {
             return false;
         };
-        if proc.kind != ProcessKind::Real || process_status_is_exit_or_signal(&proc.status) {
+        if proc.kind != ProcessKind::Real
+            || process_status_is_exit_or_signal(&proc.status)
+            || !matches!(
+                process_output_source(proc),
+                Some(ProcessOutputSource::Pty | ProcessOutputSource::ChildStdout)
+            )
+        {
             return false;
         }
         // GNU `kill_buffer_processes` only SENDS the hangup
@@ -5911,7 +6017,14 @@ impl SystemProcessExt for ProcessManager {
         // action must never write status (unlike `delete-process`, whose
         // synchronous `(signal . SIGKILL)` stamp IS GNU behavior,
         // process.c:1145).
-        kill_real_process_child(proc, signal_hup_number());
+        // HUP is best effort: GNU never falls back to SIGKILL, waits, or
+        // synthesizes a status when the group signal fails. Ownership is
+        // checked by deliver_process_signal, never by a stale numeric PID.
+        let _ = deliver_process_signal(
+            proc,
+            signal_hup_number(),
+            ProcessSignalRecipient::ProcessGroup,
+        );
         true
     }
 
@@ -5926,6 +6039,8 @@ impl SystemProcessExt for ProcessManager {
         if let Some(mut proc) = self.processes.remove(&id) {
             Self::deactivate_process_io(self.wait_backend.poller(), &mut proc);
             self.deleted_processes.insert(id, proc);
+            // #776: this record still owes its deciding major.
+            self.note_retired_process(id);
         }
     }
 
@@ -6415,7 +6530,9 @@ impl SystemProcessExt for ProcessManager {
             return Ok(());
         }
 
-        if !process_filter_accepts_output(proc) {
+        // GNU `connect_network_socket` (src/process.c:3751-3753): a `:stop t`
+        // connection is opened but not read until `continue-process'.
+        if process_stopped_for_io(proc) || !process_filter_accepts_output(proc) {
             return Ok(());
         }
         if let Some(poller) = self.wait_backend.poller() {
@@ -7232,31 +7349,7 @@ impl SystemProcessExt for ProcessManager {
         proc.coding_state.store_decoder(decoder);
     }
 
-    // Methods whose state files are green_select.rs / child_status.rs (A3b-3).
-    fn prepare_green_main_wait(&self, deadline: Instant) -> MainNativePreparation {
-        match self.green_select_handle() {
-            Some(select) => select.prepare_main_wait(deadline),
-            None => MainNativePreparation::Scheduler,
-        }
-    }
-
-    fn green_select_handle(&self) -> Option<GreenSelectHandle> {
-        let latch = &self.wait_backend.notification_pending;
-        let wake = latch
-            .attach_native(self.wait_backend.poller.as_ref().map(Arc::clone))
-            .require_native()
-            .ok()?;
-        Some(GreenSelectHandle {
-            wake: Arc::clone(wake),
-            notification_pending: Arc::clone(latch),
-            #[cfg(unix)]
-            signal_source: self.wait_backend.poller.as_ref().and_then(|poller| {
-                self.wait_backend
-                    .signal_fd
-                    .map(|fd| (Arc::clone(poller), fd))
-            }),
-        })
-    }
+    // Child-status methods (A3b-3); green-select capture is inherent in eval.
     /// GNU `handle_child_signal`'s `FOR_EACH_PROCESS` arm (src/process.c:
     /// 7734-7763), run at a safe point instead of in the handler.
     ///
@@ -7291,6 +7384,10 @@ impl SystemProcessExt for ProcessManager {
         site: crate::emacs_core::wait::WaitStatusNotifySite,
     ) -> usize {
         let _ = site;
+        // The full walk covers every live child, so it is the point that
+        // consumes the SIGCHLD latch. Clear before polling: a delivery during
+        // the walk sets it again and stays visible to the next observation.
+        crate::emacs_core::os_signal::clear_child_signal_seen();
         super::reap::collect_deferred_child_status_changes();
         STATUS_NOTIFY_WALKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut population: Vec<SweepableChild> = self
@@ -7319,15 +7416,15 @@ impl SystemProcessExt for ProcessManager {
     /// any of these sites was reached.
     fn observe(&mut self, site: UpdateStatusSite, id: ProcessId) -> Option<ObservedProcess<'_>> {
         match site.recording() {
-            // NO ARM SWEEPS, and both variants say why rather than leaving it
-            // to be inferred.  `AlreadyRecorded` needs nothing because the
-            // machinery around the site has just made the record;
-            // `AsynchronouslyRecorded` needs nothing because the SIGCHLD
-            // trigger made it at a safe point -- and must not sweep here,
-            // because a sweep AT the observation is what ledger 180 measured
-            // and withdrew.  This `match` exists to make that a decision the
-            // type forces rather than an omission.
-            Recording::AlreadyRecorded { .. } | Recording::AsynchronouslyRecorded { .. } => {}
+            // The synchronous sites have just made the record themselves.
+            Recording::AlreadyRecorded { .. } => {}
+            // GNU reaches these sites with the record already made because
+            // `handle_child_signal` ran asynchronously. This port has no
+            // handler, so the observation performs GNU's per-child probe and
+            // record here (one child, WNOHANG, exactly the handler's body).
+            // It records only: the sentinel still runs from `status_notify`
+            // inside a wait, so an observation cannot steal the notification.
+            Recording::AsynchronouslyRecorded { .. } => self.reap_observed_child(id),
         }
         self.get_any(id).map(ObservedProcess::new)
     }
@@ -7498,6 +7595,7 @@ pub trait ProcessContextExt {
     fn sync_process_read_config_from_visible_variables(&mut self);
     fn exited_process_disposition(&self) -> ExitedProcessDisposition;
     fn kill_buffer_processes(&mut self, buffer_id: BufferId) -> Result<(), Flow>;
+    fn shutdown_processes_for_exit(&mut self) -> Result<(), Flow>;
     fn run_async_process_callback_preserving_state(
         &mut self,
         callback: Value,
@@ -7747,6 +7845,27 @@ impl ProcessContextExt for neovm_eval::emacs_core::eval::Context {
             self.visible_variable_value_or_nil("delete-exited-processes")
                 .is_truthy(),
         )
+    }
+
+    /// GNU kill_buffer_processes(nil), called after sentinel inhibition.
+    #[cold]
+    fn shutdown_processes_for_exit(&mut self) -> Result<(), Flow> {
+        for id in self.processes().list_processes() {
+            let Some(kind) = self.processes().get(id).map(|process| process.kind) else {
+                continue;
+            };
+            match kind {
+                ProcessKind::Real => {
+                    self.processes_mut().hangup_real_process_for_buffer_kill(id);
+                }
+                ProcessKind::Network | ProcessKind::Serial | ProcessKind::Pipe => {
+                    // Use the canonical delete transition. Sentinel inhibition
+                    // lives in Eval and remains authoritative for callbacks.
+                    self.delete_process_running_its_sentinel(id, true)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn kill_buffer_processes(&mut self, buffer_id: BufferId) -> Result<(), Flow> {
@@ -8250,7 +8369,7 @@ impl ProcessContextExt for neovm_eval::emacs_core::eval::Context {
         )
         .expect("inherited coding is registered");
         if let Some(proc) = self.processes_mut().get_mut(id) {
-            proc.coding_encode = Value::symbol(&inherited);
+            proc.coding_encode = Value::from_sym_id(intern((&inherited).as_ref()));
             proc.encoding_state = state;
         }
     }
@@ -8358,7 +8477,13 @@ impl ProcessContextExt for neovm_eval::emacs_core::eval::Context {
         sentinel: Value,
         message: &str,
     ) -> Result<(), Flow> {
-        if sentinel.is_nil() {
+        // GNU inhibits sentinel invocation in shut_down_emacs before killing
+        // processes or auto-saving (emacs.c:3155; process.c:7800-7809). This
+        // also covers processes created by an auto-save file handler. Hook
+        // execution is still InProgress, so its sentinels remain eligible.
+        if sentinel.is_nil()
+            || self.shutdown_phase == neovm_eval::emacs_core::eval::ShutdownPhase::Dying
+        {
             return Ok(());
         }
         // GNU has no per-process sentinel recursion guard: `exec_sentinel`
@@ -8925,8 +9050,16 @@ impl ProcessContextExt for neovm_eval::emacs_core::eval::Context {
                 continue;
             }
             if target_process.is_none()
-                && self.processes_mut().clear_adaptive_read_skip_if_needed(pid)
+                && self
+                    .processes()
+                    .get(pid)
+                    .is_some_and(process_defers_adaptive_read)
             {
+                // GNU `wait_reading_process_output` (src/process.c:5690-5709)
+                // FD_CLRs a skipping channel and does not read it on this
+                // pass. The wait excludes that fd and bounds one timeout by
+                // the minimum delay. Sleeping here would stall timers,
+                // keyboard input, and every other process once per skipper.
                 continue;
             }
 

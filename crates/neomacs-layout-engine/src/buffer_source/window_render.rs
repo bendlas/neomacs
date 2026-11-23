@@ -531,6 +531,8 @@ where
         } = geometry_request.into_window_plan(
             &local_display_policy,
             &buf_access,
+            resolved_window_start.get(),
+            params.point,
             line_number_cell_width,
         );
 
@@ -658,9 +660,15 @@ where
         // `display_text_rows` is 1 for a growing AccessibleEnd grid while
         // `max_rows` stays the real walk budget. Use the widened slot count
         // only after a shorter face actually grew it.
-        let walk_rows = if scroll.as_ref().is_some_and(|replay| replay.bound_walk)
-            || geometry.matrix_body_rows <= geometry.display_text_rows
-        {
+        let walk_rows = if scroll.as_ref().is_some_and(|replay| replay.bound_walk) {
+            geometry.max_rows
+        } else if let Some(rows) = geometry.desired_matrix_rows {
+            // Body row indices exclude top chrome; an actual attempt at total
+            // matrix row N must reach the capacity retry before any tail work.
+            geometry
+                .matrix_body_rows
+                .max(rows.saturating_sub(geometry.display_text_row_base))
+        } else if geometry.matrix_body_rows <= geometry.display_text_rows {
             geometry.max_rows
         } else {
             geometry.matrix_body_rows
@@ -843,7 +851,7 @@ fn is_height_keyword(value: neovm_core::emacs_core::Value) -> bool {
 mod face_keyword_identity_tests {
     use super::{is_face_keyword, is_height_keyword};
     use neovm_core::emacs_core::Value;
-    use neovm_core::emacs_core::intern::intern_uninterned;
+    use neovm_core::emacs_core::intern::make_uninterned_symbol;
 
     /// An uninterned symbol named `:height` does not take the short-face path.
     /// The probe only grows the body-matrix slot count; face realization
@@ -851,7 +859,7 @@ mod face_keyword_identity_tests {
     /// GNU redisplay pair would not observe this gate.
     #[test]
     fn uninterned_colon_height_does_not_open_the_short_face_path() {
-        let uninterned = Value::from_sym_id(intern_uninterned(":height"));
+        let uninterned = Value::from_sym_id(make_uninterned_symbol(":height"));
         assert!(!uninterned.is_bare_keyword());
         assert!(!is_face_keyword(uninterned));
         assert!(!is_height_keyword(uninterned));
@@ -862,7 +870,7 @@ mod face_keyword_identity_tests {
         assert!(is_face_keyword(Value::keyword(":weight")));
         assert!(!is_height_keyword(Value::keyword(":weight")));
 
-        let unique = Value::from_sym_id(intern_uninterned(":foo-probe-unique"));
+        let unique = Value::from_sym_id(make_uninterned_symbol(":foo-probe-unique"));
         assert!(!is_face_keyword(unique));
         assert!(neovm_core::emacs_core::intern::lookup_interned(":foo-probe-unique").is_none());
     }

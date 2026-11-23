@@ -59,7 +59,10 @@ fn interpret(eval: &mut Context, f: &ByteCodeFunction, args: Vec<Value>) -> Stri
 
 fn native(ctx_ptr: *mut u8, leaf: &CompiledLeaf, args: &[Value], what: &str) -> String {
     match leaf.call(ctx_ptr, args) {
-        NativeRun::Ok(bits) => print_value(&Value::from_bits(bits)),
+        NativeRun::Ok(bits) => print_value(&unsafe {
+            /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+            Value::from_bits(bits)
+        }),
         NativeRun::Signal => flow_text(take_pending_flow().expect("flow stashed")),
         other => panic!("{what} must not leave native code: {other:?}"),
     }
@@ -78,7 +81,7 @@ fn keep(eval: &mut Context, srcs: &[&str]) -> Vec<Value> {
 // Stage A deliberately widens the generational window until C2.8; its stores
 // and survival behavior are tested in gc_generational through real entry points.
 fn legacy_context() -> Context {
-    crate::test_utils::with_legacy_gc(Context::new)
+    crate::test_utils::with_legacy_gc(|| Context::new(crate::test_utils::unit_runtime()))
 }
 
 /// A GEN1 evaluator whose collection pacing is out of the way until a test
@@ -442,14 +445,29 @@ fn opt_cons_store_proofs_keep_deopt_and_barrier_paths() {
         eval.tagged_heap
             .set_write_tracking_mode(WriteTrackingMode::Disabled);
 
-        eval.tagged_heap.set_concurrent_active_for_test(true);
+        // SAFETY: serial unit fixture; no concurrent marker is running on this heap.
+        unsafe {
+            neovm_value::test_support::authority::set_concurrent_active_for_test(
+                &mut *eval.tagged_heap,
+                true,
+            );
+        };
         let before = shim_calls();
         assert_eq!(
             native(ctx_ptr, &leaf, &[cell, Value::T], "opt marking"),
             "t"
         );
-        let logged = eval.tagged_heap.take_satb_shared_for_test();
-        eval.tagged_heap.set_concurrent_active_for_test(false);
+        let logged = unsafe {
+            // SAFETY: serial unit fixture; no concurrent marker is running on this heap.
+            neovm_value::test_support::authority::take_satb_shared_for_test(&mut *eval.tagged_heap)
+        };
+        // SAFETY: serial unit fixture; no concurrent marker is running on this heap.
+        unsafe {
+            neovm_value::test_support::authority::set_concurrent_active_for_test(
+                &mut *eval.tagged_heap,
+                false,
+            );
+        };
         assert_eq!(shim_calls() - before, 1, "{op:?}: mark sends store to shim");
         assert!(logged.iter().any(|old| old.bits() == value.bits()));
 
@@ -565,7 +583,13 @@ fn a_store_during_a_concurrent_mark_logs_its_pre_image() {
     let (old, cell) = (args[0], args[1]);
     neovm_value::tagged::mutate::set_cons_car(cell, old);
 
-    eval.tagged_heap.set_concurrent_active_for_test(true);
+    // SAFETY: serial unit fixture; no concurrent marker is running on this heap.
+    unsafe {
+        neovm_value::test_support::authority::set_concurrent_active_for_test(
+            &mut *eval.tagged_heap,
+            true,
+        );
+    };
     let before = shim_calls();
     assert_eq!(native(ctx_ptr, &leaf, &[cell, Value::T], "marking"), "t");
     assert_eq!(
@@ -573,8 +597,17 @@ fn a_store_during_a_concurrent_mark_logs_its_pre_image() {
         1,
         "a mark sends the store to the barrier"
     );
-    let logged = eval.tagged_heap.take_satb_shared_for_test();
-    eval.tagged_heap.set_concurrent_active_for_test(false);
+    let logged = unsafe {
+        // SAFETY: serial unit fixture; no concurrent marker is running on this heap.
+        neovm_value::test_support::authority::take_satb_shared_for_test(&mut *eval.tagged_heap)
+    };
+    // SAFETY: serial unit fixture; no concurrent marker is running on this heap.
+    unsafe {
+        neovm_value::test_support::authority::set_concurrent_active_for_test(
+            &mut *eval.tagged_heap,
+            false,
+        );
+    };
     assert!(
         logged.iter().any(|v| v.bits() == old.bits()),
         "the overwritten car is logged: {logged:?}"
@@ -583,7 +616,13 @@ fn a_store_during_a_concurrent_mark_logs_its_pre_image() {
     let before = shim_calls();
     assert_eq!(native(ctx_ptr, &leaf, &[cell, Value::NIL], "quiet"), "nil");
     assert_eq!(shim_calls(), before);
-    assert!(eval.tagged_heap.take_satb_shared_for_test().is_empty());
+    assert!(
+        unsafe {
+            // SAFETY: serial unit fixture; no concurrent marker is running on this heap.
+            neovm_value::test_support::authority::take_satb_shared_for_test(&mut *eval.tagged_heap)
+        }
+        .is_empty()
+    );
 }
 
 /// An image cons (inside the dump span, the steady-state window) goes to the
@@ -672,7 +711,10 @@ fn a_store_loop_survives_collections_at_every_safe_point() {
         let cell = eval.eval_str("(cons nil nil)").expect("cell");
         match leaf.call(ctx_ptr, &[cell, Value::make_int(N)]) {
             NativeRun::Ok(bits) => {
-                let cell = Value::from_bits(bits);
+                let cell = unsafe {
+                    /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+                    Value::from_bits(bits)
+                };
                 check_counted_list(cell.cons_car(), N, &format!("round {round}"));
             }
             other => panic!("the loop must run natively: {other:?}"),
@@ -989,7 +1031,7 @@ fn tenured_owners_store_inline_once_remembered() {
         .expect("runtime owner");
     minor_collection(&mut eval);
     let b = eval.eval_str("aset-old-b").expect("runtime owner");
-    assert!(eval.tagged_heap.is_tenured_for_test(b));
+    assert!(eval.tagged_heap.value_is_old_for_test(b));
     // (a) Image resident: stamp the row the way the pdump loader stamps a
     // reconstructed row, then let the first partition cycle make it permanent.
     eval.eval_str("(setq aset-old-a (vector 1 2 3))")
@@ -1006,8 +1048,8 @@ fn tenured_owners_store_inline_once_remembered() {
         .expect("first partition cycle");
     let a = eval.eval_str("aset-old-a").expect("image owner");
     let b = eval.eval_str("aset-old-b").expect("runtime owner");
-    assert!(eval.tagged_heap.is_tenured_for_test(a));
-    assert!(eval.tagged_heap.is_tenured_for_test(b));
+    assert!(eval.tagged_heap.value_is_old_for_test(a));
+    assert!(eval.tagged_heap.value_is_old_for_test(b));
     // Perform an initial primitive store before measuring the barriers.
     let young = keep(&mut eval, &["(vector 0)"])[0];
     native(
@@ -1107,8 +1149,8 @@ fn gen0_image_residents_are_tenured_and_store_inline_once_remembered() {
     let a = eval.eval_str("aset-old-a").expect("a");
     let b = eval.eval_str("aset-old-b").expect("b");
     // Permanent implies tenured; both are loader-stamped image rows.
-    assert!(eval.tagged_heap.is_tenured_for_test(a));
-    assert!(eval.tagged_heap.is_tenured_for_test(b));
+    assert!(eval.tagged_heap.value_is_old_for_test(a));
+    assert!(eval.tagged_heap.value_is_old_for_test(b));
     // Perform an initial primitive store before measuring the barriers.
     let young = keep(&mut eval, &["(vector 0)"])[0];
     native(
@@ -1256,7 +1298,10 @@ fn a_cons_loop_allocates_inline_and_counts_exactly() {
 
         let before = conses_counted();
         let got = match leaf.call(ctx_ptr, &[Value::make_int(N)]) {
-            NativeRun::Ok(bits) => Value::from_bits(bits),
+            NativeRun::Ok(bits) => unsafe {
+                /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+                Value::from_bits(bits)
+            },
             other => panic!("{what}: the loop must run natively: {other:?}"),
         };
         let native_delta = conses_counted() - before;
@@ -1287,7 +1332,14 @@ fn osr_into_a_cons_loop_allocates_inline() {
     let Some(NativeRun::Ok(bits)) = run else {
         panic!("the OSR transfer must run the loop natively: {run:?}");
     };
-    check_counted_list(Value::from_bits(bits), 500, "osr");
+    check_counted_list(
+        unsafe {
+            /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+            Value::from_bits(bits)
+        },
+        500,
+        "osr",
+    );
     assert_eq!(conses_counted() - before, 500);
     assert_eq!(ctx.jit_root_stack_top, 0);
 }
@@ -1379,7 +1431,10 @@ fn float_boxes_are_inline_and_counted_once() {
         let b = Value::make_float(2.0);
         let before = floats_counted();
         let product = match leaf.call(ctx_ptr, &[a, b]) {
-            NativeRun::Ok(bits) => Value::from_bits(bits),
+            NativeRun::Ok(bits) => unsafe {
+                /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+                Value::from_bits(bits)
+            },
             other => panic!("{mode:?}: must run natively: {other:?}"),
         };
         assert_eq!(product.xfloat(), 3.0, "{mode:?}");
@@ -1416,7 +1471,14 @@ fn the_inline_alloc_knob_turns_inline_allocation_off() {
     }) else {
         panic!("the loop must run natively");
     };
-    check_counted_list(Value::from_bits(bits), 300, "knob off");
+    check_counted_list(
+        unsafe {
+            /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+            Value::from_bits(bits)
+        },
+        300,
+        "knob off",
+    );
     assert_eq!(conses_counted() - before, 300);
 }
 

@@ -202,9 +202,19 @@ pub struct RetainedWindowKey {
     pub wrap_mode: LineWrapMode,
     pub word_wrap: bool,
     pub word_wrap_policy: neovm_core::window::WordWrapPolicy,
+    /// The buffer's paragraph direction at layout time (GNU
+    /// `it->paragraph_embedding`). Changing it changes every row's visual
+    /// order and alignment, so retained rows must not be reused across it.
+    pub bidi_paragraph_directions: crate::bidi::ParagraphDirections,
     pub tab_width: i32,
     pub char_width: f32,
     pub char_height: f32,
+    /// Graphical-connection font minimum; `None` when the frame has no
+    /// graphical connection (GNU `FRAME_SMALLEST_FONT_HEIGHT` exists only for
+    /// window-system displays, src/frame.h:1831).
+    pub smallest_opened_font_height: Option<u32>,
+    pub glyph_matrix_row_scale: std::num::NonZeroU32,
+    pub glyph_matrix_rows: Option<usize>,
     pub font_pixel_size: f32,
     // --- Additional layout-affecting inputs (adversarial-review fixes). These
     // are read fresh from buffer-locals / window state each frame but do NOT
@@ -318,6 +328,11 @@ impl RetainedWindowKey {
                     buffer.overlay_modified_tick(),
                     buffer.get_multibyte(),
                     buffer.point_max_char_pos().get() as i64,
+                    // The retained-window key compares across a moving
+                    // window_start, so it needs a range-independent digest.
+                    // The window-range digest is for the layout view itself;
+                    // making this key range-scoped would disable scroll and
+                    // prepared-viewport replay (offscreen_row_test).
                     buffer.overlay_content_digest(),
                 )
             })
@@ -353,9 +368,13 @@ impl RetainedWindowKey {
             wrap_mode: p.wrap_mode,
             word_wrap: p.word_wrap,
             word_wrap_policy: p.word_wrap_policy.clone(),
+            bidi_paragraph_directions: p.bidi_paragraph_directions,
             tab_width: p.tab_width,
             char_width: p.char_width,
             char_height: p.char_height,
+            smallest_opened_font_height: p.smallest_opened_font_height,
+            glyph_matrix_row_scale: p.glyph_matrix_row_scale,
+            glyph_matrix_rows: p.glyph_matrix_rows,
             font_pixel_size: p.font_pixel_size,
             tab_stop_list: p.tab_stop_list.clone(),
             extra_line_spacing: p.extra_line_spacing,
@@ -509,6 +528,9 @@ impl RetainedWindowKey {
             tab_width,
             char_width,
             char_height,
+            smallest_opened_font_height,
+            glyph_matrix_row_scale,
+            glyph_matrix_rows,
             font_pixel_size,
             tab_stop_list,
             extra_line_spacing,
@@ -544,6 +566,23 @@ pub struct RetainedWindowMatrix {
     pub matrix: GlyphMatrix,
     /// Snapshot of every layout input for the reuse predicate.
     pub key: RetainedWindowKey,
+    /// GNU `prevent_redisplay_optimizations_p` revision this matrix was
+    /// produced under (src/xdisp.c:20557-20565).
+    ///
+    /// Deliberately OUTSIDE `key`: raising the flag must refuse GNU's matrix
+    /// reuse without changing Neo's own row-reuse decision, whose inputs are
+    /// the key.  The gate compares this value with the buffer's current
+    /// revision, so an accepted display consumes the raise exactly like
+    /// `mark_window_display_accurate_1` clears the flag (src/xdisp.c:
+    /// 18295-18297).
+    pub redisplay_optimizations: neovm_core::window::RedisplayOptimizationsRevision,
+    /// GNU `BUF_MODIFF` this matrix was displayed under -- the `last_modified`
+    /// half of `window_outdated (w)` (src/window.c:231-236).  Read at
+    /// acceptance, so changes made by redisplay itself (fontification
+    /// properties) are consumed, exactly like `mark_window_display_accurate_1`
+    /// recording `BUF_MODIFF` after the display (src/xdisp.c:18286-18288).
+    /// Output-only data for the reuse gate; not part of `key`.
+    pub buffer_modiff: i64,
     /// Reuse gate; only `Valid` matrices may be reused (Phases 1+).
     pub validity: MatrixValidity,
     /// The clean pass's window display snapshot (point-independent body row
@@ -1674,7 +1713,7 @@ impl RetainedWindowMatrix {
         let damage = self
             .key
             .face_overlay_coverage
-            .damage(curr.face_overlay_coverage)?;
+            .damage(curr.face_overlay_coverage, self.key.window_start)?;
         self.scroll_replay_for_placement(curr, None, Some(damage))
     }
 
@@ -1994,7 +2033,7 @@ impl RetainedWindowMatrix {
         let (start, end) = self
             .key
             .face_overlay_coverage
-            .damage(curr.face_overlay_coverage)?;
+            .damage(curr.face_overlay_coverage, self.key.window_start)?;
         self.localized_replay_with_source_proof(
             curr,
             EditReplayPositions::new(start, end, 0),
@@ -2497,6 +2536,15 @@ impl RetainedWindowMatrix {
 /// bench cases prove the win on relaid-row-count, not wall-time alone (spec §7).
 #[derive(Clone, Debug, Default)]
 pub struct LayoutStats {
+    /// The accepted reuse decision for each content window in this frame.
+    /// A sibling's reused rows (including a still minibuffer) grant no reuse
+    /// authority to this window's derived presentation products.
+    pub window_classes:
+        rustc_hash::FxHashMap<neomacs_display_protocol::DisplayWindowId, LayoutClass>,
+    /// Calls entering the actual coverage exporter, including declined
+    /// attempts. A renewed surface incurs no export work for this window.
+    pub coverage_export_calls:
+        rustc_hash::FxHashMap<neomacs_display_protocol::DisplayWindowId, usize>,
     /// Buffer-text ("body") rows laid out from scratch this frame. THE
     /// rank-1 gate metric: Phase 1 cursor-only must drive this to 0.
     pub relaid_body_rows: usize,
@@ -2598,7 +2646,12 @@ impl LayoutStats {
     }
 
     /// Bump the per-class window counter for one laid-out window.
-    pub fn record_window_class(&mut self, class: LayoutClass) {
+    pub fn record_window_class(
+        &mut self,
+        window: neomacs_display_protocol::DisplayWindowId,
+        class: LayoutClass,
+    ) {
+        self.window_classes.insert(window, class);
         match class {
             LayoutClass::Full => self.full_windows += 1,
             LayoutClass::CursorOnly => self.cursor_only_windows += 1,

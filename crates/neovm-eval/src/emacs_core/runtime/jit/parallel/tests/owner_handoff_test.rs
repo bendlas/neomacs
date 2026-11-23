@@ -1,12 +1,12 @@
 //! Unique finalized code moves to each owner; rooted answers survive real stops.
-use super::*;
-use neovm_value::tagged::gc::function_write_hooks::HofOperation;
-use neovm_value::tagged::gc::{
+use super::execution_fixtures::{
     CohortPhase, CohortSize, ExecutionFixtureReceipt, ExecutionTestDeadline, ExecutionTestHomes,
-    ExecutionTestRetry, GlobalError, HofTestInputs, PlainSymbolBacking, execution_test_retry,
-    with_test_prepared_hof_cohort,
+    ExecutionTestRetry, HofTestInputs, execution_test_retry, with_test_prepared_hof_cohort,
 };
+use super::*;
+use neovm_value::tagged::gc::{GlobalError, HofOperation, PlainSymbolBacking};
 use neovm_value::tagged::value::TaggedValue;
+use neovm_value::test_support::authority::hof_singleton_new_for_test;
 
 struct Kernels {
     scalar: ParallelCompiledCode,
@@ -98,7 +98,10 @@ pub(super) fn retry<T>(
         .map_err(|error| format!("native owner entry: {error:?}"))
 }
 fn list(home: &OwnerRootSlot<'_>, run: &RunAccess<'_, '_>) -> String {
-    let value = TaggedValue::from_bits(ExecutionTestHomes::word(home, run));
+    let value = unsafe {
+        /* SAFETY: word_for_test returns Value::bits of the stored root */
+        TaggedValue::from_bits(ExecutionTestHomes::word(home, run))
+    };
     assert!(value.is_cons());
     assert!(value.cons_cdr_unobserved().is_nil());
     format!(
@@ -150,7 +153,7 @@ fn body<'era>(
         CohortPhase::AfterFirstCollection | CohortPhase::AfterSecondCollection => {
             // The prior phase's managed result was retained only by this home.
             assert_mapping(operation, home, run);
-            inputs.singleton = HofSingleton::new(
+            inputs.singleton = hof_singleton_new_for_test(
                 run,
                 ImmediateResult::from_word(TaggedValue::fixnum(7).bits()).unwrap(),
             )
@@ -222,18 +225,22 @@ fn cohort(size: CohortSize) {
 }
 #[test]
 fn nmjit_n4_one_owner_native_handoff_roots_survive_two_collections() {
+    let _harness = crate::test_utils::unit_harness();
     cohort(CohortSize::One);
 }
 #[test]
 fn nmjit_n4_two_owner_native_handoff_roots_survive_two_collections() {
+    let _harness = crate::test_utils::unit_harness();
     cohort(CohortSize::Two);
 }
 #[test]
 fn nmjit_n4_four_owner_native_handoff_roots_survive_two_collections() {
+    let _harness = crate::test_utils::unit_harness();
     cohort(CohortSize::Four);
 }
 #[test]
 fn nmjit_n4_owner_cohort_noop_and_body_failure_teardown() {
+    let _harness = crate::test_utils::unit_harness();
     let receipt = with_test_prepared_hof_cohort(
         PlainSymbolBacking::Unprojected,
         HofOperation::Mapcar,

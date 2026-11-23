@@ -87,8 +87,8 @@ pub fn define_charset_alias_for_test(
 // ---------------------------------------------------------------------------
 // peer #816 VIS write-arm (neovm-text): construction fences and one setter
 // per widened field.  Consumer tests stay read-only over the widened fields;
-// every write goes through one of these functions, which carry an
-// AUTHORITY-ITEMS row and are the only cross-crate test route for their item.
+// every write goes through one of these functions, which are the only
+// cross-crate test route for their item.
 // ---------------------------------------------------------------------------
 
 use neovm_edit::buffer::EmacsBytePos;
@@ -392,4 +392,12 @@ pub fn set_charset_info_supplementary_p(info: &mut CharsetInfo, value: bool) {
 }
 pub fn set_charset_info_plist(info: &mut CharsetInfo, value: CharsetPlist) {
     info.plist = value;
+}
+
+/// FENCE (oracleb worker re-home): the Context-free JSON parse builtin used
+/// by the re-homed Tier-H cold-mutation test. The original stays pub(crate).
+pub fn builtin_json_parse_string_for_test(
+    args: Vec<neovm_value::value::Value>,
+) -> neovm_value::error::EvalResult {
+    crate::emacs_core::json::builtin_json_parse_string(args)
 }

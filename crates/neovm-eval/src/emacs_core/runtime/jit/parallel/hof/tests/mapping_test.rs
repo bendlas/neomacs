@@ -1,11 +1,12 @@
 //! Real compiled manifest; Rust ABI controls remain separate Miri evidence.
-use super::*;
-use neovm_value::tagged::gc::RunAccessUnaryExt;
-use neovm_value::tagged::gc::{
-    ExecutionFixtureReceipt, ExecutionTestHomes, HofTestInputs, PlainSymbolBacking,
-    with_test_prepared_hof_execution,
+use super::super::execution_fixtures::{
+    ExecutionFixtureReceipt, ExecutionTestHomes, HofTestInputs, with_test_prepared_hof_execution,
 };
+use super::*;
+use neovm_value::tagged::gc::PlainSymbolBacking;
+use neovm_value::tagged::gc::mutator_registration::RunAccessUnaryExt;
 use neovm_value::tagged::value::TaggedValue;
+use neovm_value::test_support::authority::hof_singleton_new_for_test;
 
 fn oracle() -> [&'static str; 6] {
     include_str!("../../tests/hof_oracle.expected")
@@ -15,7 +16,10 @@ fn oracle() -> [&'static str; 6] {
         .expect("six refreshed GNU mapping rows")
 }
 fn list(word: usize) -> String {
-    let value = TaggedValue::from_bits(word);
+    let value = unsafe {
+        /* SAFETY: word_for_test returns Value::bits of the stored root */
+        TaggedValue::from_bits(word)
+    };
     assert!(value.is_cons());
     assert!(value.cons_cdr_unobserved().is_nil());
     format!(
@@ -66,7 +70,7 @@ fn history<'era>(
     assert_eq!(ExecutionTestHomes::word(destination, run), result);
     run.sym_unary_fset_into(&inputs.callback, &replacement, &mut destination.clone())
         .unwrap();
-    inputs.singleton = HofSingleton::new(
+    inputs.singleton = hof_singleton_new_for_test(
         run,
         ImmediateResult::from_word(TaggedValue::fixnum(7).bits()).unwrap(),
     )
@@ -169,11 +173,13 @@ pub(crate) fn manifest() -> Result<(), String> {
 }
 #[test]
 fn nmjit_n4_native_hof_maps_singleton_and_revalidates_callback() {
+    let _harness = crate::test_utils::unit_harness();
     manifest().unwrap();
 }
 
 #[test]
 fn nmjit_n4_native_hof_refuses_redefined_unbound_mapper() {
+    let _harness = crate::test_utils::unit_harness();
     for operation in [HofOperation::Mapc, HofOperation::Mapcar] {
         with_native(
             PlainSymbolBacking::Unprojected,
@@ -224,6 +230,7 @@ fn nmjit_n4_native_hof_refuses_redefined_unbound_mapper() {
 }
 #[test]
 fn nmjit_n4_native_hof_refuses_stale_homes() {
+    let _harness = crate::test_utils::unit_harness();
     with_native(
         PlainSymbolBacking::Unprojected,
         HofOperation::Mapcar,
@@ -252,28 +259,30 @@ fn nmjit_n4_native_hof_refuses_stale_homes() {
 }
 
 /// # Safety
-/// Pointers name the initialized ParallelRuntime and HofInput retained by
-/// lookup. The live activation retains this publication through return.
+/// Pointers name the initialized ParallelRuntime, HofInput, and the live
+/// `ExecutionActivation` retained by lookup through return.
 unsafe extern "C" fn paired_lookup(
     runtime: *const ParallelRuntime<'_>,
-    _activation: *mut c_void,
+    activation: *mut c_void,
     input: *const c_void,
     _output: *mut ScalarOutput,
 ) -> u32 {
     // SAFETY: lookup supplies the declared live initialized ABI objects.
+    // The activation pointer is the same `ExecutionActivation` whose
+    // publication filled `runtime`. `PublicationView::load` stays
+    // crate-private; the copied census is that published table's shape.
+    // A chunk is present exactly when its index is below the chunk count.
     let (runtime, input) = unsafe { (&*runtime, &*input.cast::<HofInput>()) };
     if runtime.version.0 != NativeAbiVersion::V1.0 {
         return NativeStatus::UnsupportedAbi as u32;
     }
-    let view = runtime.publication.load();
-    let table = view.table();
+    let (slots, chunk_count, chunk_slots, _) = unsafe {
+        (&*activation.cast::<neovm_value::tagged::gc::ExecutionActivation<'_, '_, '_>>())
+            .published_table_census_for_test()
+    };
     for slot in [input.mapper, input.callback] {
         let index = slot.get();
-        if index >= table.slots().get()
-            || table
-                .chunk((index / table.chunk_slots().get()).into())
-                .is_none()
-        {
+        if index >= slots || index / chunk_slots >= chunk_count {
             return NativeStatus::SlotAbsent as u32;
         }
     }
@@ -312,6 +321,7 @@ fn rust_query<'era>(
 }
 #[test]
 fn nmjit_n4_hof_abi_roots_mapping_results_after_paired_lookup() {
+    let _harness = crate::test_utils::unit_harness();
     for operation in [HofOperation::Mapc, HofOperation::Mapcar] {
         with_test_prepared_hof_execution(
             PlainSymbolBacking::Projected,
@@ -333,6 +343,7 @@ fn nmjit_n4_hof_abi_roots_mapping_results_after_paired_lookup() {
 }
 #[test]
 fn nmjit_n4_hof_abi_published_list_mutation_cannot_reuse_captured_element() {
+    let _harness = crate::test_utils::unit_harness();
     with_test_prepared_hof_execution(
         PlainSymbolBacking::Unprojected,
         HofOperation::Mapc,
@@ -365,6 +376,7 @@ fn nmjit_n4_hof_abi_published_list_mutation_cannot_reuse_captured_element() {
 }
 #[test]
 fn nmjit_n4_hof_fixture_noop_and_unwind_teardown() {
+    let _harness = crate::test_utils::unit_harness();
     let receipt = with_test_prepared_hof_execution(
         PlainSymbolBacking::Unprojected,
         HofOperation::Mapcar,

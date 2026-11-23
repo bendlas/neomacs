@@ -16,7 +16,7 @@ struct ScratchScope(usize);
 #[test]
 fn p3sym_c4_cold_function_admission_refuses_live_legacy_roots() {
     use crate::emacs_core::eval::SpecBinding;
-    let mut context = Context::new_minimal_vm_harness();
+    let mut context = Context::new_minimal_vm_harness(crate::test_utils::unit_runtime());
     assert!(context.function_cells_quiescent());
     context.jit_root_stack_top = 1;
     let rooted_native = context.function_cells_quiescent();
@@ -41,9 +41,9 @@ impl Drop for ScratchScope {
 
 #[test]
 fn frozen_legacy_capture_rejects_a_foreign_world_keeper() {
-    let mut first = Context::new();
+    let mut first = Context::new(crate::test_utils::unit_runtime());
     let first_keeper = first.issue_green_baton().unwrap();
-    let mut second = Context::new();
+    let mut second = Context::new(crate::test_utils::unit_runtime());
     let second_keeper = second.issue_green_baton().unwrap();
     assert_ne!(
         first_keeper.parallel_heap_identity(),
@@ -65,14 +65,14 @@ fn frozen_legacy_capture_rejects_a_foreign_world_keeper() {
 
 #[test]
 fn rooted_admission_rejects_real_capture_from_another_heap_and_returns_capabilities() {
-    let mut first = Context::new();
+    let mut first = Context::new(crate::test_utils::unit_runtime());
     first.setup_thread_locals();
     let first_keeper = first.issue_green_baton().unwrap();
     let frozen = first.capture_parallel_legacy_roots(&first_keeper).unwrap();
     let first_heap = frozen.heap_identity();
     // Keep the source Context and keeper alive without running it between
     // capture and the deliberate foreign admission attempt.
-    let mut second = Context::new();
+    let mut second = Context::new(crate::test_utils::unit_runtime());
     second.setup_thread_locals();
     let keeper = second.issue_green_baton().unwrap();
     let second_heap = keeper.parallel_heap_identity();
@@ -87,12 +87,13 @@ fn rooted_admission_rejects_real_capture_from_another_heap_and_returns_capabilit
     }
     .unwrap();
     let failure = ParallelHeapEra::admit_rooted(collector, keeper, frozen).unwrap_err();
-    assert_eq!(failure.reason, RegistrationError::WrongHeap);
-    assert_eq!(failure.collector.heap_identity(), second_heap);
-    assert_eq!(failure.keeper.parallel_heap_identity(), second_heap);
-    assert!(failure.keeper.held_here());
-    drop(failure.collector);
-    drop(failure.keeper);
+    assert_eq!(*failure.reason(), RegistrationError::WrongHeap);
+    let (_reason, collector, keeper) = failure.into_parts();
+    assert_eq!(collector.heap_identity(), second_heap);
+    assert_eq!(keeper.parallel_heap_identity(), second_heap);
+    assert!(keeper.held_here());
+    drop(collector);
+    drop(keeper);
     drop(first_keeper);
 }
 
@@ -125,21 +126,61 @@ fn assert_fixture_refuses_before_registration(
     }
     .unwrap();
     let failure = ParallelHeapEra::admit_rooted(collector, keeper, frozen).unwrap_err();
-    assert_eq!(failure.reason, RegistrationError::Publication);
-    assert_eq!(failure.collector.heap_identity(), expected);
-    assert_eq!(failure.keeper.parallel_heap_identity(), expected);
-    assert!(failure.keeper.held_here());
+    assert_eq!(*failure.reason(), RegistrationError::Publication);
+    let (_reason, collector, keeper) = failure.into_parts();
+    assert_eq!(collector.heap_identity(), expected);
+    assert_eq!(keeper.parallel_heap_identity(), expected);
+    assert!(keeper.held_here());
     // No era was admitted, so no registration/activation could precede this
     // refusal. Both input capabilities return intact for serial recovery.
-    drop(failure.collector);
-    drop(failure.keeper);
+    drop(collector);
+    drop(keeper);
     assert!(context.tagged_heap.owns_heap_value_for_test(unsupported));
     context.lexenv = TaggedValue::NIL;
 }
 
+/// E3 slice 1 removed the blanket weak-table/finalizer refusal: an eligible
+/// fixture now admits at the rooted seam, before any mutator activation. The
+/// era finishes without a collection, and the rooted fixture survives it.
+fn assert_fixture_admits_before_registration(
+    context: &mut Context,
+    make: impl FnOnce(&mut Context) -> TaggedValue,
+) -> TaggedValue {
+    context.setup_thread_locals();
+    let eligible = make(context);
+    // Retain the fixture across the admission, as the refusal twin does, so
+    // the admitted era sees the live object, not setup garbage.
+    context.lexenv = eligible;
+    let keeper = context.issue_green_baton().unwrap();
+    let expected = keeper.parallel_heap_identity();
+    let frozen = context.capture_parallel_legacy_roots(&keeper).unwrap();
+    let heap: *mut neovm_value::tagged::gc::TaggedHeap = context.tagged_heap.heap_root().as_ptr();
+    // SAFETY: sole serial Context, no callback/manager loan, private capture
+    // completed before this heap loan, and keeper excludes concurrent mark.
+    let collector = unsafe {
+        (*heap).drain_to_quiescent(|heap| {
+            context.seed_registered_mutator_roots_world_stopped(heap);
+        })
+    }
+    .unwrap();
+    let era = ParallelHeapEra::admit_rooted(collector, keeper, frozen)
+        .expect("an eligible fixture admits before registration");
+    let (collector, keeper) = era.finish().expect("admitted rooted era finishes");
+    assert_eq!(collector.heap_identity(), expected);
+    assert_eq!(keeper.parallel_heap_identity(), expected);
+    drop(collector);
+    drop(keeper);
+    assert!(context.tagged_heap.owns_heap_value_for_test(eligible));
+    context.lexenv = TaggedValue::NIL;
+    eligible
+}
+
 #[test]
-fn a5_admission_refuses_weak_hash_fixture_before_any_mutator_activation() {
-    unsupported_fixture_refuses_before_registration(|context| {
+fn a5_admission_admits_a_weak_hash_fixture_before_any_mutator_activation() {
+    // The ineligible classes stay refused: permanent/mapped shells, pending
+    // entries, active test depth, and storage authority (weak_policy tests).
+    let mut context = collection_fixture_context();
+    let table = assert_fixture_admits_before_registration(&mut context, |context| {
         context
             .tagged_heap
             .alloc_hash_table(LispHashTable::new_with_options(
@@ -150,11 +191,88 @@ fn a5_admission_refuses_weak_hash_fixture_before_any_mutator_activation() {
                 0.8,
             ))
     });
+    assert_eq!(
+        table.as_hash_table().expect("hash table fixture").weakness,
+        Some(HashTableWeakness::Key)
+    );
 }
 
+/// E3.2: a native payload `supported` admits is swept by a real stopped
+/// major. The fixture stays out of `lexenv`: capture freezes private roots,
+/// so a lexenv root would keep the object live for the whole era and the
+/// sweep would never detach it. Admission still sees it, because the
+/// preflight walks the object catalog.
+///
+/// The batch is read after `collect_stopped` returns and before
+/// `stopped.complete()`. The drain runs inside `collect_stopped`, while
+/// AllStopped is still held. A drain moved to era finish would leave a
+/// record here.
+fn assert_unreachable_native_fixture_is_admitted_and_drained(
+    context: &mut Context,
+    make: impl FnOnce(&mut Context) -> TaggedValue,
+) {
+    context.setup_thread_locals();
+    let fixture = make(context);
+    assert!(
+        context.tagged_heap.owns_heap_value_for_test(fixture),
+        "setup retains the native fixture"
+    );
+    let keeper = context.issue_green_baton().unwrap();
+    let expected = keeper.parallel_heap_identity();
+    let frozen = context.capture_parallel_legacy_roots(&keeper).unwrap();
+    assert!(
+        context.tagged_heap.owns_heap_value_for_test(fixture),
+        "the fixture is still live at admission, so the stopped sweep is what reclaims it"
+    );
+    let heap: *mut neovm_value::tagged::gc::TaggedHeap = context.tagged_heap.heap_root().as_ptr();
+    // SAFETY: sole serial Context, no callback/manager loan, private capture
+    // completed before this heap loan, and keeper excludes concurrent mark.
+    let collector = unsafe {
+        (*heap).drain_to_quiescent(|heap| {
+            context.seed_registered_mutator_roots_world_stopped(heap);
+        })
+    }
+    .unwrap();
+    let era = ParallelHeapEra::admit_rooted(collector, keeper, frozen)
+        .expect("an admitted native fixture reaches the era");
+    let mut stopped = era.stop().expect("stopped world");
+    era.collect_stopped(&mut stopped, Baton::collect_parallel_world_roots)
+        .expect("stopped major admits and sweeps the native fixture");
+    let (batch, retained) = era
+        .with_stopped_heap_for_test(&stopped, |heap| {
+            (
+                heap.pending_native_destroy_count_for_test(),
+                heap.owns_heap_value_for_test(fixture),
+            )
+        })
+        .expect("observe the pending-native batch before the stop completes");
+    assert_eq!(
+        batch, None,
+        "collect_stopped drains the detached fixture before the stop completes"
+    );
+    assert!(
+        !retained,
+        "the unreachable native fixture is detached by the stopped sweep"
+    );
+    stopped.complete().expect("stop completion");
+    let (collector, keeper) = era.finish().expect("admitted rooted era finishes");
+    assert_eq!(collector.heap_identity(), expected);
+    assert_eq!(keeper.parallel_heap_identity(), expected);
+    drop(collector);
+    drop(keeper);
+    assert_eq!(
+        context.tagged_heap.pending_native_destroy_count_for_test(),
+        None,
+        "serial recovery does not resurrect the drained batch"
+    );
+}
+
+#[cfg(not(feature = "gc-memory-telemetry"))]
 #[test]
-fn a5_admission_refuses_native_resource_fixture_even_without_a_finalizer() {
-    unsupported_fixture_refuses_before_registration(|context| {
+fn a5_admission_admits_a_native_resource_fixture_and_the_stopped_major_drains_it() {
+    // No finalizer: admission must not depend on a callback being present.
+    let mut context = collection_fixture_context();
+    assert_unreachable_native_fixture_is_admitted_and_drained(&mut context, |context| {
         context
             .tagged_heap
             .alloc_user_ptr(std::ptr::null_mut(), None)
@@ -162,15 +280,17 @@ fn a5_admission_refuses_native_resource_fixture_even_without_a_finalizer() {
 }
 
 #[test]
-fn a5_admission_refuses_lisp_finalizer_fixture_before_any_mutator_activation() {
+fn a5_admission_still_refuses_a_sqlite_resource_fixture() {
+    // SQLite remains refused until its GNU-observable DB-lifecycle row lands.
     unsupported_fixture_refuses_before_registration(|context| {
-        context.tagged_heap.alloc_finalizer(TaggedValue::T)
+        context.tagged_heap.alloc_sqlite(false, 7)
     });
 }
 
 #[test]
 fn a5_capture_refuses_a_preexisting_green_runtime() {
-    let mut context = Context::new_with_threading(ThreadingMode::Green);
+    let mut context =
+        Context::new_with_threading(ThreadingMode::Green, crate::test_utils::unit_runtime());
     let keeper = context.start_green_runtime().unwrap();
     assert!(keeper.held_here());
     assert!(matches!(
@@ -182,7 +302,7 @@ fn a5_capture_refuses_a_preexisting_green_runtime() {
 
 #[test]
 fn frozen_legacy_capture_includes_own_slab_and_heap_matched_parked_tls_roots() {
-    let mut context = Context::new();
+    let mut context = Context::new(crate::test_utils::unit_runtime());
     context.setup_thread_locals();
     context
         .eval_str("(defvar p1rv-a5-capture-binding nil)")
@@ -238,21 +358,26 @@ fn a5_admission_refuses_telemetry_without_unsupported_heap_objects() {
 }
 
 #[test]
-fn a5_admission_refuses_full_context_with_gnu_default_weak_table() {
+fn a5_admission_admits_a_full_context_with_gnu_default_weak_table() {
     // Ordinary Context::new correctly includes GNU's weak-value
-    // window-dead-windows-table. It remains outside A5's minimal fixture.
-    let mut context = Context::new();
-    assert_fixture_refuses_before_registration(&mut context, |context| {
+    // window-dead-windows-table. Since E3 slice 1 that eligible default table
+    // no longer refuses the rooted admission; it survives the era unchanged.
+    let mut context = Context::new(crate::test_utils::unit_runtime());
+    assert_fixture_admits_before_registration(&mut context, |context| {
         context
             .tagged_heap
             .alloc_cons(TaggedValue::fixnum(5104), TaggedValue::NIL)
     });
+    let table = context
+        .builtin_var_value_by_name("window-dead-windows-table")
+        .expect("the default weak table survives the admitted era");
+    assert!(table.as_hash_table().is_some());
 }
 
 #[cfg(not(feature = "gc-memory-telemetry"))]
 #[test]
 fn a6_owned_admission_pins_shell_census_and_restores_empty_weak_table() {
-    let mut context = Context::new();
+    let mut context = Context::new(crate::test_utils::unit_runtime());
     let shell = context
         .tagged_heap
         .alloc_cons(TaggedValue::fixnum(11), TaggedValue::fixnum(13));
@@ -267,9 +392,16 @@ fn a6_owned_admission_pins_shell_census_and_restores_empty_weak_table() {
             {
                 let era = projection.era();
                 let mut stopped = era.stop().expect("empty membership stops");
-                assert!(era.collect_stopped(&mut stopped).unwrap().major);
+                assert!(
+                    ParallelHeapEraWorldCollectExt::collect_stopped(era, &mut stopped)
+                        .unwrap()
+                        .major
+                );
                 era.with_stopped_heap_for_test(&stopped, |heap| {
-                    let shell = TaggedValue::from_bits(shell_bits);
+                    let shell = unsafe {
+                        /* SAFETY: inverse of Value::bits on this live value */
+                        TaggedValue::from_bits(shell_bits)
+                    };
                     assert!(heap.owns_heap_value_for_test(shell));
                     assert_eq!(shell.cons_car_unobserved().as_fixnum(), Some(11));
                     assert_eq!(shell.cons_cdr_unobserved().as_fixnum(), Some(13));
@@ -303,31 +435,48 @@ fn a6_owned_admission_pins_shell_census_and_restores_empty_weak_table() {
 
 #[cfg(not(feature = "gc-memory-telemetry"))]
 #[test]
-fn a6_owned_admission_refuses_nonempty_weak_table_without_clearing_it() {
-    let mut context = Context::new();
+fn a6_owned_admission_admits_a_nonempty_weak_table_without_clearing_it() {
+    let mut context = Context::new(crate::test_utils::unit_runtime());
     context
         .eval_str("(puthash 1 2 window-dead-windows-table)")
         .unwrap();
+    // A non-empty table is never retired at preparation, so recovery is
+    // Unchanged and the same object must come back with its live entry.
+    let table = context
+        .builtin_var_value_by_name("window-dead-windows-table")
+        .unwrap();
     let started = std::sync::atomic::AtomicBool::new(false);
-    let refused: Result<(), OwnedParallelError> = context.admit_owned_proof_parallel(|_| {
-        started.store(true, std::sync::atomic::Ordering::Relaxed);
-        unreachable!("non-empty weak table must refuse before the body");
-    });
-    let error = refused.expect_err("non-empty GNU weak table stays outside admission");
-    assert_eq!(error, OwnedParallelError::Publication);
-    assert!(!started.load(std::sync::atomic::Ordering::Relaxed));
+    context
+        .admit_owned_proof_parallel(|projection| {
+            started.store(true, std::sync::atomic::Ordering::Relaxed);
+            {
+                let era = projection.era();
+                let mut stopped = era.stop().expect("nonempty membership stops");
+                assert!(
+                    ParallelHeapEraWorldCollectExt::collect_stopped(era, &mut stopped)
+                        .unwrap()
+                        .major
+                );
+                stopped.complete().unwrap();
+            }
+            let (collector, keeper) = projection.finish().unwrap();
+            (collector, keeper, ())
+        })
+        .unwrap_or_else(|error| panic!("nonempty GNU weak table admits: {error:?}"));
+    assert!(started.load(std::sync::atomic::Ordering::Relaxed));
+    assert_eq!(
+        context.builtin_var_value_by_name("window-dead-windows-table"),
+        Some(table),
+        "unchanged recovery preserves the original table object"
+    );
+    // The immediate-keyed, immediate-valued entry survives the stopped weak
+    // sweep: nothing about admission clears the live entry.
     assert_eq!(
         context
             .eval_str("(gethash 1 window-dead-windows-table)")
             .unwrap()
             .as_fixnum(),
         Some(2)
-    );
-    assert!(
-        !context
-            .eval_str("window-dead-windows-table")
-            .unwrap()
-            .is_nil()
     );
 }
 

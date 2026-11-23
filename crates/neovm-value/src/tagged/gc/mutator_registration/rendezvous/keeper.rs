@@ -1,11 +1,11 @@
 //! Unique keeper admission and epoch-bounded stopped access.
 
+use super::sync::atomic::Ordering;
 use std::fmt;
 use std::marker::PhantomData;
 use std::num::NonZeroU64;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 #[cfg(any(test, feature = "test-support"))]
 use super::super::a8_probes;
@@ -73,7 +73,9 @@ pub struct AllStoppedFailure<'era> {
 }
 
 impl<'era> AllStoppedFailure<'era> {
-    pub fn into_stopped(self) -> AllStopped<'era> {
+    #[cfg(any(test, feature = "test-support"))]
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    pub(crate) fn into_stopped(self) -> AllStopped<'era> {
         self.stopped
     }
 }
@@ -88,7 +90,7 @@ impl fmt::Debug for AllStoppedFailure<'_> {
 }
 
 impl<K: EraKeeper> EraCore<'_, K> {
-    pub fn try_stop(&self) -> Result<Option<AllStopped<'_>>, RendezvousError> {
+    pub(crate) fn try_stop(&self) -> Result<Option<AllStopped<'_>>, RendezvousError> {
         let registry = self.registry();
         keeper(registry)?;
         let mut gate = registry.lock().map_err(registration_error)?;
@@ -115,7 +117,7 @@ impl<K: EraKeeper> EraCore<'_, K> {
         }))
     }
 
-    pub fn stop(&self) -> Result<AllStopped<'_>, RendezvousError> {
+    pub(crate) fn stop(&self) -> Result<AllStopped<'_>, RendezvousError> {
         let registry = self.registry();
         keeper(registry)?;
         request(registry)?;
@@ -203,6 +205,19 @@ impl<'era> AllStopped<'era> {
         self.registry.gate_is_held_by_current_thread()
     }
 
+    /// Cold look at the gate this stop already holds. The body cannot finish
+    /// the epoch or take a heap loan. The keeper-thread check is the same
+    /// predicate `stop` used to mint this guard.
+    pub(in crate::tagged::gc::mutator_registration) fn with_stopped_gate<R>(
+        &self,
+        body: impl FnOnce(&Registry, &RegistryState) -> Result<R, RendezvousError>,
+    ) -> Result<R, RendezvousError> {
+        keeper(self.registry)?;
+        let gate = self.registry.lock().map_err(registration_error)?;
+        self.validate(&gate)?;
+        body(self.registry, &gate)
+    }
+
     pub(in crate::tagged::gc::mutator_registration) fn matches_registry(
         &self,
         registry: &Registry,
@@ -212,6 +227,12 @@ impl<'era> AllStopped<'era> {
 
     pub fn epoch(&self) -> NonZeroU64 {
         self.epoch
+    }
+
+    pub(in crate::tagged::gc::mutator_registration) fn heap_identity(
+        &self,
+    ) -> crate::tagged::gc::HeapIdentity {
+        self.registry.heap
     }
 
     fn validate(&self, gate: &RegistryState) -> Result<(), RendezvousError> {

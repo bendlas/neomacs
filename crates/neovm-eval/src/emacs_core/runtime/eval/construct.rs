@@ -6,7 +6,20 @@
 use super::hooks_proof::EvalHooksInstalled;
 use super::*;
 use crate::emacs_core::eval::subr_abi::SubrValueExt;
+use crate::emacs_core::reader::ObarrayReadSymbolsExt;
 use neovm_value::symbol::CanonicalAccess;
+
+/// GNU `coding.c` interns every registered coding-system name through
+/// `intern_c_string`, so canonical names, aliases and the generated EOL
+/// subsidiaries are all obarray members. Neomacs keeps name interning
+/// separate from obarray membership; mark every Lisp-visible name during
+/// construction so `(eq sym (intern-soft (symbol-name sym)))` holds for each.
+fn intern_coding_system_members(obarray: &mut Obarray, manager: &CodingSystemManager) {
+    for name in manager.lisp_visible_names() {
+        let id = intern(name);
+        obarray.ensure_interned_global_id(id);
+    }
+}
 
 /// The immutable scratch-stack descriptor shared by both Context seams.
 static CANONICAL_SCRATCH_ROOT_HOOKS: neovm_value::ScratchRootHooks =
@@ -186,6 +199,7 @@ impl Context {
         // continuation/truncation markers, …) and their `'fringe` indices into
         // the registry, AFTER the obarray is populated by init_builtins.
         ctx.pre_register_standard_fringe_bitmaps();
+        ctx.capture_gc_symbol_census_after_activation();
         ctx
     }
 
@@ -215,6 +229,7 @@ impl Context {
         let mut ctx = Self::new_inner(ConstructionSurface::LegacyImageWithoutDefsyms, _hooks);
         super::hooks_proof::register_core_subrs(&mut ctx);
         ctx.pre_register_standard_fringe_bitmaps();
+        ctx.capture_gc_symbol_census_after_activation();
         ctx
     }
 
@@ -318,6 +333,7 @@ impl Context {
         ev.interpreted_closure_filter_fn = None;
         register_subrs(&mut ev);
         ev.finish_runtime_activation(false);
+        ev.capture_gc_symbol_census_after_activation();
         ev
     }
 
@@ -576,8 +592,14 @@ impl Context {
         // GNU fns.c initializes `features' to include `emacs', and
         // thread.c:syms_of_threads provides `threads' when thread builtins
         // are installed.
-        obarray.seed_value("features", initial_features_value());
-        super::boot_vars::xwidget::init_xwidget_variables(obarray);
+        let features_value = initial_features_value(obarray);
+        obarray.seed_value("features", features_value);
+        // GNU defines the xwidget variables only when `--with-xwidgets`
+        // compiled `xwidget.c` (`configure.ac:4456-4497`); the reference
+        // profile does not, so `(boundp 'xwidget-list)` is nil there.
+        if cfg!(feature = "xwidgets") {
+            super::boot_vars::xwidget::init_xwidget_variables(obarray);
+        }
         obarray.set_canonical_value(
             CanonicalAccess::BOOTSTRAP,
             lexical_binding_symbol(),
@@ -2354,6 +2376,7 @@ impl Context {
             mode_line_display_flow: None,
             redisplay_prepare_fn: None,
             font_shape_fn: None,
+            font_glyph_metrics_fn: None,
             gstring_shape_cache: world.global.gstring_shape_cache,
             display_idle_maintenance_fn: None,
             scroll_preview_fn: None,
@@ -2449,6 +2472,9 @@ impl Context {
             in_flight_registry: seed.registries.in_flight,
             cached_standard_case_table: None,
             frame_and_buffer_state: None,
+            retained_frame_pins: Vec::new(),
+            condition_snapshots: super::ConditionSnapshotAdmission::Dormant,
+            automatic_retired_processes: None,
         }
     }
 
@@ -2530,6 +2556,13 @@ impl Context {
 
         let mut obarray = Obarray::new();
         if surface.seeds_well_known_members() {
+            // GNU's `init_obarray_once` interns the whole compiled
+            // `defsym_name[]` first, in make-docfile order (a `DEFSYM` in 31.1
+            // is only a make-docfile marker), then whatever else the initial
+            // obarray carries; the obarray's chain order - and therefore
+            // completion order - is that insertion order. The seeder keeps
+            // that order for both tables. The legacy pre-GNU image fixture
+            // deliberately keeps its smaller obarray.
             obarray.seed_well_known_members();
         }
         // Builtin names are interned by SubrSpec registration during init_builtins(),
@@ -2635,6 +2668,22 @@ impl Context {
 
         // Standard keymaps (C creates these in keyboard.c:init_kboard)
         // keyboard.c:14130 DEFVAR_LISP -- special like every C DEFVAR.
+        // These Rust-built keymaps publish event symbols that GNU's reader
+        // or C initializers intern (for example the `C-begin` family in
+        // `local-function-key-map`). Publish membership at the seed
+        // boundary so no key symbol reaches Lisp uninterned (PEER 5786).
+        for keymap in [
+            special_event_map,
+            mode_line_window_dedicated_keymap,
+            text_mode_map,
+            tool_bar_map,
+            key_translation_map,
+            function_key_map,
+            input_decode_map,
+            local_function_key_map,
+        ] {
+            obarray.intern_member_symbols_in(keymap);
+        }
         obarray.define_special_variable("special-event-map", special_event_map);
         obarray.seed_value(
             "mode-line-window-dedicated-keymap",
@@ -2712,23 +2761,26 @@ impl Context {
         let world_frames = lisp_frame_manager();
         // Minimal tests replace only the unadmitted, local builder value. The
         // finished view's manager/header/lease are then constructed together.
-        let obarray = match surface {
+        let mut obarray = match surface {
             ConstructionSurface::Full => obarray,
             #[cfg(any(test, feature = "test-support"))]
             ConstructionSurface::LegacyImageWithoutDefsyms => obarray,
             #[cfg(any(test, feature = "test-support"))]
             ConstructionSurface::MinimalVm => Obarray::new(),
         };
+        let features = initial_feature_ids(&mut obarray);
+        let coding_systems = CodingSystemManager::new();
+        intern_coding_system_members(&mut obarray, &coding_systems);
         let world = world::WorldStorageBuilder {
             owned_roots: Default::default(),
             obarray,
-            features: initial_feature_ids(),
+            features,
             watchers: VariableWatcherList::new(),
             active_variable_watchers: HashSet::new(),
             autoloads: AutoloadManager::new(),
             treesit: neovm_text::emacs_core::treesit::TreeSitterManager::new(),
             frames: world_frames,
-            coding_systems: CodingSystemManager::new(),
+            coding_systems,
             macro_perf_stats: MacroPerfStats::default(),
             buffers: world_buffers,
             global: super::global_state::GlobalState::fresh(command_loop),
@@ -2755,14 +2807,15 @@ impl Context {
         let mut ev = Self::assemble(world, seed);
         super::super::runtime_identity::install(&mut ev);
         if surface.finishes_runtime_activation() {
-            ev.provide_value(
-                Value::symbol("make-network-process"),
-                Some(
-                    crate::emacs_core::eval::data::process_state::make_network_process_subfeatures(
-                    ),
-                ),
-            )
-            .expect("startup make-network-process provide should succeed");
+            // GNU builds the capability list when `make-network-process`
+            // runs, and every keyword it advertises is interned; the port
+            // publishes the list at startup, so publish its symbols as
+            // members here (PEER 5786 census: the eight socket keywords).
+            let subfeatures =
+                crate::emacs_core::eval::data::process_state::make_network_process_subfeatures();
+            ev.obarray.intern_member_symbols_in(subfeatures);
+            ev.provide_value(Value::symbol("make-network-process"), Some(subfeatures))
+                .expect("startup make-network-process provide should succeed");
             ev.finish_runtime_activation(false);
         }
         // The minimal constructor performs its final activation after its
@@ -2792,6 +2845,19 @@ impl Drop for Context {
         // Context is !Send, pinned by thread contracts, so Drop stays on its
         // owner thread. Retain upstream policy retirement as defence in depth.
         self.integer_width_context.retire();
+        // Take the admission before the heap slot is cleared. Dormant
+        // unregisters nothing and does not mint. Active removes its id
+        // while the heap is still installed, so the publisher Drop does not
+        // leak that id.
+        let admission = std::mem::replace(
+            &mut self.condition_snapshots,
+            super::ConditionSnapshotAdmission::Dormant,
+        );
+        admission.unregister(&mut self.tagged_heap);
         neovm_value::tagged::gc::clear_tagged_heap_if_installed(&self.tagged_heap);
     }
 }
+
+#[cfg(test)]
+#[path = "tests/symbol_membership_test.rs"]
+mod symbol_membership_test;

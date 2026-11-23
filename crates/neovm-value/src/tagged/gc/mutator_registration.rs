@@ -13,8 +13,19 @@
 #![allow(dead_code)]
 
 mod admission;
-#[cfg(test)]
+#[cfg(any(
+    test,
+    all(feature = "test-support", not(feature = "gc-memory-telemetry"))
+))]
 mod admission_probe;
+#[cfg(all(
+    any(test, feature = "test-support"),
+    not(feature = "gc-memory-telemetry")
+))]
+pub(crate) use admission_probe::{
+    AdmissionProbeCase, install_admission_probe_runner, run_admission_probe_control,
+    run_admission_probe_test,
+};
 mod authority_word;
 mod collection;
 mod cons_allocation;
@@ -55,6 +66,17 @@ mod keeper;
 pub use keeper::EraKeeper;
 #[doc(hidden)]
 pub use keeper::{FrozenFunctionRoots, FrozenLegacyRoots};
+mod world_loan;
+// `cfg(test)` alone leaves these types `pub(crate)`. A `pub use` in that
+// build is rejected. Eval tests see them through `test-support`, which also
+// makes the types and this module public.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use world_loan::retained::{
+    OwnerRecoveryError, RetainedEraOwner, RetainedOwnerRecoveryFailure,
+};
+#[doc(hidden)]
+pub use world_loan::{EraWorldLoan, SymbolRootDesignators, WorldIdentity, WorldLoan};
 mod gate;
 mod image;
 mod native_extent;
@@ -66,13 +88,15 @@ mod weak_policy;
 pub use collection::{CollectionError, CollectionReport, MinorCollectionError};
 use gate::RegistryGuard;
 pub use root_slot::OwnerRootSlot;
-pub use run_slice::{RunSlice, SliceRoot};
+pub use run_slice::RunSlice;
+pub use run_slice::SliceRoot;
 #[cfg(all(
     feature = "test-support",
     not(test),
     not(feature = "gc-memory-telemetry")
 ))]
 pub(crate) mod c5_intern_testkit;
+pub(crate) mod custody_brand;
 mod rendezvous;
 mod summaries;
 #[cfg(not(feature = "test-support"))]
@@ -87,34 +111,41 @@ mod symbol_globals;
 #[cfg(feature = "test-support")]
 pub mod symbol_globals;
 mod symbol_intern;
+pub use symbol_authority::FunctionCallCache;
 #[cfg(any(test, feature = "test-support"))]
 pub use symbol_authority::FunctionOpKind;
+pub use symbol_authority::SymbolMut;
 pub(crate) use symbol_authority::SymbolReadToken;
+pub use symbol_authority::SymbolRef;
 #[doc(hidden)]
 pub use symbol_authority::SymbolWriteToken;
 pub use symbol_authority::{
-    FunctionActivation, FunctionCallCache, FunctionError, FunctionSelection, FunctionStep,
-    GlobalError, InitialInternError, KeeperSymbols, PlainSymbolBacking, SymbolHandle, SymbolMut,
-    SymbolRef,
+    FunctionActivation, FunctionError, FunctionSelection, KeeperSymbols, PlainSymbolBacking,
+    SymbolHandle,
 };
+pub use symbol_authority::{FunctionStep, GlobalError, InitialInternError};
 mod token;
 // The extent API ships ahead of its first production call site (the Green
 // mutex/condition release points); the re-export is for that integration.
+pub use native_extent::NativeReturn;
 #[allow(unused_imports)]
-pub use native_extent::{NativeReturn, NativeRoots};
-pub use rendezvous::{
-    AllStopped, AllStoppedFailure, Mode, Phase, Rendezvous, RendezvousError, Request,
-    ResumeGcImage, ResumeGcImageFailure, RootedRetireFailure, Snapshot,
-};
+pub use native_extent::NativeRoots;
+pub use rendezvous::Rendezvous;
+pub use rendezvous::ResumeGcImage;
+pub use rendezvous::{AllStopped, Mode, Phase, PollOutcome, RendezvousError, Request, Snapshot};
+pub use rendezvous::{AllStoppedFailure, ResumeGcImageFailure, RootedRetireFailure};
 #[cfg_attr(feature = "test-support", visibility::make(pub))]
 pub(crate) use rendezvous::{OwnerRootAdmission, StoppedRootAdmission};
 
 pub use summaries::{RegistrationCensus, StoppedSummaries};
-pub use table_authority::{KeeperTableMut, SealedTableAccess, TableMut, TableRef};
-pub use token::{
-    Mutator, MutatorFinishFailure, MutatorPermit, MutatorStartFailure, OwnerPublication, RunAccess,
-    YoungWorkerLoan,
-};
+pub use table_authority::KeeperTableMut;
+pub use table_authority::SealedTableAccess;
+pub use table_authority::TableMut;
+pub use table_authority::TableRef;
+pub use token::MutatorPermit;
+pub use token::OwnerPublication;
+pub use token::{Mutator, RunAccess};
+pub use token::{MutatorFinishFailure, MutatorStartFailure, YoungWorkerLoan};
 
 use admission::{AdmissionWord, PhaseLine, admissions_quiescent};
 use std::cell::{Cell, RefCell};
@@ -131,14 +162,12 @@ use super::young_registry::{YoungRegistrationId, YoungRegistryError};
 use super::{HeapIdentity, QuiescentCollector};
 
 /// VIS row: copied entry-image presence for the re-homed native-extent oracle.
-#[cfg(any(test, feature = "test-support"))]
 #[cfg_attr(feature = "test-support", visibility::make(pub))]
 pub(crate) fn entry_image_present_for_test(entry: &MutatorEntry) -> Result<bool, RendezvousError> {
     rendezvous::entry_state(entry).map(|state| state.image.is_some())
 }
 
 /// VIS row: copied entry image epoch for the re-homed native-extent oracle.
-#[cfg(any(test, feature = "test-support"))]
 #[cfg_attr(feature = "test-support", visibility::make(pub))]
 pub(crate) fn entry_image_epoch_for_test(entry: &MutatorEntry) -> Result<u64, RendezvousError> {
     rendezvous::entry_state(entry).map(|state| state.rendezvous.image_epoch)
@@ -735,7 +764,7 @@ impl<'heap, K: EraKeeper> EraCore<'heap, K> {
         })
     }
 
-    pub fn stopped_summaries(&self) -> Result<StoppedSummaries<'_>, RegistrationError> {
+    pub(crate) fn stopped_summaries(&self) -> Result<StoppedSummaries<'_>, RegistrationError> {
         StoppedSummaries::new(self.registry())
     }
 
@@ -999,8 +1028,18 @@ impl<K: EraKeeper> Drop for EraCore<'_, K> {
 static_assertions::assert_impl_all!(MutatorEntry: Send, Sync);
 static_assertions::assert_impl_all!(MutatorKey: Send, Sync, Copy);
 
-#[cfg(test)]
+#[cfg(all(
+    any(test, feature = "test-support"),
+    not(feature = "gc-memory-telemetry")
+))]
 mod collection_tests;
+#[cfg(all(
+    any(test, feature = "test-support"),
+    not(feature = "gc-memory-telemetry")
+))]
+pub(crate) use collection_tests::{
+    AfterWords, CollectionCase, Graph, RequestersFixture, ThenFixture, run_collection_test,
+};
 #[cfg(test)]
 mod image_tests;
 #[cfg(all(feature = "test-support", not(feature = "gc-memory-telemetry")))]
@@ -1015,8 +1054,46 @@ pub(crate) use tests::run_mutator_registration_era_test;
 #[cfg(all(test, not(feature = "gc-memory-telemetry")))]
 mod collection_scalar_tests;
 
-#[cfg(test)]
+#[cfg(all(
+    any(test, feature = "test-support"),
+    not(feature = "gc-memory-telemetry")
+))]
 mod cons_allocation_tests;
+#[cfg(all(
+    any(test, feature = "test-support"),
+    not(feature = "gc-memory-telemetry")
+))]
+pub(crate) use cons_allocation_tests::{
+    ConsAllocationCase, CreditsFixture, CreditsResult, RootsFixture, run_cons_allocation_test,
+};
+
+#[cfg(all(
+    any(test, feature = "test-support"),
+    not(feature = "gc-memory-telemetry")
+))]
+pub use collection::{
+    StoppedAdapterEphemeronFixture, StoppedAdapterResourceFixture,
+    assert_stopped_adapter_ephemerons, assert_stopped_adapter_resources,
+    prepare_stopped_adapter_ephemerons, prepare_stopped_adapter_resources,
+};
+#[cfg(all(
+    any(test, feature = "test-support"),
+    not(feature = "gc-memory-telemetry")
+))]
+pub(crate) use collection::{WeakPolicyCase, WeakPolicyHost, run_weak_policy_case};
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) use rendezvous::fixture_helpers::RootedRendezvousCase;
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) use rendezvous::rooted_tests::install_rooted_mapping_runner;
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) use rendezvous::run_rooted_mutator_case;
+#[cfg(all(
+    any(test, feature = "test-support"),
+    not(feature = "gc-memory-telemetry")
+))]
+pub(crate) use symbol_authority::combined_inputs::{CombinedInputsCase, run_combined_inputs_case};
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) use symbol_authority::{SymbolAuthorityCase, run_symbol_authority_case};
 
 #[cfg(all(test, not(feature = "test-support")))]
 mod a8_probes;

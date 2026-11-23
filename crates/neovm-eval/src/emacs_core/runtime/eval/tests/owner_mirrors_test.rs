@@ -18,7 +18,7 @@ fn eval(ev: &mut Context, src: &str) -> String {
 }
 
 fn projected(names: &[&str]) -> Context {
-    let mut ev = Context::new();
+    let mut ev = Context::new(crate::test_utils::unit_runtime());
     eval(
         &mut ev,
         "(progn (defvar tom-auto 5) (make-variable-buffer-local 'tom-auto)
@@ -86,6 +86,7 @@ fn resume_retires_a_binding_whose_buffer_died() {
     let mut ev = projected(&["tom-auto"]);
     let id: SymId = intern("tom-auto");
     let other = ev
+        .edit
         .buffers
         .find_buffer_by_name(" tom-other")
         .expect("tom-other");
@@ -107,7 +108,7 @@ fn resume_retires_a_binding_whose_buffer_died() {
     eval(&mut ev, &format!("(set-buffer {home})"));
     let parked = ev.park_owner();
     assert!(
-        ev.buffers.kill_buffer(other),
+        ev.edit.buffers.kill_buffer(other),
         "another owner kills the buffer"
     );
     // The returning continuation validates the owner's local bindings.
@@ -219,7 +220,7 @@ fn a_buffer_slot_binding_lives_in_the_slot_and_parks_in_the_slab() {
         "(progn (set-buffer (get-buffer-create \" tom-slot\"))
                 (setq fill-column 50) (setq mode-name \"outer\"))",
     );
-    let buffer = ev.buffers.current_buffer_id().expect("current buffer");
+    let buffer = ev.edit.buffers.current_buffer_id().expect("current buffer");
     let fill = intern("fill-column");
     let mode = intern("mode-name");
     let count = ev.specpdl.len();
@@ -289,4 +290,54 @@ fn undo_list_reads_answer_the_shared_state() {
     assert_eq!(read(&ev), "t");
     ev.unbind_to(count);
     assert_eq!(read(&ev), shared);
+}
+
+#[test]
+fn root_owner_ns_confirm_quit_bindings_publish_and_restore_host_projection() {
+    use crate::emacs_core::eval::{GuiFrameHostRequest, protocol::DisplayHost};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct Host(Rc<RefCell<Vec<bool>>>);
+    impl DisplayHost for Host {
+        fn realize_gui_frame(&mut self, _request: GuiFrameHostRequest) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn resize_gui_frame(&mut self, _request: GuiFrameHostRequest) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn set_ns_confirm_quit(&mut self, enabled: bool) {
+            self.0.borrow_mut().push(enabled);
+        }
+    }
+
+    let mut ev = projected(&[]);
+    // Linux does not seed the NS-only variable. Establish the same initial
+    // value explicitly before projecting its canonical cell on every host.
+    assert_eq!(
+        eval(&mut ev, "(defvar ns-confirm-quit nil)"),
+        "ns-confirm-quit"
+    );
+    let symbol = intern("ns-confirm-quit");
+    ev.project_thread_variable_for_test(symbol)
+        .expect("NS confirmation variable projects");
+    let values = Rc::new(RefCell::new(Vec::new()));
+    ev.set_display_host(Box::new(Host(Rc::clone(&values))));
+    values.borrow_mut().clear();
+    let outer = ev.specpdl.len();
+    ev.try_specbind(symbol, Value::T).expect("root owner bind");
+    assert_eq!(
+        ev.owner.slab().unwrap().records_of(symbol).count(),
+        1,
+        "exercise the root owner's binding slab, not a canonical-cell let"
+    );
+    let inner = ev.specpdl.len();
+    ev.try_specbind(symbol, Value::NIL)
+        .expect("nested owner bind");
+    ev.unbind_to(inner);
+    ev.unbind_to(outer);
+    assert_eq!(&*values.borrow(), &[true, false, true, false]);
+    assert_eq!(eval(&mut ev, "ns-confirm-quit"), "nil");
 }

@@ -100,7 +100,10 @@ fn invoke(ctx: &mut Context, f: &ByteCodeFunction, sequence: Value) -> Result<Va
         compile::compile_bytecode_function_with(f, Some(&ctx.obarray)).expect("HOF compiles");
     let _ = ctx.debug_on_next_call_is_armed();
     match leaf.call(ctx as *mut Context as *mut u8, &[sequence]) {
-        NativeRun::Ok(bits) => Ok(Value::from_bits(bits)),
+        NativeRun::Ok(bits) => Ok(unsafe {
+            /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+            Value::from_bits(bits)
+        }),
         NativeRun::DeoptAt(resume) => {
             compile::resumed_chain::resume_deopt(ctx, f, Value::NIL, &leaf, *resume)
         }
@@ -348,7 +351,10 @@ fn inline_hof_runtime_native_mapc_mapcar_preserve_allocation_deltas() {
                     },
                     "{kind:?} length {len}: GNU-style bounded branch polls"
                 );
-                let value = Value::from_bits(bits);
+                let value = unsafe {
+                    /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+                    Value::from_bits(bits)
+                };
                 ctx.push_vm_frame_root(value);
                 let native_delta = std::array::from_fn::<_, 7, _>(|i| {
                     Value::memory_use_counts_snapshot()[i] - before[i]
@@ -628,44 +634,6 @@ fn inline_hof_runtime_metadata_rejects_malformed_state_and_active_handlers() {
     );
     ctx.depth -= 1;
     ctx.unbind_to(state.bt);
-}
-
-#[test]
-fn inline_hof_runtime_mid_callback_backtrace_retains_original_argument() {
-    let mut ctx = crate::test_utils::runtime_startup_context();
-    let callback = Value::make_bytecode(function(
-        1,
-        vec![Op::Constant(0), Op::Constant(1), Op::Call(1), Op::Return],
-        vec![Value::symbol("backtrace-frame"), Value::make_int(1)],
-    ));
-    let sequence = Value::list(vec![Value::make_int(1)]);
-    let state = active(&mut ctx, HofKind::Mapcar, callback, sequence, 0);
-    sequence.set_car(Value::make_int(9));
-    // The local parameter also differs: neither it nor the mutated list car
-    // is the argument GNU's record_in_backtrace retained on callback entry.
-    let result = resume_mapping(
-        &mut ctx,
-        &state,
-        &frame(
-            callback,
-            2,
-            vec![
-                Value::make_int(8),
-                Value::symbol("backtrace-frame"),
-                Value::make_int(1),
-            ],
-        ),
-        0,
-    )
-    .unwrap();
-    let backtrace = result.cons_car();
-    assert_eq!(backtrace.cons_cdr().cons_car(), callback);
-    assert_eq!(
-        backtrace.cons_cdr().cons_cdr().cons_car().as_fixnum(),
-        Some(1)
-    );
-    assert_eq!(ctx.depth, 0);
-    assert!(ctx.specpdl.is_empty());
 }
 
 #[test]
@@ -1094,8 +1062,11 @@ fn inline_hof_runtime_native_cache_call_preserves_mid_map_deopt_floor_and_prefix
     let bases = compile::JitLeafBases {
         snap: ctx.module_boundary_snapshot(),
     };
-    let outer_bases = compile::CURRENT_LEAF_BASES
-        .with(|slot| slot.replace(Some(std::ptr::NonNull::from(&bases))));
+    let outer_bases = compile::CURRENT_LEAF_BASES.with(|slot| {
+        slot.replace(compile::NativeExtent::framed(std::ptr::NonNull::from(
+            &bases,
+        )))
+    });
     let before = Value::memory_use_counts_snapshot();
     let arguments = [sequence.bits() as i64];
     let outcome = ctx.with_gc_inhibited(|ctx| {
@@ -1125,7 +1096,7 @@ fn inline_hof_runtime_native_cache_call_preserves_mid_map_deopt_floor_and_prefix
     );
     assert_eq!(
         observations.chain_pcs,
-        vec![(callback.get_bytecode_data().unwrap().source_id, 7, 1)],
+        vec![(callback.get_bytecode_data().unwrap().source_id(), 7, 1)],
         "the first result was committed before the second callback's guard"
     );
     assert_eq!(

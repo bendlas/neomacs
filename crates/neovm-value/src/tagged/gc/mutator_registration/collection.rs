@@ -9,9 +9,33 @@ use super::image::{CollectionHistory, CollectionWork, ResponsePacing};
 use super::rendezvous::entry_state;
 use super::*;
 
-#[cfg(all(test, not(feature = "gc-memory-telemetry")))]
+#[cfg(all(
+    any(test, feature = "test-support"),
+    not(feature = "gc-memory-telemetry")
+))]
 #[path = "weak_policy_tests.rs"]
 mod weak_policy_tests;
+#[cfg(all(
+    any(test, feature = "test-support"),
+    not(feature = "gc-memory-telemetry")
+))]
+pub(crate) use weak_policy_tests::{WeakPolicyCase, WeakPolicyHost, run_weak_policy_case};
+
+#[cfg(all(
+    any(test, feature = "test-support"),
+    not(feature = "gc-memory-telemetry")
+))]
+#[path = "stopped_adapter_fixture_tests.rs"]
+mod stopped_adapter_fixture_tests;
+#[cfg(all(
+    any(test, feature = "test-support"),
+    not(feature = "gc-memory-telemetry")
+))]
+pub use stopped_adapter_fixture_tests::{
+    StoppedAdapterEphemeronFixture, StoppedAdapterResourceFixture,
+    assert_stopped_adapter_ephemerons, assert_stopped_adapter_resources,
+    prepare_stopped_adapter_ephemerons, prepare_stopped_adapter_resources,
+};
 
 #[cfg(all(test, not(feature = "gc-memory-telemetry")))]
 mod threading_payload_tests {
@@ -88,46 +112,46 @@ pub struct CollectionReport {
     pub major: bool,
     pub roots: usize,
     pub frozen_owners: usize,
+    /// Frozen owner root words the keeper actually seeded before the mark.
+    ///
+    /// This isolates the joined-scan contribution from legacy, World, image
+    /// and shared-root transport sources in `roots`, and it is counted at the
+    /// seed site (not at the read site), so a two-owner join can assert that
+    /// BOTH batches were seeded even when a dropped `SharedRoot` would
+    /// otherwise keep an object alive for one collection.
+    pub frozen_root_words: usize,
     pub cycle: usize,
+    /// Last completed runtime-owned heap census, excluding image object
+    /// storage while retaining separately owned hash backing.
     pub live_bytes: usize,
     /// Post-sweep global charged live balance, retained canonically in owner 0.
     pub allocated_count: usize,
-    pub memory_use_counts: [u64; MEMORY_USE_COUNT_LEN],
-    pub total_allocated_bytes: u64,
+    pub(crate) memory_use_counts: [u64; MEMORY_USE_COUNT_LEN],
+    pub(crate) total_allocated_bytes: u64,
+}
+
+#[cfg(feature = "test-support")]
+impl CollectionReport {
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    pub(crate) fn frozen_owners(&self) -> usize {
+        self.frozen_owners
+    }
 }
 
 fn supported(heap: &TaggedHeap) -> Result<(), CollectionError> {
-    supported_with_weak(heap, None)
-}
-
-fn supported_with_weak(
-    heap: &TaggedHeap,
-    weak_sweep: Option<&WeakSweepPermit>,
-) -> Result<(), CollectionError> {
-    // This optional inventory includes private buffer capacities, for which
-    // A5 has no all-owner adapter. Refuse admission rather than emit partial data.
+    // E3.3 policy: this optional measurement build takes the DESIGN-allowed
+    // explicit serial-only telemetry route. A complete stopped aggregation is
+    // the named follow-up; returning partial data is never an option. The
+    // typed reason routes the heap to the Baton-serial fallback, and a static
+    // test proves gc-memory-telemetry is in no default product feature set.
     if cfg!(feature = "gc-memory-telemetry") {
-        return Err(RendezvousError::Publication);
+        return Err(RendezvousError::TelemetryStoppedGcUnavailable);
     }
-    if !heap.finalizer_registry.is_empty()
-        || !heap.doomed_finalizer_functions.is_empty()
-        || !heap.always_swept_weak_tables.is_empty()
-        || !heap.weak_hash_tables.is_empty()
-        || !heap.pending_surface_destroys.is_empty()
-        || !heap.pending_video_destroys.is_empty()
-    {
-        #[cfg(any(test, feature = "test-support"))]
-        eprintln!(
-            "A5 unsupported registry: finalizers={} doomed={} always_swept_weak={} weak={} surfaces={} videos={}",
-            heap.finalizer_registry.len(),
-            heap.doomed_finalizer_functions.len(),
-            heap.always_swept_weak_tables.len(),
-            heap.weak_hash_tables.len(),
-            heap.pending_surface_destroys.len(),
-            heap.pending_video_destroys.len()
-        );
-        return Err(RendezvousError::Publication);
-    }
+    // The stopped major runs `finish_stopped_mark_adapters` before the sweep
+    // (E3 slice 1), so a nonempty finalizer registry, doomed batch, weak-table
+    // list, always-swept list, or pending surface/video drain no longer makes
+    // the heap uncollectible: F, W, the three reclaims, and the record-only
+    // resource arms all run inside the stop.
     let inspect = |header: *const GcHeader| -> Result<(), CollectionError> {
         // SAFETY: admission or AllStopped retains initialized catalog storage;
         // no mutator/worker, callback, or collection overlaps this preflight.
@@ -137,12 +161,17 @@ fn supported_with_weak(
             }
             let ptr = header.cast::<VecLikeHeader>();
             match (*ptr).type_tag {
-                VecLikeType::Finalizer
-                | VecLikeType::UserPtr
-                | VecLikeType::ModuleFunction
-                | VecLikeType::Sqlite
-                | VecLikeType::SurfaceHandle
-                | VecLikeType::VideoHandle => {
+                // E3.2: the stopped sweep detaches a user-ptr/module-function
+                // payload into the pending-native batch instead of invoking
+                // its finalizer under the stopped heap loan; the stopped
+                // completion drains it after the loan and before owners
+                // resume (the completed-cycle block is the serial backstop),
+                // matching GNU's in-sweep ordering. SQLite stays refused
+                // until the GNU-observable DB-lifecycle row decides its
+                // admission (its explicit drop may close where GNU's
+                // cleanup_vector is a no-op).
+                VecLikeType::UserPtr | VecLikeType::ModuleFunction => Ok(()),
+                VecLikeType::Sqlite => {
                     #[cfg(any(test, feature = "test-support"))]
                     eprintln!(
                         "A5 unsupported callback-bearing payload: {:?}",
@@ -153,6 +182,12 @@ fn supported_with_weak(
                 VecLikeType::HashTable => {
                     // Admission has exclusive serial authority; a stopped job
                     // installs its real AllStopped before reaching this visit.
+                    // A weak table is swept by `mark_and_sweep_weak_tables`
+                    // inside the stopped major (E3 slice 1), so it needs no
+                    // test permit. The structural eligibility below still
+                    // refuses a table the stopped sweep cannot own: unhydrated
+                    // storage, an active table authority, or a permanent
+                    // image-resident shell.
                     let (weakness, eligible) =
                         heap.collector_tables()
                             .inspect(ptr.cast_mut().cast(), |ht| {
@@ -163,13 +198,9 @@ fn supported_with_weak(
                                         && ht.data.authority.load(Ordering::Acquire) == 0,
                                 )
                             });
-                    let allowed = weak_sweep.is_some_and(|permit| {
-                        permit.covers(heap, header as usize)
-                            && (*header).flags.boxed()
-                            && !(*header).generation.permanent()
-                            && eligible
-                    });
-                    if weakness.is_some() && !allowed {
+                    let admitted =
+                        (*header).flags.boxed() && !(*header).generation.permanent() && eligible;
+                    if weakness.is_some() && !admitted {
                         #[cfg(any(test, feature = "test-support"))]
                         eprintln!("A5 unsupported weak hash payload: {:?}", weakness);
                         Err(RendezvousError::Publication)
@@ -197,6 +228,7 @@ fn supported_with_weak(
                 | VecLikeType::Obarray
                 | VecLikeType::Terminal
                 | VecLikeType::WindowConfiguration
+                | VecLikeType::TsNode
                 | VecLikeType::Subr
                 | VecLikeType::Xwidget
                 | VecLikeType::XwidgetView
@@ -207,7 +239,14 @@ fn supported_with_weak(
                 | VecLikeType::Font
                 | VecLikeType::Macro
                 | VecLikeType::ByteCode
-                | VecLikeType::Timer => Ok(()),
+                | VecLikeType::Timer
+                // E3 slice 1: the stopped major queues a finalizer's function
+                // (F) and records a dead surface/video handle's id for the
+                // post-stop drain; the sweep itself only drops the shell or
+                // records the id. No native callback runs inside the stop.
+                | VecLikeType::Finalizer
+                | VecLikeType::SurfaceHandle
+                | VecLikeType::VideoHandle => Ok(()),
             }
         }
     };
@@ -218,6 +257,15 @@ fn supported_with_weak(
         inspect(item.header.cast::<GcHeader>())?;
     }
     Ok(())
+}
+
+/// Test-support entry to the stopped admission preflight without constructing
+/// a full owner protocol. The accessor stays crate-private; the value-crate
+/// collection tests exercise the same `supported` path the keeper uses.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub(super) fn supported_for_test(heap: &TaggedHeap) -> Result<(), CollectionError> {
+    supported(heap)
 }
 
 impl<'heap, K: EraKeeper> EraCore<'heap, K> {
@@ -245,7 +293,7 @@ impl<'heap, K: EraKeeper> EraCore<'heap, K> {
         } else {
             WeakSweepPermit::mint(collector.registration_heap_mut(), keeper, tables).and_then(
                 |permit| {
-                    supported_with_weak(collector.registration_heap_mut(), Some(&permit))
+                    supported(collector.registration_heap_mut())
                         .map(|()| permit)
                         .map_err(|_| RegistrationError::Publication)
                 },
@@ -480,9 +528,7 @@ impl<'heap, K: EraKeeper> EraCore<'heap, K> {
                     self.registry.as_ref().expect("live era registry"),
                 )?;
             }
-            collector_tables::with_stopped_tables(heap, stopped, |heap| {
-                supported_with_weak(heap, self.weak_sweep_permit())
-            })??;
+            collector_tables::with_stopped_tables(heap, stopped, |heap| supported(heap))??;
             facade_mark::CollectorQuiescence::check(heap).map_err(|_| RendezvousError::Busy)?;
             crate::tagged::transport::collect_shared_root_gc_roots(heap, &mut roots);
         }
@@ -503,14 +549,7 @@ impl<'heap, K: EraKeeper> EraCore<'heap, K> {
                 collector.registration_heap_mut(),
                 guard,
                 |heap| {
-                    let job = StoppedCollectorJob::new(
-                        heap,
-                        proof,
-                        guard,
-                        registry,
-                        self.weak_sweep_permit().is_some(),
-                        kind,
-                    )?;
+                    let job = StoppedCollectorJob::new(heap, proof, guard, registry, kind)?;
                     let mut images = ImageSession::take(registry, &entries, &keys)?;
                     let report =
                         job.run(&mut images, roots, words, heads, root_count, keys.len())?;
@@ -522,7 +561,30 @@ impl<'heap, K: EraKeeper> EraCore<'heap, K> {
         });
         #[cfg(any(test, feature = "test-support"))]
         super::a8_probes::mark(super::a8_probes::MARK_SWEEP_DONE, stopped.epoch().get(), 0);
-        traced
+        // E3.2: the stopped sweep deferred native finalizers; run them now,
+        // after the heap loan and image restoration and before this call can
+        // return to the owner/Baton side (owners are still stopped). This also
+        // clears the deferral mode on the error paths.
+        let drained = self.drain_stopped_native_batch();
+        let report = traced?;
+        drained?;
+        Ok(report)
+    }
+
+    /// Drain the batch a stopped job detached, on the caller's thread, once
+    /// the stopped heap loan has ended. The batch's mode is cleared by the
+    /// drain, so a later serial collection reclaims native payloads inline.
+    #[cold]
+    fn drain_stopped_native_batch(&self) -> Result<usize, RendezvousError> {
+        let mut collector = self
+            .collector
+            .try_borrow_mut()
+            .map_err(|_| RendezvousError::Busy)?;
+        let heap = collector
+            .as_mut()
+            .ok_or(RendezvousError::Publication)?
+            .registration_heap_mut();
+        Ok(heap.drain_pending_native_destroys())
     }
 }
 
@@ -533,7 +595,6 @@ struct StoppedCollectorJob<'heap, 'stop, 'era> {
     _proof: &'stop scan_contract::ParallelStoppedMutatorsProof<'stop>,
     _stopped: &'stop AllStopped<'era>,
     epoch: u64,
-    weak_sweep: bool,
     kind: GenerationCycle,
 }
 impl<'heap, 'stop, 'era> StoppedCollectorJob<'heap, 'stop, 'era> {
@@ -542,7 +603,6 @@ impl<'heap, 'stop, 'era> StoppedCollectorJob<'heap, 'stop, 'era> {
         proof: &'stop scan_contract::ParallelStoppedMutatorsProof<'stop>,
         stopped: &'stop AllStopped<'era>,
         registry: &Registry,
-        weak_sweep: bool,
         kind: GenerationCycle,
     ) -> Result<Self, CollectionError> {
         if !stopped.matches_registry(registry) || heap.heap_identity() != registry.heap {
@@ -556,7 +616,6 @@ impl<'heap, 'stop, 'era> StoppedCollectorJob<'heap, 'stop, 'era> {
             _proof: proof,
             _stopped: stopped,
             epoch: stopped.epoch().get(),
-            weak_sweep,
             kind,
         })
     }
@@ -615,27 +674,46 @@ impl<'heap, 'stop, 'era> StoppedCollectorJob<'heap, 'stop, 'era> {
         for root in roots {
             heap.seed_root(root);
         }
+        // Count at the seed site: this is the number of frozen owner root
+        // words the collector actually seeds, not merely the number it read.
+        let mut frozen_root_words = 0usize;
         for word in words {
             heap.seed_root(unsafe {
                 /* SAFETY: value-internal construction from a real Value */
                 TaggedValue::from_bits(word)
             });
+            frozen_root_words += 1;
         }
         for item in &images.work {
             trace_work(heap, item);
         }
+        // E3.2: the stopped job must not run a native finalizer or SQLite
+        // teardown while it holds the stopped heap loan. The sweep detaches
+        // such payloads into the heap's pending-native batch; the stopped
+        // completion drains it after the loan and before owners resume (the
+        // evaluator's completed-cycle block is the serial backstop).
+        heap.begin_native_deferral();
         match self.kind {
             GenerationCycle::Major => {
                 // This scoped keeper job never sends/clones a live heap borrow.
                 // Existing worker MarkAll remains exclusively on its serial path.
                 let mark_started = std::time::Instant::now();
                 heap.mark_all();
-                if self.weak_sweep {
-                    heap.mark_and_sweep_weak_tables();
-                }
-                if !heap.weak_hash_tables.is_empty() {
-                    return Err(RendezvousError::Publication);
-                }
+                // E3 slice 1: the same post-mark adapters the serial stop and
+                // incremental termination run. Ephemeron fixpoint, F, fixpoint,
+                // W, then the three explicit reclaims, all before the sweep.
+                // The test `WeakSweepPermit` no longer gates this call, because
+                // admission already accepted the registries this job must
+                // finish. `finish_stopped_mark_adapters` is the one production
+                // order (see the architecture guard).
+                let _ = heap.finish_stopped_mark_adapters();
+                // The weak fixpoint consumes every table it registered; the
+                // serial stop relies on the same post-condition. A leftover
+                // list would mean the sweep never reached fixpoint.
+                debug_assert!(
+                    heap.weak_hash_tables.is_empty(),
+                    "the stopped weak sweep must consume every registered weak table"
+                );
                 heap.finalize_collection(
                     mark_started.elapsed().as_micros() as u64,
                     bytes_before,
@@ -685,6 +763,7 @@ impl<'heap, 'stop, 'era> StoppedCollectorJob<'heap, 'stop, 'era> {
             },
             roots: root_count + image_words,
             frozen_owners,
+            frozen_root_words,
             cycle: heap.gc_collections(),
             live_bytes: heap.live_bytes(),
             allocated_count,

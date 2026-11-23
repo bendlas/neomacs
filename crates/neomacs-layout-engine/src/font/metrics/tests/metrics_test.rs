@@ -1,6 +1,9 @@
 use super::*;
 use tracing::debug;
 
+#[path = "empty_catalog_test.rs"]
+mod empty_catalog_tests;
+
 #[cfg(all(test, target_os = "linux"))]
 #[path = "gnu_cjk_metrics.rs"]
 mod gnu_cjk_metrics;
@@ -418,6 +421,109 @@ fn frame_cell_metrics_for_monospace_use_ascii_max_not_space() {
 }
 
 #[test]
+fn native_frame_columns_use_average_even_for_monospace_families() {
+    // Attested GNU 31.1 ftcrfont, pinned Noto Sans Mono with full hinting:
+    // 14px average/max/space = 8/10/8; 13px = 7/9/8. x_new_font
+    // publishes average_width, independently of the family's spacing policy.
+    // The final control is deliberately below the old monospace threshold:
+    // a positive native average is authoritative even for a narrow font.
+    for (size, average, maximum, space) in [(14, 8, 10, 8), (13, 7, 9, 8), (20, 3, 4, 1)] {
+        let probe = crate::font::probe::FontPxMetrics {
+            pixel_size: size,
+            height: 20,
+            ascent: 15,
+            descent: 5,
+            average_width: average,
+            max_width: maximum,
+            space_width: space,
+        };
+        let advances = FontAdvanceMetrics::from_font_probe(probe);
+        let cell = FrameCellMetrics::derive(
+            true,
+            size as f32,
+            FontVerticalMetrics {
+                ascent: probe.ascent as f32,
+                descent: probe.descent as f32,
+                line_height: probe.height as f32,
+            },
+            advances,
+        );
+
+        assert_eq!(cell.column_width, average as f32, "{size}px native average");
+        assert_ne!(cell.column_width, maximum as f32);
+        assert_eq!(cell.confidence, MetricConfidence::Validated);
+        assert_eq!(advances.max_width, maximum as f32);
+        assert_eq!(advances.space_width, space as f32);
+    }
+}
+
+#[test]
+fn materialized_frame_columns_preserve_native_and_table_provenance() {
+    // The standard catalog's "monospace" alias is Noto Sans Mono, whose
+    // spacing metadata is proportional. This test needs an actual spacing-100
+    // family so the fallback max policy differs from the native average policy.
+    let catalog = crate::font::metrics::test_catalog::TestFontCatalog::from_files(&[
+        neomacs_test_fonts::dejavu_2_37().mono_regular(),
+    ])
+    .expect("pinned fixed-pitch fixture catalog");
+    for (size, average, maximum) in [(14, 8, 10), (13, 7, 9)] {
+        let probe = crate::font::probe::FontPxMetrics {
+            pixel_size: size,
+            height: 20,
+            ascent: 15,
+            descent: 5,
+            average_width: average,
+            max_width: maximum,
+            space_width: 8,
+        };
+        for (observed, source, expected) in [
+            (
+                ObservedFontPxMetrics::Native(probe),
+                FontMetricSource::OpenedFontProbe,
+                average,
+            ),
+            (
+                ObservedFontPxMetrics::Tables(probe),
+                FontMetricSource::OpenedFontTables,
+                maximum,
+            ),
+        ] {
+            let mut service = catalog.metrics_service();
+            let family = "monospace";
+            assert!(
+                service.font_resolver.family_prefers_monospace(family),
+                "the fixture must exercise the fallback monospace policy"
+            );
+            let size = size as f32;
+            let key = service.cache_key(family, 400, false, size);
+            let mut handle = service
+                .materialized_font_for_face(family, 400, false, size)
+                .expect("materialized fixture font");
+            // Replay identical aggregate values from each origin through the
+            // real materialized cache and frame publication entry point.
+            handle.px_metrics = Some(observed);
+            service
+                .resolved_face_font_cache
+                .insert(key.clone(), Some(handle));
+
+            let FrameCellGeometry::Graphic(geometry) = service.frame_cell_geometry(
+                family,
+                400,
+                false,
+                size,
+                FrameFontDomain::for_frame(true, size),
+            ) else {
+                panic!("graphic frame geometry");
+            };
+            assert_eq!(service.metrics_cache[&key].source, source);
+            assert_eq!(geometry.font_size.get(), size);
+            assert_eq!(geometry.metrics.char_width, expected as f32);
+            assert_eq!(geometry.metrics.space_width, 8.0);
+        }
+    }
+}
+
+#[test]
 fn frame_cell_metrics_for_proportional_use_ascii_average_not_space() {
     let mut widths = [5.0f32; 128];
     widths[b' ' as usize] = 3.0;
@@ -561,7 +667,7 @@ fn frame_cell_geometry_reuses_the_effective_size_from_its_metric_observation() {
     let effective_size = service
         .materialized_font_for_face("monospace", 400, false, requested_size)
         .and_then(|font| font.px_metrics)
-        .map(|metrics| metrics.pixel_size as f32)
+        .map(|metrics| metrics.metrics().pixel_size as f32)
         .expect("test font must expose probed pixel metrics");
 
     let _ = service.font_metrics("monospace", 400, false, requested_size);
@@ -616,13 +722,17 @@ fn selected_font_probe_observes_vertical_and_advance_metrics_at_one_size() {
         .db()
         .face(font_id.expect("selected font"))
         .expect("selected face");
-    let probe = crate::font::probe::probe_font_px_metrics(
-        &fontdb_face_file(face).expect("file-backed selected face"),
-        face.index,
-        geometry.font_size.get() as u32,
-        None,
-    )
-    .expect("selected face metrics");
+    // Attested GNU 31.1 gives this Noto Sans Mono file average widths 7 with
+    // full hinting and 8 with slight hinting at 13 px. Compare observations
+    // from the fixture's own authority, rather than the host's system policy.
+    let probe = service
+        .probe_font_px_metrics(
+            &fontdb_face_file(face).expect("file-backed selected face"),
+            face.index,
+            geometry.font_size.get() as u32,
+            None,
+        )
+        .expect("selected face metrics");
     let expected = FrameCellMetrics::derive(
         service.font_resolver.family_prefers_monospace(family),
         geometry.font_size.get(),
@@ -1094,6 +1204,46 @@ fn font_metrics_consumes_native_catalog_changes_once_at_a_safe_point() {
     assert_eq!(advances.load(std::sync::atomic::Ordering::Relaxed), 1);
 }
 
+#[test]
+fn native_catalog_and_wayland_preferences_coalesce_into_one_font_generation() {
+    use neomacs_display_protocol::{
+        DesktopFontHinting, DesktopFontRenderOptions, GraphicalBackend,
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    let pending = Arc::new(AtomicBool::new(false));
+    let advances = Arc::new(AtomicUsize::new(0));
+    let mut service = make_svc();
+    service
+        .font_resolver
+        .replace_backend(Box::new(ChangingCatalogBackend {
+            catalog: crate::font::metrics::test_catalog::standard_catalog().clone(),
+            pending: Arc::clone(&pending),
+            advances: Arc::clone(&advances),
+        }));
+    let display = GraphicalDisplayIdentity::anonymous_connection(GraphicalBackend::Wayland);
+    service.set_display_identity(display.clone());
+    let before = service.font_catalog_generation();
+    let before_advances = advances.load(Ordering::Relaxed);
+    pending.store(true, Ordering::Release);
+    assert!(
+        display.observe_font_render_options(DesktopFontRenderOptions {
+            hinting: DesktopFontHinting::Full,
+            ..Default::default()
+        })
+    );
+    let update = service.synchronize_font_catalog();
+    assert!(update.changed());
+    assert!(update.catalog.changed());
+    assert!(update.rendering_changed);
+    assert_eq!(update.generation(), before.next());
+    assert_eq!(advances.load(Ordering::Relaxed), before_advances + 1);
+    assert!(!service.synchronize_font_catalog().changed());
+    assert_eq!(advances.load(Ordering::Relaxed), before_advances + 1);
+}
+
 #[cfg(unix)]
 impl crate::font_backend::FontBackend for FixedCharFontBackend {
     fn test_foundry_for_file(&self, _file: &str) -> Option<String> {
@@ -1522,6 +1672,7 @@ fn scalable_color_bitmap_keeps_exact_platform_identity_at_requested_size() {
 
 fn fixture_properties(pixel_size: f32, family: &str) -> FontInstanceProperties {
     FontInstanceProperties {
+        spacing: None,
         family: family.to_owned(),
         full_name: None,
         postscript_name: None,
@@ -1696,7 +1847,6 @@ fn native_metrics_fixture_service(
     String,
     crate::font_backend::PlatformFontDesignMetrics,
 ) {
-    let fixture = test_font_path(neomacs_test_fonts::spleen_2_2_0().woff());
     let design_metrics = crate::font_backend::PlatformFontDesignMetrics {
         units_per_em: 1000,
         ascent: 1010,
@@ -1706,6 +1856,19 @@ fn native_metrics_fixture_service(
         space_advance: 600,
         average_advance: 600,
     };
+    native_metrics_fixture_service_with_metrics(variations, design_metrics)
+}
+
+fn native_metrics_fixture_service_with_metrics(
+    variations: Vec<neomacs_display_protocol::font::FontVariationCoord>,
+    design_metrics: crate::font_backend::PlatformFontDesignMetrics,
+) -> (
+    FontMetricsService,
+    fontdb::ID,
+    String,
+    crate::font_backend::PlatformFontDesignMetrics,
+) {
+    let fixture = test_font_path(neomacs_test_fonts::spleen_2_2_0().woff());
     let mut svc = make_svc();
     let ids = FontFileCache::open_file(svc.font_system.db_mut(), &fixture, 0)
         .expect("decode pinned font fixture");
@@ -1741,6 +1904,119 @@ fn native_metrics_fixture_service(
     (svc, fontdb_id, family, design_metrics)
 }
 
+fn fifteen_pixel_native_metrics() -> crate::font_backend::PlatformFontDesignMetrics {
+    crate::font_backend::PlatformFontDesignMetrics {
+        units_per_em: 13,
+        ascent: 12,
+        descent: 3,
+        line_gap: 0,
+        max_advance: 8,
+        space_advance: 8,
+        average_advance: 8,
+    }
+}
+
+#[test]
+fn opening_an_enumerated_font_enriches_native_metrics_before_first_interning() {
+    let (mut svc, _, family, native) =
+        native_metrics_fixture_service_with_metrics(Vec::new(), fifteen_pixel_native_metrics());
+    let query = crate::font::resolver::FontEntityQuery::new(
+        crate::font_backend::FontFamilyName::new(&family),
+    )
+    .with_selection(neovm_core::emacs_core::eval::FontSpecSelection::OpenBySpec)
+    .with_weight(400)
+    .with_slant(FontSlant::Normal)
+    .with_width(FontWidth::Normal);
+    let entity = svc.resolve_font_entity(&query).expect("enumerated entity");
+    assert!(entity.matched.metadata.design_metrics.is_none());
+    let opened = svc
+        .open_platform_match_font(&entity.matched, 13)
+        .expect("open enumerated entity");
+    let expected = native.at_pixel_size(13.0).unwrap();
+    assert_eq!(
+        (expected.height, expected.ascent, expected.descent),
+        (15, 12, 3)
+    );
+    assert_eq!(opened.metrics, expected);
+    assert_eq!(opened.resolved.ascent_px, 12.0);
+    assert_eq!(opened.resolved.descent_px, 3.0);
+    assert_eq!(opened.resolved.identity, entity.matched.identity);
+
+    let info = svc
+        .font_resolver
+        .open_entity(&query, 13)
+        .expect("font-info");
+    assert_eq!(info.metrics, expected);
+    let startup = svc
+        .select_font_for_char('M', &family, 400, false, 13.0)
+        .expect("startup selection");
+    assert_eq!(startup.metrics, expected);
+    assert_eq!(startup.resolved, opened.resolved);
+    let FrameCellGeometry::Graphic(geometry) = svc.frame_cell_geometry(
+        &family,
+        400,
+        false,
+        13.0,
+        FrameFontDomain::for_frame(true, 13.0),
+    ) else {
+        panic!("graphic frame geometry");
+    };
+    assert_eq!(geometry.metrics.line_height, 15.0);
+    assert_eq!(geometry.metrics.ascent, 12.0);
+    assert_eq!(geometry.metrics.descent, 3.0);
+}
+
+#[test]
+fn opening_an_entity_uses_native_metrics_even_when_an_interned_record_retains_old_metrics() {
+    let (mut svc, _, family, native) =
+        native_metrics_fixture_service_with_metrics(Vec::new(), fifteen_pixel_native_metrics());
+    let query = crate::font::resolver::FontEntityQuery::new(
+        crate::font_backend::FontFamilyName::new(&family),
+    )
+    .with_selection(neovm_core::emacs_core::eval::FontSpecSelection::OpenBySpec);
+    let entity = svc.resolve_font_entity(&query).expect("enumerated entity");
+    // Model a retained record observed before the native opening boundary.
+    // Its stable identity must not substitute stale 17px data for the newly
+    // opened font's independent 15px native metrics.
+    let stale = svc.font_instances.intern(
+        entity.matched.identity.clone(),
+        FontReplay::Swash {
+            asset: entity.matched.asset.clone(),
+        },
+        13.0,
+        || FontInstanceProperties {
+            family: family.clone(),
+            full_name: None,
+            postscript_name: entity.matched.identity.postscript_name.clone(),
+            weight: 400,
+            slant: FontSlantKind::Normal,
+            width: 5,
+            ascent_px: 13.0,
+            descent_px: 4.0,
+            space_advance_px: 8.0,
+            glyph_advance: ResolvedFontAdvance::monospace_cells(8.0),
+            spacing: Some(100),
+        },
+    );
+    let opened = svc
+        .open_platform_match_font(&entity.matched, 13)
+        .expect("native opening after retained record");
+    assert_eq!(opened.resolved.id, stale.id);
+    assert_eq!(opened.resolved.ascent_px + opened.resolved.descent_px, 17.0);
+    assert_eq!(opened.metrics, native.at_pixel_size(13.0).unwrap());
+    assert_eq!(opened.metrics.height, 15);
+    let FrameCellGeometry::Graphic(geometry) = svc.frame_cell_geometry(
+        &family,
+        400,
+        false,
+        13.0,
+        FrameFontDomain::for_frame(true, 13.0),
+    ) else {
+        panic!("graphic frame geometry");
+    };
+    assert_eq!(geometry.metrics.line_height, 15.0);
+}
+
 #[test]
 fn shaping_first_realization_publishes_the_native_face_metrics() {
     // Catch table metrics being interned before the resolver attaches native
@@ -1766,7 +2042,10 @@ fn shaping_first_realization_publishes_the_native_face_metrics() {
             via_face.font, expected.font,
             "shaping-first must preserve native metrics at {size}px"
         );
-        let handle_metrics = via_face.px_metrics.expect("native handle metrics");
+        let handle_metrics = via_face
+            .px_metrics
+            .expect("native handle metrics")
+            .metrics();
         assert_eq!(via_face.font.ascent_px, handle_metrics.ascent as f32);
         assert_eq!(via_face.font.descent_px, handle_metrics.descent as f32);
         assert_eq!(
@@ -1888,7 +2167,8 @@ fn shaping_metrics_do_not_come_from_another_variation_of_the_same_file() {
         Some(selected.post_script_name.clone()),
         &family,
     );
-    let expected = FontMetricsService::probe_resolved_font_metrics(&identity, None, size)
+    let expected = svc
+        .probe_resolved_font_metrics(&identity, None, size)
         .or_else(|| svc.font_px_metrics_from_selected_face(fontdb_id, size, &[]))
         .expect("selected file metrics");
     let shaping = svc
@@ -3195,6 +3475,50 @@ fn portable_metric_fallback_stays_on_the_selected_face() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn resolve_family_preserves_approved_collection_members() {
+    let file = neomacs_test_fonts::noto_sans_cjk_variable();
+    let catalog = crate::font::metrics::test_catalog::TestFontCatalog::from_files(&[file])
+        .expect("pinned collection catalog");
+    let mut svc = catalog.metrics_service();
+    let rejected: Vec<_> = svc
+        .font_system
+        .db()
+        .faces()
+        .filter(|face| face.index != 0)
+        .map(|face| face.id)
+        .collect();
+    assert!(
+        !rejected.is_empty(),
+        "fixture must contain sibling collection faces"
+    );
+    // Model the admitted-index-only DB produced by the private Fontconfig
+    // collection-filter test in the materializer, then exercise the ordinary
+    // layout realization entry point without a process-global configuration.
+    for id in rejected {
+        svc.font_system.db_mut().remove_face(id);
+    }
+    let approved = svc.font_system.db().faces().next().unwrap();
+    let family = approved.families[0].0.clone();
+    let identity = (approved.id, approved.index, approved.families.clone());
+    assert_eq!(svc.font_system.db().len(), 1);
+    for _ in 0..2 {
+        assert_eq!(svc.resolve_family(&family, file.to_str()), family);
+        let faces: Vec<_> = svc
+            .font_system
+            .db()
+            .faces()
+            .map(|face| (face.id, face.index, face.families.clone()))
+            .collect();
+        assert_eq!(
+            faces,
+            vec![identity.clone()],
+            "resolving an approved file must not publish rejected TTC siblings"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 #[tracing_test::traced_test]
 fn resolved_font_for_face_preserves_platform_named_instance() {
     use neovm_core::face::{FontSlant, FontWeight};
@@ -3229,9 +3553,9 @@ fn resolved_font_for_face_preserves_platform_named_instance() {
         "the fixed fixture must exercise a named instance"
     );
     let mut svc = catalog.metrics_service();
-    // Frame face realization currently primes the platform file before the
-    // finished-frame font table is materialized.  The exact realization
-    // contract must survive that ordinary pipeline ordering.
+    // Frame face realization resolves the family before the finished-frame
+    // font table is materialized. The exact realization contract must survive
+    // that ordinary pipeline ordering.
     svc.resolve_family("Noto Sans", Some(platform_file));
     let regular = svc
         .resolved_font_for_face("Noto Sans", 400, false, 12.0)

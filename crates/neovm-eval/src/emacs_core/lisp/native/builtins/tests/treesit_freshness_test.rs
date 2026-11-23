@@ -2,7 +2,8 @@ use super::*;
 
 pub(super) fn eval_with_json_parser(text: &str) -> (super::super::eval::Context, Value) {
     let mut eval = super::super::eval::Context::new(crate::test_utils::unit_runtime());
-    eval.buffers
+    eval.edit
+        .buffers
         .current_buffer_mut()
         .expect("current buffer")
         .insert(text);
@@ -11,11 +12,11 @@ pub(super) fn eval_with_json_parser(text: &str) -> (super::super::eval::Context,
         .expect("json symbol");
     eval.treesit.cache_loaded_language(
         language_sym,
-        runtime::LoadedLanguage {
-            language: Language::new(tree_sitter_json::LANGUAGE),
-            filename: None,
-            _library: None,
-        },
+        runtime::LoadedLanguage::from_loaded_parts(
+            Language::new(tree_sitter_json::LANGUAGE),
+            None,
+            None,
+        ),
     );
     let parser = builtin_treesit_parser_create(
         &mut eval,
@@ -87,7 +88,7 @@ fn tracked_character_edit_reparses_once_and_updates_source() {
         eval.treesit
             .parser(parser_id)
             .expect("parser entry")
-            .freshness,
+            .freshness(),
         ParserFreshness::ReparsePending(_)
     ));
 
@@ -99,7 +100,7 @@ fn tracked_character_edit_reparses_once_and_updates_source() {
             .as_bytes(),
         br##"{"key": 10}"##
     );
-    assert!(matches!(entry.freshness, ParserFreshness::Clean(_)));
+    assert!(matches!(entry.freshness(), ParserFreshness::Clean(_)));
     assert_eq!(
         treesit_reparse_count(),
         2,
@@ -125,7 +126,7 @@ fn inhibited_modification_hooks_do_not_hide_character_edits_from_parser() {
         eval.treesit
             .parser(parser_id)
             .expect("parser entry")
-            .freshness,
+            .freshness(),
         ParserFreshness::ReparsePending(_)
     ));
     builtin_treesit_parser_root_node(&mut eval, vec![parser]).expect("incremental reparse");
@@ -146,7 +147,8 @@ fn untracked_character_edit_forces_safe_full_reparse() {
 
     // Direct Buffer mutation deliberately bypasses the semantic edit pipeline.
     // The O(1) revision comparison must detect it without trusting a stale tree.
-    eval.buffers
+    eval.edit
+        .buffers
         .current_buffer_mut()
         .expect("current buffer")
         .insert("0");
@@ -166,7 +168,7 @@ fn untracked_character_edit_forces_safe_full_reparse() {
             .as_bytes(),
         br##"{"key": 1}0"##
     );
-    assert!(matches!(entry.freshness, ParserFreshness::Clean(_)));
+    assert!(matches!(entry.freshness(), ParserFreshness::Clean(_)));
     assert_eq!(treesit_reparse_count(), 2);
 }
 
@@ -183,15 +185,19 @@ fn a_new_restriction_moves_the_parser_window_and_forces_a_reparse() {
         eval.treesit
             .parser(parser_id)
             .expect("parser entry")
-            .tree
-            .as_ref()
+            .tree()
             .expect("a parsed tree")
             .visible(),
         EmacsByteRange::from_usize(0, 12)
     );
 
-    let buffer_id = eval.buffers.current_buffer_id().expect("current buffer");
-    eval.buffers
+    let buffer_id = eval
+        .edit
+        .buffers
+        .current_buffer_id()
+        .expect("current buffer");
+    eval.edit
+        .buffers
         .narrow_buffer_to_emacs_byte_range(buffer_id, EmacsByteRange::from_usize(1, 11))
         .expect("narrow to the JSON object");
 
@@ -205,7 +211,7 @@ fn a_new_restriction_moves_the_parser_window_and_forces_a_reparse() {
         br##"{"key": 1}"##
     );
     assert_eq!(
-        entry.tree.as_ref().expect("a parsed tree").visible(),
+        entry.tree().expect("a parsed tree").visible(),
         EmacsByteRange::from_usize(1, 11),
         "the tree's window follows the buffer restriction"
     );
@@ -219,10 +225,15 @@ fn character_edit_in_narrowed_buffer_uses_visible_relative_coordinates() {
 x{"key": 1}y
 hidden"##,
     );
-    let buffer_id = eval.buffers.current_buffer_id().expect("current buffer");
+    let buffer_id = eval
+        .edit
+        .buffers
+        .current_buffer_id()
+        .expect("current buffer");
     // Restrict parser input to the JSON object, whose first byte is not the
     // first byte of the backing buffer.
-    eval.buffers
+    eval.edit
+        .buffers
         .narrow_buffer_to_emacs_byte_range(buffer_id, EmacsByteRange::from_usize(8, 18))
         .expect("narrow to the JSON object");
     builtin_treesit_parser_root_node(&mut eval, vec![parser]).expect("initial narrowed parse");
@@ -237,7 +248,7 @@ hidden"##,
         eval.treesit
             .parser(parser_id)
             .expect("parser entry")
-            .freshness,
+            .freshness(),
         ParserFreshness::ReparsePending(_)
     ));
     let root = builtin_treesit_parser_root_node(&mut eval, vec![parser])
@@ -271,17 +282,23 @@ fn an_edit_inside_a_temporary_narrowing_keeps_the_tree_and_its_changed_region_sm
     let (mut eval, parser) = eval_with_json_parser(r##"{"a": 1, "b": 2, "c": 3}"##);
     builtin_treesit_parser_root_node(&mut eval, vec![parser]).expect("initial whole-buffer parse");
 
-    let buffer_id = eval.buffers.current_buffer_id().expect("current buffer");
+    let buffer_id = eval
+        .edit
+        .buffers
+        .current_buffer_id()
+        .expect("current buffer");
     // Bytes 9..15 are `"b": 2`, the way `comment-with-narrowing` restricts the
     // buffer to exactly the region a commenting command is about to edit.
-    eval.buffers
+    eval.edit
+        .buffers
         .narrow_buffer_to_emacs_byte_range(buffer_id, EmacsByteRange::from_usize(9, 15))
         .expect("narrow to the middle pair");
     neovm_edit::emacs_core::buffer::builtin_goto_char(&mut eval, vec![Value::fixnum(16)])
         .expect("move to the end of the narrowed region");
     neovm_edit::emacs_core::buffer::builtin_insert(&mut eval, vec![Value::string("0")])
         .expect("insert inside the narrowing");
-    eval.buffers
+    eval.edit
+        .buffers
         .current_buffer_mut()
         .expect("current buffer")
         .widen();
@@ -299,7 +316,7 @@ fn an_edit_inside_a_temporary_narrowing_keeps_the_tree_and_its_changed_region_sm
         br##"{"a": 1, "b": 20, "c": 3}"##
     );
     assert_eq!(
-        entry.tree.as_ref().expect("a surviving tree").visible(),
+        entry.tree().expect("a surviving tree").visible(),
         EmacsByteRange::from_usize(0, 25),
         "the tree survived the narrowing and its window followed the widening"
     );

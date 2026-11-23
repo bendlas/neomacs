@@ -36,9 +36,33 @@ pub(crate) use era::WorldProofEraExt;
 #[cfg(test)]
 pub(crate) use era::WorldProofEraFinishFailure;
 pub(crate) use era::prepare_keeper_backing;
+mod era_world_loan;
 mod function_write_hooks;
 mod green_owner;
+mod heap_transfer_adapter;
+pub(crate) use heap_transfer_adapter::PreparedHeapTransferProductionEra;
+#[cfg(test)]
+pub(crate) use heap_transfer_adapter::recover_transferred_source;
+#[cfg(test)]
+#[path = "world/tests/heap_transfer.rs"]
+mod heap_transfer_tests;
+/// Production safepoint polls. Dormant until the E4 engine slice calls them.
+pub(crate) mod poll;
+/// #7712 gate surface. cfg(test) only, beside the symbol fixture. Not on the
+/// test-support re-export, so another crate's tests cannot call it.
+#[cfg(test)]
+#[path = "world/tests/serial_gate.rs"]
+pub(crate) mod serial_gate;
+/// Product retarget of the E2 thread doubles onto the #7712 names.
+#[cfg(test)]
+#[path = "world/tests/serial_gate_retarget.rs"]
+mod serial_gate_retarget;
+/// Second-thread product cases. The ticket stays on the keeper.
+#[cfg(test)]
+#[path = "world/tests/serial_gate_threads.rs"]
+mod serial_gate_threads;
 mod slot;
+mod source_entry;
 // Crate-visible so the public test-support re-export in eval/mod.rs can name
 // the driver class directly. This stays crate-internal; the struct itself is
 // public only in the test-support cfg arm.
@@ -89,6 +113,16 @@ struct World {
     /// The OS thread holding the World's Baton, in a Green World
     /// (`green_owner`'s safety argument; checked in debug builds).
     baton_holder: Cell<Option<std::thread::ThreadId>>,
+    /// The cut-4 flip's one activation authority. Minted with the World
+    /// allocation, taken once by the main owner's hosted activation, and kept
+    /// off every builtin path by its visibility.
+    activation_authority: Cell<Option<super::activation::ActivationAuthority>>,
+    /// Set once by the main owner's hosted cold activation. A worker owner
+    /// reads it to choose the routed host arm for a host-affine primitive:
+    /// without it an unhosted Green session must keep the serial TLS-cache
+    /// path. Written and read under the Baton; never cleared (there is no
+    /// host detach, and a rolled-back session is still hosted).
+    hosted_session: Cell<bool>,
 }
 
 impl Drop for World {
@@ -121,9 +155,50 @@ pub(crate) struct WorldLease(Arc<World>);
 static_assertions::assert_not_impl_any!(WorldLease: Send, Sync, Clone);
 static_assertions::assert_eq_size!(WorldLease, Arc<World>);
 
+impl WorldLease {
+    /// Take the session's one activation authority. The first call returns
+    /// `Some`; every later call returns `None`. Visibility stops at
+    /// `emacs_core::eval`, so a builtin module cannot name this accessor.
+    pub(in crate::emacs_core::eval) fn take_activation_authority(
+        &self,
+    ) -> Option<super::activation::ActivationAuthority> {
+        self.0.activation_authority.take()
+    }
+
+    /// Mark this World's hosted Green session. Only the main owner's cold
+    /// activation writes it, before it takes the authority; a re-attach after
+    /// the authority is consumed still marks the session hosted.
+    pub(in crate::emacs_core::eval) fn mark_hosted_session(&self) {
+        self.0.hosted_session.set(true);
+    }
+
+    /// Whether the main owner's cold activation marked this World hosted.
+    pub(in crate::emacs_core::eval) fn hosted_session(&self) -> bool {
+        self.0.hosted_session.get()
+    }
+}
+
 #[cfg(test)]
+mod activation_slot {
+    use super::activation::ActivationAuthority;
+
+    /// The activation slot is one byte: the authority is a ZST and `Option`
+    /// carries only the discriminant. Context layout is unaffected because
+    /// the slot lives inside the World allocation, not in Context.
+    #[test]
+    fn activation_authority_slot_is_one_byte() {
+        assert_eq!(std::mem::size_of::<ActivationAuthority>(), 0);
+        assert_eq!(std::mem::size_of::<Option<ActivationAuthority>>(), 1);
+        assert!(std::mem::size_of::<super::World>() > 0);
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
 impl Context {
     /// Observe allocation lifetime without extending it or exposing World data.
+    /// Widening-hub read view (#1871): the re-homed tests hold the probe and
+    /// ask whether the World is still alive; the World and lease stay private.
+    #[cfg_attr(any(test, feature = "test-support"), visibility::make(pub))]
     pub(crate) fn world_lifetime_probe_for_test(&self) -> impl Fn() -> bool + use<> {
         let world = Arc::downgrade(&self.obarray.lease.0);
         move || world.upgrade().is_some()
@@ -203,6 +278,17 @@ impl<T> DerefMut for WorldView<T> {
         // SAFETY: this unique view is exclusively borrowed. World exposes no
         // independent manager accessor and no safe second-view constructor.
         unsafe { self.ptr.as_mut() }
+    }
+}
+
+impl<T> WorldView<T> {
+    /// Provenance root for a pointer held across later borrows of this view.
+    ///
+    /// A pointer taken from `&mut *view` is a child tag. The next reborrow of
+    /// the view invalidates it. [`Self::heap_root`] is this root for the heap.
+    #[inline(always)]
+    pub(crate) fn provenance_root(&self) -> NonNull<T> {
+        self.ptr
     }
 }
 impl WorldView<neovm_value::tagged::gc::TaggedHeap> {
@@ -922,12 +1008,12 @@ macro_rules! obarray_method_proxies {
 
 obarray_method_proxies! {
     data; public_access;
-    pub fn intern(name: &str) -> String;
-    pub fn intern_lisp_string(name: &LispString) -> SymId;
-    pub fn intern_lisp_value(name_value: neovm_value::tagged::value::TaggedValue) -> SymId;
+    pub fn intern_member(name: &str) -> SymId;
+    pub fn intern_member_lisp_string(name: &LispString) -> SymId;
+    pub fn intern_member_lisp_value(name_value: neovm_value::tagged::value::TaggedValue) -> SymId;
     pub fn ensure_interned_global_id(id: SymId);
     #[doc(hidden)]
-    pub fn materialize_read_symbols(value: Value);
+    pub fn intern_member_symbols_in(value: Value);
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_symbol_value(name: &str, value: Value);
     pub fn seed_value(name: &str, value: Value);
@@ -956,23 +1042,20 @@ obarray_method_proxies! {
             current_buffer_local_flags: u64,
             buffer_defaults: Option<&[Value]>,
         ) -> Option<Value>;
-    #[cfg(test)]
-    pub fn set_internal(id: SymId, value: Value);
     pub fn for_each_value_cell_mut(f: impl FnMut(&mut Value));
-    // Audited closed operation, test-support surface: core tests unbind a
-    // fixture variable through this adapter method instead of a mutable deref.
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn makunbound(name: &str);
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn makunbound_id(id: SymId);
     pub fn makunbound_canonical_by_name(access: CanonicalAccess,
             name: &str,
         );
     pub fn makunbound_canonical(access: CanonicalAccess, id: SymId);
+    // Macro-input declaration: obarray_method_proxies! emits the audited
+    // ObarrayView/ObarrayWriteAccess proxies from this list; the proxies are
+    // called from Context::store_variable (variable_access.rs). Deleting the
+    // line removes them (E0596), so the lint's `never used` is about the
+    // declaration, not the routed operation.
+    #[allow(dead_code)]
     pub(crate) fn set_canonical_value_routed(id: SymId,
             value: Value,
         ) -> neovm_value::symbol::CanonicalWrite;
-    pub(crate) fn makunbound_canonical_routed(id: SymId) -> neovm_value::symbol::CanonicalWrite;
     pub fn put_property(name: &str, prop: &str, value: Value) -> Result<(), Flow>;
     pub fn put_property_id(symbol: SymId,
             prop: SymId,
@@ -1052,8 +1135,6 @@ obarray_method_proxies! {
     pub fn unintern_name(name: &str) -> bool;
     pub fn unintern_lisp_string(name: &LispString) -> bool;
     pub fn unintern_id(id: SymId) -> bool;
-    #[cfg(test)]
-    pub(crate) fn set_function_epoch_for_test(epoch: u64);
 }
 
 obarray_method_proxies! {
@@ -1292,6 +1373,14 @@ impl WorldStorageBuilder {
             threading: Cell::new(super::admission::ThreadingMode::from_env()),
             green: Default::default(),
             baton_holder: Cell::new(None),
+            // SAFETY: this is the World factory, the mint's only caller. The
+            // value stays in the private slot and is taken only by the
+            // eval-scoped activation path; no builtin can name the mint or
+            // the take.
+            activation_authority: Cell::new(Some(unsafe {
+                super::activation::ActivationAuthority::mint()
+            })),
+            hosted_session: Cell::new(false),
         }));
         // Reinstall the upstream TLS slot from the finalized heap's root
         // before any allocation-capable Context setup resumes. The root (not
@@ -1418,6 +1507,30 @@ impl Context {
         self.obarray.lease.0.threading.get()
     }
 
+    /// Take the World's one activation authority through this Context's
+    /// lease. `pub(in ...eval)` keeps every builtin module out.
+    pub(in crate::emacs_core::eval) fn take_activation_authority(
+        &self,
+    ) -> Option<super::activation::ActivationAuthority> {
+        self.obarray.lease.take_activation_authority()
+    }
+
+    /// Whether this World has a hosted Green session: main's cold activation
+    /// marked it before installing the Local selection arm. Read by the
+    /// owner selector to route a host-affine worker call; false for Sim,
+    /// unhosted Green and every batch session.
+    #[inline]
+    pub(crate) fn in_hosted_green_session(&self) -> bool {
+        self.obarray.lease.hosted_session()
+    }
+
+    /// Mark the session hosted. Only the main owner's cold activation calls
+    /// this (`activation_owner.rs`).
+    #[cold]
+    pub(in crate::emacs_core::eval) fn mark_hosted_session(&self) {
+        self.obarray.lease.mark_hosted_session()
+    }
+
     /// Fix the World's threading mode. Only construction calls this, before
     /// any Lisp runs (`Context::new_with_threading`).
     #[cold]
@@ -1540,6 +1653,10 @@ impl Context {
     }
 
     /// How many projections this World's table has issued.
+    ///
+    /// Copy count. The projection table stays inside the World.
+    #[cfg(any(test, feature = "test-support"))]
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
     pub(crate) fn thread_projection_count_for_test(&self) -> usize {
         self.obarray.lease.0.thread_projections.borrow().len()
     }

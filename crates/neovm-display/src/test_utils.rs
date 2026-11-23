@@ -52,6 +52,7 @@ pub mod window_cmds_host {
         pub fullscreen_changes: Rc<RefCell<Vec<(crate::window::FrameId, FrameFullscreen)>>>,
         pub visibility_changes:
             Rc<RefCell<Vec<(crate::window::FrameId, crate::window::FrameVisibility)>>>,
+        pub focus_requests: Rc<RefCell<Vec<(crate::window::FrameId, bool)>>>,
         pub geometry_hints:
             Rc<RefCell<Vec<(crate::window::FrameId, crate::window::GuiFrameGeometryHints)>>>,
         pub primary_size: Option<GuiFrameHostSize>,
@@ -139,6 +140,17 @@ pub mod window_cmds_host {
             &mut self,
             _redirects: Vec<(crate::window::FrameId, Option<crate::window::FrameId>)>,
         ) -> Result<(), String> {
+            if self.fail_focus_sync.get() {
+                return Err("focus channel closed".into());
+            }
+            Ok(())
+        }
+        fn focus_gui_frame(
+            &mut self,
+            frame: crate::window::FrameId,
+            no_activate: bool,
+        ) -> Result<(), String> {
+            self.focus_requests.borrow_mut().push((frame, no_activate));
             if self.fail_focus_sync.get() {
                 return Err("focus channel closed".into());
             }
@@ -324,7 +336,7 @@ mod unit_runtime {
         LifecycleHooks, TerminalHooks, WindowTreeHooks, WorldStateHooks, XfacesHooks,
     };
     use neovm_eval::emacs_core::eval::perf::PerfHooks;
-    use neovm_eval::emacs_core::eval::process_hooks::{MainWaitHooks, ProcessHooks, SelectHooks};
+    use neovm_eval::emacs_core::eval::process_hooks::ProcessHooks;
     use neovm_eval::emacs_core::subr::{NativeFn, SubrArity, SubrSpec};
     use neovm_eval::test_utils::CanonicalEvalStep;
     use neovm_value::display_vocab::FrameId;
@@ -690,10 +702,13 @@ mod unit_runtime {
         // plan's arity only if it proves the plan against the COMPILED H3
         // stand-in table, so the T6 equality cannot hold by construction:
         //   1. every host-active row's plan (min, max) equals its compiled
-        //      entry's (min, max), and a host-inactive row is not compiled;
+        //      entry's (min, max). A host-inactive row is not compiled, except
+        //      eval-owned feature classes (sqlite, xwidgets, vm-profile):
+        //      those stand-ins are always compiled and excused below;
         //   2. every compiled entry is accounted for EXACTLY ONCE: an upper
         //      entry by its one upper_segment registration, a display entry
-        //      by the one REAL display row its segment registers below.
+        //      by the one REAL display row its segment registers below, or an
+        //      always-compiled inactive stand-in by that excuse.
         // The display rows remain in the checked-in snapshot table (the
         // split made them REAL, not absent), so the ledger is a partition,
         // not "upper rows only".
@@ -707,6 +722,10 @@ mod unit_runtime {
         }
         let mut consumed = vec![false; UPPER_SUBRS.len()];
         let mut display_owned = vec![false; UPPER_SUBRS.len()];
+        // Sqlite, xwidgets, and vm-profile stand-ins are compiled in every
+        // build. HostCfgClass::is_active decides whether this runtime
+        // registers them; an inactive one is excused, not a missing cfg.
+        let mut excused = vec![false; UPPER_SUBRS.len()];
         // Account every display row against the compiled table before the
         // ordered walk: present iff host-active, arity equal to the plan, and
         // exactly one REAL registration site (its display segment).
@@ -717,24 +736,35 @@ mod unit_runtime {
             for row in &names[step.first - 1..step.first - 1 + step.count] {
                 match compiled.get(row.name) {
                     Some(&index) => {
-                        let (_, min, max, _) = UPPER_SUBRS[index];
-                        assert!(
-                            cfg_active(row.cfg),
-                            "host-inactive display row {:?} is compiled",
-                            row.name
-                        );
-                        assert_eq!(
-                            (min, max),
-                            (row.min, row.max),
-                            "plan/compiled arity mismatch for display row {:?}",
-                            row.name
-                        );
-                        assert!(
-                            !consumed[index] && !display_owned[index],
-                            "compiled stand-in {:?} accounted twice",
-                            row.name
-                        );
-                        display_owned[index] = true;
+                        if !cfg_active(row.cfg) {
+                            let class = neovm_eval::host_cfg::HostCfgClass::from_label(row.cfg)
+                                .expect("cfg_active accepted this label");
+                            assert!(
+                                class.standin_ignores_feature_cfg(),
+                                "host-inactive display row {:?} is compiled",
+                                row.name
+                            );
+                            assert!(
+                                !consumed[index] && !display_owned[index] && !excused[index],
+                                "compiled stand-in {:?} accounted twice",
+                                row.name
+                            );
+                            excused[index] = true;
+                        } else {
+                            let (_, min, max, _) = UPPER_SUBRS[index];
+                            assert_eq!(
+                                (min, max),
+                                (row.min, row.max),
+                                "plan/compiled arity mismatch for display row {:?}",
+                                row.name
+                            );
+                            assert!(
+                                !consumed[index] && !display_owned[index] && !excused[index],
+                                "compiled stand-in {:?} accounted twice",
+                                row.name
+                            );
+                            display_owned[index] = true;
+                        }
                     }
                     None => assert!(
                         !cfg_active(row.cfg),
@@ -950,11 +980,21 @@ mod unit_runtime {
                 CanonicalStepKind::UpperSegment => {
                     for row in &names[step.first - 1..step.first - 1 + step.count] {
                         if !cfg_active(row.cfg) {
-                            assert!(
-                                compiled.get(row.name).is_none(),
-                                "host-inactive upper row {:?} is compiled",
-                                row.name
-                            );
+                            if let Some(&index) = compiled.get(row.name) {
+                                let class = neovm_eval::host_cfg::HostCfgClass::from_label(row.cfg)
+                                    .expect("cfg_active accepted this label");
+                                assert!(
+                                    class.standin_ignores_feature_cfg(),
+                                    "host-inactive upper row {:?} is compiled",
+                                    row.name
+                                );
+                                assert!(
+                                    !consumed[index] && !display_owned[index] && !excused[index],
+                                    "compiled stand-in {:?} accounted twice",
+                                    row.name
+                                );
+                                excused[index] = true;
+                            }
                             continue;
                         }
                         let &index = compiled.get(row.name).unwrap_or_else(|| {
@@ -971,7 +1011,7 @@ mod unit_runtime {
                             row.name
                         );
                         assert!(
-                            !consumed[index] && !display_owned[index],
+                            !consumed[index] && !display_owned[index] && !excused[index],
                             "compiled stand-in {:?} consumed twice",
                             row.name
                         );
@@ -1019,20 +1059,20 @@ mod unit_runtime {
             "the plan's display ids disagree with the exhaustive DisplayStep ids"
         );
         for (index, entry) in UPPER_SUBRS.iter().enumerate() {
-            assert!(
-                consumed[index] || display_owned[index],
-                "compiled stand-in {:?} was never accounted for",
-                entry.0
-            );
-            assert!(
-                !(consumed[index] && display_owned[index]),
-                "compiled stand-in {:?} is both consumed and display-owned",
+            let accounted = [consumed[index], display_owned[index], excused[index]]
+                .into_iter()
+                .filter(|flag| *flag)
+                .count();
+            assert_eq!(
+                accounted, 1,
+                "compiled stand-in {:?} was not accounted for exactly once",
                 entry.0
             );
         }
         assert_eq!(
             consumed.iter().filter(|flag| **flag).count()
-                + display_owned.iter().filter(|flag| **flag).count(),
+                + display_owned.iter().filter(|flag| **flag).count()
+                + excused.iter().filter(|flag| **flag).count(),
             UPPER_SUBRS.len(),
             "compiled upper table must be accounted for exactly once"
         );
@@ -1074,20 +1114,6 @@ mod unit_runtime {
 
     fn live_terminal_ids_in_keyboard_poll_order() -> Vec<u64> {
         crate::emacs_core::terminal::pure::live_terminal_ids_in_keyboard_poll_order()
-    }
-
-    fn char_property_window_lookup(
-        frames: Option<&neovm_eval::emacs_core::eval::data::window_state::FrameManager>,
-        window: neovm_edit::emacs_core::display_metrics::WindowId,
-    ) -> neovm_edit::emacs_core::textprop::WindowBufferLookup {
-        match frames {
-            Some(frames) => {
-                neovm_eval::emacs_core::eval::data::window_state::char_property_window_buffer(
-                    frames, window,
-                )
-            }
-            None => neovm_edit::emacs_core::textprop::WindowBufferLookup::NotAvailable,
-        }
     }
 
     fn apply_mini_window_resize(
@@ -1137,11 +1163,15 @@ mod unit_runtime {
     // Display-owned lifecycle groups are REAL (D1). The system/core groups
     // (dynamic-module, sqlite/dbusbind/timefns World state, fileio, the command
     // seams and the two system resets) stay the signed absent-layer bodies.
+    #[cfg(debug_assertions)]
+    const DYNAMIC_MODULE_FINGERPRINT: Option<fn(&mut u64)> = Some(s::dynamic_module_fingerprint);
+    #[cfg(not(debug_assertions))]
+    const DYNAMIC_MODULE_FINGERPRINT: Option<fn(&mut u64)> = None;
+
     static LIFECYCLE: LifecycleHooks = LifecycleHooks::new(
         DynamicModuleHooks::new(
             s::dynamic_module_reset,
-            Some(s::dynamic_module_fingerprint),
-            s::dynamic_module_panic_message,
+            DYNAMIC_MODULE_FINGERPRINT,
             s::dynamic_module_load_module,
             s::dynamic_module_apply_module_function,
             s::dynamic_module_module_call_active,
@@ -1187,9 +1217,9 @@ mod unit_runtime {
         FileIoHooks::new(
             s::fileio_expand_file_name_entry,
             s::fileio_dispatch_file_handler,
-            s::fileio_resolve_filename,
             s::fileio_lock_file,
             s::fileio_unlock_file,
+            s::fileio_unlink_file_path,
         ),
         TerminalHooks::new(
             crate::emacs_core::terminal::pure::terminal_handle_value,
@@ -1207,6 +1237,7 @@ mod unit_runtime {
             crate::emacs_core::terminal::pure::current_terminal_registry_handle,
             crate::emacs_core::terminal::pure::install_terminal_registry_handle,
             crate::emacs_core::terminal::pure::install_owner_terminal_registry_handle,
+            Some(crate::emacs_core::terminal::pure::detach_terminal_registry),
         ),
         FontsetHooks::new(
             crate::emacs_core::fontset::fontset_alias_alist_startup_value,
@@ -1222,17 +1253,18 @@ mod unit_runtime {
             s::command_unwind_minibuffer_session,
             s::command_unwind_minibuffer_buffer,
             s::command_get_char_property,
-            s::command_try_completion,
-            s::command_all_completions,
-            s::command_test_completion,
+            // The real completion seam, the same functions eval's unit table
+            // and production publish -- display's unit runtime must not go
+            // through a refusal stand-in for a path it can evaluate.
+            neovm_eval::emacs_core::eval::data::minibuffer_entry::builtin_try_completion,
+            neovm_eval::emacs_core::eval::data::minibuffer_entry::builtin_all_completions,
+            neovm_eval::emacs_core::eval::data::minibuffer_entry::builtin_test_completion,
             s::command_menu_bar_top_level_items,
             s::command_key_binding,
             s::command_where_is_internal,
         ),
         WindowTreeHooks::new(
-            char_property_window_lookup,
             crate::window::window_resize_check,
-            crate::window::window_resize_apply,
             apply_mini_window_resize,
             crate::window::resize_pixelwise_with_buffer_constraints,
             frame_parameter_entry,
@@ -1242,41 +1274,60 @@ mod unit_runtime {
             Some(crate::emacs_core::xfaces::carrier_tls_fingerprint),
             crate::emacs_core::xfaces::current_font_registry_handle,
             crate::emacs_core::xfaces::install_font_registry_handle,
+            Some(crate::emacs_core::xfaces::detach_font_registry),
         ),
         s::timefns_reset,
         s::sqlite_reset,
     );
 
-    static SELECT: SelectHooks = SelectHooks::new(
-        s::select_handle,
-        s::select_notify,
-        s::select_nudge,
-        s::select_control_source,
-        s::select_wait_until,
-        s::select_arm,
-        s::select_wait_registered,
-        s::select_cancel_arm,
-    );
+    /// Exact empty process-table shutdown for the display unit runtime: the
+    /// same body eval's unit runtime installs. Creation is a system-layer
+    /// primitive, so a well-formed unit runtime has no live process; if one
+    /// exists the no-op would hide real teardown and refuses instead.
+    fn display_unit_process_shutdown_noop(
+        ctx: &mut Context,
+    ) -> Result<(), neovm_value::error::Flow> {
+        let live = ctx.processes().live_process_ids();
+        assert!(
+            live.is_empty(),
+            "ABSENT layer: display unit process table is not empty ({live:?}); run this test in core"
+        );
+        Ok(())
+    }
 
-    static MAIN_WAIT: MainWaitHooks =
-        MainWaitHooks::new(s::main_wait_prepare, s::main_wait_wait, s::main_wait_cancel);
+    /// Production's `pending_signals` read: one load of the evaluator's
+    /// `ASYNC_ATTENTION` OsSignal bit. The display unit runtime installs no
+    /// OS-signal source, so the bit stays clear in product use; a test that
+    /// raises it controls the same word production reads.
+    fn display_unit_os_signal_pending() -> bool {
+        neovm_eval::emacs_core::eval::ASYNC_ATTENTION
+            .is_raised(neovm_eval::emacs_core::eval::AsyncSource::OsSignal)
+    }
+
+    /// The exact empty fold of production's `process_pending_signals` for a
+    /// runtime with no signal source: clear the pending flag first, then no
+    /// delivery can exist.
+    fn display_unit_drain_pending_os_signals(
+        _ctx: &mut Context,
+    ) -> Result<(), neovm_value::error::Flow> {
+        neovm_eval::emacs_core::eval::ASYNC_ATTENTION
+            .take(neovm_eval::emacs_core::eval::AsyncSource::OsSignal);
+        Ok(())
+    }
 
     static PROCESS: ProcessHooks = ProcessHooks::new(
-        s::process_unlink,
-        s::process_delete,
+        display_unit_process_shutdown_noop,
         s::process_open_channel,
         s::process_print_handle,
         s::process_wait_notifier,
         s::process_terminate_and_defer_reaping,
-        SELECT,
-        MAIN_WAIT,
     );
 
     static INPUT: InputHooks = InputHooks::new(
         s::input_interrupt_for_input_event_if_requested,
-        s::input_os_signal_pending,
+        display_unit_os_signal_pending,
         s::input_take_termination_signal,
-        s::input_drain_pending_os_signals,
+        display_unit_drain_pending_os_signals,
         SignalWakeSource::SelfPipe {
             read_fd: s::input_signal_wake_pipe_read_fd,
             drain: s::input_drain_signal_wake_pipe,
@@ -1287,14 +1338,49 @@ mod unit_runtime {
         CallInteractivelyHooks::new(s::call_interactively_resolve);
 
     static CASE_TABLES: CaseTableHooks = CaseTableHooks::new(
-        s::case_tables_canon,
-        s::case_tables_upcase,
-        s::case_tables_sync,
-        s::case_tables_standard,
-        s::case_tables_override_for_current_buffer,
+        // The real adapter, exactly as eval's unit table installs it; the
+        // refusal stand-ins are gone (they were never a product behaviour).
+        neovm_eval::emacs_core::eval::case_table_adapter::current_case_canon_table,
+        neovm_eval::emacs_core::eval::case_table_adapter::current_case_upcase_table,
+        neovm_eval::emacs_core::eval::case_table_adapter::sync_current_buffer_case_table_state,
+        neovm_eval::emacs_core::eval::case_table_adapter::standard_case_table_for_admission,
+        neovm_eval::emacs_core::eval::case_table_adapter::case_table_override_for_current_buffer,
     );
 
     static BUFFER_KILL: BufferKillHooks = BufferKillHooks::new(s::buffer_kill_before);
+
+    /// Documented no-op auto-save body for the display unit runtime.
+    ///
+    /// The no-op is exact only while the runtime has no auto-save candidate
+    /// buffer: a buffer whose `buffer-auto-save-file-name` is a string and
+    /// which was modified since its last auto-save, mirroring
+    /// `Fdo_auto_save`'s candidate test. The premise is asserted; production
+    /// installs the real system body.
+    fn display_auto_save_candidate_exists(ctx: &neovm_eval::emacs_core::eval::Context) -> bool {
+        ctx.edit.buffers.buffer_list().into_iter().any(|id| {
+            let Some(buffer) = ctx.edit.buffers.get(id) else {
+                return false;
+            };
+            buffer.auto_save_file_name_value().is_string()
+                && buffer.base_buffer().is_none()
+                && buffer.autosave_modified_tick() < buffer.modified_tick()
+        })
+    }
+
+    fn unit_auto_save_noop(
+        ctx: &mut neovm_eval::emacs_core::eval::Context,
+        _no_message: Value,
+        _current: Value,
+    ) -> EvalResult {
+        assert!(
+            !display_auto_save_candidate_exists(ctx),
+            "ABSENT layer: do-auto-save has a candidate buffer in the display unit runtime; run this test in core"
+        );
+        Ok(Value::NIL)
+    }
+
+    static AUTO_SAVE: neovm_eval::emacs_core::eval::auto_save_hooks::AutoSaveHooks =
+        neovm_eval::emacs_core::eval::auto_save_hooks::AutoSaveHooks::new(unit_auto_save_noop);
 
     static KMACRO: KmacroHooks = KmacroHooks::new(
         s::kmacro_start,
@@ -1304,8 +1390,13 @@ mod unit_runtime {
         s::kmacro_store_event,
     );
 
+    #[cfg(debug_assertions)]
+    const PERF_CARRIER_FINGERPRINT: Option<fn(&mut u64)> = Some(s::perf_fingerprint);
+    #[cfg(not(debug_assertions))]
+    const PERF_CARRIER_FINGERPRINT: Option<fn(&mut u64)> = None;
+
     static PERF: PerfHooks =
-        PerfHooks::new(s::perf_record, s::perf_reset, Some(s::perf_fingerprint));
+        PerfHooks::new(s::perf_record, s::perf_reset, PERF_CARRIER_FINGERPRINT);
 
     static WAIT: WaitServiceHooks = WaitServiceHooks {
         service_input_pending_with_timers: s::wait_service_input_pending_with_timers,
@@ -1313,6 +1404,7 @@ mod unit_runtime {
         service_timers_without_redisplay: s::wait_service_timers_without_redisplay,
         wait_for_command_input_with_idle_policy: s::wait_for_command_input_with_idle_policy,
         wait_for_resize_ack_until: s::wait_for_resize_ack_until,
+        wait_for_duration_until_timer_deadline: s::wait_for_duration_until_timer_deadline,
     };
 
     static TIMER: TimerServiceHooks = TimerServiceHooks {
@@ -1354,6 +1446,7 @@ mod unit_runtime {
                 &CALL_INTERACTIVELY,
                 &CASE_TABLES,
                 &BUFFER_KILL,
+                &AUTO_SAVE,
                 &KMACRO,
                 crate::emacs_core::xdisp::canonical_display_query_hooks(),
                 false,
@@ -2597,7 +2690,7 @@ pub mod mode_line_dynamic_symbols_test_upper_layer_helpers {
     use neovm_eval::emacs_core::eval::Context;
     use neovm_value::heap_types::{GnuDeclaredCharacterCount, LispString};
     use neovm_value::intern::{
-        intern_call_names, intern_uninterned, reset_intern_calls, restore_runtime_interner,
+        intern_call_names, make_uninterned_symbol, reset_intern_calls, restore_runtime_interner,
         unintern_canonical_id,
     };
     pub(crate) fn context(

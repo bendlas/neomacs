@@ -1,12 +1,9 @@
 //! Cold case-table read/sync table (stage-4 W4/E12).
 //!
-//! The case-table authority stays in the core command layer
-//! (`commands/casetab_entries`): it binds the raw obarray legacy write, the
-//! green standard-table setter, the cached standard table and the tagged-heap
-//! identity (stage-3b R0/T5). The evaluator's per-operation search and string
-//! paths read the current canon/upcase tables and sync the current buffer's
-//! table through this one cold PC2 table, installed by core at
-//! `Context::new_inner` and `Context::from_dump`.
+//! The production adapter is `case_table_adapter` (one copy). This module is
+//! only the cold hook table: search, string, and sync paths call the installed
+//! hooks, and core publishes that table at `Context::new_inner` and
+//! `Context::from_dump`. The text engine stays in `neovm-text`.
 //!
 //! Frequency (E4 proof — every slot is read once per case-sensitive operation
 //! at a hoisted call site, never inside a per-char matcher loop):
@@ -27,9 +24,9 @@ use neovm_value::{HookInstallError, HookInstallStatus};
 use std::sync::OnceLock;
 
 /// Read the current buffer's canonical (or upcase) derived case table.
-pub type CaseTableRead = fn(&mut Context) -> Result<Value, Flow>;
+pub(crate) type CaseTableRead = fn(&mut Context) -> Result<Value, Flow>;
 /// Re-derive/validate the current buffer's case table after a buffer switch.
-pub type CaseTableSync = fn(&mut Context) -> Result<(), Flow>;
+pub(crate) type CaseTableSync = fn(&mut Context) -> Result<(), Flow>;
 
 /// The four cold bodies eval calls per case-sensitive operation.
 ///
@@ -90,7 +87,7 @@ impl CaseTableHooks {
     }
 
     /// The current buffer's case-table override, for casefiddle/string ops.
-    pub fn override_for_current_buffer(
+    pub(crate) fn override_for_current_buffer(
         &self,
     ) -> fn(&mut Context) -> Result<neovm_text::emacs_core::casetab::CaseTableOverride, Flow> {
         self.override_for_current_buffer
@@ -116,7 +113,7 @@ pub(crate) fn install_case_table_hooks(
 }
 
 /// The installed table, if core has run one of the two pinned install seams.
-pub fn case_table_hooks() -> Option<&'static CaseTableHooks> {
+pub(crate) fn case_table_hooks() -> Option<&'static CaseTableHooks> {
     CASE_TABLE_HOOKS.get()
 }
 
@@ -147,7 +144,7 @@ pub fn sync_current_buffer_case_table_state(ctx: &mut Context) -> Result<(), Flo
 }
 
 /// Install/return the standard case table for admission.
-pub fn standard_case_table(ctx: &mut Context) -> Result<Value, Flow> {
+pub(crate) fn standard_case_table(ctx: &mut Context) -> Result<Value, Flow> {
     (hooks_or_refusal()?.standard())(ctx)
 }
 

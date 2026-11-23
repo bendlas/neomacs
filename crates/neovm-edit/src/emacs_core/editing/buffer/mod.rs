@@ -269,9 +269,29 @@ pub fn builtin_get_buffer_create<H: EditHost>(host: &mut H, args: Vec<Value>) ->
 /// (make-indirect-buffer BASE-BUFFER NAME &optional CLONE INHIBIT-BUFFER-HOOKS) → buffer
 #[doc(hidden)]
 pub fn builtin_make_indirect_buffer<H: EditHost>(host: &mut H, args: Vec<Value>) -> EvalResult {
+    expect_args_range("make-indirect-buffer", &args, 2, 4)?;
+    // GNU buffer.c validates NAME's type and uniqueness before BASE.
+    let name = expect_string_lossy(&args[1])?;
+    let duplicate_name = {
+        let (edit, _) = host.edit_and_vars();
+        edit.buffers.find_buffer_by_name(&name).is_some()
+    };
+    if duplicate_name {
+        // GNU's error("...%s...", SDATA(name)) uses doprnt's strnlen;
+        // only the display argument stops at NUL, not the lookup above.
+        let display_name = name
+            .split_once('\0')
+            .map_or(name.as_str(), |(prefix, _)| prefix);
+        return Err(
+            host.signal_c_error(neovm_value::errors::CErrorMessage::with_string_arg(
+                "Buffer name `%s' is in use",
+                display_name,
+            )),
+        );
+    }
     let plan = {
         let (edit, _) = host.edit_and_vars();
-        prepare_make_indirect_buffer_in_manager(&mut edit.buffers, args)?
+        prepare_make_indirect_buffer_in_manager(&mut edit.buffers, args, name)?
     };
     finish_make_indirect_buffer_hooks(host, plan)
 }
@@ -279,9 +299,8 @@ pub fn builtin_make_indirect_buffer<H: EditHost>(host: &mut H, args: Vec<Value>)
 pub(crate) fn prepare_make_indirect_buffer_in_manager(
     buffers: &mut BufferManager,
     args: Vec<Value>,
+    name: String,
 ) -> Result<MakeIndirectBufferPlan, Flow> {
-    expect_args_range("make-indirect-buffer", &args, 2, 4)?;
-
     let base_id = match args[0].kind() {
         ValueKind::Veclike(VecLikeType::Buffer) => {
             let id = args[0].as_buffer_id().unwrap();
@@ -310,20 +329,13 @@ pub(crate) fn prepare_make_indirect_buffer_in_manager(
         }
     };
 
-    let name = expect_string_lossy(&args[1])?;
+    // Unlike the type/duplicate checks, GNU rejects empty NAME after BASE.
     if name.is_empty() {
         return Err(signal(
             "error",
             vec![Value::string("Empty string for buffer name is not allowed")],
         ));
     }
-    if buffers.find_buffer_by_name(&name).is_some() {
-        return Err(signal(
-            "error",
-            vec![Value::string(format!("Buffer name `{name}` is in use"))],
-        ));
-    }
-
     let clone = args.get(2).is_some_and(|value| !value.is_nil());
     let inhibit_buffer_hooks = args.get(3).is_some_and(|value| !value.is_nil());
     let id = buffers
@@ -811,61 +823,106 @@ pub fn builtin_buffer_substring_2<H: EditHost>(
 ) -> EvalResult {
     let args: [Value; 2] = [start, end];
     expect_args("buffer-substring", &args, 2)?;
-    let (current_id, start, end) = {
+    let (start, end, text) = {
         let (edit, _) = host.edit_and_vars();
-        let start = expect_integer_or_marker_in_buffers(&edit.buffers, &args[0])?;
-        let end = expect_integer_or_marker_in_buffers(&edit.buffers, &args[1])?;
-        let current_id = edit
-            .buffers
-            .current_buffer_id()
-            .ok_or_else(|| signal("error", vec![Value::string("No current buffer")]))?;
-        let buf = edit
-            .buffers
-            .get(current_id)
-            .ok_or_else(|| signal("error", vec![Value::string("No current buffer")]))?;
-        let (start, end) = checked_accessible_lisp_range_from_raw(
-            buf,
-            start,
-            end,
-            vec![Value::make_buffer(buf.id), args[0], args[1]],
-        )?;
-        (current_id, start, end)
+        current_buffer_substring_text(&edit.buffers, args)?
     };
-    update_buffer_properties_for_access(host, start, end)?;
-    let (edit, _) = host.edit_and_vars();
-    let buf = edit
-        .buffers
+    finish_fontified_buffer_string(host, start, end, text)
+}
+
+/// The part of `buffer-substring` before access fontification: validate
+/// START and END against the current buffer's accessible region, order
+/// them, and copy the text without properties.
+fn current_buffer_substring_text(
+    buffers: &BufferManager,
+    args: [Value; 2],
+) -> Result<
+    (
+        LispCharPos1,
+        LispCharPos1,
+        neovm_value::heap_types::LispString,
+    ),
+    Flow,
+> {
+    let start = expect_integer_or_marker_in_buffers(buffers, &args[0])?;
+    let end = expect_integer_or_marker_in_buffers(buffers, &args[1])?;
+    let current_id = buffers
+        .current_buffer_id()
+        .ok_or_else(|| signal("error", vec![Value::string("No current buffer")]))?;
+    let buf = buffers
         .get(current_id)
         .ok_or_else(|| signal("error", vec![Value::string("No current buffer")]))?;
+    let (start, end) = checked_accessible_lisp_range_from_raw(
+        buf,
+        start,
+        end,
+        vec![Value::make_buffer(buf.id), args[0], args[1]],
+    )?;
+    let (start, end) = if start <= end {
+        (start, end)
+    } else {
+        (end, start)
+    };
     let byte_range = accessible_lisp_range_to_byte_range(buf, start, end);
-    Ok(buffer_slice_value_range(buf, byte_range))
+    let chars = CharPos0::from_lisp(end).saturating_offset_from(CharPos0::from_lisp(start));
+    let text = buffer_text_lisp_string_with_chars(buf, byte_range, chars);
+    Ok((start, end, text))
 }
 
 #[doc(hidden)]
 pub fn builtin_buffer_string<H: EditHost>(host: &mut H, args: Vec<Value>) -> EvalResult {
     expect_args("buffer-string", &args, 0)?;
-    let (current_id, start, end) = {
+    let (start, end, text) = {
         let (edit, _) = host.edit_and_vars();
         let buf = edit
             .buffers
             .current_buffer()
             .ok_or_else(|| signal("error", vec![Value::string("No current buffer")]))?;
         (
-            buf.id,
             buf.point_min_lisp_char_pos(),
             buf.point_max_lisp_char_pos(),
+            buf.buffer_substring_lisp_string_no_properties_range(buf.accessible_emacs_byte_range()),
         )
     };
+    finish_fontified_buffer_string(host, start, end, text)
+}
+
+/// GNU `make_buffer_string_both` copies bytes before access fontification,
+/// then copies intervals from the post-hook current buffer. Keep the detached
+/// string interval-free across the callback: it owns bytes, not Lisp values
+/// that would need GC roots while arbitrary Lisp executes.
+fn finish_fontified_buffer_string<H: EditHost>(
+    host: &mut H,
+    start: LispCharPos1,
+    end: LispCharPos1,
+    text: neovm_value::heap_types::LispString,
+) -> EvalResult {
     update_buffer_properties_for_access(host, start, end)?;
     let (edit, _) = host.edit_and_vars();
     let buf = edit
         .buffers
-        .get(current_id)
+        .current_buffer()
         .ok_or_else(|| signal("error", vec![Value::string("No current buffer")]))?;
-    Ok(buffer_slice_value_range(
+    // GNU's next-property-change validates START even when no intervals exist.
+    // Its LIMIT does not validate END against narrowing: the eventual interval
+    // copy uses the captured character span in the full buffer.
+    super::textprop::validate_buffer_property_point_char_pos_raw(
         buf,
-        buf.accessible_emacs_byte_range(),
-    ))
+        start.as_i64(),
+        Value::fixnum(start.as_i64()),
+    )?;
+    let byte_range = EmacsByteRange::new(
+        buf.lisp_pos_to_full_buffer_emacs_byte_pos(start),
+        buf.lisp_pos_to_full_buffer_emacs_byte_pos(end),
+    );
+    let value = Value::heap_string(text);
+    if !buf.text_props_is_empty() {
+        let sliced = buf.text_props_slice_emacs_byte_range(byte_range);
+        if !sliced.is_empty() {
+            set_string_text_properties_table_for_value(value, sliced);
+        }
+    }
+    Ok(value)
 }
 
 #[allow(dead_code)] // grandfathered when dead_code lint was enabled; delete or wire up
@@ -1120,11 +1177,15 @@ fn checked_buffer_substring_for_char_region_in_manager(
     }
 
     let byte_range = accessible_lisp_range_to_byte_range(buf, start, end);
-    Ok(buffer_slice_value(
-        buf,
-        byte_range.start().get(),
-        byte_range.end().get(),
-    ))
+    // GNU `make_buffer_string_both' (editfns.c) sizes the string from the
+    // positions it holds; the region's character count is END - START.
+    let (from, to) = if start <= end {
+        (start, end)
+    } else {
+        (end, start)
+    };
+    let chars = CharPos0::from_lisp(to).saturating_offset_from(CharPos0::from_lisp(from));
+    Ok(buffer_slice_value_range_with_chars(buf, byte_range, chars))
 }
 
 fn compare_buffer_substring_strings(
@@ -1196,7 +1257,8 @@ pub fn builtin_buffer_line_statistics(
         .and_then(|id| {
             buffers.get(id).map(|buf| {
                 let mut bytes = Vec::new();
-                buf.copy_emacs_byte_range_to(buf.accessible_emacs_byte_range(), &mut bytes);
+                // GNU Fbuffer_line_statistics scans BUF_BEG..BUF_Z, ignoring narrowing.
+                buf.copy_emacs_byte_range_to(buf.full_emacs_byte_range(), &mut bytes);
                 bytes
             })
         })
@@ -2252,9 +2314,7 @@ pub fn builtin_clear_string(args: Vec<Value>) -> EvalResult {
     expect_args("clear-string", &args, 1)?;
     let _ = expect_lisp_string(&args[0])?;
     if args[0].is_string() {
-        let _ = args[0].with_lisp_string_mut(|lisp_str| {
-            lisp_str.clear_contents_to_unibyte();
-        });
+        let _ = args[0].clear_string_contents();
     }
     Ok(Value::NIL)
 }
@@ -2598,21 +2658,13 @@ pub fn lisp_string_from_buffer_bytes(
     multibyte: bool,
 ) -> neovm_value::heap_types::LispString {
     if multibyte {
+        #[cfg(test)]
+        crate::buffer::buffer::BUFFER_SLICE_RECOUNT_BYTES
+            .fetch_add(bytes.len(), std::sync::atomic::Ordering::Relaxed);
         neovm_value::heap_types::LispString::from_emacs_bytes(bytes)
     } else {
         neovm_value::heap_types::LispString::from_unibyte(bytes)
     }
-}
-
-pub(crate) fn buffer_slice_value(
-    buf: &crate::buffer::Buffer,
-    start_byte: usize,
-    end_byte: usize,
-) -> Value {
-    buffer_slice_value_range(
-        buf,
-        EmacsByteRange::new(EmacsBytePos::new(start_byte), EmacsBytePos::new(end_byte)),
-    )
 }
 
 #[doc(hidden)]
@@ -2620,6 +2672,43 @@ pub fn buffer_slice_value_range(buf: &crate::buffer::Buffer, byte_range: EmacsBy
     let mut bytes = Vec::new();
     buf.copy_emacs_byte_range_to(byte_range, &mut bytes);
     let string = lisp_string_from_buffer_bytes(bytes, buf.get_multibyte());
+    buffer_slice_value_with_text_props(buf, byte_range, string)
+}
+
+/// The text of `byte_range`, which holds `chars` characters, as a Lisp
+/// string without properties.  The caller already knows the count, so the
+/// copied bytes are not walked again to recover it.
+fn buffer_text_lisp_string_with_chars(
+    buf: &crate::buffer::Buffer,
+    byte_range: EmacsByteRange,
+    chars: CharLen,
+) -> neovm_value::heap_types::LispString {
+    // One spare slot keeps the constructor's trailing NUL from reallocating.
+    let mut bytes = Vec::with_capacity(byte_range.len().get() + 1);
+    buf.copy_emacs_byte_range_to(byte_range, &mut bytes);
+    if buf.get_multibyte() {
+        neovm_value::heap_types::LispString::from_emacs_bytes_with_chars(bytes, chars.get())
+    } else {
+        neovm_value::heap_types::LispString::from_unibyte(bytes)
+    }
+}
+
+/// [`buffer_slice_value_range`] for a caller that holds the region's
+/// character count.
+fn buffer_slice_value_range_with_chars(
+    buf: &crate::buffer::Buffer,
+    byte_range: EmacsByteRange,
+    chars: CharLen,
+) -> Value {
+    let string = buffer_text_lisp_string_with_chars(buf, byte_range, chars);
+    buffer_slice_value_with_text_props(buf, byte_range, string)
+}
+
+fn buffer_slice_value_with_text_props(
+    buf: &crate::buffer::Buffer,
+    byte_range: EmacsByteRange,
+    string: neovm_value::heap_types::LispString,
+) -> Value {
     let value = Value::heap_string(string);
     if !buf.text_props_is_empty() {
         let sliced = buf.text_props_slice_emacs_byte_range(byte_range);
@@ -3947,9 +4036,9 @@ pub fn builtin_set_buffer_modified_p<H: EditHost>(host: &mut H, args: Vec<Value>
         // No expansion here: GNU's restore_buffer_modified_p hands
         // BVAR (b, file_truename) to Flock_file / Funlock_file untouched.
         if !was_modified && !args[0].is_nil() {
-            host.lock_file(&filename)?;
+            host.lock_file(filename)?;
         } else if was_modified && args[0].is_nil() {
-            host.unlock_file(&filename)?;
+            host.unlock_file(filename)?;
         }
     }
     {
@@ -3985,9 +4074,9 @@ pub fn builtin_restore_buffer_modified_p<H: EditHost>(
         // No expansion here: GNU's restore_buffer_modified_p hands
         // BVAR (b, file_truename) to Flock_file / Funlock_file untouched.
         if !was_modified && !args[0].is_nil() {
-            host.lock_file(&filename)?;
+            host.lock_file(filename)?;
         } else if was_modified && args[0].is_nil() {
-            host.unlock_file(&filename)?;
+            host.unlock_file(filename)?;
         }
     }
     let (edit, _) = host.edit_and_vars();
@@ -3998,7 +4087,7 @@ pub fn builtin_restore_buffer_modified_p<H: EditHost>(
 
 fn optional_buffer_tick_target_in_manager(
     buffers: &BufferManager,
-    name: &str,
+    name: &'static str,
     args: &[Value],
 ) -> Result<Option<BufferId>, Flow> {
     expect_max_args(name, args, 1)?;
@@ -4749,17 +4838,20 @@ pub(crate) fn builtin_overlay_put_in_buffers(
         && changed
     {
         let _ = buffers.note_overlay_modification(buf_id);
-        let evaporate = args[1].is_bare_symbol_named("evaporate") && val.is_truthy();
-        let is_empty = buffers
-            .get(buf_id)
-            .and_then(|buf| {
-                let start = buf.overlays.overlay_start_emacs_byte_pos(overlay)?;
-                let end = buf.overlays.overlay_end_emacs_byte_pos(overlay)?;
-                Some(start == end)
-            })
-            .unwrap_or(false);
-        if evaporate && is_empty {
-            let _ = buffers.delete_buffer_overlay(buf_id, overlay);
+        // GNU checks the property before resolving endpoints. Most puts do
+        // not concern evaporation and need no extra position queries here.
+        if args[1].is_bare_symbol_named("evaporate") && val.is_truthy() {
+            let is_empty = buffers
+                .get(buf_id)
+                .and_then(|buf| {
+                    let start = buf.overlays.overlay_start_emacs_byte_pos(overlay)?;
+                    let end = buf.overlays.overlay_end_emacs_byte_pos(overlay)?;
+                    Some(start == end)
+                })
+                .unwrap_or(false);
+            if is_empty {
+                let _ = buffers.delete_buffer_overlay(buf_id, overlay);
+            }
         }
     }
     Ok(val)

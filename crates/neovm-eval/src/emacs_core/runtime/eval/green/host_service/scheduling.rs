@@ -11,7 +11,10 @@ use super::transport::{
     DispatchPoll, DispatchTicket, HostClient, HostWaiter, NativeDispatch, NativeOutcome,
     NativeSettlement, Publication, ServiceTransport, TerminalRead, TerminalReceipt,
 };
-use super::{HostRequestKey, HostRootError, PreparedHostCall, RootsRetired, SettledHostCall};
+use super::{
+    CompletionTarget, HostRequestKey, HostRequester, HostRootError, PreparedHostCall, RootsRetired,
+    SettledHostCall,
+};
 use crate::host_effect::contracts::OwnedNativeData;
 use crate::host_effect::native_pending::{NativeAdapterStep, PendingNativeOperation};
 use std::collections::BTreeMap;
@@ -48,7 +51,7 @@ pub(in crate::emacs_core::eval::green) struct ServiceSession {
     owner_continuations: BTreeMap<HostRequestKey, OwnerContinuation>,
     #[cfg(test)]
     driver: FixtureDriver,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     completion: FixtureCompletion,
 }
 
@@ -150,7 +153,7 @@ impl ServiceRuntime {
                 owner_continuations: BTreeMap::new(),
                 #[cfg(test)]
                 driver: FixtureDriver::Unavailable,
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 completion: FixtureCompletion::Unavailable,
             }));
         }
@@ -657,7 +660,12 @@ impl<'receive> MainServiceTurn<'receive> {
     /// The owned path returns a pending native record, never a borrowed scope.
     pub(crate) fn serve_step(
         self,
-        start: impl FnOnce(HostRequestKey, OwnedNativeData) -> NativeAdapterStep<StepKey>,
+        host: Option<&mut (dyn crate::emacs_core::eval::protocol::DisplayHost + 'static)>,
+        start: impl FnOnce(
+            HostRequestKey,
+            OwnedNativeData,
+            Option<&mut (dyn crate::emacs_core::eval::protocol::DisplayHost + 'static)>,
+        ) -> NativeAdapterStep<StepKey>,
     ) -> ServiceStep {
         let Self {
             key,
@@ -674,7 +682,7 @@ impl<'receive> MainServiceTurn<'receive> {
                 slice,
                 ticket,
                 native,
-            } => advance_native_step(baton, slice, ticket, start(key, native)),
+            } => advance_native_step(baton, slice, ticket, start(key, native, host)),
         }
     }
 }
@@ -1039,13 +1047,13 @@ impl NativeWaitHandoff for NativeServiceScope<'_> {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug)]
 pub(in crate::emacs_core::eval::green) struct FixtureGcCompleted {
     pub(in crate::emacs_core::eval::green) worker: std::thread::ThreadId,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 enum FixtureCompletion {
     Unavailable,
     Pending {
@@ -1065,6 +1073,35 @@ pub(in crate::emacs_core::eval::green) enum FixtureDriver {
         driver: super::pump::FixtureSemanticDriver,
         cleanup: super::pump::FixtureCleanupDriver,
     },
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl ServiceRuntime {
+    pub(crate) fn install_fixture_completion(
+        &mut self,
+        sender: std::sync::mpsc::Sender<FixtureGcCompleted>,
+        count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        self.session().completion = FixtureCompletion::Pending { sender, count };
+    }
+
+    /// Called only by the test primitive after a completed exact collection.
+    pub(crate) fn finish_fixture_gc(&mut self) -> Result<(), HostRootError> {
+        let slot = std::mem::replace(&mut self.session().completion, FixtureCompletion::Completed);
+        match slot {
+            FixtureCompletion::Pending { sender, count } => {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                sender
+                    .send(FixtureGcCompleted {
+                        worker: std::thread::current().id(),
+                    })
+                    .map_err(|_| HostRootError::Closed)
+            }
+            FixtureCompletion::Unavailable | FixtureCompletion::Completed => {
+                Err(HostRootError::WrongStage)
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1106,32 +1143,6 @@ impl ServiceRuntime {
         let settled = self.complete_native_dispatch_for_test(ticket, NativeOutcome::HostClosed);
         waiter.finish();
         settled
-    }
-
-    pub(crate) fn install_fixture_completion(
-        &mut self,
-        sender: std::sync::mpsc::Sender<FixtureGcCompleted>,
-        count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    ) {
-        self.session().completion = FixtureCompletion::Pending { sender, count };
-    }
-
-    /// Called only by the test primitive after a completed exact collection.
-    pub(crate) fn finish_fixture_gc(&mut self) -> Result<(), HostRootError> {
-        let slot = std::mem::replace(&mut self.session().completion, FixtureCompletion::Completed);
-        match slot {
-            FixtureCompletion::Pending { sender, count } => {
-                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                sender
-                    .send(FixtureGcCompleted {
-                        worker: std::thread::current().id(),
-                    })
-                    .map_err(|_| HostRootError::Closed)
-            }
-            FixtureCompletion::Unavailable | FixtureCompletion::Completed => {
-                Err(HostRootError::WrongStage)
-            }
-        }
     }
 
     pub(crate) fn install_fixture_driver(
@@ -1187,6 +1198,7 @@ pub(in crate::emacs_core::eval::green) fn serve_main_wake(
     control: &Control,
     receiver: &Receiver<Wake>,
     pump: &mut super::pump::MainNativePump,
+    host: Option<&mut (dyn crate::emacs_core::eval::protocol::DisplayHost + 'static)>,
 ) -> ServiceReturn {
     baton.enter();
     #[cfg(test)]
@@ -1211,7 +1223,7 @@ pub(in crate::emacs_core::eval::green) fn serve_main_wake(
             FixtureDriver::Unavailable => {}
         }
     }
-    pump.serve(key, baton, control, receiver)
+    pump.serve(key, baton, control, receiver, host)
 }
 
 /// Called only after switch.rs publishes the ordinary parked census. All
@@ -1234,9 +1246,13 @@ pub(in crate::emacs_core::eval::green) fn dispatch_host(
             fatal_service(error);
         }
         let reservation = match registry.hosts().registration(key) {
-            Ok(registration) => match registration.owner() {
-                ThreadKey::Main => control.reserve_local_service(registration),
-                ThreadKey::Worker(_) => control.reserve_service(registration),
+            Ok(registration) => match registration.completion_target() {
+                CompletionTarget::Green(ThreadKey::Main) => {
+                    control.reserve_local_service(registration)
+                }
+                CompletionTarget::Green(ThreadKey::Worker(_)) => {
+                    control.reserve_service(registration)
+                }
             },
             Err(error) => fatal_service(error),
         };
@@ -1300,7 +1316,7 @@ pub(in crate::emacs_core::eval::green) fn dispatch_host(
     // The typed plan is consumed after the registry borrow has ended. Main's
     // local route enters the same native receive driver without a self-send.
     match plan.requester() {
-        ThreadKey::Main => {
+        HostRequester::Green(ThreadKey::Main) => {
             return match control.transfer_prepared_local_service(plan, baton) {
                 Ok(wake) => (wake, HostResume::Actor(key)),
                 Err(refusal) => {
@@ -1310,7 +1326,7 @@ pub(in crate::emacs_core::eval::green) fn dispatch_host(
                 }
             };
         }
-        ThreadKey::Worker(_) => {}
+        HostRequester::Green(ThreadKey::Worker(_)) => {}
     }
     let transfer = match control.transfer_prepared_service(plan, baton) {
         Ok(ServiceTransfer::Queued(baton)) => {

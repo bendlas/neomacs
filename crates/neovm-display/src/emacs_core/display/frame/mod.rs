@@ -5,7 +5,9 @@
 //! GNU implements in frame.c. The Frame/FrameManager data structures
 //! live in crate::window; window.c builtins stay in super::window_cmds.
 
+mod chrome_resize;
 mod cycling;
+pub(crate) mod implied_resize;
 pub(crate) mod position;
 mod selection;
 use crate::window::DisplayFrameExt;
@@ -21,12 +23,13 @@ pub use selection::{builtin_handle_switch_frame, builtin_select_frame};
 use super::window_cmds::{
     DeleteFrameMode, FRAME_TEXT_LINES_PARAM, FRAME_TOTAL_COLS_PARAM, FRAME_TOTAL_LINES_PARAM,
     FrameResizeRequest, FrameSizeParam, LIVE_GUI_RESIZE_ACK_TIMEOUT, MIN_FRAME_TEXT_LINES,
-    OtherFramePurpose, delete_frame_owned, ensure_selected_frame_id_in_state, expect_int,
-    flush_pending_live_gui_resize, frame_is_top_level_non_window, frame_name_parameter_value,
-    frame_non_text_total_height_pixels, frame_non_text_total_width_pixels_in_state,
-    frame_realized_lines, frame_size_param_to_cells, frame_size_param_to_pixels,
-    frame_text_height_pixels, frame_text_width_pixels_in_state, frame_total_cols,
-    frame_total_lines, make_frame_plain_on_terminal, other_frames_in_state, parse_frame_size_param,
+    OtherFramePurpose, adjust_frame_glyph_matrices, delete_frame_owned,
+    ensure_selected_frame_id_in_state, expect_int, flush_pending_live_gui_resize,
+    frame_is_top_level_non_window, frame_name_parameter_value, frame_non_text_total_height_pixels,
+    frame_non_text_total_width_pixels_in_state, frame_realized_lines, frame_size_param_to_cells,
+    frame_size_param_to_pixels, frame_text_height_pixels, frame_text_width_pixels,
+    frame_text_width_pixels_in_state, frame_total_cols, frame_total_lines,
+    make_frame_plain_on_terminal, other_frames_in_state, parse_frame_size_param,
     remember_selected_window_point_in_state, request_live_gui_frame_resize, resize_live_gui_frame,
     resolve_frame_id, resolve_frame_id_in_state, selected_frame_impl, set_frame_text_size,
     stringish_value, sync_selected_window_buffer_in_state,
@@ -41,6 +44,20 @@ use neovm_value::error::{EvalResult, LispCondition, signal, signal_error_with_ar
 use neovm_value::error::{expect_args, expect_max_args, expect_min_args};
 use neovm_value::intern::{intern, resolve_sym};
 use neovm_value::value::{Value, ValueKind, VecLikeType};
+
+pub(crate) fn implied_resize_creation_phase(
+    frame: &crate::window::Frame,
+) -> implied_resize::CreationPhase {
+    match frame.creation_phase {
+        crate::window::FrameCreationPhase::BeforeMakeFrame => {
+            implied_resize::CreationPhase::BeforeMakeFrame
+        }
+        // Neomacs projects its own toolbar allocation synchronously during
+        // construction, before Lisp marks the frame made. GTK's additional
+        // first-toolkit-allocation gate is therefore already satisfied here.
+        crate::window::FrameCreationPhase::Made => implied_resize::CreationPhase::Made,
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum IconifyFrameAction {
@@ -495,7 +512,19 @@ pub fn builtin_frame_native_height(
         .get(fid)
         .ok_or_else(|| signal("error", vec![Value::string("Frame not found")]))?;
     Ok(Value::fixnum(if frame_uses_window_system_pixels(frame) {
-        frame.height as i64
+        // GNU's Gtk+ and NS builds report the native frame without the menu
+        // and tool bars (src/frame.c:4401-4418), the same bars `frame-edges`
+        // and `frame-outer-height` include.  Neomacs paints those bars inside
+        // its own window, so its stored pixel height counts them; subtract
+        // the bar band here to expose GNU's native-frame value.  The tab bar
+        // stays included, matching `frame-inner-height`'s own subtraction of
+        // `tab-bar-height` (lisp/frame.el:1913).
+        let external_bar_height = if frame.displays_chrome {
+            frame.external_bar_height()
+        } else {
+            0
+        };
+        frame.height.saturating_sub(external_bar_height) as i64
     } else {
         frame_total_lines(frame)
     }))
@@ -835,6 +864,7 @@ pub fn builtin_set_frame_height(
         .map(|frame| *frame.root_window().bounds())
         != old_root_bounds
     {
+        adjust_frame_glyph_matrices(ctx, fid);
         ctx.gnu_mark_frame_redisplay(fid);
         ctx.gnu_mark_frame_window_change(fid);
         // A child frame's new size reaches the compositor only through the
@@ -949,6 +979,7 @@ pub fn builtin_set_frame_width(
         .map(|frame| *frame.root_window().bounds())
         != old_root_bounds
     {
+        adjust_frame_glyph_matrices(ctx, fid);
         ctx.gnu_mark_frame_redisplay(fid);
         ctx.gnu_mark_frame_window_change(fid);
         // A child frame's new size reaches the compositor only through the
@@ -1096,6 +1127,7 @@ pub fn builtin_set_frame_size(
         .map(|frame| *frame.root_window().bounds())
         != old_root_bounds
     {
+        adjust_frame_glyph_matrices(ctx, fid);
         ctx.gnu_mark_frame_redisplay(fid);
         ctx.gnu_mark_frame_window_change(fid);
         // A child frame's new size reaches the compositor only through the
@@ -1375,7 +1407,7 @@ fn make_terminal_frame_on_existing_terminal(
     terminal_id: u64,
 ) -> EvalResult {
     let parameters = args.first().copied().unwrap_or(Value::NIL);
-    let (width, height) = eval
+    let stored = eval
         .frame_manager()
         .selected_frame()
         .filter(|frame| frame.terminal_id == terminal_id)
@@ -1391,6 +1423,23 @@ fn make_terminal_frame_on_existing_terminal(
                 .map(|frame| (frame.width, frame.height))
         })
         .unwrap_or((80, 25));
+    // GNU sizes a root frame from the terminal, not from the selected frame
+    // (`frame.c:1850-1863`). A child keeps its parameter / parent geometry.
+    let parent = live_parent_frame_parameter(eval, parameters);
+    let (menu, tab) = if parent.is_some() {
+        (0, 0)
+    } else {
+        (
+            tty_root_bar_lines(eval, parameters, "menu-bar-lines", "menu-bar-mode"),
+            tty_root_bar_lines(eval, parameters, "tab-bar-lines", "tab-bar-mode"),
+        )
+    };
+    let (width, height) = if parent.is_some() {
+        (stored.0.max(1), stored.1.max(1))
+    } else {
+        let (cols, rows) = root_tty_winsize(terminal_id, stored);
+        clamped_tty_root_cells(cols, rows, menu, tab)
+    };
     let (frames, buffers) = eval.frame_manager_and_buffers_mut();
     let frame = make_frame_plain_on_terminal(frames, buffers, args, terminal_id, width, height)?;
     let frame_id = FrameId(frame.as_frame_id().expect("make-frame returned a frame"));
@@ -1408,14 +1457,105 @@ fn make_terminal_frame_on_existing_terminal(
         ));
     }
     let displays_chrome = !eval.noninteractive();
+    let Some(size) = super::terminal::pure::TtyFrameSize::new(width, height) else {
+        let _ = eval.frame_manager_mut().delete_frame(frame_id);
+        return Err(signal(
+            "error",
+            vec![Value::string("Screen size is too small")],
+        ));
+    };
     let (frames, buffers) = eval.frame_manager_and_buffers_mut();
-    if let Some(frame) = frames.get_mut(frame_id) {
-        let size = super::terminal::pure::TtyFrameSize::new(width, height)
-            .expect("live terminal frames have nonzero dimensions");
+    if let Some(frame) = frames.get_mut(frame_id)
+        && frame_is_top_level_non_window(frame)
+    {
+        // `make_terminal_frame` seeds the bars from the modes before
+        // `adjust_frame_size` (`frame.c:1602-1607`). An explicit alist entry
+        // already stored by `make_frame_plain_on_terminal` wins.
+        if alist_int_parameter(parameters, "menu-bar-lines").is_none() {
+            frame.set_parameter(
+                FrameParam::MenuBarLines.symbol(),
+                Value::fixnum(i64::from(menu)),
+            );
+        }
+        if alist_int_parameter(parameters, "tab-bar-lines").is_none() {
+            frame.set_parameter(
+                FrameParam::TabBarLines.symbol(),
+                Value::fixnum(i64::from(tab)),
+            );
+        }
+        frame.sync_menu_bar_height_from_parameters();
+        frame.sync_tab_bar_height_from_parameters();
         apply_terminal_viewport_to_tty_frame(frame, buffers, size, displays_chrome);
     }
     super::xfaces::realization::initialize_new_terminal_frame_faces(eval, frame_id, parameters)?;
     Ok(frame)
+}
+
+/// Total character cells of a root tty frame after GNU's safe clamp.
+///
+/// `adjust_frame_size` with inhibit 5 (`frame.c:860-927`) never rejects a
+/// zero winsize. The TTY arm of `frame_windows_min_size` (`frame.c:562-570`)
+/// floors the text height at menu + tab + mode line + echo area, and
+/// `window-safe-min-width` is 2. The returned height is the whole terminal:
+/// that text floor plus the top margin. Attested on a 0x0 pty with the menu
+/// bar on: `frame-width` 2, `frame-height` 3 (terminal rows 4). An 80x24
+/// winsize stays 80 by 24, so `frame-height` is 23.
+fn clamped_tty_root_cells(cols: u32, rows: u32, menu: u32, tab: u32) -> (u32, u32) {
+    const MIN_COLS: u32 = 2;
+    let mode_line = 1u32;
+    let echo = 1u32;
+    let top = menu.saturating_add(tab);
+    let text_floor = top.saturating_add(mode_line).saturating_add(echo);
+    let total_floor = text_floor.saturating_add(top);
+    (cols.max(MIN_COLS), rows.max(total_floor))
+}
+
+fn root_tty_winsize(terminal_id: u64, stored: (u32, u32)) -> (u32, u32) {
+    // GNU reads `get_tty_size(fileno(FRAME_TTY(f)->input))` (`frame.c:1861`).
+    // `(0, 0)` is that answer. A terminal with no query, no host fd, and no
+    // open size has nothing else to read, so the frame cells remain.
+    super::terminal::pure::terminal_winsize_cells(terminal_id).unwrap_or(stored)
+}
+
+fn tty_root_bar_lines(
+    eval: &neovm_eval::emacs_core::eval::Context,
+    params: Value,
+    parameter: &str,
+    mode: &str,
+) -> u32 {
+    if let Some(lines) = alist_int_parameter(params, parameter) {
+        return lines.max(0) as u32;
+    }
+    u32::from(
+        eval.builtin_var_value_by_name(mode)
+            .is_some_and(|value| value.is_truthy()),
+    )
+}
+
+fn alist_int_parameter(params: Value, name: &str) -> Option<i64> {
+    let items = neovm_value::value::list_to_vec(&params)?;
+    let key = Value::from_sym_id(intern(name));
+    for item in items {
+        if item.is_cons() && item.cons_car() == key {
+            return item.cons_cdr().as_int();
+        }
+    }
+    None
+}
+
+fn live_parent_frame_parameter(
+    eval: &neovm_eval::emacs_core::eval::Context,
+    params: Value,
+) -> Option<FrameId> {
+    let items = neovm_value::value::list_to_vec(&params)?;
+    let key = Value::from_sym_id(intern("parent-frame"));
+    for item in items {
+        if item.is_cons() && item.cons_car() == key {
+            let id = FrameId(item.cons_cdr().as_frame_id()?);
+            return eval.frame_manager().get(id).is_some().then_some(id);
+        }
+    }
+    None
 }
 
 /// Apply the physical terminal viewport only to its top-level frame.
@@ -1441,7 +1581,7 @@ fn terminal_frame_string_parameter(params: Value, name: &str) -> Result<Option<S
         return Ok(None);
     };
     for item in items {
-        if !item.is_cons() || item.cons_car() != Value::symbol(name) {
+        if !item.is_cons() || item.cons_car() != Value::from_sym_id(intern(name)) {
             continue;
         }
         let value = item.cons_cdr();
@@ -1583,14 +1723,18 @@ pub fn builtin_frame_parameters(
             frame.explicit_name_value(),
         ));
     }
-    let width = if frame_is_top_level_non_window(frame) {
+    let width = if frame_uses_window_system_pixels(frame) {
+        gui_frame_width_parameter(frame)
+    } else if frame_is_top_level_non_window(frame) {
         Value::fixnum(frame.columns() as i64)
     } else {
         frame
             .fixed_parameter(crate::window::FrameQueryParam::Width)
             .unwrap_or(Value::fixnum(frame.columns() as i64))
     };
-    let height = if frame_is_top_level_non_window(frame) {
+    let height = if frame_uses_window_system_pixels(frame) {
+        gui_frame_height_parameter(frame)
+    } else if frame_is_top_level_non_window(frame) {
         Value::fixnum(frame_realized_lines(frame))
     } else {
         frame
@@ -1830,6 +1974,8 @@ pub fn builtin_modify_frame_parameters(
     let mut requested_height = None;
     let mut requested_left = None;
     let mut requested_top = None;
+    let mut matrix_geometry_changed = false;
+    let mut chrome_resize = None;
 
     for item in items.into_iter().rev() {
         if item.is_cons() {
@@ -1837,6 +1983,35 @@ pub fn builtin_modify_frame_parameters(
             let pair_cdr = item.cons_cdr();
             if let Some(key) = pair_car.as_symbol_id(symbol_mode) {
                 let key_name = resolve_sym(key);
+                let chrome_change = chrome_resize::ChromeChange::capture(
+                    eval,
+                    fid,
+                    key_name,
+                    pair_cdr,
+                    chrome_resize.as_ref(),
+                )?;
+                if matches!(
+                    key_name,
+                    "internal-border-width"
+                        | "right-divider-width"
+                        | "bottom-divider-width"
+                        | "left-fringe"
+                        | "right-fringe"
+                        | "vertical-scroll-bars"
+                        | "horizontal-scroll-bars"
+                        | "scroll-bar-width"
+                        | "scroll-bar-height"
+                        | "menu-bar-lines"
+                        | "tool-bar-lines"
+                        | "tab-bar-lines"
+                ) && eval
+                    .frame_manager()
+                    .get(fid)
+                    .and_then(|frame| frame.parameter(key_name))
+                    != Some(pair_cdr)
+                {
+                    matrix_geometry_changed = true;
+                }
                 match key_name {
                     "width" => {
                         if parse_frame_size_param(pair_cdr).is_some()
@@ -1988,6 +2163,7 @@ pub fn builtin_modify_frame_parameters(
                                 super::font::seed_live_frame_default_face_from_font_parameter(
                                     eval, fid,
                                 );
+                                adjust_frame_glyph_matrices(eval, fid);
                             }
                         }
                         FrameParamKey::Known(FrameParam::Name) => {
@@ -2151,6 +2327,9 @@ pub fn builtin_modify_frame_parameters(
                         }
                     },
                 }
+                if let Some(change) = chrome_change {
+                    chrome_resize = change.apply(eval, fid, chrome_resize)?;
+                }
             }
         }
     }
@@ -2159,10 +2338,28 @@ pub fn builtin_modify_frame_parameters(
         frame.sync_bar_heights_from_parameters();
     }
 
-    let requested_width =
+    let mut requested_width =
         resolve_frame_size_parameter(&eval.frame_manager(), fid, requested_width, true);
-    let requested_height =
+    let mut requested_height =
         resolve_frame_size_parameter(&eval.frame_manager(), fid, requested_height, false);
+
+    // Coalesce chrome changes into the explicit dimensions in this same alist.
+    // A font change may already have superseded this queued intent; in that
+    // case it owns the latest request and must not be replayed here.
+    if let Some(target) =
+        chrome_resize.filter(|target| target.is_current(&eval.frame_manager(), fid))
+    {
+        let request = target.request_with_explicit_dimensions(
+            &eval.frame_manager(),
+            fid,
+            requested_width,
+            requested_height,
+        )?;
+        let (frames, buffers, host) = eval.frame_manager_buffers_and_display_host_mut();
+        request_live_gui_frame_resize_and_keep_pending(frames, buffers, host, fid, request)?;
+        requested_width = None;
+        requested_height = None;
+    }
 
     // Position changes do not supersede outstanding size intent. Position is
     // applied below independently of whether a new size was requested.
@@ -2262,6 +2459,15 @@ pub fn builtin_modify_frame_parameters(
         }
     }
 
+    if matrix_geometry_changed
+        || eval
+            .frame_manager()
+            .get(fid)
+            .map(|frame| *frame.root_window().bounds())
+            != old_root_bounds
+    {
+        adjust_frame_glyph_matrices(eval, fid);
+    }
     if eval
         .frame_manager()
         .get(fid)
@@ -2356,7 +2562,12 @@ pub fn builtin_framep(
         _ => return Ok(Value::NIL),
     };
     let Some(frame) = eval.frame_manager().get(FrameId(id)) else {
-        return Ok(Value::NIL);
+        // A deleted frame is gone from the live map. GNU still answers
+        // `framep` from the output method `delete_frame` left in place.
+        return Ok(eval
+            .frame_manager()
+            .deleted_frame_output(FrameId(id))
+            .unwrap_or(Value::NIL));
     };
     // GNU `Fframep` (frame.c) returns the frame's intrinsic output method
     // (output_pgtk -> `pgtk`, output_x_window -> `x`, output_termcap /
@@ -2370,7 +2581,11 @@ pub fn builtin_framep(
     Ok(frame.effective_window_system().unwrap_or(Value::T))
 }
 
-/// `(frame-live-p OBJ)` -> t if OBJ is a live frame object or frame id.
+/// `(frame-live-p OBJ)` -> the `framep` value of a live frame, else nil.
+///
+/// GNU `Fframe_live_p` (frame.c:334-337) returns `Fframep` when the object
+/// is a live frame and nil otherwise. A termcap frame is `t`. A GUI frame
+/// is its output-method symbol, the same value `builtin_framep` returns.
 #[doc(hidden)]
 pub fn builtin_frame_live_p(
     eval: &mut neovm_eval::emacs_core::eval::Context,
@@ -2388,7 +2603,10 @@ pub fn builtin_frame_live_p(
         ValueKind::Veclike(VecLikeType::Frame) => args[0].as_frame_id().unwrap(),
         _ => return Ok(Value::NIL),
     };
-    Ok(Value::bool_val(frames.get(FrameId(id)).is_some()))
+    let Some(frame) = frames.get(FrameId(id)) else {
+        return Ok(Value::NIL);
+    };
+    Ok(frame.effective_window_system().unwrap_or(Value::T))
 }
 
 pub(crate) fn live_frame_buffer_parameter_ids(
@@ -2592,7 +2810,22 @@ pub(crate) fn request_live_gui_frame_resize_and_keep_pending(
         );
     };
 
-    host.resize_gui_frame(neovm_eval::emacs_core::eval::GuiFrameHostRequest {
+    let (desired_cols, desired_total_lines) = request.logical_size(frames, fid)?;
+    let (request_id, previous_pending, previous_defer) = {
+        let frame = frames
+            .get_mut(fid)
+            .ok_or_else(|| signal("error", vec![Value::string("Frame not found")]))?;
+        let previous_pending = frame.pending_gui_resize;
+        let previous_defer = frame.defer_next_gui_parameter_resize;
+        let request_id = frame.queue_pending_gui_resize(
+            desired_cols,
+            desired_total_lines,
+            Some((total_width_px, total_height_px)),
+        );
+        (request_id, previous_pending, previous_defer)
+    };
+    if let Err(message) = host.resize_gui_frame(neovm_eval::emacs_core::eval::GuiFrameHostRequest {
+        resize_request_id: Some(request_id),
         frame_id: fid,
         width: total_width_px,
         height: total_height_px,
@@ -2603,18 +2836,13 @@ pub(crate) fn request_live_gui_frame_resize_and_keep_pending(
         fullscreen: None,
         // A resize never recreates the native window.
         override_redirect: false,
-    })
-    .map_err(|message| signal("error", vec![Value::string(message)]))?;
-
-    let (desired_cols, desired_total_lines) = request.logical_size(frames, fid)?;
-    let frame = frames
-        .get_mut(fid)
-        .ok_or_else(|| signal("error", vec![Value::string("Frame not found")]))?;
-    frame.queue_pending_gui_resize(
-        desired_cols,
-        desired_total_lines,
-        Some((total_width_px, total_height_px)),
-    );
+    }) {
+        if let Some(frame) = frames.get_mut(fid) {
+            frame.pending_gui_resize = previous_pending;
+            frame.defer_next_gui_parameter_resize = previous_defer;
+        }
+        return Err(signal("error", vec![Value::string(message)]));
+    }
     Ok(())
 }
 
@@ -2815,9 +3043,11 @@ pub(crate) fn frame_parameter_value(
         "height" if frame_is_top_level_non_window(frame) => {
             Value::fixnum(frame_realized_lines(frame))
         }
+        "width" if frame_uses_window_system_pixels(frame) => gui_frame_width_parameter(frame),
         "width" => frame
             .fixed_parameter(crate::window::FrameQueryParam::Width)
             .unwrap_or(Value::fixnum(frame.columns() as i64)),
+        "height" if frame_uses_window_system_pixels(frame) => gui_frame_height_parameter(frame),
         "height" => frame
             .fixed_parameter(crate::window::FrameQueryParam::Height)
             .unwrap_or(Value::fixnum(frame.lines() as i64)),
@@ -2843,4 +3073,30 @@ pub(crate) fn frame_parameter_value(
         }
         _ => frame.parameter_key(param_key).unwrap_or(Value::NIL),
     }
+}
+
+fn gui_frame_width_parameter(frame: &crate::window::Frame) -> Value {
+    // GNU frame.c:4145-4148 uses FRAME_COLS when no size is pending.
+    // Cached parameter entries cannot describe inhibited chrome reflow.
+    Value::fixnum(frame.pending_gui_resize.map_or_else(
+        || {
+            ((frame_text_width_pixels(frame) as f32) / frame.char_width.max(1.0))
+                .floor()
+                .max(1.0) as i64
+        },
+        |pending| pending.width_cols,
+    ))
+}
+
+fn gui_frame_height_parameter(frame: &crate::window::Frame) -> Value {
+    // GNU frame.c:4135-4144 reports a pending explicit size, otherwise
+    // FRAME_LINES. Cached parameter entries cannot describe chrome reflow.
+    Value::fixnum(frame.pending_gui_resize.map_or_else(
+        || {
+            ((frame_text_height_pixels(frame) as f32) / frame.char_height.max(1.0))
+                .floor()
+                .max(1.0) as i64
+        },
+        |pending| pending.total_lines,
+    ))
 }

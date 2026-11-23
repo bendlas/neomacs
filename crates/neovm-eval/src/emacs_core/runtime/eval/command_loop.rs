@@ -6,6 +6,115 @@
 use super::*;
 use neovm_value::tagged::gc::MarkPhase;
 
+/// Restores killed-buffer, retired-process, and deleted-frame records if the
+/// explicit collection unwinds before the success path commits them.
+///
+/// One guard covers all three kinds, so the three restores cannot drift. On
+/// unwind it puts every taken record back and disarms the heap's armed maps
+/// and reclaimed-id lists. The next cycle does not treat those objects as
+/// ephemerons and does not apply a partial reclaim.
+struct ExplicitEphemeronGcGuard {
+    /// Stored frame provenance root, not a pointer from `&mut *self.frames`.
+    frames: *mut super::data::window_state::FrameManager,
+    /// Stored `WorldSlot` cell, not a pointer from a `DerefMut` reborrow.
+    processes: *mut super::data::process_state::ProcessManager,
+    /// Inline `Context.edit.buffers`. There is no stored provenance root;
+    /// `addr_of_mut!` names the field without borrowing it.
+    buffers: *mut neovm_edit::buffer::BufferManager,
+    heap: *mut neovm_value::tagged::gc::TaggedHeap,
+    taken_frames: Vec<super::data::window_state::DeletedFrameGcRecord>,
+    taken_processes: Vec<neovm_value::heap_types::ProcessId>,
+    taken_buffers: Vec<(neovm_edit::buffer::BufferId, neovm_edit::buffer::Buffer)>,
+    committed: bool,
+}
+
+impl Drop for ExplicitEphemeronGcGuard {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        // SAFETY: all four pointers address this collection's Context.
+        // `frames` is the view's provenance root, `processes` is the
+        // WorldSlot cell, `buffers` is the inline field address, and `heap`
+        // is the heap provenance root. Drop runs before that `&mut self`
+        // ends, including on unwind. The pointers are not used while a
+        // conflicting reference is live. Frame windows go back through
+        // `restore_deleted_frame_records`, not the commit path, which
+        // forgets tombstones. Buffer and process restores get an empty
+        // reclaimed list, so every taken record returns. Abandon clears
+        // every armed map and every reclaimed-id list.
+        unsafe {
+            (*self.heap).abandon_explicit_ephemerons();
+            (*self.frames).restore_deleted_frame_records(std::mem::take(&mut self.taken_frames));
+            (*self.processes).restore_reached_retired_processes(
+                std::mem::take(&mut self.taken_processes),
+                Vec::new(),
+            );
+            (*self.buffers)
+                .restore_reached_killed_buffers(std::mem::take(&mut self.taken_buffers), &[]);
+        }
+    }
+}
+
+impl ExplicitEphemeronGcGuard {
+    /// Record reclaimed ids, put reached records back, and defuse the guard.
+    ///
+    /// `commit` does not panic: it only moves maps. It is marked committed
+    /// first so a later unwind cannot restore records the collection already
+    /// decided.
+    fn commit(
+        &mut self,
+        reclaimed_frames: Vec<u64>,
+        reclaimed_processes: Vec<neovm_value::heap_types::ProcessId>,
+        reclaimed_buffers: Vec<neovm_edit::buffer::BufferId>,
+        window_materialized: impl Fn(u64) -> bool,
+    ) {
+        self.committed = true;
+        let taken_frames = std::mem::take(&mut self.taken_frames);
+        let taken_processes = std::mem::take(&mut self.taken_processes);
+        let taken_buffers = std::mem::take(&mut self.taken_buffers);
+        // SAFETY: the four pointers address the Context that owns this
+        // guard, and the collection borrow has finished. The window
+        // predicate reads the heap only; the manager pointers are not
+        // aliases of that heap.
+        unsafe {
+            (*self.frames).commit_reclaimed_deleted_frames(
+                taken_frames,
+                &reclaimed_frames,
+                window_materialized,
+            );
+            (*self.processes)
+                .restore_reached_retired_processes(taken_processes, reclaimed_processes);
+            (*self.buffers).restore_reached_killed_buffers(taken_buffers, &reclaimed_buffers);
+        }
+    }
+}
+
+/// The armed-window panic is a `#[cfg(test)]` writer in this crate. A
+/// workspace test of another crate compiles this crate without `cfg(test)`,
+/// so the flag is not a test-support static and the 3-way rule allows it.
+#[cfg(test)]
+thread_local! {
+    static PANIC_IN_ARMED_EPHEMERON_WINDOW: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Request a panic after explicit ephemerons are armed and before the
+/// collection runs. The flag clears when the hook fires, so a later
+/// collection in the same test is a normal cycle.
+#[cfg(test)]
+pub(crate) fn arm_ephemeron_window_panic_for_test() {
+    PANIC_IN_ARMED_EPHEMERON_WINDOW.with(|flag| flag.set(true));
+}
+
+#[cfg(test)]
+fn panic_if_armed_window_test_requested() {
+    let requested = PANIC_IN_ARMED_EPHEMERON_WINDOW.with(|flag| flag.replace(false));
+    if requested {
+        panic!("explicit collection armed-window test panic");
+    }
+}
+
 /// Labels for the structured GC diagnostics; text compatibility stays in the
 /// event message for existing pause-analysis tools.
 #[derive(Clone, Copy)]
@@ -170,7 +279,6 @@ impl CommandLoopSymbol {
 // `Qidentity`, `Qonly`, `Vtransient_mark_mode`, `Vinput_pending_p_filter_events`).
 static INPUT_PENDING_FILTER_EVENTS: WellKnown = WellKnown::InputPendingPFilterEvents;
 static DEBUG_ON_EVENT: WellKnown = WellKnown::DebugOnEvent;
-static DO_AUTO_SAVE: WellKnown = WellKnown::DoAutoSave;
 
 // Hooks the command loop runs itself, pre-resolved to fixed DEFSYM ids.
 
@@ -197,20 +305,11 @@ impl Context {
         });
     }
 
-    /// Close owned network listeners and terminate children after kill-emacs
-    /// hooks, without running Lisp sentinels after the shutdown boundary.
-    pub fn close_processes_for_exit(&mut self) {
-        for id in self.processes.list_processes() {
-            crate::emacs_core::eval::process_hooks::unlink_owned_unix_listener_for_exit(self, id);
-            crate::emacs_core::eval::process_hooks::delete_process(self, id);
-        }
-    }
-
     /// Run `kill-emacs-hook`, then enter Dying and publish `request`.
     ///
     /// A call that arrives while that hook is already running re-enters,
     /// as GNU `Fkill_emacs` does (`emacs.c:2954`, no recursion guard). The
-    /// hook list runs again through the ordinary walker. Lisp call depth
+    /// hook runs again through the batch safe walker or interactive query helper. Lisp call depth
     /// stops the recursion at `max-lisp-eval-depth`. The nested shutdown
     /// error propagates, so this frame does not publish over the inner
     /// request. A call that arrives while Dying skips the hook and publishes
@@ -233,15 +332,40 @@ impl Context {
     /// Run the hook, then publish `request` unless a nested kill-emacs already
     /// published and returned [`Flow::shutdown`].
     fn finish_kill_emacs_hook(&mut self, request: ShutdownRequest) -> EvalResult {
-        if let Err(flow) = self.run_hook_if_bound("kill-emacs-hook")
-            && flow.is_shutdown()
-        {
+        if let Err(flow) = self.run_kill_emacs_hook() {
+            // A matched throw or an error in safe-hook recovery aborts this
+            // pre-shutdown call. A nested kill may already have crossed the
+            // native shutdown boundary or published its own request; keep it.
+            if self.shutdown_phase == ShutdownPhase::InProgress && self.shutdown_request.is_none() {
+                self.shutdown_phase = ShutdownPhase::Running;
+            }
             return Err(flow);
         }
-        // `shut_down_emacs` (`emacs.c:3107-3110`) nils `Vrun_hooks`
-        // and sets `Vinhibit_redisplay`. Neither assignment is specbound.
-        self.enter_shut_down();
         self.shutdown_after_hooks_are_dead(request)
+    }
+
+    /// GNU Fkill_emacs selects the native safe walker only in batch mode.
+    /// Interactive callers resolve subr.el's query helper by its Lisp symbol,
+    /// so function-cell overrides and the timeout/continuation policy survive.
+    fn run_kill_emacs_hook(&mut self) -> EvalResult {
+        let hook = neovm_value::intern::WellKnown::KillEmacsHook.id();
+        if !self
+            .special_variable_value_by_id(hook)
+            .unwrap_or(Value::NIL)
+            .is_truthy()
+        {
+            return Ok(Value::NIL);
+        }
+        if self.noninteractive {
+            self.safe_run_hook_if_bound(hook)
+        } else {
+            self.apply(
+                Value::from_sym_id(
+                    neovm_value::intern::WellKnown::RunHookQueryErrorWithTimeout.id(),
+                ),
+                vec![Value::from_sym_id(hook)],
+            )
+        }
     }
 
     /// GNU `shut_down_emacs`'s first two assignments (`emacs.c:3107-3110`).
@@ -260,27 +384,124 @@ impl Context {
         if let Some(published) = self.shutdown_request {
             return Err(Flow::shutdown(published));
         }
+        // Every entry to GNU shut_down_emacs repeats the native shutdown
+        // assignments, even when a previous auto-save handler escaped. The
+        // Dying boundary is permanent: only pre-boundary hook exits roll back.
+        self.enter_shut_down();
+        // GNU emacs.c:3154: sentinel inhibition precedes process teardown,
+        // and process teardown precedes the canonical shutdown auto-save.
+        super::process_hooks::shutdown_processes_for_exit(self)?;
         // GNU calls `Fdo_auto_save (Qt, Qnil)` directly after disabling
-        // hooks (`emacs.c:3107-3110`, `:3157`). Resolve the canonical subr,
-        // independently of a redefined or unbound Lisp function cell.
-        // A handler's nonlocal exit leaves before publishing this request,
-        // including a throw or a nested shutdown with its own exit code.
-        crate::emacs_core::builtins::dispatch_builtin_by_id(
-            self,
-            DO_AUTO_SAVE.id(),
-            vec![Value::T, Value::NIL],
-        )
-        .ok_or_else(|| {
-            signal(
-                LispCondition::VoidFunction,
-                vec![Value::symbol(&DO_AUTO_SAVE)],
-            )
-        })??;
+        // hooks (`emacs.c:3107-3110`, `:3157`). The canonical body is reached
+        // through the eval-owned auto-save table core installs at
+        // construction, independently of a redefined or unbound Lisp
+        // function cell. A handler's nonlocal exit leaves before publishing
+        // this request, including a throw or a nested shutdown with its own
+        // exit code.
+        super::auto_save_hooks::do_auto_save(self, Value::T, Value::NIL)?;
+        // GNU emacs.c:3157-3159: auto-save, then unlock_all_files. An
+        // escaping unlock handler keeps Dying but leaves before publishing;
+        // a later deliberate kill repeats both operations. The deliberate
+        // auto-save-list unlink belongs after this walk, never before it.
+        self.unlock_all_files_for_shutdown()?;
+        self.unlink_auto_save_list_for_deliberate_exit()?;
         self.log_cconv_memo_report();
         self.log_tier_i_report();
         self.shutdown_request = Some(request);
         self.command_loop.running = false;
         Err(Flow::shutdown(request))
+    }
+
+    /// GNU filelock.c:663-678, including the cons-tail mutation semantics of
+    /// FOR_EACH_LIVE_BUFFER (buffer.h:1326, lisp.h:5897). A callback may append,
+    /// reorder or kill buffers; the next step follows the edited retained
+    /// link, so neither an ID snapshot nor a seen set implements this walk.
+    fn unlock_all_files_for_shutdown(&mut self) -> Result<(), Flow> {
+        let cursor = self.edit.buffers.buffer_list_cursor();
+        for id in cursor {
+            let filename = self.edit.buffers.get_any(id).and_then(|buffer| {
+                // Removed cons nodes can still name killed buffers. Inspect
+                // their OWN retained truename, not a filename captured before
+                // a previous handler ran or their base buffer's filename.
+                let filename = buffer.buffer_local_value("buffer-file-truename")?;
+                if !filename.is_string() {
+                    return None;
+                }
+                // GNU BUF_MODIFF/BUF_SAVE_MODIFF follow the text owner even
+                // after an indirect dies. Owner construction flattens the
+                // base link; re-fetch its live or retained ticks EACH visit,
+                // since an earlier handler may have edited the surviving base.
+                // This is a shutdown predicate, not a claim that the global
+                // dead-indirect Buffer tick API has been changed.
+                let text_owner = match buffer.base_buffer() {
+                    Some(base) => self.edit.buffers.get_any(base)?,
+                    None => buffer,
+                };
+                (text_owner.save_modified_tick() < text_owner.modified_tick()).then_some(filename)
+            });
+            // Every buffer/manager borrow has ended before dispatch. Root the
+            // original Value so string interval Values survive arbitrary Lisp
+            // and GC; a standalone LispString clone is not a root owner.
+            if let Some(filename) = filename {
+                let roots = self.save_specpdl_roots();
+                self.push_specpdl_root(filename);
+                let result = lifecycle::unlock_file(self, filename);
+                self.restore_specpdl_roots(roots);
+                // Restore before propagating every Flow. Handler values are
+                // discarded by the canonical Funlock_file-compatible seam.
+                result?;
+            }
+        }
+        Ok(())
+    }
+
+    /// GNU Fkill_emacs's deliberate-exit postlude (emacs.c:3033-3037).
+    /// Called only after canonical auto-save and unlock cleanup succeed.
+    #[cold]
+    fn unlink_auto_save_list_for_deliberate_exit(&mut self) -> Result<(), Flow> {
+        let filename = self
+            .special_variable_value_by_id(neovm_value::intern::WellKnown::AutoSaveListFileName.id())
+            .unwrap_or(Value::NIL);
+        if self.lisp_string(filename).is_none() {
+            return Ok(());
+        }
+        // Expand through the canonical handler-aware primitive, independent
+        // of its Lisp function cell. Handler escapes must leave before unlink.
+        // The direct host entry has no evaluator argument frame. Root the
+        // original string, including interval Values, across recursive
+        // expansion and arbitrary file-name handlers; restore on every Flow.
+        let roots = self.save_specpdl_roots();
+        self.push_specpdl_root(filename);
+        let expanded_result =
+            super::lifecycle::expand_file_name_entry(self, vec![filename, Value::NIL]);
+        self.restore_specpdl_roots(roots);
+        let expanded = expanded_result?;
+        let expanded_string = self.expect_lisp_string(expanded)?;
+        // Fexpand_file_name rejects NUL in its input, but accepts any string
+        // returned by a handler (fileio.c:1049-1060). Fkill_emacs then passes
+        // SSDATA to emacs_unlink (emacs.c:3036-3037), so only that returned
+        // string's prefix before the first NUL reaches the native syscall.
+        // Keep this conversion at the cold postlude boundary; do not change
+        // the shared unlink helper or weaken expansion's input validation.
+        let c_prefix = expanded_string
+            .as_bytes()
+            .iter()
+            .position(|byte| *byte == 0)
+            .map(|end| {
+                let bytes = expanded_string.as_bytes()[..end].to_vec();
+                if expanded_string.is_multibyte() {
+                    neovm_value::heap_types::LispString::from_emacs_bytes(bytes)
+                } else {
+                    neovm_value::heap_types::LispString::from_unibyte(bytes)
+                }
+            });
+        let path = neovm_edit::emacs_core::file_name::lisp_file_name_to_path_buf(
+            c_prefix.as_ref().unwrap_or(expanded_string),
+        );
+        // GNU ignores emacs_unlink's return value. This native seam must not
+        // consult delete-file's function cell or a delete-file handler.
+        let _ = super::lifecycle::unlink_file_path(&path);
+        Ok(())
     }
 
     pub fn shutdown_request(&self) -> Option<ShutdownRequest> {
@@ -323,14 +544,14 @@ impl Context {
         } else {
             Value::NIL
         };
-        if let Err(flow) = self.apply(Value::symbol(&DO_AUTO_SAVE), vec![no_message, Value::NIL]) {
+        if let Err(flow) = super::auto_save_hooks::do_auto_save(self, no_message, Value::NIL) {
             let rendered = crate::emacs_core::print::format_flow_with_eval(self, &flow);
             tracing::warn!("auto-save from {trigger} failed: {rendered}");
         }
     }
 
     /// Run a hook with `safe-run-hooks` semantics: each hook
-    /// function is wrapped in a `condition-case` so a broken
+    /// function is wrapped in a native Qt `condition-case` so a broken
     /// function is removed from the hook instead of re-firing on
     /// every subsequent command. Mirrors GNU
     /// `safe_run_hooks (Qhook_name)` at
@@ -359,11 +580,11 @@ impl Context {
         // function, and swallows Signal errors. This never goes
         // through Lisp — matching GNU's keyboard.c which calls the
         // C function, not the Lisp wrapper.
-        // `safe_run_hook_funcall` only swallows ordinary `error`
-        // signals.  Nonlocal exits like `throw`/`quit` still escape
-        // the command loop, and `read-char-from-minibuffer` relies on
-        // that when its local `post-command-hook` calls
-        // `exit-minibuffer`.
+        // The per-function Qt handler blocks outer handlers and ordinary
+        // debugging. Signals (including no-catch from an unmatched throw)
+        // are reported and the broken function is removed. A throw to a
+        // matching outer catch still escapes, as does a nonlocal exit from
+        // the recovery handler after the Qt barrier has been removed.
         let specpdl_count = self.specpdl.len();
         self.try_specbind_or_unwind_to(
             specpdl_count,
@@ -371,6 +592,32 @@ impl Context {
             Value::T,
         )?;
         let result = super::super::hook_runtime::safe_run_named_hook(self, hook_sym, &[]);
+        self.unbind_to_with_result(specpdl_count, result)
+    }
+
+    /// GNU `safe_run_hooks_maybe_narrowed` (`src/keyboard.c:1983-2001`):
+    /// `safe_run_hooks` for `pre-command-hook` and `post-command-hook`, with
+    /// the long-line restriction around point applied while the hook runs.
+    #[doc(hidden)]
+    pub fn safe_run_hook_maybe_narrowed(&mut self, hook_sym: SymId) -> EvalResult {
+        let specpdl_count = self.specpdl.len();
+        self.try_specbind_or_unwind_to(
+            specpdl_count,
+            CommandLoopSymbol::InhibitQuit.id(),
+            Value::T,
+        )?;
+        let point = self
+            .edit
+            .buffers
+            .current_buffer()
+            .map(|buffer| buffer.point_lisp_char_pos().as_i64());
+        let narrowing = point.and_then(|pos| {
+            self.enter_long_line_narrowing(pos, "long-line-optimizations-in-command-hooks")
+        });
+        let result = super::super::hook_runtime::safe_run_named_hook(self, hook_sym, &[]);
+        if let Some(narrowing) = narrowing {
+            self.exit_long_line_narrowing(narrowing);
+        }
         self.unbind_to_with_result(specpdl_count, result)
     }
 
@@ -426,7 +673,7 @@ impl Context {
                 super::super::builtins::dispatch_builtin(
                     self,
                     "run-hooks",
-                    vec![Value::symbol(hook_name)],
+                    vec![Value::from_sym_id(intern(hook_name))],
                 )
                 .unwrap_or(Ok(Value::NIL))
             }
@@ -446,7 +693,7 @@ impl Context {
     pub fn queue_pending_safe_hook(&mut self, hook_name: &str, args: &[Value]) {
         self.queue_pending_safe_funcall(
             Value::symbol("run-hook-with-args"),
-            std::iter::once(Value::symbol(hook_name))
+            std::iter::once(Value::from_sym_id(intern(hook_name)))
                 .chain(args.iter().copied())
                 .collect(),
         );
@@ -587,11 +834,6 @@ impl Context {
         self.chrome_dirty.note_chrome_generated(window);
     }
 
-    /// Drop a deleted window's chrome acknowledgement.
-    pub fn forget_chrome_window(&mut self, window: WindowId) {
-        self.chrome_dirty.forget_window(window);
-    }
-
     #[doc(hidden)]
     pub fn invalidate_redisplay(&mut self) {
         tracing::debug!(target: "neomacs::redisplay_sig", "invalidate_redisplay");
@@ -630,8 +872,38 @@ impl Context {
 
     #[doc(hidden)]
     pub fn mark_buffer_body_redisplay(&mut self, buffer: BufferId) {
-        let counter = self.body_redisplay_by_buffer.entry(buffer).or_insert(0);
-        *counter = counter.wrapping_add(1);
+        let entry = self.body_redisplay_by_buffer.entry(buffer).or_default();
+        entry.body = entry.body.wrapping_add(1);
+    }
+
+    /// Raise GNU `prevent_redisplay_optimizations_p` on BUFFER.
+    ///
+    /// GNU sets the flag in `set-buffer-redisplay` (src/xdisp.c:929) and in
+    /// both `force-mode-line-update` branches (src/buffer.c:1538-1545); the
+    /// matrix-reuse predicate reads it for every window showing the buffer
+    /// (src/xdisp.c:20557-20565).  It is a redisplay-scope counter beside the
+    /// body revision, never a text or body invalidation: chrome-only work must
+    /// not relayout body text.
+    #[doc(hidden)]
+    pub fn gnu_mark_buffer_prevent_redisplay_optimizations(&mut self, buffer: BufferId) {
+        let entry = self.body_redisplay_by_buffer.entry(buffer).or_default();
+        entry.prevent = entry.prevent.wrapping_add(1);
+    }
+
+    /// The GNU prevent-optimizations revision for BUFFER.
+    ///
+    /// A retained matrix records the value it was produced under; the reuse
+    /// gate refuses while the buffer's current revision is newer.
+    pub fn prevent_redisplay_optimizations_revision(
+        &self,
+        buffer: BufferId,
+    ) -> RedisplayOptimizationsRevision {
+        RedisplayOptimizationsRevision::new(
+            self.body_redisplay_by_buffer
+                .get(&buffer)
+                .map(|entry| entry.prevent)
+                .unwrap_or(0),
+        )
     }
 
     /// The body-redisplay revision that any retained layout of BUFFER inside
@@ -649,9 +921,34 @@ impl Context {
                 .unwrap_or(0),
             self.body_redisplay_by_buffer
                 .get(&buffer)
-                .copied()
+                .map(|entry| entry.body)
                 .unwrap_or(0),
         )
+    }
+
+    /// Drop the redisplay-scope revisions recorded for retired buffers.
+    ///
+    /// `body_redisplay_by_buffer` is keyed by `BufferId`, and a killed
+    /// buffer's id can be handed to a later buffer.  GNU keeps no such side
+    /// table: `clip_changed` and `prevent_redisplay_optimizations_p` live on
+    /// the buffer and die with it (src/buffer.c, `Fkill_buffer`).  A stale
+    /// entry would make a reused id inherit the dead buffer's body/prevent
+    /// revisions and refuse matrix reuse, so `kill-buffer` prunes every id it
+    /// retires, including the indirect buffers retired with their base.
+    #[doc(hidden)]
+    pub fn forget_buffer_redisplay_revisions(&mut self, buffers: &[BufferId]) {
+        for buffer in buffers {
+            self.body_redisplay_by_buffer.remove(buffer);
+        }
+    }
+
+    /// Whether redisplay-scope revisions are still recorded for BUFFER.
+    ///
+    /// The `kill-buffer` unit row uses this to tell a pruned entry from one
+    /// that was merely reset to zero.
+    #[doc(hidden)]
+    pub fn tracks_buffer_redisplay_revisions(&self, buffer: BufferId) -> bool {
+        self.body_redisplay_by_buffer.contains_key(&buffer)
     }
 
     /// Cross GNU `update_menu_bar`'s rebuild boundary and schedule redisplay.
@@ -820,6 +1117,7 @@ impl Context {
                 frame_id,
             );
         }
+        super::redisplay_hooks::prepare_pending_gui_glyph_matrices(self);
         let before_signature = self.redisplay_signature();
         // A pending exact echo-area resize (GNU `resize_echo_area_exactly`)
         // must still drive a redisplay even when the visible signature is
@@ -1164,18 +1462,33 @@ impl Context {
 
     /// Perform a full mark-and-sweep garbage collection.
     #[tracing::instrument(level = "debug", skip(self))]
-    pub fn gc_collect(&mut self) {
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    pub(crate) fn gc_collect(&mut self) {
         self.gc_collect_exact();
     }
 
     /// Perform a full mark-and-sweep garbage collection using only explicit
     /// roots. Always runs to completion synchronously (force-completes any
     /// in-flight incremental mark), matching GNU `garbage-collect` semantics.
+    ///
+    /// A finalizer can `throw` to a live Lisp catch; that flow must reach the
+    /// catch. Callers that can propagate use [`Self::gc_collect_exact_flow`].
+    /// This infallible form is the test/staging seam: it has no live catch to
+    /// route to, so it refuses to lose a flow silently in debug builds.
     #[tracing::instrument(level = "debug", skip(self))]
     pub fn gc_collect_exact(&mut self) {
+        if let Err(flow) = self.gc_collect_exact_flow() {
+            debug_assert!(false, "gc_collect_exact lost a finalizer flow: {flow:?}");
+        }
+    }
+
+    /// [`Self::gc_collect_exact`] with the finalizer flow propagated.
+    #[doc(hidden)]
+    pub fn gc_collect_exact_flow(&mut self) -> Result<(), Flow> {
         self.profiler_gc_start();
-        self.gc_collect_from_current_roots_impl(true);
+        let result = self.gc_collect_from_current_roots_impl_flow(true);
         self.profiler_gc_finish();
+        result
     }
 
     /// Safe-point GC entry. Uses concurrent marking after the heap's
@@ -1186,12 +1499,29 @@ impl Context {
     /// purpose is a deterministic missing-root shakeout at every
     /// allocation-bearing safe point, which an asynchronous concurrent cycle
     /// would both defer and de-randomize.
+    ///
+    /// The test seam counterpart of [`Self::gc_collect_from_current_roots_flow`].
     #[doc(hidden)]
     pub fn gc_collect_from_current_roots(&mut self) {
+        if let Err(flow) = self.gc_collect_from_current_roots_flow() {
+            debug_assert!(
+                false,
+                "gc_collect_from_current_roots lost a finalizer flow: {flow:?}"
+            );
+        }
+    }
+
+    /// Safe-point GC entry with the finalizer flow propagated. A finalizer's
+    /// `throw` to a live catch unwinds through the safe point (GNU
+    /// `internal_condition_case_1` catches signals only), so every evaluator
+    /// caller that can carry an `Err(Flow)` must use this form.
+    #[doc(hidden)]
+    pub fn gc_collect_from_current_roots_flow(&mut self) -> Result<(), Flow> {
         self.profiler_gc_start();
         let force_complete = self.gc_stress && !self.tagged_heap.tagged_heap_generational_enabled();
-        self.gc_collect_from_current_roots_impl(force_complete);
+        let result = self.gc_collect_from_current_roots_impl_flow(force_complete);
         self.profiler_gc_finish();
+        result
     }
 
     /// Drive a collection from the current roots.
@@ -1204,6 +1534,21 @@ impl Context {
     /// stop-the-world path.
     #[doc(hidden)]
     pub fn gc_collect_from_current_roots_impl(&mut self, force_complete: bool) {
+        if let Err(flow) = self.gc_collect_from_current_roots_impl_flow(force_complete) {
+            debug_assert!(
+                false,
+                "gc_collect_from_current_roots_impl lost a finalizer flow: {flow:?}"
+            );
+        }
+    }
+
+    /// [`Self::gc_collect_from_current_roots_impl`] with the finalizer flow
+    /// propagated.
+    #[doc(hidden)]
+    pub fn gc_collect_from_current_roots_impl_flow(
+        &mut self,
+        force_complete: bool,
+    ) -> Result<(), Flow> {
         #[cfg(debug_assertions)]
         neovm_value::tagged::mutate::debug_assert_no_heap_mut_closure();
         // Collection also compacts undo state, materializes thread buffer
@@ -1227,13 +1572,14 @@ impl Context {
         // cannot clear the OUTER driver extent's flag on its way out.
         let prev = self.gc_driver_active;
         self.gc_driver_active = true;
-        self.gc_collect_from_current_roots_body(force_complete);
+        let result = self.gc_collect_from_current_roots_body(force_complete);
         self.gc_driver_active = prev;
+        result
     }
 
     #[inline(never)]
     #[doc(hidden)]
-    pub fn gc_collect_from_current_roots_body(&mut self, force_complete: bool) {
+    pub fn gc_collect_from_current_roots_body(&mut self, force_complete: bool) -> Result<(), Flow> {
         // GNU `garbage_collect' shortens every live buffer's undo list before
         // it marks anything: "Don't keep undo information around forever. Do
         // this early on, so it is no problem if the user quits."
@@ -1301,15 +1647,79 @@ impl Context {
                             false,
                             "a collection driver cannot reenter sweep publication"
                         );
-                        return;
+                        return Ok(());
                     }
                 }
+                // #776: the drain above finalized any in-flight automatic
+                // cycle, so apply its retired-process batch before this
+                // explicit collection takes a fresh one.
+                self.finish_automatic_retired_process_cycle(heap_ptr);
+                // Pin frame objects named by bare ids (queued input, the last
+                // event frame, mouse position) before this collection can
+                // reclaim a deleted frame. The pins are ordinary roots.
+                self.retained_frame_pins = self.command_loop.keyboard.retained_frame_pins();
+                // Arm killed-buffer ephemerons before begin_stw_collection
+                // seeds the buffer registry as an internal root.
+                let (ephemerons, killed_buffers) = self.edit.buffers.take_killed_buffers_for_gc();
+                (*heap_ptr).arm_killed_buffer_ephemerons(ephemerons);
+                // Arm process ephemerons before begin_stw_collection seeds the
+                // process registry as an internal root.
+                // A full collection decides every retired record, so it
+                // arms all of them and settles every owed forced major.
+                let (ephemerons, retired_processes) =
+                    self.processes.take_retired_processes_for_gc(true);
+                (*heap_ptr).arm_retired_process_ephemerons(ephemerons);
+                // Arm deleted-frame ephemerons before begin_stw_collection
+                // seeds the frame registry as an internal root. A frame that
+                // owns a materialized window is not armed: the window
+                // registry root keeps that frame alive.
+                // Provenance roots, not pointers from a reborrow: a
+                // reference-derived pointer is invalidated by the next
+                // borrow of that view inside seeding. `frames` is the view's
+                // stored root. `processes` is the WorldSlot cell. `buffers`
+                // is the inline field (`addr_of_mut!` does not borrow it);
+                // BufferManager is not behind a WorldView, and moving it
+                // would shift Context. Drop and commit dereference these
+                // only after this function's borrows of the managers end.
+                let frames_ptr = self.frames.provenance_root().as_ptr();
+                let processes_ptr = self.processes.cell().as_ptr();
+                let buffers_ptr = std::ptr::addr_of_mut!(self.edit.buffers);
+                let (frame_ephemerons, taken_frames) = self
+                    .frames
+                    .take_deleted_frames_for_gc(|id| (*heap_ptr).window_object_registered(id));
+                (*heap_ptr).arm_deleted_frame_ephemerons(frame_ephemerons);
+                let mut ephemeron_guard = ExplicitEphemeronGcGuard {
+                    frames: frames_ptr,
+                    processes: processes_ptr,
+                    buffers: buffers_ptr,
+                    heap: heap_ptr,
+                    taken_frames,
+                    taken_processes: retired_processes,
+                    taken_buffers: killed_buffers,
+                    committed: false,
+                };
+                // Inside the armed window: the maps are armed and the taken
+                // records live in the guard. A panic here, or in the
+                // collection below, runs the guard's Drop.
+                #[cfg(test)]
+                panic_if_armed_window_test_requested();
                 // Disarms a concurrent first cycle drained above, so this
                 // cycle traces the whole image before it promotes (see
                 // `begin_stw_collection`).
                 (*heap_ptr).begin_stw_collection();
                 self.seed_registered_mutator_roots_world_stopped(heap_ptr);
                 (*heap_ptr).complete_collection();
+                // Take every reclaimed-id list before commit. Commit uses
+                // the manager pointers; this heap use does not overlap that.
+                let reclaimed_frames = (*heap_ptr).take_reclaimed_frame_ids();
+                let reclaimed_processes = (*heap_ptr).take_reclaimed_process_ids();
+                let reclaimed_buffers = (*heap_ptr).take_reclaimed_buffer_ids();
+                ephemeron_guard.commit(
+                    reclaimed_frames,
+                    reclaimed_processes,
+                    reclaimed_buffers,
+                    |id| (*heap_ptr).window_object_registered(id),
+                );
                 cycle_completed = true;
             } else {
                 match (*heap_ptr).mark_phase() {
@@ -1336,7 +1746,7 @@ impl Context {
                         } else if (*heap_ptr).incremental_sweep_slice(INCREMENTAL_SWEEP_BUDGET) {
                             cycle_completed = true; // sweep drained -> cycle done
                         } else {
-                            return; // more sweep to do; defer bookkeeping
+                            return Ok(self.bank_gc_cycle_time(start)); // more sweep to do; defer bookkeeping
                         }
                     }
                     MarkPhase::ConcurrentRunning => {
@@ -1360,9 +1770,9 @@ impl Context {
                                 (*heap_ptr).note_must_finish();
                             }
                             self.terminate_concurrent_mark(heap_ptr);
-                            return; // sweep deferred; cycle not done yet
+                            return Ok(self.bank_gc_cycle_time(start)); // sweep deferred; cycle not done yet
                         }
-                        return; // GC thread still marking; mutator continues
+                        return Ok(self.bank_gc_cycle_time(start)); // GC thread still marking; mutator continues
                     }
                     MarkPhase::StoppedMarking => {
                         // A joined worker or dropped unpublished capture can leave a
@@ -1375,7 +1785,7 @@ impl Context {
                             Err(error) => {
                                 // Preserve the unfinished cycle on failed recovery.
                                 tracing::warn!(target: "neovm::gc", %error, "residual major recovery pending");
-                                return;
+                                return Ok(self.bank_gc_cycle_time(start));
                             }
                         }
                         cycle_completed = true;
@@ -1385,18 +1795,38 @@ impl Context {
                             false,
                             "a collection driver cannot reenter sweep publication"
                         );
-                        return;
+                        return Ok(());
                     }
                     MarkPhase::Idle => {
-                        if self.gc_stress && (*heap_ptr).tagged_heap_generational_enabled() {
+                        // #776: settle the previous cycle before deciding this
+                        // one; an abandoned batch is restored here.
+                        self.finish_automatic_retired_process_cycle(heap_ptr);
+                        // A retired process record is decided by a major: a
+                        // generational minor treats a promoted object as black
+                        // and would keep the dead process's fields until a
+                        // major becomes due, while GNU frees them in the next
+                        // collection. A record that still owes its deciding
+                        // major forces this cycle to be one (concurrent when
+                        // admitted, synchronous STW otherwise); the major is
+                        // armed with every record and settles the debt, so at
+                        // most one major is forced per retirement batch.
+                        let stress_cycle =
+                            self.gc_stress && (*heap_ptr).tagged_heap_generational_enabled();
+                        let minor_due = (*heap_ptr).should_run_minor(
+                            self.gc_runtime_settings_cache.memory_full.is_full(),
+                            stress_cycle,
+                        );
+                        let force_major = self.processes.has_pending_forced_retired_process();
+                        let minor = minor_due && !force_major;
+                        // A major (forced or naturally due) arms every record;
+                        // a minor arms none and keeps decided records in the
+                        // ordinary root walk, as before #776.
+                        self.begin_automatic_retired_process_cycle(heap_ptr, !minor);
+                        if stress_cycle {
                             // A fresh automatic stress cycle is synchronous. Choose its
                             // generation before advancing the next-cycle stride; an
                             // explicit full collection and every continuation took the
                             // earlier branches and never advance this counter here.
-                            let minor = (*heap_ptr).should_run_minor(
-                                self.gc_runtime_settings_cache.memory_full.is_full(),
-                                true,
-                            );
                             (*heap_ptr).note_generation_stress_cycle_started();
                             if minor {
                                 (*heap_ptr).begin_minor_collection().expect(
@@ -1411,10 +1841,7 @@ impl Context {
                                 (*heap_ptr).complete_collection();
                             }
                             cycle_completed = true;
-                        } else if (*heap_ptr).should_run_minor(
-                            self.gc_runtime_settings_cache.memory_full.is_full(),
-                            false,
-                        ) {
+                        } else if minor {
                             // Minor marking stops every registered mutator and visits
                             // their roots. Promotion completes before mutating resumes;
                             // the existing sweep continuation records cycle completion.
@@ -1423,7 +1850,10 @@ impl Context {
                 );
                             self.seed_registered_mutator_roots_world_stopped(heap_ptr);
                             (*heap_ptr).complete_minor_collection();
-                            return;
+                            // The minor's termination ran the reclaim; this
+                            // branch returns without the completion block.
+                            self.finish_automatic_retired_process_cycle(heap_ptr);
+                            return Ok(self.bank_gc_cycle_time(start));
                         } else {
                             let concurrent_kind = if (*heap_ptr).should_run_concurrent() {
                                 Some(ConcurrentCycleKind::Threshold)
@@ -1434,7 +1864,7 @@ impl Context {
                             };
                             if let Some(kind) = concurrent_kind {
                                 match self.start_concurrent_mark(heap_ptr, kind) {
-                        Ok(()) => return,
+                        Ok(()) => return Ok(self.bank_gc_cycle_time(start)),
                         Err(neovm_value::tagged::gc::ConcurrentMarkAdmissionError::Excluded(_)) => {
                             // Held facade roots choose exact synchronous GC.
                         }
@@ -1444,7 +1874,9 @@ impl Context {
                             // An exchanged heap cannot use this owner's old
                             // census. Keep the incomplete cycle for explicit
                             // owner recovery rather than tracing foreign roots.
-                            return;
+                            // No cycle started, so restore the batch we took.
+                            self.finish_automatic_retired_process_cycle(heap_ptr);
+                            return Ok(self.bank_gc_cycle_time(start));
                         }
                         Err(
                             neovm_value::tagged::gc::ConcurrentMarkAdmissionError::CollectorBusy
@@ -1478,7 +1910,7 @@ impl Context {
                                                 error = %error,
                                                 "NEOVM_GC synchronous recovery pending: {error}"
                                             );
-                                            return;
+                                            return Ok(self.bank_gc_cycle_time(start));
                                         }
                                     }
                                 }
@@ -1495,7 +1927,7 @@ impl Context {
                                         false,
                                         "failed mark admission must leave idle or stopped marking"
                                     );
-                                    return;
+                                    return Ok(());
                                 }
                             }
                             cycle_completed = true;
@@ -1504,8 +1936,14 @@ impl Context {
                 }
             }
         }
+        if cycle_completed {
+            // #776: this call finished the automatic cycle (synchronous STW,
+            // stress cycle, or the last deferred-sweep slice of a concurrent
+            // cycle), so apply the retired-process batch it owned.
+            self.finish_automatic_retired_process_cycle(heap_ptr);
+        }
         if !cycle_completed {
-            return;
+            return Ok(self.bank_gc_cycle_time(start));
         }
         // First partition cycle (concurrent bootstrap): with the sweep now
         // drained, promote survivors + blacken the image + build the initial
@@ -1516,8 +1954,17 @@ impl Context {
         }
         self.gc_pending = false;
         self.gc_count += 1;
-        self.update_gc_runtime_stats(start.elapsed());
+        // The whole collection, not only this last call. Earlier calls, from
+        // this Context or another that shares the heap, banked their time on
+        // the heap. This take publishes that sum once.
+        self.publish_completed_cycle(start.elapsed());
         self.sync_gc_threshold_from_runtime_settings();
+        // E3.2: a stopped sweep recorded user-ptr/module-function/SQLite
+        // payloads instead of running native code under AllStopped. GNU runs
+        // those finalizers inside the sweep, so drain them here, before any
+        // doomed Lisp finalizer or `post-gc-hook` can run and before control
+        // returns to Lisp from this collection.
+        self.tagged_heap.drain_pending_native_destroys();
         // Destroy the GPU objects of shader-surface handles this cycle swept.
         // Every completed collection funnels through this block (explicit
         // `garbage-collect` and the safe-point paths above), so this is the
@@ -1528,7 +1975,10 @@ impl Context {
         // `post-gc-hook`.  A collection that completes while the cconv memo
         // observes a Lisp run leaves both to the end of that run.
         if !self.cconv_memo_defers_gc_hooks() {
-            self.run_doomed_finalizers();
+            // A finalizer `throw` to a live catch unwinds out of the whole
+            // collection here, so `post-gc-hook` does not run (GNU
+            // alloc.c:5960-5989).
+            self.run_doomed_finalizers()?;
             self.run_post_gc_hook();
         }
         if self.gc_stress {
@@ -1538,6 +1988,109 @@ impl Context {
             // allocation-bearing safe point.
             self.tagged_heap.reset_bytes_since_gc();
         }
+        Ok(())
+    }
+
+    /// Bank the time of a collector call that leaves its cycle unfinished.
+    ///
+    /// The bank is the heap's, so every Context of this heap adds to one
+    /// sum. The call that completes the cycle publishes that sum once.
+    fn bank_gc_cycle_time(&mut self, start: std::time::Instant) {
+        self.tagged_heap.bank_cycle_elapsed(start.elapsed());
+    }
+
+    /// Re-snapshot the armed retired-process fields from the manager before a
+    /// concurrent mark's termination. Armed records stay in
+    /// `deleted_processes` and are skipped by the ordinary root trace, so a
+    /// field written while Lisp ran during the mark is only reachable through
+    /// this refresh.
+    fn refresh_armed_retired_process_fields(&self, heap: *mut neovm_value::tagged::gc::TaggedHeap) {
+        let Some(ids) = self.automatic_retired_processes.as_ref() else {
+            return;
+        };
+        for id in ids {
+            if let Some(fields) = self.processes.retired_process_fields(*id) {
+                // SAFETY: HEAP is this Context's tagged heap root and the
+                // caller holds the exclusive GC-driver extent.
+                unsafe { (*heap).refresh_retired_process_ephemeron(*id, fields) };
+            }
+        }
+    }
+
+    /// #776: take the manager's retired-process records and arm them as
+    /// ephemerons for the automatic cycle that is about to seed its roots.
+    ///
+    /// The explicit `garbage-collect` path does the same inside its stack
+    /// guard. An automatic cycle may span several safe-point driver calls
+    /// (concurrent mark, deferred sweep), so the taken batch lives on the
+    /// Context until [`Self::finish_automatic_retired_process_cycle`] applies
+    /// the completed cycle's result. The caller settles a stale batch from an
+    /// abandoned cycle first, so records are never lost or armed twice.
+    fn begin_automatic_retired_process_cycle(
+        &mut self,
+        heap: *mut neovm_value::tagged::gc::TaggedHeap,
+        arm_all: bool,
+    ) {
+        let (ephemerons, taken) = self.processes.take_retired_processes_for_gc(arm_all);
+        if taken.is_empty() {
+            return;
+        }
+        // SAFETY: HEAP is this Context's tagged heap root and the caller holds
+        // the exclusive GC-driver extent; the taken batch keeps every record
+        // alive outside the manager.
+        unsafe { (*heap).arm_retired_process_ephemerons(ephemerons) };
+        // SAFETY: same exclusive extent as the arm above.
+        self.processes
+            .note_armed_retired_generation(unsafe { (*heap).gc_collections() });
+        self.automatic_retired_processes = Some(taken);
+    }
+
+    /// Apply the completed automatic cycle: reclaimed ids leave the manager,
+    /// every reached record returns, and the armed maps are cleared.
+    ///
+    /// Also called before a new automatic cycle takes a batch, which restores
+    /// an abandoned cycle's records and disarms its maps.
+    fn finish_automatic_retired_process_cycle(
+        &mut self,
+        heap: *mut neovm_value::tagged::gc::TaggedHeap,
+    ) {
+        let Some(taken) = self.automatic_retired_processes.take() else {
+            return;
+        };
+        // SAFETY: same exclusive extent as the begin helper. The collection
+        // borrow has finished in every call site: each runs at a safe-point
+        // boundary, and the explicit driver's force-complete drain has joined
+        // its worker before taking a fresh batch.
+        let generation = self.processes.armed_retired_generation();
+        self.processes.clear_armed_retired_generation();
+        // SAFETY: same exclusive extent as above.
+        let reclaimed = unsafe { (*heap).take_reclaimed_process_ids() };
+        // A completed cycle settles the taken records. An abandoned one (no
+        // collection completed since the arm) restores them and puts their
+        // forced-major debt back, so the next automatic cycle must force the
+        // deciding major again.
+        // SAFETY: same exclusive extent as above.
+        let completed = generation.is_none_or(|armed| unsafe { (*heap).gc_collections() } > armed);
+        if completed {
+            self.processes
+                .restore_reached_retired_processes(taken, reclaimed);
+        } else {
+            debug_assert!(
+                reclaimed.is_empty(),
+                "an abandoned cycle must not have reclaimed a record"
+            );
+            self.processes.abandon_armed_retired_processes(&taken);
+        }
+        // An abandoned cycle can leave the armed map behind even though it
+        // reclaimed nothing; clear all three explicit maps (this path arms
+        // only retired processes).
+        unsafe { (*heap).abandon_explicit_ephemerons() };
+    }
+
+    /// Publish the heap's bank plus this call, then leave the bank at zero.
+    pub(crate) fn publish_completed_cycle(&mut self, this_call: std::time::Duration) {
+        let elapsed = self.tagged_heap.take_cycle_elapsed() + this_call;
+        self.update_gc_runtime_stats(elapsed);
     }
 
     /// Seed every evaluator/context root into the collector's gray queue and
@@ -1627,7 +2180,14 @@ impl Context {
         // against; drop the cache before its roots are walked if this
         // Context's obarray is not that one (P1.4 §3.6).
         #[cfg(feature = "jit")]
-        crate::emacs_core::jit::cache::sync_cache_to_obarray(self.obarray.generation());
+        if let Err(refused) =
+            crate::emacs_core::jit::cache::sync_cache_to_obarray(self.obarray.generation())
+        {
+            tracing::debug!(
+                depth = refused.depth,
+                "obarray sync refused a jit grace receipt"
+            );
+        }
         // Exact GC can finish an older sweep after activation. Read the epoch
         // here, before any TLS cache reconstructs Values from address keys.
         let collection_epoch = unsafe { (*heap_ptr).gc_collections() };
@@ -1697,7 +2257,7 @@ impl Context {
     /// matching heap, Obarray and TLS writers without Lisp or allocation
     /// safepoints through capture and launch. Rejection precedes blackening.
     #[doc(hidden)]
-    pub unsafe fn start_concurrent_mark(
+    unsafe fn start_concurrent_mark(
         &mut self,
         heap_ptr: *mut neovm_value::tagged::gc::TaggedHeap,
         kind: ConcurrentCycleKind,
@@ -1846,6 +2406,11 @@ impl Context {
         &mut self,
         heap_ptr: *mut neovm_value::tagged::gc::TaggedHeap,
     ) {
+        // Lisp ran while the concurrent mark was in flight and may have
+        // changed a reached process's sentinel/filter/plist. Re-snapshot the
+        // armed fields now, before the termination's ephemeron fixpoint
+        // decides them against this cycle's marks.
+        self.refresh_armed_retired_process_fields(heap_ptr);
         let term_t0 = std::time::Instant::now();
         let (roots_us, drain_us);
         let (ctxroots_breakdown, newsyms_us);
@@ -2013,17 +2578,25 @@ impl Context {
     }
 
     /// Run the functions queued for finalizer objects the just-finished cycle
-    /// found unreachable — GNU `run_finalizers` (alloc.c). The whole batch is
-    /// taken up front, so a finalizer created (and doomed) during one of these
-    /// calls lands in a later batch after a later cycle. Each function is
-    /// called with zero args; errors are ignored so one failing finalizer
-    /// cannot block the rest (GNU wraps each call in a catch-all
-    /// `internal_condition_case`).
+    /// found unreachable — GNU `run_finalizers` (alloc.c:3934-3951). The whole
+    /// batch is taken up front, so a finalizer created (and doomed) during one
+    /// of these calls lands in a later batch after a later cycle. Each function
+    /// is called with zero args under `inhibit-quit` bound to t, and a
+    /// signalled error is logged as `finalizer failed: %S`, matching GNU
+    /// `run_finalizer_function` (alloc.c:3921-3932) and
+    /// `run_finalizer_handler` (alloc.c:3914-3919).
+    ///
+    /// GNU's protected call catches SIGNALS only: a `throw` to a live catch
+    /// unwinds through `internal_condition_case_1` and out of
+    /// `garbage_collect`. Because `run_finalizers` unchains one finalizer at a
+    /// time, the functions the throw did not reach stay queued for a later
+    /// collection. This method returns that Throw after putting the not-yet-run
+    /// tail back at the front of the heap queue.
     #[doc(hidden)]
-    pub fn run_doomed_finalizers(&mut self) {
+    pub fn run_doomed_finalizers(&mut self) -> Result<(), Flow> {
         let functions = self.tagged_heap.take_doomed_finalizer_functions();
         if functions.is_empty() {
-            return;
+            return Ok(());
         }
         // The taken batch left the heap-side queue root; keep it rooted for
         // the duration — `with_gc_inhibited` blocks safe-point GCs, but an
@@ -2032,12 +2605,70 @@ impl Context {
         for function in functions.iter().copied() {
             push_scratch_gc_root(function);
         }
-        self.with_gc_inhibited(|eval| {
-            for function in functions {
-                let _ = eval.funcall_general(function, Vec::<Value>::new());
+        let result = self.with_gc_inhibited(|eval| {
+            for (index, function) in functions.iter().copied().enumerate() {
+                // GNU `run_finalizer_function` specbinds `inhibit-quit' to t
+                // before the protected call and unwinds it per call
+                // (alloc.c:3927-3931). A binding failure is outside GNU's
+                // condition-case, so the function cannot be run.
+                let specpdl_count = eval.specpdl.len();
+                if eval
+                    .try_specbind_or_unwind_to(
+                        specpdl_count,
+                        neovm_value::intern::intern("inhibit-quit"),
+                        Value::T,
+                    )
+                    .is_err()
+                {
+                    continue;
+                }
+                let result = eval.funcall_general(function, Vec::<Value>::new());
+                // The unbind runs on every exit, including the throw below.
+                let result = eval.unbind_to_with_result(specpdl_count, result);
+                if let Err(flow) = result {
+                    if flow.as_throw().is_some() {
+                        // GNU drops the finalizers the throw did not reach
+                        // back onto `doomed_finalizers`; they run after a
+                        // later collection. Requeue them in front of anything
+                        // a nested collection queued during this run.
+                        eval.tagged_heap.requeue_doomed_finalizer_functions(
+                            functions[index + 1..].iter().copied(),
+                        );
+                        return Err(flow);
+                    }
+                    // GNU `internal_condition_case_1` hands a signalled error
+                    // to `run_finalizer_handler`, which logs it. Other
+                    // non-signal exits keep their previous handling.
+                    if let neovm_value::error::FlowKind::Signal(signal) = flow.into_kind() {
+                        let data = eval.signal_error_data_value(&signal);
+                        eval.log_finalizer_failure(data);
+                    }
+                }
             }
+            Ok(())
         });
         restore_scratch_gc_roots(saved_roots);
+        result
+    }
+
+    /// GNU `run_finalizer_handler` (alloc.c:3914-3919): `add_to_log
+    /// ("finalizer failed: %S", args)`. `vadd_to_log` (xdisp.c:12266-12285)
+    /// formats through `format-message` and appends the line with
+    /// `message_dolog`, so the diagnostic lands in the messages buffer without
+    /// reaching the echo area and obeys `message-log-max` (nil suppresses it).
+    fn log_finalizer_failure(&mut self, error_data: Value) {
+        let Ok(formatted) = crate::emacs_core::builtins::strings::builtin_format_message_slice(
+            self,
+            &[Value::string("finalizer failed: %S"), error_data],
+        ) else {
+            return;
+        };
+        // `message_dolog` takes the Lisp string itself. Converting to `&str`
+        // first would drop a datum whose printed form carries raw bytes.
+        let Some(text) = self.lisp_string(formatted).cloned() else {
+            return;
+        };
+        self.add_to_log_lisp_string(&text);
     }
 
     /// Destroy the GPU objects of every shader-surface handle the
@@ -2646,7 +3277,7 @@ impl Context {
     pub fn maybe_gc_and_quit(&mut self) -> Result<(), Flow> {
         self.maybe_quit_before_gc()?;
         if self.gc_safe_point_exact_should_collect() {
-            self.gc_collect_from_current_roots();
+            self.gc_collect_from_current_roots_flow()?;
         }
         Ok(())
     }
@@ -2659,7 +3290,7 @@ impl Context {
         #[cfg(test)]
         BYTECODE_BRANCH_POLL_COUNT.with(|count| count.set(count.get() + 1));
         if self.gc_safe_point_exact_should_collect() {
-            self.gc_collect_from_current_roots();
+            self.gc_collect_from_current_roots_flow()?;
         }
         // Concurrent root feeding: young data reachable only from the
         // operand stacks (a loop building a list) is otherwise invisible to
@@ -2682,7 +3313,3 @@ impl Context {
 #[cfg(debug_assertions)]
 #[path = "tests/gc_heap_mut_closure_test.rs"]
 mod gc_heap_mut_closure_tests;
-
-#[cfg(test)]
-#[path = "tests/command_symbols_test.rs"]
-mod command_symbols_tests;

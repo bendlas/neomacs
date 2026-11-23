@@ -274,6 +274,44 @@ impl EditHost for Context {
         hook_runtime::hook_value_by_id(self, sym).is_some_and(|v| v.is_truthy())
     }
 
+    fn long_line_partial_width_truncation(&self, buffer_id: BufferId) -> bool {
+        // GNU `Fget_buffer_window (current_buffer, nil)` with nil ALL-FRAMES
+        // (src/window.c:3314-3326): the selected frame and no others, the
+        // selected window preferred, then that frame's leaves in order.
+        let Some(frame) = self.frame_manager().selected_frame() else {
+            return false;
+        };
+        let selected = frame
+            .find_window(frame.selected_window)
+            .filter(|window| window.buffer_id() == Some(buffer_id));
+        let window = selected.or_else(|| {
+            frame.window_list().into_iter().find_map(|id| {
+                frame
+                    .find_window(id)
+                    .filter(|window| window.buffer_id() == Some(buffer_id))
+            })
+        });
+        let Some(window) = window else {
+            return false;
+        };
+        let char_width = frame.char_width.max(1.0);
+        let window_cols = window.total_columns(char_width);
+        let root_cols = frame.root_window().total_columns(char_width);
+        let current_buffer = self.edit.buffers.get(buffer_id);
+        let truncate_partial_width =
+            neovm_edit::emacs_core::indent::dynamic_buffer_or_global_symbol_value_fixed(
+                self.variables(),
+                &[],
+                current_buffer,
+                &neovm_value::intern::WellKnown::TruncatePartialWidthWindows,
+            );
+        neovm_value::display_vocab::partial_width_truncates(
+            window_cols,
+            root_cols,
+            truncate_partial_width,
+        )
+    }
+
     fn lisp_string<'a>(&'a self, value: Value) -> Option<&'a LispString> {
         Context::lisp_string(self, value)
     }
@@ -293,11 +331,16 @@ impl EditHost for Context {
             self.variables(),
             self.symbol_mode(),
         );
+        let template =
+            neovm_text::emacs_core::coding::requote_c_error_message(message.template(), style);
+        // GNU doprnt substitutes quotes in the format, not in `%s` data.
+        let text = match message.string_arg() {
+            Some(argument) => template.replacen("%s", argument, 1),
+            None => template,
+        };
         neovm_value::error::signal(
             neovm_value::error::LispCondition::Error,
-            vec![Value::string(
-                neovm_text::emacs_core::coding::requote_c_error_message(message.template(), style),
-            )],
+            vec![Value::string(text)],
         )
     }
 
@@ -390,15 +433,17 @@ impl EditHost for Context {
     // --- display/system queries (C4b, C5, C15) ---
 
     fn resolve_filename(&self, filename: &LispString) -> LispString {
-        crate::emacs_core::eval::lifecycle::resolve_filename(self, filename)
+        crate::emacs_core::eval::data::file_name_expand::resolve_filename_lisp_for_eval(
+            self, filename,
+        )
     }
 
-    fn lock_file(&mut self, filename: &LispString) -> Result<(), Flow> {
+    fn lock_file(&mut self, filename: Value) -> Result<(), Flow> {
         let _ = crate::emacs_core::eval::lifecycle::lock_file(self, filename)?;
         Ok(())
     }
 
-    fn unlock_file(&mut self, filename: &LispString) -> Result<(), Flow> {
+    fn unlock_file(&mut self, filename: Value) -> Result<(), Flow> {
         let _ = crate::emacs_core::eval::lifecycle::unlock_file(self, filename)?;
         Ok(())
     }
@@ -534,16 +579,26 @@ impl EditHost for Context {
         let buffer = window.buffer_id()?;
         let char_width = frame.char_width.max(1.0).round() as i64;
         let char_height = frame.char_height.max(1.0).round() as i64;
-        let visible_lines = match window {
-            crate::emacs_core::eval::data::window_state::Window::Leaf { bounds, .. } => {
-                ((bounds.height / char_height.max(1) as f32).floor() as i64).max(1)
+        let visible_lines = if frame.effective_window_system().is_some() {
+            window
+                .display()?
+                .glyph_matrix_row_scale
+                .allocated_rows()
+                .unwrap_or(0)
+                .min(i64::MAX as usize) as i64
+        } else {
+            match window {
+                crate::emacs_core::eval::data::window_state::Window::Leaf { bounds, .. } => {
+                    ((bounds.height / char_height.max(1) as f32).floor() as i64).max(1)
+                }
+                crate::emacs_core::eval::data::window_state::Window::Internal { .. } => 1,
             }
-            crate::emacs_core::eval::data::window_state::Window::Internal { .. } => 1,
         };
         Some(LineNumberDisplayTarget {
             buffer,
             char_width,
             visible_lines,
+            window_start: window.window_start()?,
         })
     }
     fn force_mode_line_update(&mut self) -> EvalResult {
@@ -583,4 +638,53 @@ pub(crate) fn reset_buffer_local_variables(
             buffers.clear_buffer_local_properties(buffer, obarray, kill_permanent)
         })
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use neovm_value::error::FlowKind;
+    use neovm_value::errors::CErrorMessage;
+
+    #[test]
+    fn native_error_string_argument_is_literal_under_all_quoting_styles() {
+        let mut eval = Context::new(crate::test_utils::unit_harness());
+        let argument = "literal`' %s\0tail";
+        for (style, open, close) in [
+            ("curve", "‘", "’"),
+            ("straight", "'", "'"),
+            ("grave", "`", "'"),
+        ] {
+            eval.set_variable("text-quoting-style", Value::symbol(style));
+            let flow = EditHost::signal_c_error(
+                &eval,
+                CErrorMessage::with_string_arg("Buffer name `%s' is in use", argument),
+            );
+            let FlowKind::Signal(signal) = flow.into_kind() else {
+                panic!("native error must signal");
+            };
+            assert_eq!(signal.symbol_name(), "error");
+            assert_eq!(signal.data.len(), 1);
+            let expected = format!("Buffer name {open}{argument}{close} is in use");
+            assert_eq!(
+                signal.data[0].as_lisp_string().unwrap().as_bytes(),
+                expected.as_bytes(),
+                "quoting style {style}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_error_without_argument_keeps_literal_percent_placeholder() {
+        let mut eval = Context::new(crate::test_utils::unit_harness());
+        eval.set_variable("text-quoting-style", Value::symbol("curve"));
+        let flow = EditHost::signal_c_error(&eval, CErrorMessage::from("Literal `%s'"));
+        let FlowKind::Signal(signal) = flow.into_kind() else {
+            panic!("native error must signal");
+        };
+        assert_eq!(
+            signal.data[0].as_lisp_string().unwrap().as_bytes(),
+            "Literal ‘%s’".as_bytes()
+        );
+    }
 }

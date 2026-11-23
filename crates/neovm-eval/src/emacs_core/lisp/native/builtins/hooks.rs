@@ -193,6 +193,10 @@ thread_local! {
         HeapRegistrySlot::new(HashMap::new());
 }
 
+#[path = "window_configuration_detach.rs"]
+mod window_configuration_detach;
+pub(crate) use window_configuration_detach::detach_window_configuration_registry;
+
 pub(super) fn reset_hooks_thread_locals() {
     WINDOW_CONFIGURATION_SNAPSHOTS.with(|slot| slot.reset(HashMap::new()));
 }
@@ -368,3 +372,10 @@ pub(crate) fn carrier_tls_fingerprint(h: &mut u64) {
             .with(|slot| slot.installed_heap_identity().unwrap_or(0) as u64),
     );
 }
+
+// Approved private fixtures; core supplies the canonical runtime factory.
+#[cfg(feature = "test-support")]
+#[path = "tests/gc_tls_window_configuration_class_b_driver.rs"]
+mod gc_tls_window_configuration_class_b_driver;
+#[cfg(feature = "test-support")]
+pub(crate) use gc_tls_window_configuration_class_b_driver::run_gc_tls_ownership_window_snapshot_reset_discards_a_dropped_heap_fixture;

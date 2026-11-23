@@ -179,9 +179,12 @@ fn an_inlined_call_runs_and_deopts_as_the_interpreter_does() {
     let caller_value = Value::make_bytecode(caller);
     crate::emacs_core::eval::push_scratch_gc_root(caller_value);
     let leaf = crate::emacs_core::jit::compile::compile_bytecode_function_with(
-        Value::from_bits(caller_value.bits())
-            .get_bytecode_data()
-            .expect("bytecode"),
+        unsafe {
+            /* SAFETY: inverse of Value::bits on this live value */
+            Value::from_bits(caller_value.bits())
+        }
+        .get_bytecode_data()
+        .expect("bytecode"),
         Some(&ev.obarray),
     )
     .expect("the fused caller compiles");
@@ -267,9 +270,12 @@ fn a_deopt_after_a_spliced_region_resumes_the_original_body() {
         "the splice has to shift the caller's tail for this test to mean anything"
     );
     crate::emacs_core::jit::compile::compile_bytecode_function_with(
-        Value::from_bits(caller_value.bits())
-            .get_bytecode_data()
-            .expect("bytecode"),
+        unsafe {
+            /* SAFETY: inverse of Value::bits on this live value */
+            Value::from_bits(caller_value.bits())
+        }
+        .get_bytecode_data()
+        .expect("bytecode"),
         Some(&ev.obarray),
     )
     .expect("the fused caller compiles");
@@ -332,9 +338,12 @@ fn a_spliced_region_rechecks_the_callee_it_speculated_on() {
     let caller_value = Value::make_bytecode(caller);
     crate::emacs_core::eval::push_scratch_gc_root(caller_value);
     crate::emacs_core::jit::compile::compile_bytecode_function_with(
-        Value::from_bits(caller_value.bits())
-            .get_bytecode_data()
-            .expect("bytecode"),
+        unsafe {
+            /* SAFETY: inverse of Value::bits on this live value */
+            Value::from_bits(caller_value.bits())
+        }
+        .get_bytecode_data()
+        .expect("bytecode"),
         Some(&ev.obarray),
     )
     .expect("the fused caller compiles");
@@ -510,9 +519,12 @@ fn a_caller_handler_catches_in_the_original_body_after_a_deopt() {
     let caller_value = Value::make_bytecode(caller);
     crate::emacs_core::eval::push_scratch_gc_root(caller_value);
     crate::emacs_core::jit::compile::compile_bytecode_function_with(
-        Value::from_bits(caller_value.bits())
-            .get_bytecode_data()
-            .expect("bytecode"),
+        unsafe {
+            /* SAFETY: inverse of Value::bits on this live value */
+            Value::from_bits(caller_value.bits())
+        }
+        .get_bytecode_data()
+        .expect("bytecode"),
         Some(&ev.obarray),
     )
     .expect("the fused caller compiles");
@@ -677,9 +689,9 @@ fn classic_fuser_no_call_switch_still_hydrates_parked_table() {
 #[test]
 fn classic_fuser_header_scan_keeps_unused_pdump_bytecode_lazy() {
     use crate::emacs_core::bytecode::chunk::GnuByteOffsetMapEntry;
-    use crate::emacs_core::pdump::{dump_to_file, load_from_dump};
+    use crate::emacs_core::pdump::{dump_to_file, load_from_dump_with_proof};
 
-    let mut ev = Context::new();
+    let mut ev = Context::new(crate::test_utils::unit_runtime());
     let mut callee = lexical_fn(
         0,
         vec![Op::Constant(0), Op::Return],
@@ -697,8 +709,9 @@ fn classic_fuser_header_scan_keeps_unused_pdump_bytecode_lazy() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("fuser-lazy.pdump");
     dump_to_file(&ev, &path).expect("dump bytecode fixture");
+    let proof = ev.hooks_installed();
     drop(ev);
-    let loaded = load_from_dump(&path).expect("load mapped bytecode fixture");
+    let loaded = load_from_dump_with_proof(&path, proof).expect("load mapped bytecode fixture");
     let unused = loaded
         .obarray
         .symbol_value_copied("fuser-unused-lazy-bytecode")

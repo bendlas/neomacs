@@ -16,6 +16,7 @@ use crate::row_layout::program::{
     RowMeasurements, RowProgram, RowProgramError, RowProgramGeometry, RowProgramLimits,
 };
 use crate::row_layout::worker::{RowJobTicket, RowWorker};
+use crate::string_property_snapshot::StringSourceRootScope;
 use crate::window_output::prepared_body::position_buffer_rows;
 use neovm_core::buffer::CharPos0;
 use neovm_core::tagged::collection_reads::{self, CollectionReads};
@@ -325,6 +326,7 @@ impl ScrollCoverage {
             admission.window.get() as u64,
             regions.outer,
             admission.retained.matrix.ncols,
+            admission.retained.key.bidi_paragraph_directions.text,
             #[cfg(any(test, feature = "redisplay-test-policy"))]
             admission
                 .retained
@@ -407,6 +409,14 @@ impl LayoutEngine {
             .retain_live(|frame| evaluator.frame_manager().get(frame).is_some());
         self.prepared_viewports
             .retain_live_frames(|frame| evaluator.frame_manager().get(frame).is_some());
+        self.retained_by_frame
+            .retain(|frame, _| evaluator.frame_manager().get(*frame).is_some());
+        if self
+            .retained_frame
+            .is_some_and(|frame| evaluator.frame_manager().get(frame).is_none())
+        {
+            self.scroll_preview_coverage.clear();
+        }
     }
 
     /// A completed idle page needs one fresh immutable transport publication.
@@ -922,6 +932,9 @@ impl LayoutEngine {
         let mut retained = RetainedWindowMatrix {
             matrix,
             key: key.clone(),
+            redisplay_optimizations: Default::default(),
+            // Synthetic fixture: no GNU prevent raise and MODIFF 0.
+            buffer_modiff: 0,
             validity: retained.validity,
             display_snapshot: std::sync::Arc::new(neovm_core::window::WindowDisplaySnapshot {
                 window_id: window,
@@ -1274,6 +1287,7 @@ impl LayoutEngine {
             context,
             &mut capture.attempt,
             || false,
+            StringSourceRootScope::Rooted(evaluator.owned_root_retainer()),
         )?;
         if !captured.roots.is_empty() {
             capture

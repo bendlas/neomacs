@@ -1,18 +1,21 @@
 //! Finite native readers, sealed writers and fresh names on the same real era.
+use super::execution_fixtures::{
+    CohortPhase, CohortSize, ExecutionFixtureReceipt, ExecutionTestDeadline, ExecutionTestHomes,
+    ExecutionTestRetry, PublicationInputs, execution_test_retry,
+    with_test_prepared_publication_cohort,
+};
 use super::owner_handoff_tests::{function, registration, retry};
 use super::*;
 use neovm_value::intern::{
     SymId,
     parallel::{identity_census_for_test, name_publication_for_test},
 };
-use neovm_value::tagged::gc::RunAccessUnaryExt;
-use neovm_value::tagged::gc::function_write_hooks::HofOperation;
+use neovm_value::tagged::gc::mutator_registration::RunAccessUnaryExt;
 use neovm_value::tagged::gc::{
-    CohortPhase, CohortSize, ExecutionFixtureReceipt, ExecutionTestDeadline, ExecutionTestHomes,
-    ExecutionTestRetry, FunctionStep, GlobalError, InitialInternError, PlainSymbolBacking,
-    PublicationInputs, execution_test_retry, with_test_prepared_publication_cohort,
+    FunctionStep, GlobalError, HofOperation, InitialInternError, PlainSymbolBacking,
 };
 use neovm_value::tagged::value::TaggedValue;
+use neovm_value::test_support::authority::hof_singleton_new_for_test;
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::num::NonZeroU32;
@@ -61,7 +64,10 @@ fn immediate(home: &OwnerRootSlot<'_>, run: &RunAccess<'_, '_>) -> String {
     }
 }
 fn mapped(home: &OwnerRootSlot<'_>, run: &RunAccess<'_, '_>) -> String {
-    let value = TaggedValue::from_bits(ExecutionTestHomes::word(home, run));
+    let value = unsafe {
+        /* SAFETY: word_for_test returns Value::bits of the stored root */
+        TaggedValue::from_bits(ExecutionTestHomes::word(home, run))
+    };
     assert!(value.is_cons());
     assert!(value.cons_cdr_unobserved().is_nil());
     format!(
@@ -150,9 +156,12 @@ struct Program {
 static_assertions::assert_impl_all!(Program: Send);
 static_assertions::assert_not_impl_any!(Program: Sync, Clone, Copy);
 fn id(home: &OwnerRootSlot<'_>, run: &RunAccess<'_, '_>) -> SymId {
-    TaggedValue::from_bits(ExecutionTestHomes::word(home, run))
-        .as_bare_symbol_id()
-        .expect("intern returns a symbol")
+    unsafe {
+        /* SAFETY: word_for_test returns Value::bits of the stored root */
+        TaggedValue::from_bits(ExecutionTestHomes::word(home, run))
+    }
+    .as_bare_symbol_id()
+    .expect("intern returns a symbol")
 }
 #[derive(Clone, Copy)]
 enum NameClass {
@@ -196,7 +205,7 @@ fn mapping<'era>(
     inputs: &mut PublicationInputs<'era>,
     phase: CohortPhase,
 ) -> Result<(), String> {
-    inputs.hof.singleton = HofSingleton::new(
+    inputs.hof.singleton = hof_singleton_new_for_test(
         run,
         ImmediateResult::from_word(TaggedValue::fixnum(7).bits()).unwrap(),
     )
@@ -455,7 +464,7 @@ fn verify_committed<'era>(
     assert_eq!(
         winners
             .iter()
-            .map(|row| row.distinct.0)
+            .map(|row| row.distinct.to_raw())
             .collect::<BTreeSet<_>>()
             .len(),
         program.size.count()
@@ -502,22 +511,22 @@ fn verify_committed<'era>(
         census,
         "existing/soft lookups never bump the registry epoch"
     );
-    let after = execution_test_retry(
+    let (after_generation, after_retired) = execution_test_retry(
         ExecutionTestDeadline::contention(),
-        || run.initial_table_statistics_for_test(),
+        || run.table_statistics_counts_for_test(),
         registration,
     )
     .map_err(|error| format!("publication table statistics: {error:?}"))?;
-    assert_ne!(after.generation, inputs.facts.tables.generation);
-    assert!(after.retired.get() > inputs.facts.tables.retired.get());
+    assert_ne!(after_generation, inputs.facts.tables.generation_word());
+    assert!(after_retired > inputs.facts.tables.retired_count());
     admission
         .with_activation(run, home, |activation| {
-            let view = activation.table_view();
-            let table = view.table();
-            assert!(table.slots().get() > inputs.facts.slots.get());
-            assert!(table.chunk_count().get() >= inputs.facts.chunks.get() + 2);
-            assert_eq!(table.chunk_slots(), inputs.facts.chunk_slots);
-            assert!(inputs.facts.original_chunk_is_retained(table));
+            let (slots, chunk_count, chunk_slots, first_chunk) =
+                activation.published_table_census_for_test();
+            assert!(slots > inputs.facts.slots.get());
+            assert!(chunk_count >= inputs.facts.chunks.get() + 2);
+            assert_eq!(chunk_slots, inputs.facts.chunk_slots.get());
+            assert!(inputs.facts.original_chunk_is_retained(first_chunk));
         })
         .map_err(|error| format!("publication descriptor view: {error:?}"))?;
     eprintln!(
@@ -527,6 +536,10 @@ fn verify_committed<'era>(
     Ok(())
 }
 fn history(size: CohortSize) {
+    // The exact-child harness re-enters this test through the unit-test
+    // binary, so it must arm the eval hook set itself: `isolated` never runs
+    // the parent test's fixture. Production arms it at Context construction.
+    let _harness = crate::test_utils::unit_harness();
     for backing in [
         PlainSymbolBacking::Unprojected,
         PlainSymbolBacking::Projected,
@@ -620,6 +633,7 @@ fn nmjit_n4_four_owner_native_writer_and_intern_publication() {
 }
 #[test]
 fn nmjit_n4_publication_fixture_small_noop_control() {
+    let _harness = crate::test_utils::unit_harness();
     with_test_prepared_publication_cohort(
         PlainSymbolBacking::Unprojected,
         HofOperation::Mapcar,

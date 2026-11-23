@@ -37,8 +37,8 @@ pub(crate) fn eager_gnu_bytecode() -> bool {
 static LAZY_GNU_DECODE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// Test-only: how many deferred GNU decodes ran on any thread so far.
+/// Stays `pub(crate)`. The cross-crate route is the authority fence.
 #[cfg(any(test, feature = "test-support"))]
-#[cfg_attr(any(test, feature = "test-support"), visibility::make(pub))]
 pub(crate) fn lazy_gnu_decode_count_for_test() -> usize {
     LAZY_GNU_DECODE_COUNT.load(Ordering::Relaxed)
 }
@@ -109,12 +109,26 @@ const _: () = assert!(
         == std::mem::size_of::<crate::emacs_core::jit::Runtime>()
 );
 
+/// What a function's lazy iterative admission says without being written
+/// ([`ByteCodeFunctionExt::peek_lazy_iterative_admission`]).
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LazyAdmissionPeek {
+    /// Eager code: no lazy contract; the eager predicate decides.
+    Eager,
+    /// The answer, with nothing written.
+    Known(bool),
+    /// Only initializing the shared admission cell can answer.
+    Unknown,
+}
+
 /// Upper policy methods on the lowered bytecode storage (T1 storage cut).
 ///
 /// The storage definitions live in the value layer; decoding, verification,
 /// sealing, GNU-policy restoration and the JIT handle accessors stay upper.
 /// These are ordinary statically dispatched methods: no vtable, no boxing and
 /// no duplicate struct. Callers import the trait (`as _` is enough).
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
 pub(crate) trait ByteCodeFunctionExt {
     /// The tiering/profiling handle (JIT builds only).
     #[cfg(feature = "jit")]
@@ -137,6 +151,13 @@ pub(crate) trait ByteCodeFunctionExt {
     /// impl to the type it will no longer own. The `#[inline(always)]` lives
     /// on the impl (required trait methods take no inline attribute).
     fn lazy_iterative_admission(&self, nargs: usize) -> Option<bool>;
+
+    /// What [`Self::lazy_iterative_admission`] can answer without writing:
+    /// every answer it would give, except the one that initializes the
+    /// shared admission cell, which is [`LazyAdmissionPeek::Unknown`]. A
+    /// caller that must not mutate a function another owner may be running
+    /// (a parallel owner's call classifier) reads this and never the probe.
+    fn peek_lazy_iterative_admission(&self, nargs: usize) -> LazyAdmissionPeek;
 
     /// Initialize the immutable iterative-admission proof on a lazy miss.
     ///
@@ -247,14 +268,34 @@ impl ByteCodeFunctionExt for ByteCodeFunction {
     /// prototype's admission, or consume admission from that prototype.
     #[inline(always)]
     fn lazy_iterative_admission(&self, nargs: usize) -> Option<bool> {
-        let lazy = self.lazy_gnu_code().as_ref()?;
+        match self.peek_lazy_iterative_admission(nargs) {
+            LazyAdmissionPeek::Eager => None,
+            LazyAdmissionPeek::Known(admitted) => Some(admitted),
+            LazyAdmissionPeek::Unknown => Some(self.initialize_lazy_iterative_admission(nargs)),
+        }
+    }
+
+    /// The cached projection, then the pure refusals the cold initializer
+    /// makes before it decodes or publishes anything (no stack shape, or
+    /// `nargs` outside `required..=nonrest`). Only what remains needs the
+    /// write.
+    #[inline(always)]
+    fn peek_lazy_iterative_admission(&self, nargs: usize) -> LazyAdmissionPeek {
+        let Some(lazy) = self.lazy_gnu_code().as_ref() else {
+            return LazyAdmissionPeek::Eager;
+        };
         if self.env.is_some() {
-            return Some(false);
+            return LazyAdmissionPeek::Known(false);
         }
         if let Some(range) = lazy.iterative_admission() {
-            return Some((*range).is_some_and(|range| range.accepts(nargs)));
+            return LazyAdmissionPeek::Known((*range).is_some_and(|range| range.accepts(nargs)));
         }
-        Some(self.initialize_lazy_iterative_admission(nargs))
+        match self.params.stack_shape() {
+            Some(shape) if shape.required() <= nargs && nargs <= shape.nonrest() => {
+                LazyAdmissionPeek::Unknown
+            }
+            _ => LazyAdmissionPeek::Known(false),
+        }
     }
 
     /// Initialize the immutable admission proof without imposing a save frame
@@ -487,13 +528,25 @@ impl ByteCodeFunctionExt for ByteCodeFunction {
         ));
 
         out.push_str("constants:\n");
+        // Same GNU `prin1` (print-escape-newlines t) the code lines use,
+        // never the value layer's `<Value>` Display placeholder.
         for (i, c) in self.constants.iter().enumerate() {
-            out.push_str(&format!("  {}: {}\n", i, c));
+            out.push_str(&format!(
+                "  {}: {}\n",
+                i,
+                crate::emacs_core::bytecode::opcode::disasm_value_text(c)
+            ));
         }
 
         out.push_str("code:\n");
         for (i, op) in ops.iter().enumerate() {
-            out.push_str(&format!("  {:4}: {}\n", i, op.disasm(&self.constants)));
+            // GNU disass.el prints the jump table on the CONSTANT line that
+            // precedes `byte-switch`, so the renderer needs the next op.
+            out.push_str(&format!(
+                "  {:4}: {}\n",
+                i,
+                op.disasm_in(&self.constants, ops.get(i + 1))
+            ));
         }
         out
     }

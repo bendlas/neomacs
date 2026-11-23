@@ -19,6 +19,8 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
 use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
+#[cfg(windows)]
+use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -405,6 +407,24 @@ pub struct ProcessIdState {
     pub next_id: ProcessId,
     /// Resume live reads after this source, like GNU's last_read_channel.
     pub last_read_process: ProcessId,
+    /// #776: ids in `deleted_processes` whose fields are armed as ephemerons
+    /// for the in-flight collection. They stay in `deleted_processes` so Lisp
+    /// running during a concurrent mark can still resolve the process; the
+    /// root trace skips them and the ephemeron fixpoint decides their fields.
+    /// Boxed with the rest of this state, so ProcessManager's pinned size and
+    /// the Context/JIT layout are unchanged.
+    pub armed_retired_processes: std::collections::HashSet<ProcessId>,
+    /// #776: records retired since the last major that the automatic driver
+    /// still owes their deciding major. A non-empty set forces at most ONE
+    /// major per retirement batch; the driver clears each id when that major
+    /// is armed, and later automatic cycles may be minors that trace the
+    /// record as an ordinary root again. Written by retirement (insert) and
+    /// by the major arming in take_retired_processes_for_gc.
+    pub must_force_major: std::collections::HashSet<ProcessId>,
+    /// Heap collection count when the current automatic batch was armed.
+    /// Finish compares it: a cycle that completed settles the taken records,
+    /// while an abandoned cycle puts their forced-major debt back.
+    pub armed_retired_generation: Option<usize>,
 }
 
 /// Opaque, thread-safe handle a cross-thread producer uses to wake the blocked
@@ -531,7 +551,7 @@ pub struct ProcessWaitBackend {
     #[cfg(any(test, feature = "test-support"))]
     pub native_connect_observer: NativeConnectObservationSlot,
     #[cfg(unix)]
-    pub signal_fd: Option<std::os::fd::RawFd>,
+    pub(crate) signal_fd: Option<std::os::fd::RawFd>,
     /// I/O multiplexer for process descriptors and cross-thread notifications.
     ///
     /// Shared (`Arc`) so any cross-thread producer can wake a blocked
@@ -579,7 +599,7 @@ pub struct BackendWaitEntry {
 /// It is never lowered, and it lives on the process rather than on the read
 /// because GNU's `coding` here IS the process's own `struct coding_system`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum LastBlock {
+pub(crate) enum LastBlock {
     /// No read has returned zero bytes yet.
     #[default]
     NotReached,
@@ -610,13 +630,13 @@ pub enum LastBlock {
 #[derive(Clone, Debug, Default)]
 pub struct ProcessCodingState {
     pub carryover: Vec<u8>,
-    pub last_block: LastBlock,
+    pub(crate) last_block: LastBlock,
     pub decoder: neovm_text::encoding::CodingDecoderState,
 }
 
 /// Whether GNU's installed output descriptor invokes an encoding engine.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ProcessEncodingEligibility {
+pub(crate) enum ProcessEncodingEligibility {
     Required,
     Bypass,
 }
@@ -626,8 +646,8 @@ pub enum ProcessEncodingEligibility {
 #[derive(Clone, Debug)]
 pub struct ProcessEncodingDescriptor {
     pub coding: neovm_text::encoding::RuntimeCodingSystem,
-    pub raw_coding: neovm_text::encoding::RuntimeCodingSystem,
-    pub eligibility: ProcessEncodingEligibility,
+    pub(crate) raw_coding: neovm_text::encoding::RuntimeCodingSystem,
+    pub(crate) eligibility: ProcessEncodingEligibility,
     pub encoder: neovm_text::encoding::CodingEncoderState,
 }
 
@@ -745,7 +765,7 @@ pub enum NetworkSocket {
 
 impl NetworkSocket {
     /// GNU's process `:type` name for this socket.
-    pub fn kind_name(&self) -> &'static str {
+    pub(crate) fn kind_name(&self) -> &'static str {
         match self {
             Self::TcpStream(_) => "tcp-stream",
             Self::TcpListener(_) => "tcp-listener",
@@ -890,10 +910,442 @@ pub struct Device {
     pub fd: OwnedFd,
 }
 
-#[cfg(not(unix))]
+/// The Win32 serial device: GNU's `fd_info[fd]` + `child_process` pair for a
+/// `FILE_SERIAL` fd, folded into one owned value (src/w32.c:11098-11136).
+///
+/// GNU keeps a CRT fd, a `child_process` slot with a reader THREAD that blocks
+/// in one-char overlapped reads, and `char_avail`/`char_consumed` events that
+/// thread and `sys_select` hand the fd over with (src/w32proc.c:1688-1726).
+/// There is no CRT fd here, and the thread is unnecessary: the read-ahead's
+/// manual-reset completion event IS `char_avail`, and the poller can wait on a
+/// waitable handle directly (`polling`'s IOCP backend), so the main thread can
+/// both arm and consume the read-ahead and the handshake events collapse into
+/// one.
+#[cfg(windows)]
+pub struct Device {
+    /// The COM-port handle, opened with `FILE_FLAG_OVERLAPPED` (w32.c:11100).
+    handle: OwnedHandle,
+    /// GNU `fd_info[fd].cp->ovl_read` + `cp->chr`: the one-char read-ahead.
+    /// Boxed so the `OVERLAPPED` -- which the kernel writes into while the
+    /// read is posted -- never moves, whatever moves the enclosing `Process`.
+    /// `Mutex` because the poll registration methods take `&self` while
+    /// `io::Read` takes `&mut`; both run on the main thread, so the lock is
+    /// uncontended.
+    read: std::sync::Mutex<Box<SerialReadAhead>>,
+    /// GNU `cp->ovl_write.hEvent` (w32.c:11131-11133).
+    write_event: OwnedHandle,
+}
+
+/// The posted one-char overlapped read that gives the port its readable edge,
+/// the equivalent of GNU's `_sys_read_ahead` state (src/w32.c:8969-9005).
+#[cfg(windows)]
+struct SerialReadAhead {
+    /// Completion event: `ovl_read.hEvent`, manual reset. Signalled when the
+    /// byte arrives; reset when it is consumed. This is the handle registered
+    /// with the wait poller.
+    event: OwnedHandle,
+    /// The kernel writes into this while the read is posted.
+    overlapped: windows_sys::Win32::System::IO::OVERLAPPED,
+    /// GNU `cp->chr`: the byte the read-ahead buffers.
+    byte: u8,
+    /// Whether an overlapped read is currently posted in `overlapped`.
+    posted: bool,
+}
+
+/// Platforms with no serial backend at all (the `_` arm of `sys/serial.rs`'s
+/// module selection): uninhabited, exactly as before the w32 backend existed.
+#[cfg(not(any(unix, windows)))]
 pub enum Device {}
 
+/// A posted overlapped read must be cancelled before its OVERLAPPED block and
+/// event are closed -- GNU does the same teardown in `delete_child`
+/// (src/w32proc.c:1910-1935) before closing the fd's handles.
+#[cfg(windows)]
+impl Drop for Device {
+    fn drop(&mut self) {
+        // Best effort: `cancel_serial_read_ahead` takes &self, and drop has
+        // exclusive access, so the lock cannot be held elsewhere.
+        self.cancel_serial_read_ahead();
+    }
+}
+
 pub struct SerialPort(pub Device);
+
+/// The Win32 serial I/O and readiness machinery, the port of GNU's
+/// `fd_info`/`child_process` dance for a `FILE_SERIAL` fd.
+///
+/// The three functions below correspond one-to-one to GNU's split:
+///
+/// * [`Device::post_read_ahead`] is `_sys_read_ahead`'s FILE_SERIAL arm
+///   (src/w32.c:8969-9005): flip the timeouts to a blocking one-byte read and
+///   post it overlapped. GNU runs it on a reader thread because its
+///   `sys_select` can only wait on events; here the completion event IS the
+///   poller source, so the main thread posts it.
+/// * [`Device::read_serial`] is `sys_read`'s FILE_SERIAL arm (src/w32.c:9126,
+///   :9171-9234): consume the read-ahead byte if the event says it is ready,
+///   then flip the timeouts to immediate-return and drain the rest of the
+///   driver buffer with one more overlapped read, then re-arm the read-ahead
+///   (which GNU does at the NEXT `sys_select`, w32proc.c:3175-3187, after the
+///   consumed status round-trips through the reader thread -- the event makes
+///   the same handshake local).
+/// * [`Device::write_serial`] is `sys_write`'s FILE_SERIAL arm
+///   (src/w32.c:9399-9460): post the write overlapped and wait for its event.
+///   GNU also watches its SIGINT-emulation event there and aborts the write
+///   with `PurgeComm`/`CancelIo` on C-g; no interrupt handle crosses this
+///   layer, so a C-g during a blocked write is delivered after the write
+///   completes instead. (Noted limitation, not a silent divergence.)
+#[cfg(windows)]
+impl Device {
+    /// Assemble the device from the pieces the platform backend opens: the
+    /// COM handle and the two manual-reset completion events GNU's
+    /// `serial_open` creates (src/w32.c:11120-11133). The read-ahead starts
+    /// unposted; the backend arms it when it registers the port readable.
+    pub fn new_serial(
+        handle: OwnedHandle,
+        read_event: OwnedHandle,
+        write_event: OwnedHandle,
+    ) -> Self {
+        Self {
+            handle,
+            read: std::sync::Mutex::new(Box::new(SerialReadAhead {
+                event: read_event,
+                overlapped: unsafe { std::mem::zeroed() },
+                byte: 0,
+                posted: false,
+            })),
+            write_event,
+        }
+    }
+
+    /// The COM handle, for the platform backend's `GetCommState`-family calls
+    /// (src/w32.c:11138-11290). Those calls borrow the port's line state, not
+    /// its I/O machinery, so the raw handle is all they need.
+    pub fn serial_handle_raw(&self) -> windows_sys::Win32::Foundation::HANDLE {
+        self.handle.as_raw_handle()
+    }
+
+    /// The readable-edge handle to register with a poller: the read-ahead's
+    /// manual-reset completion event, GNU's `char_avail`.
+    pub fn serial_read_event_raw(&self) -> windows_sys::Win32::Foundation::HANDLE {
+        self.lock_read_ahead().event.as_raw_handle()
+    }
+
+    /// Borrow the read-ahead's completion event while holding its lock, for
+    /// poller calls that need the owned-handle wrapper (`modify_waitable` /
+    /// `remove_waitable` take `AsWaitable`, unlike `add_waitable`'s raw
+    /// handle). The closure shape keeps the borrow and the lock one scope.
+    pub fn with_serial_read_event<R>(&self, borrow: impl FnOnce(&OwnedHandle) -> R) -> R {
+        borrow(&self.lock_read_ahead().event)
+    }
+
+    /// Arm the one-char read-ahead if none is posted. Returns whether the port
+    /// ended up armed.
+    pub fn post_serial_read_ahead(&self) -> bool {
+        let handle = self.handle.as_raw_handle();
+        let mut state = self.lock_read_ahead();
+        if state.posted {
+            return true;
+        }
+        // GNU `_sys_read_ahead`: blocking-read timeouts before the post
+        // (src/w32.c:8975-8995).
+        if !flip_read_timeouts(handle, ReadTimeouts::BlockingOneByte) {
+            return false;
+        }
+        reset_event(state.event.as_raw_handle());
+        let mut read = 0u32;
+        // SAFETY: `overlapped` is stable in its Box and owned by `state` for
+        // the duration of the posted read; `byte` is a valid 1-byte target.
+        let ok = unsafe {
+            windows_sys::Win32::Storage::FileSystem::ReadFile(
+                handle,
+                &raw mut state.byte,
+                1,
+                &raw mut read,
+                &raw mut state.overlapped,
+            )
+        };
+        if ok == 0 && last_error() != windows_sys::Win32::Foundation::ERROR_IO_PENDING {
+            return false;
+        }
+        state.posted = true;
+        true
+    }
+
+    /// Cancel a posted read-ahead, e.g. before unregistering the port from a
+    /// poller (GNU `delete_child`'s teardown, src/w32proc.c:1910-1935).
+    pub fn cancel_serial_read_ahead(&self) {
+        let mut state = self.lock_read_ahead();
+        if !state.posted {
+            return;
+        }
+        // SAFETY: `overlapped` is the exact block the pending read used; the
+        // Box target stays put while the kernel processes the cancel.
+        unsafe {
+            windows_sys::Win32::System::IO::CancelIoEx(
+                self.handle.as_raw_handle(),
+                &raw const state.overlapped,
+            );
+        }
+        state.posted = false;
+    }
+
+    /// `sys_read`'s FILE_SERIAL arm, src/w32.c:9126-9234.
+    fn read_serial(&self, buffer: &mut [u8]) -> io::Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        let handle = self.handle.as_raw_handle();
+        let mut state = self.lock_read_ahead();
+        let mut nchars = 0usize;
+
+        // Consume the read-ahead byte when its event is signalled
+        // (`STATUS_READ_SUCCEEDED` -> take `cp->chr`, reset `char_avail`,
+        // src/w32.c:9171-9184).
+        if state.posted {
+            match wait_signalled(state.event.as_raw_handle()) {
+                Some(true) => {
+                    let mut read = 0u32;
+                    // SAFETY: the event says the overlapped read completed;
+                    // `overlapped` is the same stable Box target.
+                    let ok = unsafe {
+                        windows_sys::Win32::System::IO::GetOverlappedResult(
+                            handle,
+                            &raw const state.overlapped,
+                            &raw mut read,
+                            0,
+                        )
+                    };
+                    reset_event(state.event.as_raw_handle());
+                    state.posted = false;
+                    if ok == 0 {
+                        // GNU reports the read-ahead's failure as EOF
+                        // (`STATUS_READ_FAILED` -> 0, src/w32proc.c:1977-1980).
+                        return Ok(0);
+                    }
+                    buffer[0] = state.byte;
+                    nchars = 1;
+                }
+                // Read still in progress: `errno = EWOULDBLOCK`
+                // (src/w32.c:9166-9170). The read-ahead stays posted.
+                Some(false) => return Err(io::ErrorKind::WouldBlock.into()),
+                // Event wait failed; treat like the error paths around it.
+                None => return Err(io::Error::from_raw_os_error(EIO)),
+            }
+        }
+
+        // Immediate-return timeouts, then one overlapped read of the whole
+        // buffer (src/w32.c:9205-9234). The read-ahead is consumed, so its
+        // OVERLAPPED block is free for this read, exactly as GNU reuses
+        // `cp->ovl_read` here.
+        if !flip_read_timeouts(handle, ReadTimeouts::Immediate) {
+            return Err(io::Error::from_raw_os_error(EIO));
+        }
+        reset_event(state.event.as_raw_handle());
+        let mut direct = 0u32;
+        // SAFETY: `overlapped` is free (no read posted) and stable in its Box;
+        // the buffer is a valid slice for the call.
+        let ok = unsafe {
+            windows_sys::Win32::Storage::FileSystem::ReadFile(
+                handle,
+                buffer[nchars..].as_mut_ptr(),
+                (buffer.len() - nchars) as u32,
+                &raw mut direct,
+                &raw mut state.overlapped,
+            )
+        };
+        if ok == 0 {
+            if last_error() != windows_sys::Win32::Foundation::ERROR_IO_PENDING {
+                return Err(io::Error::from_raw_os_error(EIO));
+            }
+            let mut completed = 0u32;
+            // SAFETY: the pending overlapped read belongs to this call's
+            // (still stable) block; TRUE waits for completion, as GNU does
+            // even under immediate-return timeouts (src/w32.c:9226-9233).
+            let ok = unsafe {
+                windows_sys::Win32::System::IO::GetOverlappedResult(
+                    handle,
+                    &raw const state.overlapped,
+                    &raw mut completed,
+                    1,
+                )
+            };
+            if ok == 0 {
+                return Err(io::Error::from_raw_os_error(EIO));
+            }
+            direct = completed;
+        }
+        reset_event(state.event.as_raw_handle());
+        nchars += direct as usize;
+
+        // Re-arm the read-ahead for the next readable edge (the handshake
+        // GNU's sys_select + reader thread do between rounds,
+        // src/w32proc.c:3175-3187).
+        if !flip_read_timeouts(handle, ReadTimeouts::BlockingOneByte) {
+            return Err(io::Error::from_raw_os_error(EIO));
+        }
+        reset_event(state.event.as_raw_handle());
+        let mut read = 0u32;
+        // SAFETY: as in `post_serial_read_ahead`; `posted` is false here.
+        let ok = unsafe {
+            windows_sys::Win32::Storage::FileSystem::ReadFile(
+                handle,
+                &raw mut state.byte,
+                1,
+                &raw mut read,
+                &raw mut state.overlapped,
+            )
+        };
+        if ok == 0 && last_error() != windows_sys::Win32::Foundation::ERROR_IO_PENDING {
+            return Err(io::Error::from_raw_os_error(EIO));
+        }
+        state.posted = true;
+
+        if nchars == 0 {
+            // Nothing was available after all: a spurious edge. GNU cannot
+            // see this (its select only fires on a completed read-ahead), so
+            // report the same EWOULDBLOCK its in-progress arm would.
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        Ok(nchars)
+    }
+
+    /// `sys_write`'s FILE_SERIAL arm, src/w32.c:9399-9460.
+    fn write_serial(&self, buffer: &[u8]) -> io::Result<usize> {
+        let handle = self.handle.as_raw_handle();
+        // Stack OVERLAPPED is fine: the frame outlives the wait that follows,
+        // and the kernel only touches the block while the write is pending.
+        let mut overlapped: windows_sys::Win32::System::IO::OVERLAPPED =
+            unsafe { std::mem::zeroed() };
+        overlapped.hEvent = self.write_event.as_raw_handle();
+        reset_event(self.write_event.as_raw_handle());
+        let mut written = 0u32;
+        // SAFETY: `buffer` is valid for `buffer.len()` bytes; `overlapped` is
+        // initialized and lives past the wait below.
+        let ok = unsafe {
+            windows_sys::Win32::Storage::FileSystem::WriteFile(
+                handle,
+                buffer.as_ptr(),
+                buffer.len() as u32,
+                &raw mut written,
+                &raw mut overlapped,
+            )
+        };
+        if ok == 0 {
+            if last_error() != windows_sys::Win32::Foundation::ERROR_IO_PENDING {
+                return Err(io::Error::from_raw_os_error(EIO));
+            }
+            // Wait for the write's own event (GNU waits on this and its
+            // SIGINT event together, src/w32.c:9425-9432; see the note above
+            // on C-g).
+            // SAFETY: the event is owned by this Device.
+            if unsafe {
+                windows_sys::Win32::System::Threading::WaitForSingleObject(
+                    self.write_event.as_raw_handle(),
+                    windows_sys::Win32::System::Threading::INFINITE,
+                )
+            } != windows_sys::Win32::Foundation::WAIT_OBJECT_0
+            {
+                return Err(io::Error::from_raw_os_error(EIO));
+            }
+            let mut completed = 0u32;
+            // SAFETY: the event says the write completed; `overlapped` is
+            // still this frame's block.
+            let ok = unsafe {
+                windows_sys::Win32::System::IO::GetOverlappedResult(
+                    handle,
+                    &raw const overlapped,
+                    &raw mut completed,
+                    0,
+                )
+            };
+            if ok == 0 {
+                return Err(io::Error::from_raw_os_error(EIO));
+            }
+            written = completed;
+        }
+        Ok(written as usize)
+    }
+
+    /// Borrow the read-ahead state. Also the seam the w32 backend's
+    /// poll-registration methods use to reach the event as an owned-handle
+    /// wrapper (the `AsWaitable` the poller's modify/remove calls take).
+    fn lock_read_ahead(&self) -> std::sync::MutexGuard<'_, Box<SerialReadAhead>> {
+        self.read.lock().unwrap_or_else(|error| error.into_inner())
+    }
+}
+
+/// GNU's two COMMTIMEOUTS postures for reads. `BlockingOneByte` is
+/// `_sys_read_ahead`'s (all zeros, src/w32.c:8975-8994): a one-byte read that
+/// waits for the byte. `Immediate` is `sys_read`'s (ReadIntervalTimeout =
+/// MAXDWORD, src/w32.c:9205-9219): return whatever is buffered, now.
+#[cfg(windows)]
+enum ReadTimeouts {
+    BlockingOneByte,
+    Immediate,
+}
+
+#[cfg(windows)]
+fn flip_read_timeouts(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    timeouts: ReadTimeouts,
+) -> bool {
+    let mut ct: windows_sys::Win32::Devices::Communication::COMMTIMEOUTS =
+        unsafe { std::mem::zeroed() };
+    // SAFETY: `ct` is a valid out-param of the right type.
+    if unsafe { windows_sys::Win32::Devices::Communication::GetCommTimeouts(handle, &raw mut ct) }
+        == 0
+    {
+        return false;
+    }
+    match timeouts {
+        ReadTimeouts::BlockingOneByte => {
+            ct.ReadIntervalTimeout = 0;
+            ct.ReadTotalTimeoutMultiplier = 0;
+            ct.ReadTotalTimeoutConstant = 0;
+        }
+        ReadTimeouts::Immediate => {
+            ct.ReadIntervalTimeout = u32::MAX;
+            ct.ReadTotalTimeoutMultiplier = 0;
+            ct.ReadTotalTimeoutConstant = 0;
+        }
+    }
+    // SAFETY: `ct` is fully initialized.
+    unsafe {
+        windows_sys::Win32::Devices::Communication::SetCommTimeouts(handle, &raw const ct) != 0
+    }
+}
+
+#[cfg(windows)]
+fn reset_event(event: windows_sys::Win32::Foundation::HANDLE) {
+    // SAFETY: the event handle is owned by the caller's Device.
+    unsafe {
+        windows_sys::Win32::System::Threading::ResetEvent(event);
+    }
+}
+
+/// Probe a manual-reset event without waiting: `Some(true)` signalled,
+/// `Some(false)` not, `None` the wait call failed.
+#[cfg(windows)]
+fn wait_signalled(event: windows_sys::Win32::Foundation::HANDLE) -> Option<bool> {
+    // SAFETY: the event handle is owned by the caller's Device.
+    match unsafe { windows_sys::Win32::System::Threading::WaitForSingleObject(event, 0) } {
+        windows_sys::Win32::Foundation::WAIT_OBJECT_0 => Some(true),
+        windows_sys::Win32::Foundation::WAIT_TIMEOUT => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+fn last_error() -> u32 {
+    // SAFETY: GetLastError reads thread-local state.
+    unsafe { windows_sys::Win32::Foundation::GetLastError() }
+}
+
+/// GNU maps every serial device failure on this path to `EIO` (src/w32.c:9211,
+/// :9421, :9437); mirror the constant so the io::Error construction reads the
+/// same way both here and in the backend.
+#[cfg(windows)]
+const EIO: i32 = 5;
 
 // The std-trait impls stay beside the owned types (stage-4 W5/E13): `Device`
 // and `SerialPort` live in the evaluator, so their `AsRawFd`/`io::Read`/
@@ -962,10 +1414,32 @@ impl std::io::Write for SerialPort {
     }
 }
 
-// Off Unix, `Device` is uninhabited (`unsupported_backend::open` never returns
-// `Ok`). The call sites still name `Read`/`Write`; these bodies are the same
-// `match *device {}` the backend uses, so Windows type-checks without a fd.
-#[cfg(not(unix))]
+// The w32 arms port GNU's `sys_read`/`sys_write` FILE_SERIAL branches
+// (src/w32.c:9126-9234 / :9399-9460) from the CRT-fd shape to this Device.
+// Every device-call failure there maps to EIO, so these do too.
+#[cfg(windows)]
+impl std::io::Read for SerialPort {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read_serial(buffer)
+    }
+}
+
+#[cfg(windows)]
+impl std::io::Write for SerialPort {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        self.0.write_serial(buffer)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+// Platforms with no serial backend: `Device` is uninhabited
+// (`unsupported_backend::open` never returns `Ok`). The call sites still name
+// `Read`/`Write`; these bodies are the same `match *device {}` the backend
+// uses, so such a target type-checks without a fd.
+#[cfg(not(any(unix, windows)))]
 impl std::io::Read for SerialPort {
     fn read(&mut self, _buffer: &mut [u8]) -> std::io::Result<usize> {
         let device = &self.0;
@@ -973,7 +1447,7 @@ impl std::io::Read for SerialPort {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 impl std::io::Write for SerialPort {
     fn write(&mut self, _buffer: &[u8]) -> std::io::Result<usize> {
         let device = &self.0;
@@ -1007,12 +1481,12 @@ pub const READ_PROCESS_OUTPUT_MAX_CEILING: usize = i32::MAX as usize;
 
 pub const READ_OUTPUT_DELAY_INCREMENT_MS: u64 = 10;
 
-pub const READ_OUTPUT_DELAY_MAX_MS: u64 = READ_OUTPUT_DELAY_INCREMENT_MS * 5;
+pub(crate) const READ_OUTPUT_DELAY_MAX_MS: u64 = READ_OUTPUT_DELAY_INCREMENT_MS * 5;
 
 pub const READ_OUTPUT_DELAY_MAX_MAX_MS: u64 = READ_OUTPUT_DELAY_INCREMENT_MS * 7;
 
 impl ExitQueryPolicy {
-    pub const GNU_MAKE_PROCESS: Self = Self::Query;
+    pub(crate) const GNU_MAKE_PROCESS: Self = Self::Query;
 
     pub fn from_lisp_query_flag(flag: Value) -> Self {
         if flag.is_truthy() {
@@ -1114,7 +1588,7 @@ impl LiveProcessIo {
     /// and reads its `ECHILD` -- *nobody has that child* -- as "still
     /// running", so `kill(-pid, SIGKILL)` went to a pid the kernel had handed
     /// back.  See `process/reap.rs`.
-    pub fn terminate_and_defer_children(&mut self) {
+    pub(crate) fn terminate_and_defer_children(&mut self) {
         // GNU process.c:1135: `if (p->alive) record_kill_process (p, Qnil);`.
         // The `Unreaped` arm is this port's `p->alive`; the hook's own
         // implementation starts with the same state gate, so taking it here is
@@ -1180,7 +1654,7 @@ impl BackendWaitEntry {
 }
 
 impl ProcessWaitBackendInterest {
-    pub fn wants_notifications(self) -> bool {
+    pub(crate) fn wants_notifications(self) -> bool {
         matches!(
             self,
             Self::NotificationsOnly | Self::NotificationsAndProcesses
@@ -1199,6 +1673,17 @@ impl Drop for ProcessWaitBackend {
         }
     }
 }
+
+/// How long a wait pauses before it returns a batch whose readiness mapped to
+/// no process, so the caller does not re-poll a descriptor that stays ready.
+const STALE_READINESS_PAUSE: Duration = Duration::from_millis(15);
+
+/// Test-only: how many times any wait backend in this process entered
+/// `Poller::wait`.  The cost witness for a wait that must block, not spin.
+/// Process-global: sound under nextest, which runs each test in its own
+/// process, and not under a threaded `cargo test` run.
+#[cfg(test)]
+static BACKEND_POLL_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 impl ProcessWaitBackend {
     pub fn new() -> Self {
@@ -1287,107 +1772,150 @@ impl ProcessWaitBackend {
                 }
             }
 
-            let deadline = ProcessWaitDeadline::from(timeout);
-            loop {
-                let now = Instant::now();
-                let wait_time = deadline.remaining(now);
-                let mut events = polling::Events::new();
-                match poller.wait(&mut events, wait_time) {
-                    Ok(_) => {
-                        let mut notification_wakeup = interest.wants_notifications()
-                            && self.notification_pending.swap(false, Ordering::AcqRel);
-                        let mut ready_processes = Vec::new();
-                        let mut writable_processes = Vec::new();
-                        for event in events.iter() {
-                            #[cfg(unix)]
-                            if event.key == usize::MAX - 1 {
-                                if let Some(fd) = self.signal_fd {
-                                    super::super::input_hooks::drain_signal_wake_pipe(fd);
-                                }
-                                notification_wakeup = true;
-                                continue;
-                            }
-                            if interest.wants_processes() {
-                                let id = event.key as ProcessId;
-                                let Some(process) = processes.get(&id) else {
-                                    continue;
-                                };
-                                if event.readable
-                                    && (process_has_readable_process_io(process)
-                                        || process_has_pending_tls_handshake_io(process)
-                                        || process_has_observable_child_status(process))
-                                {
-                                    ready_processes.push(id);
-                                }
-                                if event.writable
-                                    && (process.live_io.pending_network_connect.is_some()
-                                        || process_has_pending_tls_handshake_io(process)
-                                        || !process.write_queue.is_nil())
-                                {
-                                    writable_processes.push(id);
-                                }
-                            }
-                        }
-                        // A cross-platform `Poller::notify()` wake carries no
-                        // poll event.  The shared pending bit above distinguishes
-                        // that semantic wake from an equally eventless timeout.
-                        if interest.wants_processes() {
-                            ready_processes.extend(processes.iter().filter_map(|(id, process)| {
-                                process_has_ready_async_dns(process).then_some(*id)
-                            }));
-                        }
-                        let backend = ProcessWaitEvents::from_sources_with_writable(
-                            notification_wakeup,
-                            ready_processes,
-                            writable_processes,
-                        );
-                        if backend.has_notification_wakeup()
-                            || backend.has_ready_processes()
-                            || backend.has_writable_processes()
-                            || deadline.is_expired(Instant::now())
-                        {
-                            return Some(backend);
-                        }
-                        std::thread::yield_now();
-                    }
-                    // GNU's own wait spells the answer in one line -- `if
-                    // (xerrno == EINTR) no_avail = 1;`
-                    // (src/process.c:5891-5892) -- i.e. treat an interrupted
-                    // poll as an empty batch and let the loop re-check its
-                    // deadline, NOT as a broken poller.
-                    //
-                    // **This arm is not reached today, and ledger 200 measured
-                    // that rather than reasoning about it.**  A previous
-                    // version of this comment claimed it "became reachable the
-                    // moment ledger 184 installed the first `sigaction`",
-                    // because `epoll_wait` is one of the calls signal(7) lists
-                    // as never restarted regardless of `SA_RESTART`.  That is
-                    // true of the syscall and false of this call site:
-                    // `polling::Poller::wait` catches `ErrorKind::Interrupted`
-                    // from the sys poller and re-enters the wait itself
-                    // (polling-3.11.0/src/lib.rs:751-764), so a delivery
-                    // cannot surface here.  Measured: a confirmed SIGCHLD
-                    // delivered during a 3s block left it running the full
-                    // 3.000038747s.  The arm stays because `io::ErrorKind` is
-                    // non-exhaustive and a future backend may surface it; what
-                    // it must NOT be is a mechanism something else relies on.
-                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {
-                        if deadline.is_expired(Instant::now()) {
-                            return Some(ProcessWaitEvents::from_sources_with_writable(
-                                false,
-                                Vec::new(),
-                                Vec::new(),
-                            ));
-                        }
-                    }
-                    Err(_) => {
-                        return None;
-                    }
-                }
-            }
+            return self.poll_events(
+                poller,
+                processes,
+                ProcessWaitDeadline::from(timeout),
+                interest,
+            );
         }
 
         None
+    }
+
+    /// Poll `poller` until a batch carries a result for `interest`, or
+    /// `deadline` expires.
+    fn poll_events(
+        &self,
+        poller: &polling::Poller,
+        processes: &HashMap<ProcessId, Process>,
+        deadline: ProcessWaitDeadline,
+        interest: ProcessWaitBackendInterest,
+    ) -> Option<ProcessWaitEvents> {
+        loop {
+            let now = Instant::now();
+            let wait_time = deadline.remaining(now);
+            let mut events = polling::Events::new();
+            #[cfg(test)]
+            BACKEND_POLL_COUNT.fetch_add(1, Ordering::Relaxed);
+            match poller.wait(&mut events, wait_time) {
+                Ok(_) => {
+                    let mut notification_wakeup = interest.wants_notifications()
+                        && self.notification_pending.swap(false, Ordering::AcqRel);
+                    let mut ready_processes = Vec::new();
+                    let mut writable_processes = Vec::new();
+                    for event in events.iter() {
+                        #[cfg(unix)]
+                        if event.key == usize::MAX - 1 {
+                            if let Some(fd) = self.signal_fd {
+                                super::super::input_hooks::drain_signal_wake_pipe(fd);
+                            }
+                            notification_wakeup = true;
+                            continue;
+                        }
+                        if interest.wants_processes() {
+                            let id = event.key as ProcessId;
+                            let Some(process) = processes.get(&id) else {
+                                continue;
+                            };
+                            if event.readable
+                                && (process_has_readable_process_io(process)
+                                    || process_has_pending_tls_handshake_io(process)
+                                    || process_has_observable_child_status(process))
+                            {
+                                ready_processes.push(id);
+                            }
+                            if event.writable
+                                && (process.live_io.pending_network_connect.is_some()
+                                    || process_has_pending_tls_handshake_io(process)
+                                    || !process.write_queue.is_nil())
+                            {
+                                writable_processes.push(id);
+                            }
+                        }
+                    }
+                    // A cross-platform `Poller::notify()` wake carries no
+                    // poll event.  The shared pending bit above distinguishes
+                    // that semantic wake from an equally eventless timeout.
+                    if interest.wants_processes() {
+                        ready_processes.extend(processes.iter().filter_map(|(id, process)| {
+                            process_has_ready_async_dns(process).then_some(*id)
+                        }));
+                    }
+                    let backend = ProcessWaitEvents::from_sources_with_writable(
+                        notification_wakeup,
+                        ready_processes,
+                        writable_processes,
+                    );
+                    if backend.has_notification_wakeup()
+                        || backend.has_ready_processes()
+                        || backend.has_writable_processes()
+                        || deadline.is_expired(Instant::now())
+                    {
+                        return Some(backend);
+                    }
+                    if !events.is_empty() {
+                        // Every event mapped to no process with a result for
+                        // `interest`.  A level-triggered descriptor whose
+                        // record is gone, or does not read, stays ready, so
+                        // polling again here returns at once until the
+                        // deadline.  GNU returns a batch with nothing to read
+                        // to the top of `wait_reading_process_output`
+                        // (src/process.c:5964-5965), which runs timers and
+                        // re-checks the time limit before it selects again.
+                        // Hand the batch back the same way, after a pause so
+                        // a descriptor that stays ready costs one poll per
+                        // pause rather than a core.  The key is not
+                        // deregistered here: the poller needs the descriptor,
+                        // which only the owning record holds (a key with no
+                        // record has none left to name), and read interest
+                        // belongs to that owner, as `stop-process` shows.
+                        std::thread::sleep(
+                            deadline
+                                .remaining(Instant::now())
+                                .map_or(STALE_READINESS_PAUSE, |remaining| {
+                                    remaining.min(STALE_READINESS_PAUSE)
+                                }),
+                        );
+                        return Some(backend);
+                    }
+                    std::thread::yield_now();
+                }
+                // GNU's own wait spells the answer in one line -- `if
+                // (xerrno == EINTR) no_avail = 1;`
+                // (src/process.c:5891-5892) -- i.e. treat an interrupted
+                // poll as an empty batch and let the loop re-check its
+                // deadline, NOT as a broken poller.
+                //
+                // **This arm is not reached today, and ledger 200 measured
+                // that rather than reasoning about it.**  A previous
+                // version of this comment claimed it "became reachable the
+                // moment ledger 184 installed the first `sigaction`",
+                // because `epoll_wait` is one of the calls signal(7) lists
+                // as never restarted regardless of `SA_RESTART`.  That is
+                // true of the syscall and false of this call site:
+                // `polling::Poller::wait` catches `ErrorKind::Interrupted`
+                // from the sys poller and re-enters the wait itself
+                // (polling-3.11.0/src/lib.rs:751-764), so a delivery
+                // cannot surface here.  Measured: a confirmed SIGCHLD
+                // delivered during a 3s block left it running the full
+                // 3.000038747s.  The arm stays because `io::ErrorKind` is
+                // non-exhaustive and a future backend may surface it; what
+                // it must NOT be is a mechanism something else relies on.
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {
+                    if deadline.is_expired(Instant::now()) {
+                        return Some(ProcessWaitEvents::from_sources_with_writable(
+                            false,
+                            Vec::new(),
+                            Vec::new(),
+                        ));
+                    }
+                }
+                Err(_) => {
+                    return None;
+                }
+            }
+        }
     }
 }
 
@@ -1425,7 +1953,7 @@ pub fn process_has_ready_async_dns(proc: &Process) -> bool {
         .is_some_and(pending_network_connect_has_ready_async_dns)
 }
 
-pub fn process_has_observable_child_status(proc: &Process) -> bool {
+pub(crate) fn process_has_observable_child_status(proc: &Process) -> bool {
     matches!(
         ProcessStatusSymbol::from_status_value(proc.status),
         Some(ProcessStatusSymbol::Run | ProcessStatusSymbol::Stop)
@@ -1443,7 +1971,7 @@ pub fn process_has_readable_process_io(proc: &Process) -> bool {
         && process_status_has_readable_process_io(&proc.status)
 }
 
-pub fn process_has_pending_tls_handshake_io(process: &Process) -> bool {
+pub(crate) fn process_has_pending_tls_handshake_io(process: &Process) -> bool {
     process.gnutls_initstage == GnutlsInitStage::HandshakeTried
         && process.live_io.tls_stream.is_some()
         && process.live_io.tls_polling == TlsPolling::Enabled
@@ -1481,11 +2009,12 @@ pub enum ProcessWaitDeadline {
 
 impl ProcessWaitEvents {
     #[allow(dead_code)] // grandfathered when dead_code lint was enabled; delete or wire up
-    pub fn from_sources(notification_wakeup: bool, ready_processes: Vec<ProcessId>) -> Self {
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    pub(crate) fn from_sources(notification_wakeup: bool, ready_processes: Vec<ProcessId>) -> Self {
         Self::from_sources_with_writable(notification_wakeup, ready_processes, Vec::new())
     }
 
-    pub fn from_sources_with_writable(
+    pub(crate) fn from_sources_with_writable(
         notification_wakeup: bool,
         ready_processes: Vec<ProcessId>,
         writable_processes: Vec<ProcessId>,
@@ -1528,7 +2057,8 @@ impl ProcessWaitEvents {
     }
 
     #[allow(dead_code)] // grandfathered when dead_code lint was enabled; delete or wire up
-    pub fn has_ready_process(&self, process: ProcessId) -> bool {
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    pub(crate) fn has_ready_process(&self, process: ProcessId) -> bool {
         self.ready_processes.contains(&process)
     }
 
@@ -1562,7 +2092,7 @@ pub fn signal_kill_number() -> i32 {
     }
 }
 
-pub fn keyword_name(value: &Value) -> Option<&str> {
+pub(crate) fn keyword_name(value: &Value) -> Option<&str> {
     match value.kind() {
         ValueKind::Symbol(k) => Some(resolve_sym(k)),
         _ => None,
@@ -1585,7 +2115,7 @@ pub enum ProcessStatusSymbol {
     Failed,
 }
 
-pub fn process_status_has_readable_process_io(status: &Value) -> bool {
+pub(crate) fn process_status_has_readable_process_io(status: &Value) -> bool {
     matches!(
         ProcessStatusSymbol::from_status_value(*status),
         Some(
@@ -1688,7 +2218,14 @@ pub fn process_filter_accepts_output(proc: &Process) -> bool {
     ProcessFilterDispatch::from_lisp(proc.filter).accepts_output()
 }
 
-pub fn pending_network_connect_has_ready_async_dns(pending: &PendingNetworkConnect) -> bool {
+/// GNU `read_output_skip` with a positive delay: this channel is left out of
+/// the current wait (src/process.c:5696-5703). `adaptive_read_buffering == 0`
+/// is the nil default and never defers.
+pub fn process_defers_adaptive_read(proc: &Process) -> bool {
+    proc.adaptive_read_buffering != 0 && proc.read_output_skip && !proc.read_output_delay.is_zero()
+}
+
+pub(crate) fn pending_network_connect_has_ready_async_dns(pending: &PendingNetworkConnect) -> bool {
     matches!(pending, PendingNetworkConnect::Dns(request) if request.is_ready())
 }
 
@@ -1804,6 +2341,9 @@ impl ProcessManager {
             ids: Box::new(ProcessIdState {
                 next_id: 1,
                 last_read_process: 0,
+                armed_retired_processes: std::collections::HashSet::new(),
+                must_force_major: std::collections::HashSet::new(),
+                armed_retired_generation: None,
             }),
             process_tick: 0,
             default_read_config: ProcessReadConfig::default(),
@@ -1812,33 +2352,160 @@ impl ProcessManager {
         }
     }
 
+    /// Record that `id` just retired and still owes its deciding major.
+    /// Called by the system crate's reaping path.
+    #[doc(hidden)]
+    pub fn note_retired_process(&mut self, id: ProcessId) {
+        self.ids.must_force_major.insert(id);
+    }
+
+    /// True when a retired record still owes its deciding major.
+    pub(crate) fn has_pending_forced_retired_process(&self) -> bool {
+        self.deleted_processes
+            .keys()
+            .any(|id| self.ids.must_force_major.contains(id))
+    }
+
+    /// Arm retired records for the next collection and return their fields
+    /// and ids. The records stay in `deleted_processes`, so Lisp accessors
+    /// resolve through the manager during a concurrent mark; only the armed
+    /// ids are skipped by the root walk.
+    ///
+    /// `arm_all` is true when this cycle is a major (forced or naturally
+    /// due): every record is armed and every taken id stops owing a major.
+    /// A minor cycle arms nothing: decided records stay in the root walk as
+    /// before #776, and the arm-time ephemeron is created again only when
+    /// the next major is due.
+    pub(crate) fn take_retired_processes_for_gc(
+        &mut self,
+        arm_all: bool,
+    ) -> (Vec<(ProcessId, Vec<Value>)>, Vec<ProcessId>) {
+        let ids: Vec<ProcessId> = if arm_all {
+            self.deleted_processes.keys().copied().collect()
+        } else {
+            self.deleted_processes
+                .keys()
+                .copied()
+                .filter(|id| self.ids.must_force_major.contains(id))
+                .collect()
+        };
+        let ephemerons = ids
+            .iter()
+            .filter_map(|id| {
+                self.deleted_processes
+                    .get(id)
+                    .map(|process| (*id, process.gc_fields().to_vec()))
+            })
+            .collect();
+        self.ids.armed_retired_processes.extend(ids.iter().copied());
+        if arm_all {
+            for id in &ids {
+                self.ids.must_force_major.remove(id);
+            }
+        }
+        (ephemerons, ids)
+    }
+
+    /// Restore records whose process object was reached by the collection.
+    pub(crate) fn restore_reached_retired_processes(
+        &mut self,
+        _retired: Vec<ProcessId>,
+        reclaimed: Vec<ProcessId>,
+    ) {
+        for id in &reclaimed {
+            self.deleted_processes.remove(id);
+        }
+        self.ids.armed_retired_processes.clear();
+        self.ids
+            .must_force_major
+            .retain(|id| self.deleted_processes.contains_key(id));
+        debug_assert!(
+            self.ids.armed_retired_processes.is_empty(),
+            "finish must disarm every retired id"
+        );
+    }
+
+    /// Record the heap generation at which this automatic batch was armed.
+    pub(crate) fn note_armed_retired_generation(&mut self, generation: usize) {
+        self.ids.armed_retired_generation = Some(generation);
+    }
+
+    /// The generation recorded when the current automatic batch was armed.
+    pub(crate) fn armed_retired_generation(&self) -> Option<usize> {
+        self.ids.armed_retired_generation
+    }
+
+    /// Finish consumed the generation; a later batch records its own.
+    pub(crate) fn clear_armed_retired_generation(&mut self) {
+        self.ids.armed_retired_generation = None;
+    }
+
+    /// Disarm without reclaiming: an abandoned cycle restores every record
+    /// and puts its forced-major debt back, so the next automatic cycle must
+    /// force the deciding major again.
+    pub(crate) fn abandon_armed_retired_processes(&mut self, retired: &[ProcessId]) {
+        self.ids.armed_retired_processes.clear();
+        for id in retired {
+            if self.deleted_processes.contains_key(id) {
+                self.ids.must_force_major.insert(*id);
+            }
+        }
+        debug_assert!(
+            self.ids.armed_retired_processes.is_empty(),
+            "abandon must disarm every retired id"
+        );
+    }
+
+    /// The current GC-visible fields of one retired record, for the stopped
+    /// termination's re-snapshot.
+    pub(crate) fn retired_process_fields(&self, id: ProcessId) -> Option<Vec<Value>> {
+        self.deleted_processes
+            .get(&id)
+            .map(|process| process.gc_fields().to_vec())
+    }
+
     pub fn set_default_read_config(&mut self, config: ProcessReadConfig) {
         self.default_read_config = config;
     }
 
+    /// Minimum `read_output_delay` among processes GNU would drop from this
+    /// select, capped at `READ_OUTPUT_DELAY_MAX`.
+    ///
+    /// GNU applies that minimum only to channels with `read_output_skip` set
+    /// (src/process.c:5694-5708). A process that still has a delay from an
+    /// earlier short read, but is not skipping, stays in the select and does
+    /// not shorten it.
     pub fn adaptive_read_timeout(&self) -> Option<Duration> {
         self.processes
             .values()
-            .filter(|process| process.adaptive_read_buffering != 0)
-            .filter_map(|process| {
-                (!process.read_output_delay.is_zero()).then_some(process.read_output_delay)
-            })
+            .filter(|process| process_defers_adaptive_read(process))
+            .map(|process| process.read_output_delay)
             .min()
             .map(|delay| delay.min(Duration::from_millis(READ_OUTPUT_DELAY_MAX_MS)))
     }
 
-    pub fn clear_adaptive_read_skip_if_needed(&mut self, id: ProcessId) -> bool {
-        let Some(proc) = self.processes.get_mut(&id) else {
-            return false;
-        };
-        if proc.adaptive_read_buffering == 0
-            || proc.read_output_delay.is_zero()
-            || !proc.read_output_skip
-        {
-            return false;
+    /// Processes whose read fds GNU would `FD_CLR` for this wait
+    /// (src/process.c:5696-5703).
+    pub fn skipping_adaptive_read_ids(&self) -> Vec<ProcessId> {
+        let mut ids: Vec<_> = self
+            .processes
+            .iter()
+            .filter(|(_, process)| process_defers_adaptive_read(process))
+            .map(|(id, _)| *id)
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// Clear `read_output_skip` on `ids`. GNU clears the flag while removing
+    /// the channel from the select set, so it is already clear when `pselect`
+    /// returns (src/process.c:5702-5709).
+    pub fn clear_adaptive_read_skips(&mut self, ids: &[ProcessId]) {
+        for id in ids {
+            if let Some(proc) = self.processes.get_mut(id) {
+                proc.read_output_skip = false;
+            }
         }
-        proc.read_output_skip = false;
-        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1940,7 +2607,7 @@ impl ProcessManager {
         id
     }
 
-    pub fn allocate_process_name(&self, requested: LispString) -> LispString {
+    pub(crate) fn allocate_process_name(&self, requested: LispString) -> LispString {
         if !self.process_name_is_in_use(&requested) {
             return requested;
         }
@@ -1956,7 +2623,7 @@ impl ProcessManager {
         unreachable!("the process-name suffix space cannot be exhausted")
     }
 
-    pub fn process_name_is_in_use(&self, candidate: &LispString) -> bool {
+    pub(crate) fn process_name_is_in_use(&self, candidate: &LispString) -> bool {
         self.processes.values().any(|process| {
             process.name.as_lisp_string().is_some_and(|existing| {
                 // `Fget_process` searches `Vprocess_alist` with `assoc`, whose
@@ -2022,7 +2689,8 @@ impl ProcessManager {
     }
 
     /// Get process status for both live and stale process handles.
-    pub fn process_status_any(&self, id: ProcessId) -> Option<&Value> {
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    pub(crate) fn process_status_any(&self, id: ProcessId) -> Option<&Value> {
         self.processes
             .get(&id)
             .map(|p| &p.status)
@@ -2307,7 +2975,11 @@ impl ProcessWriteQueueEntry {
     }
 }
 
-pub fn write_queue_push_entry(queue: Value, entry: ProcessWriteQueueEntry, front: bool) -> Value {
+pub(crate) fn write_queue_push_entry(
+    queue: Value,
+    entry: ProcessWriteQueueEntry,
+    front: bool,
+) -> Value {
     let entry = Value::cons(
         entry.object,
         Value::cons(
@@ -2324,7 +2996,8 @@ pub fn write_queue_push_entry(queue: Value, entry: ProcessWriteQueueEntry, front
     Value::list(entries)
 }
 
-pub fn write_queue_push(queue: Value, input_obj: Value, front: bool) -> Value {
+#[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) fn write_queue_push(queue: Value, input_obj: Value, front: bool) -> Value {
     let len = input_obj
         .as_lisp_string()
         .map(|string| string.sbytes())
@@ -2581,19 +3254,19 @@ impl StatusChangeSite {
 // Misc process-name/status helpers (A3b-8).
 
 /// Record a process id -> name mapping for the printer.
-pub fn register_process_print_name(id: ProcessId, name: &str) {
+pub(crate) fn register_process_print_name(id: ProcessId, name: &str) {
     PROCESS_NAME_REGISTRY.with(|slot| {
         slot.borrow_mut().insert(id, name.to_string());
     });
 }
 
-pub fn process_name_value(name: &str) -> Value {
+pub(crate) fn process_name_value(name: &str) -> Value {
     Value::heap_string(crate::emacs_core::builtins::plain_str_to_lisp_string(
         name, true,
     ))
 }
 
-pub fn process_name_lisp_value(name: &LispString) -> Value {
+pub(crate) fn process_name_lisp_value(name: &LispString) -> Value {
     Value::heap_string(name.clone())
 }
 
@@ -2603,11 +3276,11 @@ pub fn process_name_runtime(name: Value) -> String {
         .unwrap_or_else(|| "<invalid-process-name>".to_string())
 }
 
-pub fn process_type_value(kind: &ProcessKind) -> Value {
+pub(crate) fn process_type_value(kind: &ProcessKind) -> Value {
     Value::symbol(kind.name())
 }
 
-pub fn make_process_command_lisp_value(
+pub(crate) fn make_process_command_lisp_value(
     kind: &ProcessKind,
     program: &LispString,
     args: &[LispString],
@@ -2657,7 +3330,7 @@ pub fn process_status_run_value() -> Value {
     Value::symbol("run")
 }
 
-pub fn write_queue_pop(queue: Value) -> (Value, Option<ProcessWriteQueueEntry>) {
+pub(crate) fn write_queue_pop(queue: Value) -> (Value, Option<ProcessWriteQueueEntry>) {
     if queue.is_nil() {
         return (Value::NIL, None);
     }
@@ -2707,7 +3380,7 @@ pub fn print_process_handle(value: &Value) -> Option<String> {
     })
 }
 
-pub fn default_process_tty_name() -> String {
+pub(crate) fn default_process_tty_name() -> String {
     // Fallback TTY name when the actual PTY slave path is not available.
     "/dev/pts/0".to_string()
 }
@@ -2880,7 +3553,7 @@ impl ProcessEncodingState {
         }
     }
 
-    pub fn requires_encoding(&self) -> bool {
+    pub(crate) fn requires_encoding(&self) -> bool {
         matches!(
             self,
             Self::Active(ProcessEncodingDescriptor {
@@ -2919,7 +3592,7 @@ impl ProcessEncodingState {
         }
     }
 
-    pub fn encoder_mut(&mut self) -> Option<&mut neovm_text::encoding::CodingEncoderState> {
+    pub(crate) fn encoder_mut(&mut self) -> Option<&mut neovm_text::encoding::CodingEncoderState> {
         match self {
             Self::Uninitialized => None,
             Self::Active(descriptor) => Some(&mut descriptor.encoder),
@@ -2990,35 +3663,44 @@ pub enum LastBlockArrival {
     AlreadyRaised,
 }
 
+impl Process {
+    fn gc_fields(&self) -> [Value; 20] {
+        [
+            self.name,
+            self.proc_type,
+            self.buffer,
+            self.mark,
+            self.command,
+            self.childp,
+            self.status,
+            self.pending_status,
+            self.tty_name,
+            self.write_queue,
+            self.filter,
+            self.sentinel,
+            self.log,
+            self.plist,
+            self.stderrproc,
+            self.datagram_address,
+            self.coding_decode,
+            self.coding_encode,
+            self.thread,
+            self.gnutls_boot_parameters,
+        ]
+    }
+}
+
 // GcTrace moved verbatim with the state type (peer ruling condition 3).
 
 impl GcTrace for ProcessManager {
     fn trace_roots(&self, roots: &mut Vec<Value>) {
-        for process in self
-            .processes
-            .values()
-            .chain(self.deleted_processes.values())
-        {
-            roots.push(process.name);
-            roots.push(process.proc_type);
-            roots.push(process.buffer);
-            roots.push(process.mark);
-            roots.push(process.command);
-            roots.push(process.childp);
-            roots.push(process.status);
-            roots.push(process.pending_status);
-            roots.push(process.tty_name);
-            roots.push(process.write_queue);
-            roots.push(process.filter);
-            roots.push(process.sentinel);
-            roots.push(process.log);
-            roots.push(process.plist);
-            roots.push(process.stderrproc);
-            roots.push(process.datagram_address);
-            roots.push(process.coding_decode);
-            roots.push(process.coding_encode);
-            roots.push(process.thread);
-            roots.push(process.gnutls_boot_parameters);
+        for process in self.processes.values().chain(
+            self.deleted_processes
+                .iter()
+                .filter(|(id, _)| !self.ids.armed_retired_processes.contains(id))
+                .map(|(_, process)| process),
+        ) {
+            roots.extend(process.gc_fields());
         }
     }
 }
@@ -3060,7 +3742,7 @@ impl ProcessStatusSymbol {
 
 // Status symbol helper (A3b-8).
 
-pub fn process_status_symbol_value(status: Value) -> Value {
+pub(crate) fn process_status_symbol_value(status: Value) -> Value {
     list_to_vec(&status)
         .and_then(|items| items.first().copied())
         .unwrap_or(status)
@@ -3217,3 +3899,7 @@ impl std::fmt::Debug for ChildOwnership {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests/process_wait_backend_test.rs"]
+mod process_wait_backend_tests;

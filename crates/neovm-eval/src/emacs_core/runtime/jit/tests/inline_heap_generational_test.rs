@@ -91,7 +91,10 @@ fn store_function(op: Op) -> ByteCodeFunction {
 
 fn native(context: &mut Context, leaf: &CompiledLeaf, args: &[Value]) -> Value {
     match leaf.call(context as *mut Context as *mut u8, args) {
-        NativeRun::Ok(bits) => Value::from_bits(bits),
+        NativeRun::Ok(bits) => unsafe {
+            /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+            Value::from_bits(bits)
+        },
         other => panic!("the leaf must complete natively: {other:?}"),
     }
 }
@@ -369,13 +372,19 @@ fn blv_fixture(local: bool) -> Context {
 }
 
 fn blv(context: &Context) -> *mut LispBufferLocalValue {
-    let symbol = context
-        .obarray()
-        .get_by_id(intern("u34-inline-blv"))
-        .expect("BLV symbol");
-    assert_eq!(symbol.redirect(), SymbolRedirect::Localized);
-    // SAFETY: the checked localized symbol owns this record for its life.
-    symbol.localized_blv().expect("localized").as_ptr()
+    let id = intern("u34-inline-blv");
+    assert_eq!(
+        context
+            .obarray()
+            .get_by_id(id)
+            .expect("BLV symbol")
+            .redirect(),
+        SymbolRedirect::Localized
+    );
+    // Obarray::blv names the same record. The obarray owns it for the
+    // context's life, so the pointer stays valid after this borrow ends.
+    let record = context.obarray().blv(id).expect("localized");
+    std::ptr::from_ref(record).cast_mut()
 }
 
 fn blv_cell(context: &Context, local: bool) -> Value {
@@ -744,14 +753,31 @@ fn proven_fixnum_store_logs_its_pointer_pre_image_during_a_concurrent_mark() {
         );
         assert_eq!(owner.cons_car(), old);
 
-        context.tagged_heap.set_concurrent_active_for_test(true);
+        // SAFETY: serial unit fixture; no concurrent marker is running on this heap.
+        unsafe {
+            neovm_value::test_support::authority::set_concurrent_active_for_test(
+                &mut *context.tagged_heap,
+                true,
+            );
+        };
         let before = cons_shims();
         assert_eq!(
             native(&mut context, &leaf, &[owner, Value::make_int(6)]),
             Value::make_int(7)
         );
-        let logged = context.tagged_heap.take_satb_shared_for_test();
-        context.tagged_heap.set_concurrent_active_for_test(false);
+        let logged = unsafe {
+            // SAFETY: serial unit fixture; no concurrent marker is running on this heap.
+            neovm_value::test_support::authority::take_satb_shared_for_test(
+                &mut *context.tagged_heap,
+            )
+        };
+        // SAFETY: serial unit fixture; no concurrent marker is running on this heap.
+        unsafe {
+            neovm_value::test_support::authority::set_concurrent_active_for_test(
+                &mut *context.tagged_heap,
+                false,
+            );
+        };
         assert_eq!(
             cons_shims() - before,
             1,
@@ -773,6 +799,14 @@ fn proven_fixnum_store_logs_its_pointer_pre_image_during_a_concurrent_mark() {
             before,
             "outside a mark the store stays inline"
         );
-        assert!(context.tagged_heap.take_satb_shared_for_test().is_empty());
+        assert!(
+            unsafe {
+                // SAFETY: serial unit fixture; no concurrent marker is running on this heap.
+                neovm_value::test_support::authority::take_satb_shared_for_test(
+                    &mut *context.tagged_heap,
+                )
+            }
+            .is_empty()
+        );
     }
 }

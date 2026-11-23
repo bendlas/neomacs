@@ -11,6 +11,7 @@ mod split_request;
 pub(crate) use split_request::SiblingResize;
 
 use crate::window::DisplayFrameExt;
+use crate::window::DisplayFrameManagerCrateExt;
 use crate::window::DisplayFrameManagerExt;
 use crate::window::WindowChromeLine;
 use crate::window::body::{WindowBodyAxis, WindowBodyCellSize, WindowBodyUnit};
@@ -44,9 +45,16 @@ mod body_geometry;
 mod redisplay_core_defaults;
 
 use crate::emacs_core::xfaces::realization::XfacesRealizationContextExt;
-use crate::window::display::WindowDisplayContextExt;
+use crate::window::display::{WindowDisplayContextExt, adjust_frame_glyph_matrices_in_state};
 use neovm_edit::emacs_core::edit_host::EditHost;
 pub(crate) use redisplay_core_defaults::restore_gnu_configuration_hook_default;
+
+/// Commit GNU's desired-matrix allocation after an explicit frame adjustment.
+/// Font openings alone leave this allocation unchanged until such a boundary.
+#[doc(hidden)]
+pub fn adjust_frame_glyph_matrices(ctx: &neovm_eval::emacs_core::eval::Context, frame_id: FrameId) {
+    adjust_frame_glyph_matrices_in_state(ctx.frame_manager(), ctx.buffer_manager(), frame_id);
+}
 
 fn navigation_transition_direction(value: Value) -> Result<TransitionDirection, Flow> {
     value
@@ -290,6 +298,13 @@ pub fn builtin_split_window_internal(
         combination_limit,
         sibling_resize,
     )?;
+    // GNU adjusts after the staged split sizes and before set_window_buffer's
+    // eager scroll hook; this allocation does not depend on hook policy.
+    if let Some(window) = result.as_window_id().map(crate::window::WindowId)
+        && let Some(frame) = eval.frame_manager().find_window_frame_id(window)
+    {
+        adjust_frame_glyph_matrices(eval, frame);
+    }
     if neovm_edit::emacs_core::redisplay_policy::gnu_redisplay_hooks_enabled()
         && let Some(window) = result.as_window_id().map(crate::window::WindowId)
         && let Some(frame) = eval.frame_manager().find_window_frame_id(window)
@@ -1386,17 +1401,16 @@ pub fn resolve_frame_id_in_state(
     // windows -- `framep` is a tag test on a `Lisp_Frame` pseudovector.
     match val.kind() {
         ValueKind::Veclike(VecLikeType::Frame) => {
-            let raw_id = val.as_frame_id().unwrap();
-            let fid = FrameId(raw_id);
+            let fid = FrameId(val.as_frame_id().unwrap());
             if frames.get(fid).is_some() {
                 Ok(fid)
             } else {
+                // The argument is already the frame object. Reconstructing it
+                // with `make_frame` would hit the missing-registry refusal
+                // once that object has been reclaimed.
                 Err(signal(
                     LispCondition::WrongTypeArgument,
-                    vec![
-                        Value::symbol(predicate.predicate()),
-                        Value::make_frame(raw_id),
-                    ],
+                    vec![Value::symbol(predicate.predicate()), *val],
                 ))
             }
         }
@@ -1419,17 +1433,13 @@ fn resolve_frame_or_window_frame_id_in_state(
     let val = arg.unwrap();
     match val.kind() {
         ValueKind::Veclike(VecLikeType::Frame) => {
-            let raw_id = val.as_frame_id().unwrap();
-            let fid = FrameId(raw_id);
+            let fid = FrameId(val.as_frame_id().unwrap());
             if frames.get(fid).is_some() {
                 Ok(fid)
             } else {
                 Err(signal(
                     LispCondition::WrongTypeArgument,
-                    vec![
-                        Value::symbol(predicate.predicate()),
-                        Value::make_frame(raw_id),
-                    ],
+                    vec![Value::symbol(predicate.predicate()), *val],
                 ))
             }
         }
@@ -1822,18 +1832,21 @@ pub(crate) fn window_line_wrap(
 
     // Re-read through the buffer: `eval.buffers` was borrowed mutably above.
     let current_buffer = eval.edit.buffers.get(current_buffer_id);
-    let partial_width_truncates =
-        match neovm_edit::emacs_core::indent::dynamic_buffer_or_global_symbol_value_fixed(
+    let truncate_partial_width =
+        neovm_edit::emacs_core::indent::dynamic_buffer_or_global_symbol_value_fixed(
             eval.variables(),
             &[],
             current_buffer,
             &neovm_value::intern::WellKnown::TruncatePartialWidthWindows,
-        ) {
-            Some(value) if value.is_nil() => false,
-            Some(value) if value.is_fixnum() => window_cols < value.as_fixnum().unwrap(),
-            Some(_) => true,
-            None => false,
-        };
+        );
+    // One shared predicate with the edit host's scan_for_column gate
+    // (neovm-value::display_vocab): the display and indent layers must not
+    // decide partial width differently.
+    let partial_width_truncates = neovm_value::display_vocab::partial_width_truncates(
+        window_cols,
+        root_cols,
+        truncate_partial_width,
+    );
     if partial_width_truncates {
         LineWrap::Truncate
     } else {
@@ -2205,23 +2218,27 @@ pub fn builtin_tty_frame_edges(
     Ok(tty_frame_edges_value(frame))
 }
 
-/// `(neomacs-frame-edges &optional FRAME TYPE)` -> GUI frame edges.
+/// The `frame_geometry` edges arm for a GUI frame.
 ///
-/// GNU's toolkit-specific `*-frame-edges` functions return a four-number
-/// edge list for `outer-edges`, `native-edges` (or nil), and `inner-edges`.
-/// Neomacs renders frames into one GPU-composited display surface, so native
-/// and outer edges currently coincide; inner edges exclude the frame's
-/// internal border just like GNU's `frame_geometry`.
-#[doc(hidden)]
-pub fn builtin_neomacs_frame_edges(
+/// GNU's toolkit-specific `*-frame-edges` functions and toolkit
+/// `*-frame-geometry` functions enter the same `frame_geometry`
+/// (src/xfns.c:6781-6960); `Fx_frame_edges` passes `Qouter_edges`,
+/// `Qnative_edges` or `Qinner_edges` as the attribute (src/xfns.c:7008-7027).
+/// Neomacs shares this builder between its toolkit names
+/// `neomacs-frame-edges` and `x-frame-edges`, so both report one value.
+/// The entry point owns its own arity check; the builder only resolves the
+/// live frame and answers the edge list.  The native edges exclude the
+/// external menu/tool bar band, which Neomacs draws inside its own window;
+/// the inner edges also exclude the internal border and the tab bar.
+pub(crate) fn gui_frame_edges_value(
     eval: &mut neovm_eval::emacs_core::eval::Context,
-    args: Vec<Value>,
+    frame: Option<&Value>,
+    requested: Option<&Value>,
 ) -> EvalResult {
     let symbol_mode = eval.symbol_mode();
-    expect_max_args("neomacs-frame-edges", &args, 2)?;
     let fid = resolve_frame_id(
         eval,
-        args.first(),
+        frame,
         crate::emacs_core::window_cmds::FrameDomain::Live,
     )?;
     let frame = eval
@@ -2241,28 +2258,62 @@ pub fn builtin_neomacs_frame_edges(
                 vec![Value::string("Frame origin unavailable for frame edges")],
             )
         })?;
-    let mut left = left.round() as i64;
-    let mut top = top.round() as i64;
-    let mut right = left.saturating_add(i64::from(frame.width));
-    let mut bottom = top.saturating_add(i64::from(frame.height));
+    let left = left.round() as i64;
+    let top = top.round() as i64;
+    let right = left.saturating_add(i64::from(frame.width));
+    let bottom = top.saturating_add(i64::from(frame.height));
+    let external_bar_height = i64::from(
+        frame
+            .menu_bar_height
+            .saturating_add(frame.tool_bar_height)
+            .saturating_add(frame.compact_bar_height),
+    );
+    let border = frame.internal_border_width().max(0);
+    let native_top = top.saturating_add(external_bar_height);
 
-    if args
-        .get(1)
-        .is_some_and(|value| value.is_symbol_named("inner-edges", symbol_mode))
-    {
-        let border = frame.internal_border_width().max(0);
-        left = left.saturating_add(border);
-        top = top.saturating_add(border);
-        right = right.saturating_sub(border);
-        bottom = bottom.saturating_sub(border);
+    if requested.is_some_and(|value| value.is_symbol_named("outer-edges", symbol_mode)) {
+        return Ok(Value::list(vec![
+            Value::fixnum(left),
+            Value::fixnum(top),
+            Value::fixnum(right),
+            Value::fixnum(bottom),
+        ]));
+    }
+    if requested.is_some_and(|value| value.is_symbol_named("inner-edges", symbol_mode)) {
+        return Ok(Value::list(vec![
+            Value::fixnum(left.saturating_add(border)),
+            Value::fixnum(
+                native_top
+                    .saturating_add(border)
+                    .saturating_add(i64::from(frame.tab_bar_height)),
+            ),
+            Value::fixnum(right.saturating_sub(border)),
+            Value::fixnum(bottom.saturating_sub(border)),
+        ]));
     }
 
+    // `native-edges`, nil, and any other TYPE all mean native edges.
     Ok(Value::list(vec![
         Value::fixnum(left),
-        Value::fixnum(top),
+        Value::fixnum(native_top),
         Value::fixnum(right),
         Value::fixnum(bottom),
     ]))
+}
+
+/// `(neomacs-frame-edges &optional FRAME TYPE)` -> GUI frame edges.
+///
+/// GNU's Neomacs toolkit arm (`framep-on-display` is `neo`) and the
+/// `frame-edges` dispatcher both reach this name (lisp/frame.el:2334-2365).
+/// It answers through the shared [`gui_frame_edges_value`] builder, exactly
+/// as `x-frame-edges` does.
+#[doc(hidden)]
+pub fn builtin_neomacs_frame_edges(
+    eval: &mut neovm_eval::emacs_core::eval::Context,
+    args: Vec<Value>,
+) -> EvalResult {
+    expect_max_args("neomacs-frame-edges", &args, 2)?;
+    gui_frame_edges_value(eval, args.first(), args.get(1))
 }
 
 /// `(tty-frame-geometry &optional FRAME)` -> terminal frame geometry alist.
@@ -2563,7 +2614,11 @@ pub fn builtin_window_frame(
 ) -> EvalResult {
     let (frames, buffers) = eval.frame_manager_and_buffers_mut();
     expect_max_args("window-frame", &args, 1)?;
-    let (fid, _wid) =
+    // GNU `Fwindow_frame` calls `decode_valid_window` (window.c:342-348).
+    // `WINDOW_VALID_P` requires non-nil contents (window.h:1188-1194).
+    // `delete_all_child_windows` nils contents (window.c:8136-8153), so a
+    // window of a deleted frame signals `window-valid-p`.
+    let (fid, _) =
         resolve_window_id_with_pred_in_state(frames, buffers, args.first(), WindowDomain::Valid)?;
     Ok(Value::make_frame(fid.0))
 }
@@ -3649,13 +3704,44 @@ pub fn builtin_window_pixel_left(
     let graphical = frame.is_some_and(|frame| frame.effective_window_system().is_some());
     let cw = frame.map(|frame| frame.char_width).unwrap_or(8.0);
     let left = if graphical {
-        // GNU `Fwindow_pixel_left` returns `w->pixel_left` directly.
-        w.bounds().x as i64
+        // GNU `Fwindow_pixel_left` returns `w->pixel_left` directly, measured
+        // from the frame's window area; the internal border is not part of
+        // any window's pixel origin (lisp/window.el:3839 `window-edges` adds
+        // it separately when it reports body edges).
+        let border = frame.map(window_area_border_offset).unwrap_or(0);
+        (w.bounds().x as i64 - border).max(0)
     } else {
         tty_batch_pixel_left(w, cw)
     };
     Ok(Value::fixnum(left))
 }
+
+/// Pixel offset between Neomacs' window-tree origin and GNU's window-area
+/// origin for the top-left corner, as `(left, top)`.
+///
+/// GNU's `w->pixel_top` starts at `FRAME_TOP_MARGIN_HEIGHT` (src/window.c:
+/// 5077-5105) and its window tree carries no internal-border offset: the root
+/// window's pixel origin is the window area's origin.  Neomacs stores the menu
+/// and tool bar band and the internal border inside the window tree so the
+/// renderer can paint them, so both are subtracted here.
+///
+/// Only the menu and tool bar band moves: GNU's Gtk+ and NS builds keep those
+/// bars outside the native frame, while the tab bar is part of the window
+/// area (and therefore part of `FRAME_TOP_MARGIN_HEIGHT`).
+fn window_area_origin_offset(frame: &crate::window::Frame) -> (i64, i64) {
+    let external_bar = if frame.displays_chrome {
+        i64::from(frame.external_bar_height())
+    } else {
+        0
+    };
+    let border = window_area_border_offset(frame);
+    (border, external_bar + border)
+}
+
+fn window_area_border_offset(frame: &crate::window::Frame) -> i64 {
+    frame.internal_border_width().max(0)
+}
+
 /// `(window-pixel-top &optional WINDOW)` -> integer.
 ///
 /// Graphical frames report the stored frame-relative pixel coordinate.  In
@@ -3673,8 +3759,14 @@ pub fn builtin_window_pixel_top(
     let graphical = frame.is_some_and(|frame| frame.effective_window_system().is_some());
     let ch = frame.map(|frame| frame.char_height).unwrap_or(16.0);
     let top = if graphical {
-        // GNU `Fwindow_pixel_top` returns `w->pixel_top` directly.
-        w.bounds().y as i64
+        // GNU `Fwindow_pixel_top` returns `w->pixel_top`, relative to the
+        // frame's window area: the root starts at `FRAME_TOP_MARGIN_HEIGHT`
+        // and every child inherits that origin (src/window.c:5077-5105).  A
+        // GTK3 oracle frame reports 0 here with its menu and tool bars on,
+        // and a `(cells 1 1)` posframe anchor at top 17 for exactly this
+        // reason.
+        let (_, top_offset) = frame.map(window_area_origin_offset).unwrap_or((0, 0));
+        (w.bounds().y as i64 - top_offset).max(0)
     } else {
         tty_batch_pixel_top(w, ch)
     };
@@ -3879,7 +3971,7 @@ pub fn builtin_set_window_vscroll(
     let (frames, buffers) = eval.frame_manager_and_buffers_mut();
     expect_min_args("set-window-vscroll", &args, 2)?;
     expect_max_args("set-window-vscroll", &args, 4)?;
-    let (_fid, wid) =
+    let (fid, wid) =
         resolve_window_id_with_pred_in_state(frames, buffers, args.first(), WindowDomain::Live)?;
     let next_vscroll = expect_number(&args[1])?;
     let pixelwise = args.get(2).is_some_and(|v| v.is_truthy());
@@ -3888,7 +3980,12 @@ pub fn builtin_set_window_vscroll(
     let result = frames
         .set_window_vscroll(wid, next_vscroll, pixelwise, preserve)
         .unwrap_or(Value::fixnum(0));
-    let changed = frames.window_vscroll(wid, true) != previous;
+    let next = frames.window_vscroll(wid, true);
+    let changed = next != previous;
+    // GNU window.c:8967 adjusts only when negative internal vscroll grows.
+    if next.and_then(Value::as_int).unwrap_or(0) > previous.and_then(Value::as_int).unwrap_or(0) {
+        adjust_frame_glyph_matrices(eval, fid);
+    }
     if changed {
         eval.gnu_mark_window_redisplay(wid);
     }
@@ -3923,6 +4020,7 @@ pub fn builtin_set_window_margins(
                 frame.tty_posn_apply_window_adjustment(wid);
             }
             // GNU apply_window_adjustment (window.c:8415-8421).
+            adjust_frame_glyph_matrices(eval, fid);
             eval.gnu_mark_window_redisplay(wid);
             return Ok(Value::T);
         }
@@ -4041,6 +4139,7 @@ pub fn builtin_set_window_fringes(
         .and_then(|frame| frames.get(frame))
         .is_some_and(|frame| frame.effective_window_system().is_some());
     if geometry_changed && is_gui {
+        adjust_frame_glyph_matrices(eval, fid);
         // GNU set_window_fringes raises global ALL before apply_window_adjustment.
         eval.gnu_mark_windows_all();
         eval.gnu_mark_window_redisplay(wid);
@@ -4152,6 +4251,7 @@ pub fn builtin_set_window_scroll_bars(
         .and_then(|frame| frames.get(frame))
         .is_some_and(|frame| frame.effective_window_system().is_some());
     if geometry_changed && is_gui {
+        adjust_frame_glyph_matrices(eval, fid);
         eval.gnu_mark_window_redisplay(wid);
     }
     Ok(Value::bool_val(changed))
@@ -4354,7 +4454,7 @@ pub fn hook_window_body_dimensions(
     let window = get_leaf(frames, fid, wid)?;
     Ok((
         window_body_width_pixels(frames, fid, window),
-        body_geometry::body_height_pixels(frames, buffers, fid, wid)?,
+        body_geometry::current_body_height_pixels(frames, buffers, fid, wid)?,
     ))
 }
 
@@ -5108,6 +5208,7 @@ pub fn builtin_delete_window_internal(
     // than laying the surviving windows out afresh.  The Lisp layer is what
     // decides which sibling absorbs the deleted window's space.
     if frames.delete_window_with_resize(fid, wid, DeleteResize::ApplyStaged) {
+        adjust_frame_glyph_matrices(eval, fid);
         // GNU `Fdelete_window_internal` sets `FRAME_WINDOW_CHANGE` after the
         // tree mutation (window.c).  `run_window_change_functions` promotes
         // that frame flag to `windows_or_buffers_changed` before
@@ -5185,6 +5286,7 @@ pub fn builtin_delete_other_windows_internal(
     if let Some(buffer_id) = selected_buffer {
         buffers.switch_current(buffer_id);
     }
+    adjust_frame_glyph_matrices(eval, fid);
     if changes_tree {
         eval.gnu_mark_frame_redisplay(fid);
         eval.gnu_mark_frame_window_change(fid);
@@ -5942,6 +6044,7 @@ pub(crate) enum FrameResizeRequest {
     },
     Cells {
         cols: i64,
+        /// GUI text rows, including the minibuffer, excluding frame chrome.
         total_lines: i64,
     },
 }
@@ -6036,13 +6139,6 @@ fn frame_non_text_height_pixels(frame: &crate::window::Frame) -> u32 {
         .saturating_add(frame.tab_bar_height)
 }
 
-fn frame_non_text_width_pixels_in_state(frames: &FrameManager, fid: FrameId) -> u32 {
-    frames
-        .get(fid)
-        .map(|frame| frame.horizontal_non_text_width().max(0) as u32)
-        .unwrap_or(0)
-}
-
 fn frame_internal_border_total_pixels(frame: &crate::window::Frame) -> u32 {
     u32::try_from(frame.internal_border_width().max(0))
         .unwrap_or(u32::MAX / 2)
@@ -6053,11 +6149,15 @@ pub(crate) fn frame_non_text_total_width_pixels_in_state(
     frames: &FrameManager,
     fid: FrameId,
 ) -> u32 {
-    let border = frames
+    frames
         .get(fid)
-        .map(frame_internal_border_total_pixels)
-        .unwrap_or(0);
-    frame_non_text_width_pixels_in_state(frames, fid).saturating_add(border)
+        .map(frame_non_text_total_width_pixels)
+        .unwrap_or(0)
+}
+
+fn frame_non_text_total_width_pixels(frame: &crate::window::Frame) -> u32 {
+    (frame.horizontal_non_text_width().max(0) as u32)
+        .saturating_add(frame_internal_border_total_pixels(frame))
 }
 
 pub(crate) fn frame_non_text_total_height_pixels(frame: &crate::window::Frame) -> u32 {
@@ -6065,12 +6165,13 @@ pub(crate) fn frame_non_text_total_height_pixels(frame: &crate::window::Frame) -
 }
 
 pub(crate) fn frame_text_width_pixels_in_state(frames: &FrameManager, fid: FrameId) -> u32 {
-    let Some(frame) = frames.get(fid) else {
-        return 0;
-    };
+    frames.get(fid).map(frame_text_width_pixels).unwrap_or(0)
+}
+
+pub(crate) fn frame_text_width_pixels(frame: &crate::window::Frame) -> u32 {
     frame
         .width
-        .saturating_sub(frame_non_text_total_width_pixels_in_state(frames, fid))
+        .saturating_sub(frame_non_text_total_width_pixels(frame))
         .max(1)
 }
 
@@ -6169,21 +6270,21 @@ fn live_gui_resize_pixels_from_logical_size(
     frames: &FrameManager,
     fid: FrameId,
     desired_cols: i64,
-    desired_total_lines: i64,
+    desired_text_lines: i64,
 ) -> Result<(u32, u32), Flow> {
     let frame = frames
         .get(fid)
         .ok_or_else(|| signal("error", vec![Value::string("Frame not found")]))?;
     let char_width = frame.char_width.max(1.0).round();
     let char_height = frame.char_height.max(1.0).round();
-    let non_text_height = frame_non_text_height_pixels(frame);
-    let total_height_px = ((desired_total_lines.max(1) as f32) * char_height)
+    // GNU set-frame-size/height pass the requested TEXT size to
+    // adjust_frame_size (frame.c:4563-4587,4621-4640). The host-request
+    // boundary adds frame chrome and borders once; these are not allocation
+    // rows from which a menu, toolbar, or tab band should be subtracted.
+    let text_height_px = ((desired_text_lines.max(1) as f32) * char_height)
         .round()
         .max(1.0) as u32;
     let text_width_px = ((desired_cols.max(1) as f32) * char_width).round().max(1.0) as u32;
-    let text_height_px = total_height_px
-        .saturating_sub(non_text_height)
-        .max(char_height.round().max(1.0) as u32);
     Ok((text_width_px, text_height_px))
 }
 
@@ -6248,6 +6349,9 @@ pub(crate) fn resize_live_gui_frame(
     let is_child_frame = frames
         .get(fid)
         .is_some_and(|frame| frame.parent_frame.as_frame_id().is_some());
+    if !pretend || is_child_frame {
+        adjust_frame_glyph_matrices_in_state(frames, buffers, fid);
+    }
     if !pretend
         && !is_child_frame
         && let Some(host) = display_host.as_mut()
@@ -6272,6 +6376,7 @@ pub(crate) fn resize_live_gui_frame(
             title
         );
         host.resize_gui_frame(neovm_eval::emacs_core::eval::GuiFrameHostRequest {
+            resize_request_id: None,
             frame_id: fid,
             width: total_width_px,
             height: total_height_px,
@@ -6335,6 +6440,9 @@ pub(crate) fn request_live_gui_frame_resize(
             .ok_or_else(|| signal("error", vec![Value::string("Frame not found")]))?;
         frame.clear_pending_gui_resize();
         set_frame_text_size(frame, cols, text_lines);
+        if frame.parent_frame.as_frame_id().is_some() {
+            adjust_frame_glyph_matrices_in_state(frames, buffers, fid);
+        }
         return Ok(());
     }
 
@@ -6359,6 +6467,7 @@ pub(crate) fn request_live_gui_frame_resize(
             })
             .ok_or_else(|| signal("error", vec![Value::string("Frame not found")]))?;
         host.resize_gui_frame(neovm_eval::emacs_core::eval::GuiFrameHostRequest {
+            resize_request_id: None,
             frame_id: fid,
             width: total_width_px,
             height: total_height_px,
@@ -6382,6 +6491,7 @@ pub(crate) fn request_live_gui_frame_resize(
         Value::symbol(FRAME_TEXT_LINES_PARAM),
         Value::fixnum(text_lines),
     );
+    adjust_frame_glyph_matrices_in_state(frames, buffers, fid);
     Ok(())
 }
 
@@ -6484,6 +6594,162 @@ fn scroll_lines_in_state(
         .unwrap_or(2);
     (wh - ctx).max(1) * direction
 }
+/// GNU `window_scroll_for_long_lines` (`src/window.c:6242-6315`), reached
+/// from `window_scroll` when `whole && long_lines_truncated`
+/// (`src/window.c:6157-6182`).  Whole-window scrolls only: nil ARG and `-`
+/// are whole, a numeric ARG is not (`src/window.c:7008-7014`).
+///
+/// The path is deliberately simplified exactly as GNU's: `n` is multiplied by
+/// `max (1, ht - next-screen-context-lines)`, motion goes through `vmotion`
+/// (`MotionEngine::ComputeMotion`), and scroll-margin /
+/// scroll-preserve-screen-position are not honored.  No Lisp runs on this
+/// path, so GNU's `specbind (Qfontification_functions, Qnil)`
+/// (`src/window.c:6178-6179`) has no observable counterpart here; the TUI row
+/// pins that a whole scroll runs no fontification function.
+fn try_scroll_long_lines(
+    eval: &mut neovm_eval::emacs_core::eval::Context,
+    arg: Option<&Value>,
+    direction: i64,
+) -> Result<bool, Flow> {
+    use neovm_edit::emacs_core::edit_host::EditHost;
+    let minus = arg.is_some_and(|value| value.as_bare_symbol_name() == Some("-"));
+    let whole = match arg {
+        None => true,
+        Some(value) if value.is_nil() => true,
+        Some(_) => minus,
+    };
+    if !whole {
+        return Ok(false);
+    }
+    let frame = ensure_selected_frame_id(eval);
+    let Some(wid) = eval
+        .frame_manager()
+        .get(frame)
+        .map(|frame| frame.selected_window)
+    else {
+        return Ok(false);
+    };
+    let Some(buffer_id) = eval
+        .frame_manager()
+        .get(frame)
+        .and_then(|frame| frame.find_window(wid))
+        .and_then(|window| window.buffer_id())
+    else {
+        return Ok(false);
+    };
+    let truncated = {
+        let Some(buffer) = eval.edit.buffers.get(buffer_id) else {
+            return Ok(false);
+        };
+        if !buffer.long_line_optimizations_p() {
+            return Ok(false);
+        }
+        buffer.truncate_lines_p() || EditHost::long_line_partial_width_truncation(eval, buffer_id)
+    };
+    if !truncated {
+        return Ok(false);
+    }
+
+    let (frames, buffers) = eval.frame_manager_and_buffers_mut();
+    let body_height = window_body_height_impl(frames, buffers, vec![])
+        .ok()
+        .and_then(|value| value.as_fixnum())
+        .unwrap_or(1)
+        .max(1);
+    let next_screen_context_lines = eval
+        .builtin_var_value_by_name("next-screen-context-lines")
+        .and_then(|value| value.as_fixnum())
+        .unwrap_or(2)
+        .clamp(0, 1_000_000);
+    // GNU `window_scroll_for_long_lines`: n *= max (1, ht - nscls).
+    let sign = if minus { -direction } else { direction };
+    let lines = sign * (body_height - next_screen_context_lines).max(1);
+
+    let (point, point_lisp, begv, zv) = {
+        let Some(buffer) = eval.edit.buffers.get(buffer_id) else {
+            return Ok(false);
+        };
+        let accessible = buffer.accessible_emacs_byte_region();
+        (
+            accessible.clamp(buffer.point_emacs_byte_pos()),
+            buffer.point_lisp_char_pos(),
+            accessible.start(),
+            accessible.end(),
+        )
+    };
+    // GNU `window_scroll_for_long_lines` starts the motion from the WINDOW
+    // START when point is fully visible; otherwise it first brings point
+    // inside with `vmotion (PT, -(ht/2))` and starts there
+    // (src/window.c:6248-6266).  It never starts from point unconditionally.
+    let point_visible = super::xdisp::builtin_pos_visible_in_window_p_ctx(
+        eval,
+        vec![
+            Value::fixnum(point_lisp.as_i64()),
+            Value::make_window(wid.0),
+        ],
+    )
+    .map(|value| value.is_truthy())
+    .unwrap_or(false);
+    let base = if point_visible {
+        eval.frame_manager()
+            .get(frame)
+            .and_then(|frame| frame.find_window(wid))
+            .and_then(|window| window.window_start())
+            .and_then(|start| {
+                eval.edit
+                    .buffers
+                    .get(buffer_id)
+                    .map(|buffer| buffer.lisp_pos_to_emacs_byte_pos(start))
+            })
+            .unwrap_or(point)
+    } else {
+        neovm_edit::emacs_core::indent::vmotion_target(
+            eval,
+            buffer_id,
+            point,
+            None,
+            -(body_height / 2),
+        )?
+        .0
+    };
+    let lose = lines < 0 && base == begv;
+    let (start, _moved) =
+        neovm_edit::emacs_core::indent::vmotion_target(eval, buffer_id, base, None, lines)?;
+    if lose {
+        return Err(scroll_down_batch_error());
+    }
+    if start >= zv {
+        return Err(scroll_up_batch_error());
+    }
+    // GNU points point at ht/2 from the new start, forward for n > 0.
+    let center_lines = if lines > 0 {
+        body_height / 2
+    } else {
+        -(body_height / 2)
+    };
+    let (center, _) =
+        neovm_edit::emacs_core::indent::vmotion_target(eval, buffer_id, start, None, center_lines)?;
+    let (start_lisp, point_lisp) = {
+        let Some(buffer) = eval.edit.buffers.get(buffer_id) else {
+            return Ok(false);
+        };
+        (
+            buffer.emacs_byte_pos_to_lisp_char_pos(start),
+            buffer.emacs_byte_pos_to_lisp_char_pos(center),
+        )
+    };
+    crate::window::WindowScrollUpdate {
+        frame,
+        window: wid,
+        buffer: buffer_id,
+        start: start_lisp,
+        point: point_lisp,
+        hidden_top_pixels: 0,
+    }
+    .commit(eval)?;
+    Ok(true)
+}
+
 /// `(scroll-up &optional ARG)` — scroll text upward (forward in buffer).
 ///
 /// Mirror GNU Emacs Fscroll_up (window.c): move point forward by ARG lines
@@ -6505,6 +6771,10 @@ pub fn builtin_scroll_up(
             // GNU window.c:6163, before Lisp-bearing motion queries.
             eval.gnu_mark_window_redisplay(window);
         }
+    }
+    if try_scroll_long_lines(eval, arg.as_ref(), 1)? {
+        eval.invalidate_redisplay();
+        return Ok(Value::NIL);
     }
     if crate::emacs_core::xdisp::motion::paging::try_scroll(eval, arg, 1)? {
         eval.invalidate_redisplay();
@@ -6543,6 +6813,10 @@ pub fn builtin_scroll_down(
             // GNU window.c:6163, before Lisp-bearing motion queries.
             eval.gnu_mark_window_redisplay(window);
         }
+    }
+    if try_scroll_long_lines(eval, arg.as_ref(), -1)? {
+        eval.invalidate_redisplay();
+        return Ok(Value::NIL);
     }
     if crate::emacs_core::xdisp::motion::paging::try_scroll(eval, arg, -1)? {
         eval.invalidate_redisplay();
@@ -6857,6 +7131,70 @@ pub fn builtin_recenter(
         // GNU redraws before display motion; a callback/error must already
         // observe the frame/window marks (window.c:7265-7272).
         crate::emacs_core::dispnew::pure::publish_gnu_frame_redraw(eval, fid);
+    }
+
+    // GNU Frecenter (src/window.c:7293-7296) uses the display-code path only
+    // when the buffer's long-line flag is nil; the fallback at :7400-7434 is
+    // line-based: center -> ht/2, negative -> += ht, clip to the scroll
+    // margins, then vmotion (PT, -iarg).  Point itself is not moved.
+    if eval
+        .edit
+        .buffers
+        .get(buffer_id)
+        .is_some_and(|buffer| buffer.long_line_optimizations_p())
+    {
+        let (frames, buffers) = eval.frame_manager_and_buffers_mut();
+        let body_height = window_body_height_impl(frames, buffers, vec![])
+            .ok()
+            .and_then(|value| value.as_fixnum())
+            .unwrap_or(1)
+            .max(1);
+        let margin = crate::window::ScrollMargin::from_lisp_values(
+            eval.visible_variable_value_or_nil("scroll-margin")
+                .as_fixnum()
+                .unwrap_or(0),
+            eval.visible_variable_value_or_nil("maximum-scroll-margin")
+                .as_float(),
+        )
+        .lines(body_height);
+        let iarg = placement
+            .canonical_rows(body_height)
+            .clamp(margin, (body_height - margin - 1).max(margin));
+        let (pos, _) =
+            neovm_edit::emacs_core::indent::vmotion_target(eval, buffer_id, pt, None, -iarg)?;
+        {
+            let (frames, buffers) = eval.frame_manager_and_buffers_mut();
+            let Some(buf) = buffers.get(buffer_id) else {
+                return Ok(Value::NIL);
+            };
+            let pos_lisp = buf.emacs_byte_pos_to_lisp_char_pos(pos).as_i64();
+            if let Some(clamped) =
+                clamped_window_position_in_state(frames, buffers, fid, wid, pos_lisp)
+                && let Some(window) = frames
+                    .get_mut(fid)
+                    .and_then(|frame| frame.find_window_mut(wid))
+            {
+                crate::window::window_markers::set_window_start_with_marker(
+                    buffers, window, clamped,
+                );
+                window.invalidate_window_end();
+                if let Window::Leaf {
+                    vscroll,
+                    preserve_vscroll_p,
+                    ..
+                } = window
+                {
+                    *vscroll = 0;
+                    *preserve_vscroll_p = false;
+                }
+            }
+        }
+        eval.gnu_mark_window_redisplay(wid);
+        match redraw {
+            RecenterRedraw::Window => eval.invalidate_redisplay(),
+            RecenterRedraw::FullFrame => {}
+        }
+        return Ok(Value::NIL);
     }
 
     // Move back `target_line` SCREEN lines, through the same display-motion
@@ -7476,7 +7814,7 @@ fn parsed_effective_internal_border_width(
     parsed
         .internal_border_width
         .map(|width| width.max(0) as u32)
-        .unwrap_or(0)
+        .unwrap_or(crate::window::GUI_DEFAULT_INTERNAL_BORDER_WIDTH)
 }
 
 fn current_gui_frame_metrics_in_state(frames: &FrameManager) -> GuiFrameMetrics {
@@ -7650,6 +7988,18 @@ pub fn builtin_x_create_frame(
             // merge still applies the user's early-init new-frame overrides.
             super::font::seed_live_frame_default_face_from_font_parameter(eval, frame_id);
             eval.initialize_display_faces_for_frame(frame_id);
+        }
+        // GNU init_frame_faces realizes the default face while x-create-frame
+        // builds any graphical frame (xfaces.c:6008-6105): an unspecified
+        // foreground/background comes from the frame's foreground-color and
+        // background-color parameters. Lisp's x-create-frame-with-faces then
+        // recalculates frame-local definitions on top.
+        if eval
+            .frame_manager()
+            .get(frame_id)
+            .is_some_and(|frame| frame.effective_window_system().is_some())
+        {
+            super::xfaces::realize_default_lisp_face_for_frame(eval, frame_id);
         }
         // The frame is already live and realized. Like GNU x_set_frame_alpha,
         // which ignores X errors, a host opacity failure must not turn into a
@@ -7882,6 +8232,7 @@ pub(crate) fn x_create_frame_impl(
         let frame = frames
             .get_mut(fid)
             .ok_or_else(|| signal("error", vec![Value::string("Frame not found")]))?;
+        frame.creation_phase = crate::window::FrameCreationPhase::BeforeMakeFrame;
         frame.set_name_value(name);
         if let Some(title) = explicit_title {
             frame.set_title_value(title);
@@ -8061,6 +8412,8 @@ pub(crate) fn x_create_frame_impl(
         );
         resize_live_gui_frame(frames, buffers, display_host, fid, width, height, false)?;
     }
+    // Identity, opened default font, chrome and owned mini geometry are final.
+    adjust_frame_glyph_matrices_in_state(frames, buffers, fid);
     super::frame::position::apply_frame_position(frames, fid, parsed.left, parsed.top);
     if !is_child_frame && let Some(host) = display_host.as_mut() {
         let (width, height, geometry_hints, visibility, decorated) = frames
@@ -8078,6 +8431,7 @@ pub(crate) fn x_create_frame_impl(
             })
             .ok_or_else(|| signal("error", vec![Value::string("Frame not found")]))?;
         host.realize_gui_frame(neovm_eval::emacs_core::eval::GuiFrameHostRequest {
+            resize_request_id: None,
             frame_id: fid,
             width,
             height,
@@ -8589,6 +8943,7 @@ pub fn builtin_window_resize_apply(
     // Recalculate minibuffer position after tree resize.
     frame.recalculate_minibuffer_bounds();
     frame.tty_posn_adjust_current_matrices();
+    adjust_frame_glyph_matrices(eval, fid);
     // GNU window_resize_apply marks FRAME_WINDOW_CHANGE, and its public
     // pixel primitive additionally calls fset_redisplay (window.c:4994).
     eval.gnu_mark_frame_redisplay(fid);
@@ -8772,9 +9127,17 @@ pub fn builtin_force_window_update(
 mod tests;
 
 #[cfg(test)]
+#[path = "tests/deleted_frame_gc_test.rs"]
+mod deleted_frame_gc_tests;
+
+#[cfg(test)]
 #[path = "tests/selection_chrome_test.rs"]
 mod selection_chrome_tests;
 
 #[cfg(test)]
 #[path = "tests/terminal_frame_deletion.rs"]
 mod terminal_frame_deletion_tests;
+
+#[cfg(test)]
+#[path = "tests/neomacs_frame_geometry_test.rs"]
+mod neomacs_frame_geometry_tests;

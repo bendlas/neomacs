@@ -5,14 +5,13 @@
 //! Compare the real converter's section bytes AND heap descriptors, so sorting
 //! an already encoded manager cannot hide nondeterministic first-visit IDs.
 
-#[doc(hidden)]
-pub(crate) use super::{
+use super::{
     Context, autoloads_image, coding_system_image, convert, face_image, object_value_codec,
     runtime_managers_image, types,
 };
 use crate::emacs_core::autoload::{AutoloadEntry, AutoloadManager, AutoloadType};
-use crate::emacs_core::interactive::{InteractiveRegistry, InteractiveSpec};
-use crate::face::{Face, FaceTable};
+use crate::emacs_core::eval::data::face::{Face, FaceTable};
+use crate::emacs_core::eval::interactive_registry::{InteractiveRegistry, InteractiveSpec};
 use neovm_text::emacs_core::coding::{CodingSystemInfo, EolType};
 use neovm_value::heap_types::LispString;
 use neovm_value::intern::intern;
@@ -130,7 +129,7 @@ fn deterministic_order_coding_registry_preserves_priority_and_alias_sequences() 
             state.coding_systems.priority_syms,
             priority
                 .iter()
-                .map(|id| types::DumpSymId(id.0))
+                .map(|id| types::DumpSymId(id.to_raw()))
                 .collect::<Vec<_>>()
         );
         for (name, sequence) in &alias_order {
@@ -138,13 +137,13 @@ fn deterministic_order_coding_registry_preserves_priority_and_alias_sequences() 
                 .coding_systems
                 .alias_order_syms
                 .iter()
-                .find(|(id, _)| id.0 == name.0)
+                .find(|(id, _)| id.0 == name.to_raw())
                 .expect("alias group retained");
             assert_eq!(
                 dumped.1,
                 sequence
                     .iter()
-                    .map(|id| types::DumpSymId(id.0))
+                    .map(|id| types::DumpSymId(id.to_raw()))
                     .collect::<Vec<_>>()
             );
         }
@@ -339,7 +338,7 @@ fn assert_live_snapshot_gc_values(state: &types::DumpContextState, elapsed: f64,
         .obarray
         .symbols
         .iter()
-        .find(|(id, _)| id.0 == intern("gc-elapsed").0)
+        .find(|(id, _)| id.0 == intern("gc-elapsed").to_raw())
         .expect("gc-elapsed remains a residual forwarded symbol");
     let types::DumpSymbolVal::ObjForwarded(types::DumpValue::Float(reference)) =
         &elapsed_symbol.1.val
@@ -354,7 +353,7 @@ fn assert_live_snapshot_gc_values(state: &types::DumpContextState, elapsed: f64,
         .obarray
         .symbols
         .iter()
-        .find(|(id, _)| id.0 == intern("gcs-done").0)
+        .find(|(id, _)| id.0 == intern("gcs-done").to_raw())
         .expect("gcs-done remains a residual forwarded symbol");
     assert!(matches!(count_symbol.1.val,
         types::DumpSymbolVal::IntForwarded(types::DumpValue::Int(value)) if value == count));
@@ -362,7 +361,7 @@ fn assert_live_snapshot_gc_values(state: &types::DumpContextState, elapsed: f64,
 
 #[test]
 fn deterministic_order_restart_gc_stats_exclude_history_without_mutating_live_state() {
-    let mut eval = Context::new();
+    let mut eval = Context::new(crate::test_utils::unit_runtime());
     // Ordinary names resembling the builtins are part of Lisp state, not
     // restart statistics. Allocate both historical floats before either dump.
     let historical_elapsed = [
@@ -418,7 +417,8 @@ fn deterministic_order_restart_gc_stats_exclude_history_without_mutating_live_st
         "complete restart image bytes, including heap/obarray, must not retain producer GC history"
     );
 
-    let loaded = super::load_from_dump(&second).expect("load normalized restart image");
+    let loaded = super::load_from_dump_with_proof(&second, eval.hooks_installed())
+        .expect("load normalized restart image");
     assert_eq!(
         loaded
             .obarray
@@ -470,8 +470,8 @@ fn deterministic_order_overlay_serials_survive_dump_and_resume_the_counter() {
         )
     };
 
-    let mut eval = Context::new();
-    let buffer = eval.buffers.create_buffer("pdump-overlay-serial");
+    let mut eval = Context::new(crate::test_utils::unit_runtime());
+    let buffer = eval.edit.buffers.create_buffer("pdump-overlay-serial");
     let detached = Value::make_overlay(OverlayDataInit {
         serial: preserved(DETACHED_SERIAL),
         plist: Value::list(vec![Value::symbol("face"), Value::symbol("bold")]),
@@ -490,17 +490,24 @@ fn deterministic_order_overlay_serials_survive_dump_and_resume_the_counter() {
         front_advance: false,
         rear_advance: true,
     });
-    eval.buffers
+    eval.edit
+        .buffers
         .get_mut(buffer)
         .unwrap()
-        .overlays
+        .overlays_mut()
         .insert_overlay(attached);
     eval.set_variable("pdump-overlay-detached", detached);
     eval.set_variable("pdump-overlay-attached", attached);
 
     // Redisplay snapshots are observers: their cloned objects keep the
     // creation serial of the overlay they observe.
-    let observer = eval.buffers.get(buffer).unwrap().overlays.snapshot_clone();
+    let observer = eval
+        .edit
+        .buffers
+        .get(buffer)
+        .unwrap()
+        .overlays()
+        .snapshot_clone();
     let observer_values = observer.dump_overlays();
     assert_eq!(
         observer_values[0].as_overlay_data().unwrap().serial.get(),
@@ -518,7 +525,7 @@ fn deterministic_order_overlay_serials_survive_dump_and_resume_the_counter() {
         "serials are part of the image and must dump deterministically"
     );
 
-    let mut loaded = super::load_from_dump(&second).unwrap();
+    let mut loaded = super::load_from_dump_with_proof(&second, eval.hooks_installed()).unwrap();
     let a = loaded
         .obarray
         .symbol_value_copied("pdump-overlay-detached")
@@ -530,8 +537,8 @@ fn deterministic_order_overlay_serials_survive_dump_and_resume_the_counter() {
     assert!(!neovm_value::value::eq_value(&a, &b));
     assert_eq!(a.as_overlay_data().unwrap().serial.get(), DETACHED_SERIAL);
     assert_eq!(b.as_overlay_data().unwrap().serial.get(), ATTACHED_SERIAL);
-    let restored_buffer = loaded.buffers.get(buffer).unwrap();
-    for value in restored_buffer.overlays.dump_overlays() {
+    let restored_buffer = loaded.edit.buffers.get(buffer).unwrap();
+    for value in restored_buffer.overlays().dump_overlays() {
         assert_eq!(
             value.as_overlay_data().unwrap().serial.get(),
             ATTACHED_SERIAL

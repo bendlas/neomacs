@@ -7,6 +7,7 @@ use crate::emacs_core::bytecode::chunk::{ByteCodeFunction, GnuByteOffsetMapEntry
 use crate::emacs_core::bytecode::value_api::TaggedValueBytecodeExt;
 use crate::emacs_core::jit::RuntimeStateTieringExt;
 use crate::emacs_core::jit::compile::analyze_cfg;
+use neovm_value::intern::intern;
 use neovm_value::value::{HashTableTest, LambdaParams, Value as LispValue};
 
 fn make(ops: &[Op], constants: &[LispValue], params: ParamShape) -> Func {
@@ -349,6 +350,7 @@ fn opt_ssa_osr_reloaded_nil_preserves_unknown_snapshot_seed() {
 
 #[test]
 fn opt_ssa_literal_identity_reuse_excludes_environment_and_heap_constants() {
+    let _harness = crate::test_utils::unit_harness();
     let func = make_with(
         &[
             Op::Constant(0),
@@ -568,7 +570,7 @@ fn jump_table() -> LispValue {
     let table = LispValue::hash_table(HashTableTest::Eq);
     let _ = table.with_hash_table_mut(|ht| {
         for (sym, offset) in [("opt-ssa-switch-a", 8), ("opt-ssa-switch-b", 12)] {
-            let value = LispValue::symbol(sym);
+            let value = LispValue::from_sym_id(intern(sym));
             let key = value.to_hash_key(&ht.test);
             ht.insert(key, value, LispValue::fixnum(offset));
         }
@@ -578,6 +580,7 @@ fn jump_table() -> LispValue {
 
 #[test]
 fn opt_ssa_switch_uses_snapshot_gnu_offset_targets() {
+    let _harness = crate::test_utils::unit_harness();
     let ops = [
         Op::Dup,
         Op::Constant(0),
@@ -706,6 +709,7 @@ fn opt_ssa_mutating_loop_ops_and_calls_are_admitted_with_frames() {
 
 #[test]
 fn opt_ssa_float_sites_keep_polymorphic_number_results() {
+    let _harness = crate::test_utils::unit_harness();
     let func = make(
         &[Op::Constant(0), Op::Add, Op::Return],
         &[LispValue::make_float(1.5)],
@@ -800,6 +804,7 @@ fn opt_ssa_dead_handler_leaders_do_not_block_a_reachable_body() {
 
 #[test]
 fn opt_ssa_fused_v2_regions_intern_exact_caller_replay_frames() {
+    let _harness = crate::test_utils::unit_harness();
     struct InlineGuard;
     impl Drop for InlineGuard {
         fn drop(&mut self) {

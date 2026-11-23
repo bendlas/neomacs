@@ -14,6 +14,7 @@ use crate::emacs_core::jit::RuntimeStateArmedLeafExt;
 use crate::emacs_core::jit::RuntimeStateTieringExt;
 use crate::emacs_core::jit::cache;
 use neovm_value::intern::SymId;
+use neovm_value::intern::intern;
 use neovm_value::value::{LambdaParams, Value, ValueKind};
 
 fn bc(
@@ -59,8 +60,8 @@ fn bc_with(
 
 /// Bind `name`'s function cell to `bytecode` (roots it in the obarray) and
 /// return the callable symbol and the bytecode object.
-fn bind_fn(ev: &mut Context, name: &str, bytecode: ByteCodeFunction) -> (Value, Value) {
-    let sym = Value::symbol(name);
+fn bind_fn(ev: &mut Context, name: &'static str, bytecode: ByteCodeFunction) -> (Value, Value) {
+    let sym = Value::from_sym_id(intern(name));
     let ValueKind::Symbol(id) = sym.kind() else {
         panic!("symbol")
     };
@@ -126,7 +127,7 @@ fn direct_stack_entry_arms_after_the_tier_up_entry_and_agrees_with_it() {
     let _bg_mode =
         crate::emacs_core::jit::bg::TestModeScope::enter(crate::emacs_core::jit::bg::BgMode::Sync);
     crate::emacs_core::jit::compile::force_profit_gate_for_test(false);
-    let mut ev = Context::new();
+    let mut ev = Context::new(crate::test_utils::unit_runtime());
     let (sym, callee) = bind_fn(&mut ev, "c1-leaf-slot-adder", adder());
     let caller = caller_of(sym, 20, 22);
     assert!(
@@ -161,7 +162,7 @@ fn retire_and_clear_disarm_the_slot_and_the_next_call_re_arms_it() {
     let _bg_mode =
         crate::emacs_core::jit::bg::TestModeScope::enter(crate::emacs_core::jit::bg::BgMode::Sync);
     crate::emacs_core::jit::compile::force_profit_gate_for_test(false);
-    let mut ev = Context::new();
+    let mut ev = Context::new(crate::test_utils::unit_runtime());
     let (sym, callee) = bind_fn(&mut ev, "c1-leaf-slot-retired", adder());
     let caller = caller_of(sym, 1, 2);
     assert_eq!(call0(&mut ev, caller), Value::make_int(3));
@@ -177,7 +178,7 @@ fn retire_and_clear_disarm_the_slot_and_the_next_call_re_arms_it() {
     );
     assert!(slot_armed(callee), "re-armed from the fresh cache entry");
     // `clear()` FREES leaves (image reload): every slot must read empty.
-    cache::clear();
+    cache::clear_with_serial_receipt().expect("serial jit grace");
     assert!(!slot_armed(callee), "clear() disarms every slot");
     assert_eq!(call0(&mut ev, caller), Value::make_int(3));
     assert!(slot_armed(callee));
@@ -193,7 +194,7 @@ fn omitted_optionals_are_nil_padded_on_the_direct_entry() {
     let _bg_mode =
         crate::emacs_core::jit::bg::TestModeScope::enter(crate::emacs_core::jit::bg::BgMode::Sync);
     crate::emacs_core::jit::compile::force_profit_gate_for_test(false);
-    let mut ev = Context::new();
+    let mut ev = Context::new(crate::test_utils::unit_runtime());
     let (sym, callee) = bind_fn(
         &mut ev,
         "c1-leaf-slot-optional",
@@ -238,7 +239,7 @@ fn rest_callees_take_the_direct_entry_with_a_consed_list() {
     let _bg_mode =
         crate::emacs_core::jit::bg::TestModeScope::enter(crate::emacs_core::jit::bg::BgMode::Sync);
     crate::emacs_core::jit::compile::force_profit_gate_for_test(false);
-    let mut ev = Context::new();
+    let mut ev = Context::new(crate::test_utils::unit_runtime());
     let (sym, callee) = bind_fn(
         &mut ev,
         "c1-leaf-slot-rest",

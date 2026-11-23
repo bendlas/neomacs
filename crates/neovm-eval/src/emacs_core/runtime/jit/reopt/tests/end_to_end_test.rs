@@ -18,6 +18,7 @@ use crate::emacs_core::jit::compile::{force_deopt_for_test, force_profit_gate_fo
 use crate::emacs_core::jit::stats;
 use crate::emacs_core::print::print_value;
 use neovm_value::intern::SymId;
+use neovm_value::intern::intern;
 use neovm_value::value::LambdaParams;
 
 /// Finish only an actual queued compile AFTER its original Lisp call.
@@ -114,7 +115,7 @@ fn caller_of(sym: Value) -> ByteCodeFunction {
 }
 
 fn install(ev: &mut Context, name: &str, f: ByteCodeFunction) -> Value {
-    let sym = Value::symbol(name);
+    let sym = Value::from_sym_id(intern(name));
     ev.obarray
         .set_symbol_function_id(sym.as_bare_symbol_id().unwrap(), Value::make_bytecode(f));
     sym
@@ -148,7 +149,7 @@ impl Probe {
         force_deopt_for_test(false);
         // The caller is one call and no arithmetic.
         force_profit_gate_for_test(false);
-        let mut ev = Box::new(Context::new());
+        let mut ev = Box::new(Context::new(crate::test_utils::unit_runtime()));
         let sym = install(&mut ev, name, j4_add());
         let caller = caller_of(sym);
         let caller_val = Value::make_bytecode(caller.clone());
@@ -180,7 +181,10 @@ impl Probe {
         )
         .expect("no signal")
         .expect("the caller runs native");
-        let got = Value::from_bits(bits);
+        let got = unsafe {
+            /* SAFETY: the compiled-call Ok word is a real Value's tagged bits */
+            Value::from_bits(bits)
+        };
         assert_eq!(print_value(&got), want, "native vs interp");
         let callee = self.callee();
         finish_pending(&mut self.ev, callee, got);
@@ -390,7 +394,7 @@ fn stale_leaf_deopt_unlinks_but_does_not_evict_successor() {
 fn closure_instances_share_the_reopt_state() {
     force_deopt_for_test(false);
     force_reopt_for_test(Some(knobs_with_heat(3)));
-    let mut ev = Context::new();
+    let mut ev = Context::new(crate::test_utils::unit_runtime());
     let ctx = &mut ev as *mut Context;
     let f1 = j4_add();
     let f2 = f1.clone(); // shares the Runtime, as make-closure's copy does
@@ -414,7 +418,14 @@ fn closure_instances_share_the_reopt_state() {
     );
     let fl = || Value::make_float(3.0); // made per run (GC note)
     let got = run(&f2, v2, fl()).expect("a precise resume returns the value");
-    assert_eq!(Value::from_bits(got).as_float(), Some(27.0));
+    assert_eq!(
+        unsafe {
+            /* SAFETY: the compiled-call Ok word is a real Value's tagged bits. */
+            Value::from_bits(got)
+        }
+        .as_float(),
+        Some(27.0)
+    );
     assert_eq!(cache_entry_kind_for_test(id), "deferred-reopt");
     assert_eq!(f1.jit_runtime().reopt_count(), 1, "seen through instance 1");
     assert_eq!(run(&f1, v1, fl()), None, "interpreted during the window");
@@ -436,7 +447,7 @@ fn closure_instances_share_the_reopt_state() {
 fn aot_prewarmed_source_honours_the_reopt_deferral() {
     force_deopt_for_test(false);
     force_reopt_for_test(Some(knobs_with_heat(1_000)));
-    let mut ev = Context::new();
+    let mut ev = Context::new(crate::test_utils::unit_runtime());
     let ctx = &mut ev as *mut Context;
     let f = j4_add();
     let v = Value::make_bytecode(f.clone());
@@ -579,7 +590,7 @@ fn osr_float_switch_reenters_native() {
     let _native = crate::emacs_core::jit::test_support::AwaitOsrScope::enter();
     force_deopt_for_test(false);
     force_reopt_for_test(Some(knobs_with_heat(5)));
-    let mut ev = Context::new();
+    let mut ev = Context::new(crate::test_utils::unit_runtime());
     // Short enough that no collection runs: a first-run interpreter result
     // of a float loop this shape is wrong at the base commit too once the
     // first collection runs mid-loop (NEOVM_JIT=0 reproduces it), which is
@@ -618,6 +629,7 @@ fn osr_float_switch_reenters_native() {
 /// still latches the frame onto the interpreter: one transfer only.
 #[test]
 fn osr_deopt_without_invalidation_latches() {
+    let _harness = crate::test_utils::unit_harness();
     force_deopt_for_test(false);
     force_reopt_for_test(Some(knobs_with_heat(5)));
     // (lambda (start n) (let ((i 0) (x start))
@@ -643,7 +655,7 @@ fn osr_deopt_without_invalidation_latches() {
         vec![Value::make_int(0)],
         2,
     );
-    let mut ev = Context::new();
+    let mut ev = Context::new(crate::test_utils::unit_runtime());
     crate::emacs_core::jit::force_osr_for_test(true);
     f.jit_runtime().set_hot_for_test();
     crate::emacs_core::jit::test_support::prepare_osr(&mut ev, &f, 2);
@@ -666,7 +678,7 @@ fn osr_deopt_without_invalidation_latches() {
 fn osr_entry_guard_failures_reprofile_after_limit() {
     force_deopt_for_test(false);
     force_reopt_for_test(Some(knobs_with_heat(5)));
-    let mut ev = Context::new();
+    let mut ev = Context::new(crate::test_utils::unit_runtime());
     let ctx = &mut ev as *mut Context;
     // (lambda (n) (let ((i 0)) (while (< i n) (setq i (1+ i))) i)): `i` is
     // proven fixnum at the header, so the entry guards it.
@@ -740,7 +752,7 @@ fn mir_rerun_learns_or_escalates() {
     );
     force_deopt_for_test(false);
     force_reopt_for_test(Some(knobs_with_heat(5)));
-    let mut ev = Context::new();
+    let mut ev = Context::new(crate::test_utils::unit_runtime());
     let plus = || {
         function(
             vec![Op::StackRef(1), Op::StackRef(1), Op::Add, Op::Return],
@@ -852,7 +864,7 @@ fn inline_epoch_moved_recompiles_once() {
     );
     force_deopt_for_test(false);
     force_reopt_for_test(Some(knobs_with_heat(5)));
-    let mut ev = Context::new();
+    let mut ev = Context::new(crate::test_utils::unit_runtime());
     let ctx = &mut ev as *mut Context;
     // (defun reopt-sq (x) (* x x))
     let sq = install(
@@ -896,7 +908,10 @@ fn inline_epoch_moved_recompiles_once() {
             crate::emacs_core::jit::test_support::run_compiled(ctx, &f, v, &[Value::make_int(n)])
                 .expect("no signal")
                 .expect("precise: resumed, not rerun");
-        Value::from_bits(bits)
+        unsafe {
+            /* SAFETY: the compiled-call Ok word is a real Value's tagged bits */
+            Value::from_bits(bits)
+        }
     };
     assert_eq!(run(4), Value::make_int(14)); // 0 + 1 + 4 + 9
     let leaf = cached_leaf(&f).expect("compiled");
@@ -943,7 +958,7 @@ fn inline_epoch_moved_recompiles_once() {
 fn backoff_climbs_to_generic_then_interpreter() {
     force_deopt_for_test(false);
     force_reopt_for_test(Some(ReoptKnobs::stress()));
-    let mut ev = Context::new();
+    let mut ev = Context::new(crate::test_utils::unit_runtime());
     let ctx = &mut ev as *mut Context;
     // (lambda (a b c d) (list (* a a) (* b b) (* c c) (* d d)))
     let f = function(
@@ -982,7 +997,13 @@ fn backoff_climbs_to_generic_then_interpreter() {
         if let Some(bits) = crate::emacs_core::jit::test_support::run_compiled(ctx, &f, v, &args)
             .expect("no signal")
         {
-            assert_eq!(print_value(&Value::from_bits(bits)), want);
+            assert_eq!(
+                print_value(&unsafe {
+                    /* SAFETY: the compiled-call Ok word is a real Value's tagged bits */
+                    Value::from_bits(bits)
+                }),
+                want
+            );
         }
     };
     run([one; 4]);
@@ -1061,7 +1082,7 @@ fn bignum_value() -> Value {
 fn stress_with_force_deopt_climbs_and_matches_the_interpreter() {
     force_deopt_for_test(true);
     force_reopt_for_test(Some(ReoptKnobs::stress()));
-    let mut ev = Context::new();
+    let mut ev = Context::new(crate::test_utils::unit_runtime());
     // An entry leaf through the interpreter's call seam.
     let sym = install(&mut ev, "reopt-stress-add", j4_add());
     let callee = bytecode_of(&ev, sym);

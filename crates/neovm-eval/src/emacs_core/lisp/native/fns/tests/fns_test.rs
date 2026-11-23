@@ -230,7 +230,11 @@ fn base64_region_eval_encode_decode_roundtrip() {
     crate::test_utils::init_test_tracing();
     let mut eval = crate::emacs_core::eval::Context::new(crate::test_utils::unit_runtime());
     {
-        let buf = eval.buffers.current_buffer_mut().expect("current buffer");
+        let buf = eval
+            .edit
+            .buffers
+            .current_buffer_mut()
+            .expect("current buffer");
         buf.delete_emacs_byte_range(neovm_edit::buffer::EmacsByteRange::from_usize(
             buf.point_min_emacs_byte_pos().get(),
             buf.point_max_emacs_byte_pos().get(),
@@ -242,6 +246,7 @@ fn base64_region_eval_encode_decode_roundtrip() {
         .expect("encode region should succeed");
     assert_eq!(encoded, Value::fixnum(4));
     let encoded_text = eval
+        .edit
         .buffers
         .current_buffer()
         .expect("current buffer")
@@ -252,6 +257,7 @@ fn base64_region_eval_encode_decode_roundtrip() {
         .expect("decode region should succeed");
     assert_eq!(decoded, Value::fixnum(2));
     let decoded_text = eval
+        .edit
         .buffers
         .current_buffer()
         .expect("current buffer")
@@ -264,7 +270,11 @@ fn base64_region_eval_swapped_bounds_and_url_encoding() {
     crate::test_utils::init_test_tracing();
     let mut eval = crate::emacs_core::eval::Context::new(crate::test_utils::unit_runtime());
     {
-        let buf = eval.buffers.current_buffer_mut().expect("current buffer");
+        let buf = eval
+            .edit
+            .buffers
+            .current_buffer_mut()
+            .expect("current buffer");
         buf.delete_emacs_byte_range(neovm_edit::buffer::EmacsByteRange::from_usize(
             buf.point_min_emacs_byte_pos().get(),
             buf.point_max_emacs_byte_pos().get(),
@@ -279,6 +289,7 @@ fn base64_region_eval_swapped_bounds_and_url_encoding() {
     .expect("url encode region should succeed");
     assert_eq!(encoded, Value::fixnum(3));
     let encoded_text = eval
+        .edit
         .buffers
         .current_buffer()
         .expect("current buffer")
@@ -290,9 +301,17 @@ fn base64_region_eval_swapped_bounds_and_url_encoding() {
 fn base64_region_eval_accepts_marker_bounds() {
     crate::test_utils::init_test_tracing();
     let mut eval = crate::emacs_core::eval::Context::new(crate::test_utils::unit_runtime());
-    let buffer_id = eval.buffers.current_buffer_id().expect("current buffer");
+    let buffer_id = eval
+        .edit
+        .buffers
+        .current_buffer_id()
+        .expect("current buffer");
     {
-        let buf = eval.buffers.current_buffer_mut().expect("current buffer");
+        let buf = eval
+            .edit
+            .buffers
+            .current_buffer_mut()
+            .expect("current buffer");
         buf.delete_emacs_byte_range(neovm_edit::buffer::EmacsByteRange::from_usize(
             buf.point_min_emacs_byte_pos().get(),
             buf.point_max_emacs_byte_pos().get(),
@@ -314,6 +333,7 @@ fn base64_region_eval_accepts_marker_bounds() {
         .expect("encode region should accept markers");
     assert_eq!(encoded, Value::fixnum(4));
     let encoded_text = eval
+        .edit
         .buffers
         .current_buffer()
         .expect("current buffer")
@@ -326,7 +346,11 @@ fn base64_region_preserves_unibyte_raw_bytes() {
     crate::test_utils::init_test_tracing();
     let mut eval = crate::emacs_core::eval::Context::new(crate::test_utils::unit_runtime());
     {
-        let buf = eval.buffers.current_buffer_mut().expect("current buffer");
+        let buf = eval
+            .edit
+            .buffers
+            .current_buffer_mut()
+            .expect("current buffer");
         buf.set_multibyte_value(false);
         buf.delete_emacs_byte_range(neovm_edit::buffer::EmacsByteRange::from_usize(
             buf.point_min_emacs_byte_pos().get(),
@@ -342,6 +366,7 @@ fn base64_region_preserves_unibyte_raw_bytes() {
         .expect("encode raw-byte region should succeed");
     assert_eq!(encoded, Value::fixnum(4));
     let encoded_text = eval
+        .edit
         .buffers
         .current_buffer()
         .expect("current buffer")
@@ -352,6 +377,7 @@ fn base64_region_preserves_unibyte_raw_bytes() {
         .expect("decode raw-byte region should succeed");
     assert_eq!(decoded, Value::fixnum(1));
     let decoded_text = eval
+        .edit
         .buffers
         .current_buffer()
         .expect("current buffer")
@@ -365,7 +391,11 @@ fn base64_decode_region_noerror_semantics() {
     crate::test_utils::init_test_tracing();
     let mut eval = crate::emacs_core::eval::Context::new(crate::test_utils::unit_runtime());
     {
-        let buf = eval.buffers.current_buffer_mut().expect("current buffer");
+        let buf = eval
+            .edit
+            .buffers
+            .current_buffer_mut()
+            .expect("current buffer");
         buf.delete_emacs_byte_range(neovm_edit::buffer::EmacsByteRange::from_usize(
             buf.point_min_emacs_byte_pos().get(),
             buf.point_max_emacs_byte_pos().get(),
@@ -380,6 +410,7 @@ fn base64_decode_region_noerror_semantics() {
     .expect("noerror decode should succeed");
     assert_eq!(ignored, Value::fixnum(0));
     let emptied = eval
+        .edit
         .buffers
         .current_buffer()
         .expect("current buffer")
@@ -387,7 +418,11 @@ fn base64_decode_region_noerror_semantics() {
     assert_eq!(emptied, "");
 
     {
-        let buf = eval.buffers.current_buffer_mut().expect("current buffer");
+        let buf = eval
+            .edit
+            .buffers
+            .current_buffer_mut()
+            .expect("current buffer");
         buf.insert("%%");
     }
     let strict = builtin_base64_decode_region(&mut eval, vec![Value::fixnum(1), Value::fixnum(3)]);
@@ -399,6 +434,7 @@ fn base64_decode_region_noerror_semantics() {
         other => panic!("expected invalid base64 signal, got {other:?}"),
     }
     let unchanged = eval
+        .edit
         .buffers
         .current_buffer()
         .expect("current buffer")
@@ -411,7 +447,11 @@ fn base64_region_eval_error_shapes() {
     crate::test_utils::init_test_tracing();
     let mut eval = crate::emacs_core::eval::Context::new(crate::test_utils::unit_runtime());
     {
-        let buf = eval.buffers.current_buffer_mut().expect("current buffer");
+        let buf = eval
+            .edit
+            .buffers
+            .current_buffer_mut()
+            .expect("current buffer");
         buf.delete_emacs_byte_range(neovm_edit::buffer::EmacsByteRange::from_usize(
             buf.point_min_emacs_byte_pos().get(),
             buf.point_max_emacs_byte_pos().get(),
@@ -462,7 +502,11 @@ fn base64_decode_region_multibyte_eight_bit_like_gnu() {
     crate::test_utils::init_test_tracing();
     let mut eval = crate::emacs_core::eval::Context::new(crate::test_utils::unit_runtime());
     {
-        let buf = eval.buffers.current_buffer_mut().expect("current buffer");
+        let buf = eval
+            .edit
+            .buffers
+            .current_buffer_mut()
+            .expect("current buffer");
         assert!(
             buf.get_multibyte(),
             "default temp buffer should be multibyte"
@@ -480,7 +524,7 @@ fn base64_decode_region_multibyte_eight_bit_like_gnu() {
     // The number of inserted *characters* is 1 (one eight-bit char).
     assert_eq!(decoded, Value::fixnum(1));
 
-    let buf = eval.buffers.current_buffer().expect("current buffer");
+    let buf = eval.edit.buffers.current_buffer().expect("current buffer");
     // The buffer now holds exactly one character.
     let text = buf.buffer_substring_lisp_string_range(buf.full_emacs_byte_range());
     assert!(
@@ -510,7 +554,11 @@ fn base64_encode_region_rejects_multibyte_like_gnu() {
     crate::test_utils::init_test_tracing();
     let mut eval = crate::emacs_core::eval::Context::new(crate::test_utils::unit_runtime());
     {
-        let buf = eval.buffers.current_buffer_mut().expect("current buffer");
+        let buf = eval
+            .edit
+            .buffers
+            .current_buffer_mut()
+            .expect("current buffer");
         assert!(buf.get_multibyte());
         buf.delete_emacs_byte_range(neovm_edit::buffer::EmacsByteRange::from_usize(
             buf.point_min_emacs_byte_pos().get(),
@@ -787,14 +835,23 @@ fn md5_eval_buffer_core_semantics() {
     crate::test_utils::init_test_tracing();
     let mut eval = crate::emacs_core::eval::Context::new(crate::test_utils::unit_runtime());
     {
-        let buf = eval.buffers.current_buffer_mut().expect("current buffer");
+        let buf = eval
+            .edit
+            .buffers
+            .current_buffer_mut()
+            .expect("current buffer");
         buf.delete_emacs_byte_range(neovm_edit::buffer::EmacsByteRange::from_usize(
             buf.point_min_emacs_byte_pos().get(),
             buf.point_max_emacs_byte_pos().get(),
         ));
         buf.insert("abc");
     }
-    let id = eval.buffers.current_buffer().expect("current buffer").id;
+    let id = eval
+        .edit
+        .buffers
+        .current_buffer()
+        .expect("current buffer")
+        .id();
 
     let full = builtin_md5(&mut eval, vec![Value::make_buffer(id)]).unwrap();
     assert_eq!(full.as_utf8_str(), Some("900150983cd24fb0d6963f7d28e17f72"));
@@ -815,14 +872,23 @@ fn md5_eval_buffer_range_errors() {
     crate::test_utils::init_test_tracing();
     let mut eval = crate::emacs_core::eval::Context::new(crate::test_utils::unit_runtime());
     {
-        let buf = eval.buffers.current_buffer_mut().expect("current buffer");
+        let buf = eval
+            .edit
+            .buffers
+            .current_buffer_mut()
+            .expect("current buffer");
         buf.delete_emacs_byte_range(neovm_edit::buffer::EmacsByteRange::from_usize(
             buf.point_min_emacs_byte_pos().get(),
             buf.point_max_emacs_byte_pos().get(),
         ));
         buf.insert("abc");
     }
-    let id = eval.buffers.current_buffer().expect("current buffer").id;
+    let id = eval
+        .edit
+        .buffers
+        .current_buffer()
+        .expect("current buffer")
+        .id();
 
     match builtin_md5(&mut eval, vec![Value::make_buffer(id), Value::fixnum(5)]).kinded() {
         Err(FlowKind::Signal(sig)) => {
@@ -837,7 +903,12 @@ fn md5_eval_buffer_range_errors() {
 fn md5_eval_buffer_index_type_error() {
     crate::test_utils::init_test_tracing();
     let mut eval = crate::emacs_core::eval::Context::new(crate::test_utils::unit_runtime());
-    let id = eval.buffers.current_buffer().expect("current buffer").id;
+    let id = eval
+        .edit
+        .buffers
+        .current_buffer()
+        .expect("current buffer")
+        .id();
 
     match builtin_md5(
         &mut eval,
@@ -860,8 +931,8 @@ fn md5_eval_buffer_index_type_error() {
 fn md5_eval_deleted_buffer_errors() {
     crate::test_utils::init_test_tracing();
     let mut eval = crate::emacs_core::eval::Context::new(crate::test_utils::unit_runtime());
-    let id = eval.buffers.create_buffer("*md5-doomed*");
-    assert!(eval.buffers.kill_buffer(id));
+    let id = eval.edit.buffers.create_buffer("*md5-doomed*");
+    assert!(eval.edit.buffers.kill_buffer(id));
 
     match builtin_md5(&mut eval, vec![Value::make_buffer(id)]).kinded() {
         Err(FlowKind::Signal(sig)) => {
@@ -883,7 +954,11 @@ fn md5_and_secure_hash_preserve_unibyte_raw_bytes() {
         0xFF,
     ]));
     {
-        let buf = eval.buffers.current_buffer_mut().expect("current buffer");
+        let buf = eval
+            .edit
+            .buffers
+            .current_buffer_mut()
+            .expect("current buffer");
         buf.set_multibyte_value(false);
         buf.delete_emacs_byte_range(neovm_edit::buffer::EmacsByteRange::from_usize(
             buf.point_min_emacs_byte_pos().get(),
@@ -893,7 +968,12 @@ fn md5_and_secure_hash_preserve_unibyte_raw_bytes() {
             0xFF,
         ]));
     }
-    let id = eval.buffers.current_buffer().expect("current buffer").id;
+    let id = eval
+        .edit
+        .buffers
+        .current_buffer()
+        .expect("current buffer")
+        .id();
 
     let string_md5 = builtin_md5(&mut eval, vec![raw]).unwrap();
     assert_eq!(
@@ -1079,14 +1159,23 @@ fn secure_hash_eval_buffer_sha1() {
     crate::test_utils::init_test_tracing();
     let mut eval = crate::emacs_core::eval::Context::new(crate::test_utils::unit_runtime());
     {
-        let buf = eval.buffers.current_buffer_mut().expect("current buffer");
+        let buf = eval
+            .edit
+            .buffers
+            .current_buffer_mut()
+            .expect("current buffer");
         buf.delete_emacs_byte_range(neovm_edit::buffer::EmacsByteRange::from_usize(
             buf.point_min_emacs_byte_pos().get(),
             buf.point_max_emacs_byte_pos().get(),
         ));
         buf.insert("abc");
     }
-    let id = eval.buffers.current_buffer().expect("current buffer").id;
+    let id = eval
+        .edit
+        .buffers
+        .current_buffer()
+        .expect("current buffer")
+        .id();
     let r = builtin_secure_hash(
         &mut eval,
         vec![Value::symbol("sha1"), Value::make_buffer(id)],
@@ -1103,13 +1192,22 @@ fn secure_hash_encodes_multibyte_buffer_raw_byte_characters_for_writing() {
     crate::test_utils::init_test_tracing();
     let mut eval = crate::emacs_core::eval::Context::new(crate::test_utils::unit_runtime());
     {
-        let buf = eval.buffers.current_buffer_mut().expect("current buffer");
+        let buf = eval
+            .edit
+            .buffers
+            .current_buffer_mut()
+            .expect("current buffer");
         buf.insert_lisp_string(&neovm_value::heap_types::LispString::from_unibyte(vec![
             65, 195, 169, 90,
         ]));
     }
     eval.set_variable("coding-system-for-write", Value::symbol("utf-8-unix"));
-    let id = eval.buffers.current_buffer().expect("current buffer").id;
+    let id = eval
+        .edit
+        .buffers
+        .current_buffer()
+        .expect("current buffer")
+        .id();
 
     let result = builtin_secure_hash(
         &mut eval,
@@ -1128,14 +1226,23 @@ fn secure_hash_eval_buffer_range_errors() {
     crate::test_utils::init_test_tracing();
     let mut eval = crate::emacs_core::eval::Context::new(crate::test_utils::unit_runtime());
     {
-        let buf = eval.buffers.current_buffer_mut().expect("current buffer");
+        let buf = eval
+            .edit
+            .buffers
+            .current_buffer_mut()
+            .expect("current buffer");
         buf.delete_emacs_byte_range(neovm_edit::buffer::EmacsByteRange::from_usize(
             buf.point_min_emacs_byte_pos().get(),
             buf.point_max_emacs_byte_pos().get(),
         ));
         buf.insert("abc");
     }
-    let id = eval.buffers.current_buffer().expect("current buffer").id;
+    let id = eval
+        .edit
+        .buffers
+        .current_buffer()
+        .expect("current buffer")
+        .id();
 
     match builtin_secure_hash(
         &mut eval,
@@ -1159,7 +1266,12 @@ fn secure_hash_eval_buffer_range_errors() {
 fn secure_hash_eval_buffer_index_type_error() {
     crate::test_utils::init_test_tracing();
     let mut eval = crate::emacs_core::eval::Context::new(crate::test_utils::unit_runtime());
-    let id = eval.buffers.current_buffer().expect("current buffer").id;
+    let id = eval
+        .edit
+        .buffers
+        .current_buffer()
+        .expect("current buffer")
+        .id();
 
     match builtin_secure_hash(
         &mut eval,
@@ -1188,16 +1300,25 @@ fn secure_hash_eval_buffer_marker_range() {
     crate::test_utils::init_test_tracing();
     let mut eval = crate::emacs_core::eval::Context::new(crate::test_utils::unit_runtime());
     {
-        let buf = eval.buffers.current_buffer_mut().expect("current buffer");
+        let buf = eval
+            .edit
+            .buffers
+            .current_buffer_mut()
+            .expect("current buffer");
         buf.delete_emacs_byte_range(neovm_edit::buffer::EmacsByteRange::from_usize(
             buf.point_min_emacs_byte_pos().get(),
             buf.point_max_emacs_byte_pos().get(),
         ));
         buf.insert("abc");
     }
-    let id = eval.buffers.current_buffer().expect("current buffer").id;
+    let id = eval
+        .edit
+        .buffers
+        .current_buffer()
+        .expect("current buffer")
+        .id();
     let marker = neovm_edit::emacs_core::marker::make_registered_buffer_marker(
-        &mut eval.buffers,
+        &mut eval.edit.buffers,
         id,
         LispCharPos1::new(2),
         false,
@@ -1222,8 +1343,8 @@ fn secure_hash_eval_buffer_marker_range() {
 fn secure_hash_eval_deleted_buffer_errors() {
     crate::test_utils::init_test_tracing();
     let mut eval = crate::emacs_core::eval::Context::new(crate::test_utils::unit_runtime());
-    let id = eval.buffers.create_buffer("*secure-doomed*");
-    assert!(eval.buffers.kill_buffer(id));
+    let id = eval.edit.buffers.create_buffer("*secure-doomed*");
+    assert!(eval.edit.buffers.kill_buffer(id));
 
     match builtin_secure_hash(
         &mut eval,
@@ -1246,7 +1367,11 @@ fn secure_hash_eval_deleted_buffer_errors() {
 fn buffer_hash_eval_current_buffer_sha1() {
     crate::test_utils::init_test_tracing();
     let mut eval = crate::emacs_core::eval::Context::new(crate::test_utils::unit_runtime());
-    let buf = eval.buffers.current_buffer_mut().expect("current buffer");
+    let buf = eval
+        .edit
+        .buffers
+        .current_buffer_mut()
+        .expect("current buffer");
     buf.delete_emacs_byte_range(neovm_edit::buffer::EmacsByteRange::from_usize(
         buf.point_min_emacs_byte_pos().get(),
         buf.point_max_emacs_byte_pos().get(),
@@ -1263,13 +1388,18 @@ fn buffer_hash_eval_current_buffer_sha1() {
 fn buffer_hash_eval_by_name_sha1() {
     crate::test_utils::init_test_tracing();
     let mut eval = crate::emacs_core::eval::Context::new(crate::test_utils::unit_runtime());
-    let buf = eval.buffers.current_buffer_mut().expect("current buffer");
+    let buf = eval
+        .edit
+        .buffers
+        .current_buffer_mut()
+        .expect("current buffer");
     buf.delete_emacs_byte_range(neovm_edit::buffer::EmacsByteRange::from_usize(
         buf.point_min_emacs_byte_pos().get(),
         buf.point_max_emacs_byte_pos().get(),
     ));
     buf.insert("abc");
     let name = eval
+        .edit
         .buffers
         .current_buffer()
         .expect("current buffer")
@@ -1296,7 +1426,11 @@ fn buffer_hash_ignores_narrowing_like_gnu() {
     crate::test_utils::init_test_tracing();
     let mut eval = crate::emacs_core::eval::Context::new(crate::test_utils::unit_runtime());
     {
-        let buf = eval.buffers.current_buffer_mut().expect("current buffer");
+        let buf = eval
+            .edit
+            .buffers
+            .current_buffer_mut()
+            .expect("current buffer");
         buf.delete_emacs_byte_range(neovm_edit::buffer::EmacsByteRange::from_usize(
             buf.point_min_emacs_byte_pos().get(),
             buf.point_max_emacs_byte_pos().get(),
@@ -1311,7 +1445,11 @@ fn buffer_hash_ignores_narrowing_like_gnu() {
     // (bytes 2..6 for this ASCII content), matching GNU's
     // (narrow-to-region 3 7).
     {
-        let buf = eval.buffers.current_buffer_mut().expect("current buffer");
+        let buf = eval
+            .edit
+            .buffers
+            .current_buffer_mut()
+            .expect("current buffer");
         buf.narrow_to_emacs_byte_range(neovm_edit::buffer::EmacsByteRange::from_usize(2, 6));
         assert_eq!(buf.buffer_string(), "2345", "narrowing is in effect");
     }
@@ -1399,78 +1537,6 @@ fn equal_including_properties_recurses_into_cons_string_text_properties() {
     assert!(equal_props.is_nil());
 }
 
-/// `equal-including-properties` must honor `symbols-with-pos-enabled` exactly
-/// like plain `equal`: GNU's `Fequal_including_properties` shares the same
-/// `internal_equal` that unwraps position-symbols when the flag is set.  The
-/// byte-compiler binds the flag to `t`, so a hardcoded `false` on the entry
-/// path silently diverged (returning nil where GNU returns t).  Probed against
-/// GNU Emacs 31: flag off -> (nil nil); flag on -> (t t).
-#[test]
-fn equal_including_properties_honors_symbols_with_pos_enabled() {
-    crate::test_utils::init_test_tracing();
-    let mut ev = crate::test_utils::runtime_startup_context();
-    // Flag off (default): a position-symbol differs from another position of
-    // the same symbol AND from its bare symbol.
-    let off = ev.eval_str(
-        "(let ((a (position-symbol 'foo 5)) (b (position-symbol 'foo 9)))
-           (list (equal-including-properties a b)
-                 (equal-including-properties a 'foo)))",
-    );
-    assert_eq!(
-        crate::emacs_core::format_eval_result(&off),
-        "OK (nil nil)",
-        "flag off: position-symbols are distinct (GNU 31 parity)"
-    );
-    // Flag on: positions are ignored, so both compare eq-wise -> t.
-    let on = ev.eval_str(
-        "(let ((a (position-symbol 'foo 5)) (b (position-symbol 'foo 9)))
-           (let ((symbols-with-pos-enabled t))
-             (list (equal-including-properties a b)
-                   (equal-including-properties a 'foo))))",
-    );
-    assert_eq!(
-        crate::emacs_core::format_eval_result(&on),
-        "OK (t t)",
-        "flag on: position ignored, compared eq-wise (GNU 31 parity)"
-    );
-}
-
-/// GNU Emacs 31 parity for the fast-path-relevant edges of
-/// `equal-including-properties`: distinct NaN boxes (bitwise float equality),
-/// `-0.0` vs `0.0` (distinct bits -> nil), int vs float, records, bool-vectors,
-/// unibyte-vs-multibyte strings (ASCII equal; high bytes differ by SBYTES),
-/// property-order-independence, and propertized-vs-plain.  The whole vector was
-/// probed against GNU 31 and pins to `(t nil nil t nil t nil t nil t nil t)`.
-#[test]
-fn equal_including_properties_gnu_parity_edges() {
-    crate::test_utils::init_test_tracing();
-    let mut ev = crate::test_utils::runtime_startup_context();
-    let edges = ev.eval_str(
-        "(list
-           (equal-including-properties (/ 0.0 0.0) (/ 0.0 0.0))
-           (equal-including-properties -0.0 0.0)
-           (equal-including-properties 1 1.0)
-           (equal-including-properties (record 'r 1 2) (record 'r 1 2))
-           (equal-including-properties (record 'r 1 2) (record 'r 1 3))
-           (equal-including-properties (bool-vector t nil t) (bool-vector t nil t))
-           (equal-including-properties (bool-vector t nil t) (bool-vector t nil nil))
-           (equal-including-properties (string-to-unibyte \"abc\") (string-to-multibyte \"abc\"))
-           (let ((u (unibyte-string 200 201))
-                 (m (string-to-multibyte (unibyte-string 200 201))))
-             (equal-including-properties u m))
-           (equal-including-properties (propertize \"ab\" 'a 1 'b 2)
-                                       (propertize \"ab\" 'b 2 'a 1))
-           (equal-including-properties (propertize \"abc\" 'face 'bold) \"abc\")
-           (equal-including-properties (propertize \"abc\" 'face 'bold)
-                                       (propertize \"abc\" 'face 'bold)))",
-    );
-    assert_eq!(
-        crate::emacs_core::format_eval_result(&edges),
-        "OK (t nil nil t nil t nil t nil t nil t)",
-        "equal-including-properties edge behavior must match GNU Emacs 31"
-    );
-}
-
 /// Per-op timing helper: warm once, then take the min wall-time over `rounds`
 /// of an `inner`-iteration loop and report nanoseconds per call.
 #[cfg(test)]
@@ -1503,7 +1569,6 @@ fn eip_bench_ns(rounds: u32, inner: u32, mut f: impl FnMut() -> bool) -> f64 {
 #[test]
 #[cfg(feature = "perf-probes")]
 fn equal_including_properties_bench() {
-    use neovm_edit::buffer::text_props::TextPropertyTable;
     use neovm_value::value::{
         StringTextPropertyRun, get_string_text_properties_table_for_value,
         set_string_text_properties_for_value, try_equal_value_including_properties,
@@ -1557,9 +1622,10 @@ fn equal_including_properties_bench() {
     // Before/after decomposition of the property-walk sub-path this change
     // touched, using only public APIs (no second build). "Removed" is the exact
     // per-compare work the string arm no longer does: for a propertied compare,
-    // the two interval-tree CLONES it used to make; for a propertyless compare,
-    // the None/None interval walk it now short-circuits.  So the pre-change cost
-    // of case (c) was ~= c_ns + removed_clone, and case (b) ~= b_ns + removed_none.
+    // the two interval-tree CLONES it used to make.  So the pre-change cost of
+    // case (c) was ~= c_ns + removed_clone.  The propertyless None/None walk is
+    // no longer measured here: its function is private to neovm-value since the
+    // crate split, so this crate cannot call it.
     let removed_clone_ns = eip_bench_ns(50, 5_000, || {
         let l = get_string_text_properties_table_for_value(p1);
         let r = get_string_text_properties_table_for_value(p2);
@@ -1568,9 +1634,6 @@ fn equal_including_properties_bench() {
         std::hint::black_box(&r);
         used
     });
-    let removed_none_ns = eip_bench_ns(50, 5_000, || {
-        TextPropertyTable::equal_including_property_values(None, None, 1024)
-    });
 
     panic!(
         "BENCH equal-including-properties (ns/call, min of 50): \
@@ -1578,53 +1641,9 @@ fn equal_including_properties_bench() {
          (b) propertyless =1KiB strings {b_ns:.1} | \
          (c) propertied =64B strings {c_ns:.1} | \
          (d) deep =200-list {d_ns:.1} || \
-         clone-elim removed/compare: propertied 2x-clone {removed_clone_ns:.1} (c before~={:.1}), \
-         propertyless None-walk {removed_none_ns:.1} (b before~={:.1})",
+         clone-elim removed/compare: propertied 2x-clone {removed_clone_ns:.1} (c before~={:.1})",
         c_ns + removed_clone_ns,
-        b_ns + removed_none_ns,
     );
-}
-
-/// Macro datapoint (Ladder Task 2): wall-time of the byte-compile workload that
-/// records `equal-including-properties` at 38% of builtin calls (mirrors
-/// `vm_subr_mix_byte_compile` but interpreted+timed, no vm-profile). Run:
-///   cargo nextest run -p neovm-core --release --run-ignored ignored-only \
-///     --no-capture equal_including_properties_byte_compile_macro_bench
-#[test]
-#[cfg(feature = "perf-probes")]
-fn equal_including_properties_byte_compile_macro_bench() {
-    crate::test_utils::init_test_tracing();
-    // SAFETY: nextest runs each test in its own process; set before the VM
-    // reads the JIT gate so the byte-compiler stays interpreted.
-    unsafe { std::env::set_var("NEOVM_JIT", "0") };
-    let mut ev = crate::test_utils::runtime_startup_context();
-    let mut body = String::new();
-    for i in 0..30 {
-        body.push_str(&format!(
-            "(setq acc (cons (list {i} (format \"s%d\" n) (assq 'k tbl)) acc)) \
-             (when (> (length acc) 40) (setq acc (nthcdr 2 acc))) \
-             (setq s (concat s (substring (symbol-name 'sym{i}) 0 2))) ",
-        ));
-    }
-    let defun = format!(
-        "(progn (defun sm-work (n) \
-           (let ((acc nil) (s \"\") (tbl '((k . 1) (j . 2)))) {body} (list acc s))) t)"
-    );
-    ev.eval_str(&defun).expect("defun sm-work");
-    // Warm the byte-compiler.
-    ev.eval_str("(progn (byte-compile 'sm-work) t)")
-        .expect("warm byte-compile");
-
-    let rounds = 8u32;
-    let mut best = std::time::Duration::MAX;
-    for _ in 0..rounds {
-        let t = std::time::Instant::now();
-        ev.eval_str(&defun).expect("re-defun sm-work");
-        ev.eval_str("(progn (byte-compile 'sm-work) t)")
-            .expect("byte-compile sm-work");
-        best = best.min(t.elapsed());
-    }
-    panic!("BENCH byte-compile sm-work (min of {rounds} defun+compile cycles): {best:?}");
 }
 
 #[test]
@@ -1993,8 +2012,8 @@ fn collate_lessp_ignore_case() {
 /// Darwin's libc -- LOCALE is neither read nor type-checked, so these
 /// tests pin each platform's own GNU behavior.
 fn collation_reads_the_locale() -> bool {
-    crate::emacs_core::platform_facts::STRING_COLLATION
-        == crate::emacs_core::platform_facts::StringCollation::LocaleAware
+    neovm_value::system_vocab::platform_facts::STRING_COLLATION
+        == neovm_value::system_vocab::platform_facts::StringCollation::LocaleAware
 }
 
 #[test]

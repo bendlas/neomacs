@@ -1159,6 +1159,10 @@ pub struct FrameGlyphBuffer {
     pub scroll_input_policy: crate::ScrollInputPolicy,
     /// Shared immutable off-screen text for compositor scrolling.
     pub scroll_surfaces: Vec<std::sync::Arc<crate::scroll_coverage::ScrollSurface>>,
+    /// Coverage epochs this frame's publisher re-asserts without re-exporting
+    /// a surface; the compositor revalidates its retained surfaces against
+    /// these instead of treating surface absence as revocation.
+    pub scroll_coverage_renewals: Vec<crate::scroll_coverage::ScrollCoverageRenewal>,
     pub input_checkpoint: Vec<crate::input_progress::InputCheckpoint>,
     /// Evaluator interaction snapshot paired with these exact pixels.
     pub presentation_id: crate::frame_chrome::PresentationId,
@@ -1256,6 +1260,10 @@ pub struct FrameGlyphBuffer {
 
     /// Native catalog generation paired with `faces` and `fonts`.
     pub font_catalog_generation: crate::font::FontCatalogGeneration,
+
+    /// PGTK opening/raster options paired with this frame's font metrics.
+    /// None leaves the backend's Xlib surface policy in charge.
+    pub desktop_font_render_options: Option<crate::DesktopFontRenderOptions>,
 
     /// Resolved font table referenced by `Face::default_resolved_font_id`
     /// (and eventually shaped glyph runs). Carried alongside `faces` so the
@@ -1359,6 +1367,7 @@ impl FrameGlyphBuffer {
     pub fn font_bindings(&self) -> crate::font::FrameFontBindings<'_> {
         crate::font::FrameFontBindings {
             catalog_generation: self.font_catalog_generation,
+            desktop_font_render_options: self.desktop_font_render_options,
             faces: &self.faces,
             fonts: &self.fonts,
             char_fonts: &self.char_fonts,
@@ -1372,6 +1381,7 @@ impl FrameGlyphBuffer {
     /// subset of these mutually-dependent fields.
     pub fn clone_font_bindings_from(&mut self, source: &Self) {
         self.font_catalog_generation = source.font_catalog_generation;
+        self.desktop_font_render_options = source.desktop_font_render_options;
         self.faces.clone_from(&source.faces);
         self.fonts.clone_from(&source.fonts);
         self.char_fonts.clone_from(&source.char_fonts);
@@ -1557,6 +1567,7 @@ impl FrameGlyphBuffer {
         Self {
             scroll_input_policy: crate::ScrollInputPolicy::default(),
             scroll_surfaces: Vec::new(),
+            scroll_coverage_renewals: Vec::new(),
             input_checkpoint: Vec::new(),
             presentation_id: crate::frame_chrome::PresentationId::default(),
             frame_placement: crate::presented_frame::PresentedFramePlacement::default(),
@@ -1595,6 +1606,7 @@ impl FrameGlyphBuffer {
             current_clip_rect: None,
             faces: HashMap::default(),
             font_catalog_generation: crate::font::FontCatalogGeneration::default(),
+            desktop_font_render_options: None,
             fonts: crate::font::ResolvedFontTable::default(),
             char_fonts: crate::font::CharFontTable::default(),
             shaped_clusters: crate::font::ShapedClusterTable::default(),

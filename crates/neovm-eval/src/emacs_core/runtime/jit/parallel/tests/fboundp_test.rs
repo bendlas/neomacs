@@ -1,6 +1,7 @@
 use super::cell_tests::with_cell;
+use super::execution_fixtures::{ExecutionTestHomes, ExecutionTestSeed};
 use super::*;
-use neovm_value::tagged::gc::{ExecutionTestHomes, ExecutionTestSeed, PlainSymbolBacking};
+use neovm_value::tagged::gc::PlainSymbolBacking;
 
 fn oracle() -> [ImmediateResult; 6] {
     include_str!("fboundp_oracle.expected")
@@ -93,6 +94,7 @@ pub(crate) fn fboundp_manifest() -> Result<(), String> {
 
 #[test]
 fn nmjit_n4_native_fboundp_matches_gnu_plain_and_projected() {
+    let _harness = crate::test_utils::unit_harness();
     fboundp_manifest().unwrap();
 }
 

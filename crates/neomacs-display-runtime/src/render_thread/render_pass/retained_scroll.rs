@@ -24,6 +24,7 @@ struct RasterPaint {
     background: Color,
     defaults: [f32; 3],
     font_catalog: neomacs_display_protocol::font::FontCatalogGeneration,
+    desktop_font_render_options: Option<neomacs_display_protocol::DesktopFontRenderOptions>,
     scale: DeviceScale,
     size: SnapshotSize,
     origin: (f32, f32),
@@ -39,6 +40,7 @@ impl RasterPaint {
             && self.background == next.background
             && self.defaults == next.defaults
             && self.font_catalog == next.font_catalog
+            && self.desktop_font_render_options == next.desktop_font_render_options
             && previous.epoch == coverage.epoch
             && previous.content.window_id == coverage.content.window_id
             && previous.content.text_clip_bounds == coverage.content.text_clip_bounds
@@ -139,6 +141,7 @@ fn raster_frame(
     // Coverage owns every binding used by its picture. Do not retain hidden
     // dependencies on unrelated font tables from the current frame.
     raster.font_catalog_generation = frame.font_catalog_generation;
+    raster.desktop_font_render_options = frame.desktop_font_render_options;
     raster.faces = coverage.faces.clone();
     raster.fonts = coverage.fonts.clone();
     raster.char_fonts = coverage.char_fonts.clone();
@@ -206,11 +209,23 @@ fn retention_allowed(
         && std::env::var_os("NEOMACS_DISABLE_RETAINED_SCROLL").is_none()
 }
 
-fn coverage_live(cache: &RetainedScroll, frame: &FrameGlyphBuffer) -> bool {
-    frame.scroll_surfaces.iter().any(|next| {
-        next.coverage().epoch == cache.paint.surface.coverage().epoch
-            && next.coverage().content.window_id == cache.paint.surface.coverage().content.window_id
-    })
+fn coverage_live(
+    cache: &RetainedScroll,
+    render: &GuiFrameRenderState,
+    frame: &FrameGlyphBuffer,
+) -> bool {
+    let coverage = cache.paint.surface.coverage();
+    // Retained coverage stays live through renewals (publishes that certified
+    // the epoch without re-exporting a surface); only silence expires it.
+    render
+        .compositor
+        .coverage_retention
+        .certified_epoch_at(
+            frame.presentation_id,
+            coverage.content.window_id,
+            coverage.epoch,
+        )
+        .is_some()
 }
 
 /// Borrow-only retirement: never sample, acknowledge or publish input scroll.
@@ -230,7 +245,7 @@ pub(super) fn retire_unusable(
                 .current_frame
                 .as_ref()
                 .is_none_or(|frame| {
-                    !coverage_live(cache, frame)
+                    !coverage_live(cache, render, frame)
                         || !retention_allowed(renderer, render, frame, has_gradient)
                         || cache.paint.scale != scale
                         || body_background(frame, cache.paint.surface.coverage().viewport).is_none()
@@ -258,7 +273,7 @@ pub(super) fn prepare(
             .compositor
             .retained_scroll
             .as_ref()
-            .is_some_and(|cache| !coverage_live(cache, frame))
+            .is_some_and(|cache| !coverage_live(cache, render, frame))
         {
             render.compositor.retained_scroll = None;
         }
@@ -286,6 +301,7 @@ pub(super) fn prepare(
         background,
         defaults,
         font_catalog: frame.font_catalog_generation,
+        desktop_font_render_options: frame.desktop_font_render_options,
         scale,
         size,
         origin,

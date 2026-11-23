@@ -2,6 +2,7 @@ use super::*;
 use crate::emacs_core::bytecode::ByteCodeFunctionExt;
 use crate::emacs_core::bytecode::value_api::TaggedValueBytecodeExt;
 use neovm_value::error::{FlowKind, FlowResultExt as _};
+use neovm_value::intern::intern;
 use neovm_value::value::LambdaParams;
 
 fn function(ops: Vec<Op>, constants: Vec<Value>, arity: usize) -> ByteCodeFunction {
@@ -22,7 +23,7 @@ fn function(ops: Vec<Op>, constants: Vec<Value>, arity: usize) -> ByteCodeFuncti
 }
 
 fn install(ev: &mut Context, name: &str, f: ByteCodeFunction) -> Value {
-    let sym = Value::symbol(name);
+    let sym = Value::from_sym_id(intern(name));
     ev.obarray
         .set_symbol_function_id(sym.as_bare_symbol_id().unwrap(), Value::make_bytecode(f));
     sym
@@ -175,7 +176,10 @@ fn mir_call_predicate_and_bytecode_fallbacks_preserve_live_heap_roots() {
             let NativeRun::Ok(bits) = leaf.call(&mut ev as *mut Context as *mut u8, &[]) else {
                 panic!("call must return the live pair")
             };
-            let pair = Value::from_bits(bits);
+            let pair = unsafe {
+                /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+                Value::from_bits(bits)
+            };
             assert!(pair.is_cons());
             assert_eq!(pair.cons_car(), Value::make_int(7));
             assert_eq!(pair.cons_cdr(), Value::make_int(9));
@@ -312,7 +316,7 @@ fn mir_call_observability_matches_the_interpreter() {
                 ],
                 vec![
                     value,
-                    Value::symbol(variable),
+                    Value::from_sym_id(intern(variable)),
                     Value::symbol("mir-call-state-point"),
                 ],
                 0,
@@ -325,7 +329,10 @@ fn mir_call_observability_matches_the_interpreter() {
             }
             let outcome = if native {
                 match leaf.call(&mut ev as *mut Context as *mut u8, &[]) {
-                    NativeRun::Ok(bits) => Ok(Value::from_bits(bits)),
+                    NativeRun::Ok(bits) => Ok(unsafe {
+                        /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
+                        Value::from_bits(bits)
+                    }),
                     NativeRun::Signal => Err(take_pending_flow().unwrap()),
                     other => panic!("{variable}: {other:?}"),
                 }

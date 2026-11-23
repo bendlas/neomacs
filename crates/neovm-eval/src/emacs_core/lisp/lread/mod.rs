@@ -124,7 +124,8 @@ fn signal_reader_error_for_eval_source(
             LispCondition::InvalidReadSyntax,
             vec![Value::string(format!("Read error: {}", e.message))],
         ),
-        super::value_reader::ReadErrorKind::Signal => signal(
+        super::value_reader::ReadErrorKind::Signal
+        | super::value_reader::ReadErrorKind::ObarrayRejected => signal(
             neovm_value::error::UserCondition::from(
                 e.signal_symbol.unwrap_or_else(|| intern("error")),
             ),
@@ -197,13 +198,22 @@ fn eval_forms_from_lisp_source_streaming(
             let shorthands = super::reader::current_read_symbol_shorthands(eval);
             let read_result = read_source
                 .read_one_with_shorthands(pos, eval.variables(), shorthands.as_ref())
-                .map_err(|error| signal_reader_error_for_eval_source(error, eof_source))?;
+                .map_err(|error| {
+                    super::reader::reset_obarray_after_reader_error(eval, &error);
+                    signal_reader_error_for_eval_source(error, eof_source)
+                })?;
             let Some((form, next_pos)) = read_result else {
                 break;
             };
             if let Some(cursor) = eval.load_read_cursors.last_mut() {
                 cursor.pos = next_pos;
             }
+            // GNU's readevalloop reads through `read`, which interns every
+            // symbol token into Vobarray as it reads (src/lread.c:4674-4709).
+            // This buffer loop reads the value directly, so publish the
+            // read form's canonical symbols before evaluating it, exactly as
+            // the file-loading streaming loops do.
+            super::reader::publish_read_symbols(eval, form);
 
             let eval_roots = eval.save_specpdl_roots();
             eval.push_specpdl_root(form);

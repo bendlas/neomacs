@@ -4,6 +4,9 @@
 //! selects it with --test. Each former per-file binary linked the display
 //! stack again; nextest runs every test in its own process.
 
+#[path = "braille_blank.rs"]
+mod braille_blank;
+
 #[path = "buffer_local_completion.rs"]
 mod buffer_local_completion;
 
@@ -28,6 +31,9 @@ mod coding_detection;
 #[path = "coding_save.rs"]
 mod coding_save;
 
+#[path = "ctxmenu_popup_gui_oracle.rs"]
+mod ctxmenu_popup_gui_oracle;
+
 #[path = "colrv1_emoji.rs"]
 mod colrv1_emoji;
 
@@ -36,6 +42,19 @@ mod commit_editing;
 
 #[path = "compact_frame_geometry.rs"]
 mod compact_frame_geometry;
+
+#[path = "bidi_gui_cursor_785_oracle.rs"]
+mod bidi_gui_cursor_785_oracle;
+#[path = "bidi_gui_zero_width_785_oracle.rs"]
+mod bidi_gui_zero_width_785_oracle;
+#[path = "bidi_paragraph_direction_785_r2_gui_oracle.rs"]
+mod bidi_paragraph_direction_785_r2_gui_oracle;
+#[path = "composite_shaping_785_gui_oracle.rs"]
+mod composite_shaping_785_gui_oracle;
+#[path = "composition_gstring_metrics_n_orphan.rs"]
+mod composition_gstring_metrics_n_orphan;
+#[path = "composition_retry_folded_buffer.rs"]
+mod composition_retry_folded_buffer;
 
 #[path = "config_env_boot.rs"]
 mod config_env_boot;
@@ -46,6 +65,15 @@ mod desktop_font_startup;
 #[path = "desktop_font_updates.rs"]
 mod desktop_font_updates;
 
+#[path = "wayland_font_raster.rs"]
+mod wayland_font_raster;
+
+#[path = "font_xwayland_parity.rs"]
+mod font_xwayland_parity;
+
+// Only the Linux desktop-font suites (which pin a Linux font package) use
+// this helper; compiling it on other hosts is dead code.
+#[cfg(target_os = "linux")]
 #[path = "desktop_font_pins.rs"]
 mod desktop_font_pins;
 
@@ -79,8 +107,20 @@ mod fill_column_stipple;
 #[path = "font_coverage.rs"]
 mod font_coverage;
 
+#[path = "font_fallback_composite_ink.rs"]
+mod font_fallback_composite_ink;
+
+#[path = "font_family_fallback.rs"]
+mod font_family_fallback;
+
 #[path = "font_name_pattern_resize.rs"]
 mod font_name_pattern_resize;
+
+#[path = "font_open_gui_oracle.rs"]
+mod font_open_gui_oracle;
+
+#[path = "font_otf_spec_selection.rs"]
+mod font_otf_spec_selection;
 
 #[path = "fontset_han_repertory.rs"]
 mod fontset_han_repertory;
@@ -135,6 +175,9 @@ mod minibuffer_line_gui;
 
 #[path = "minibuffer_selected_window.rs"]
 mod minibuffer_selected_window;
+
+#[path = "mini_query_geometry_gui_oracle.rs"]
+mod mini_query_geometry_gui_oracle;
 
 #[path = "mouse_position_in_root_frame_gui_oracle.rs"]
 mod mouse_position_in_root_frame_gui_oracle;
@@ -193,6 +236,9 @@ mod stalled_tls;
 #[path = "startup_failure.rs"]
 mod startup_failure;
 
+#[path = "startup_image_cache.rs"]
+mod startup_image_cache;
+
 #[path = "startup_user_settings.rs"]
 mod startup_user_settings;
 
@@ -233,3 +279,21 @@ mod wayland_shm_pool_growth;
 
 #[path = "category_word_wrap.rs"]
 mod category_word_wrap;
+
+#[path = "printer_quit.rs"]
+mod printer_quit;
+
+#[path = "line_number_scaled_cursor.rs"]
+mod line_number_scaled_cursor;
+
+#[path = "desktop_text_scaling.rs"]
+mod desktop_text_scaling;
+
+#[path = "font_hinting_weight.rs"]
+mod font_hinting_weight;
+
+#[path = "image_api_parity.rs"]
+mod image_api_parity;
+
+#[path = "font_hinting_advances.rs"]
+mod font_hinting_advances;

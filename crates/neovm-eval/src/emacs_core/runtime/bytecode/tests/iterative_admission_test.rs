@@ -8,23 +8,23 @@ fn admission_function(argdesc: i64, max_stack: usize, bytes: Vec<u8>) -> ByteCod
     func.constants = vec![Value::fixnum(42)].into();
     func.gnu_bytecode_bytes = Some(neovm_value::tagged::header::LispByteVec::owned(bytes));
     func.defer_gnu_decode();
-    assert!(func.lazy_gnu_code.is_some());
+    assert!(func.lazy_gnu_code().is_some());
     func
 }
 
 #[test]
 fn bytecode_lazy_iterative_admission_decodes_real_gnu_code_and_keeps_arity_bounds() {
     let func = admission_function((2 << 8) | 1, 3, vec![192, 135]);
-    let lazy = func.lazy_gnu_code.as_ref().unwrap();
-    assert!(lazy.decoded.get().is_none());
-    assert!(lazy.iterative_admission.get().is_none());
+    let lazy = func.lazy_gnu_code().as_ref().unwrap();
+    assert!(lazy.decoded().is_none());
+    assert!(lazy.iterative_admission().is_none());
     assert_eq!(func.lazy_iterative_admission(0), Some(false));
     assert!(
-        lazy.decoded.get().is_none(),
+        lazy.decoded().is_none(),
         "wrong arity must keep GNU verification/decode cold"
     );
     assert!(
-        lazy.iterative_admission.get().is_none(),
+        lazy.iterative_admission().is_none(),
         "wrong arity cannot poison a later valid optional-arity call"
     );
     for (nargs, admitted) in [
@@ -37,10 +37,10 @@ fn bytecode_lazy_iterative_admission_decodes_real_gnu_code_and_keeps_arity_bound
     ] {
         assert_eq!(func.lazy_iterative_admission(nargs), Some(admitted));
     }
-    assert!(lazy.decoded.get().unwrap().stack_verified);
+    assert!(lazy.decoded().unwrap().stack_verified());
     assert_eq!(func.executable_ops(), &[Op::Constant(0), Op::Return]);
-    let range = lazy.iterative_admission.get().unwrap().unwrap();
-    assert_eq!((range.required, range.nonrest), (1, 2));
+    let range = lazy.iterative_admission().unwrap().unwrap();
+    assert_eq!(range.bounds_for_test(), (1, 2));
 }
 
 #[test]
@@ -49,18 +49,17 @@ fn bytecode_lazy_iterative_admission_checks_each_clones_environment() {
     let mut captured = proto.clone();
     captured.env = Some(Value::NIL);
     assert!(std::sync::Arc::ptr_eq(
-        proto.lazy_gnu_code.as_ref().unwrap(),
-        captured.lazy_gnu_code.as_ref().unwrap()
+        proto.lazy_gnu_code().as_ref().unwrap(),
+        captured.lazy_gnu_code().as_ref().unwrap()
     ));
     // A cold captured clone must not store a source-wide rejection.
     assert_eq!(captured.lazy_iterative_admission(0), Some(false));
     assert!(
         proto
-            .lazy_gnu_code
+            .lazy_gnu_code()
             .as_ref()
             .unwrap()
-            .iterative_admission
-            .get()
+            .iterative_admission()
             .is_none()
     );
     assert_eq!(proto.lazy_iterative_admission(0), Some(true));
@@ -70,18 +69,16 @@ fn bytecode_lazy_iterative_admission_checks_each_clones_environment() {
     assert_eq!(envless.lazy_iterative_admission(0), Some(true));
     assert!(std::ptr::eq(
         proto
-            .lazy_gnu_code
+            .lazy_gnu_code()
             .as_ref()
             .unwrap()
-            .iterative_admission
-            .get()
+            .iterative_admission()
             .unwrap(),
         envless
-            .lazy_gnu_code
+            .lazy_gnu_code()
             .as_ref()
             .unwrap()
-            .iterative_admission
-            .get()
+            .iterative_admission()
             .unwrap()
     ));
 }
@@ -102,11 +99,10 @@ fn bytecode_lazy_iterative_admission_refuses_unverified_oversized_and_rest_code(
     assert_eq!(rest.lazy_iterative_admission(0), Some(false));
     for func in [&unverified, &oversized, &rest] {
         assert!(
-            func.lazy_gnu_code
+            func.lazy_gnu_code()
                 .as_ref()
                 .unwrap()
-                .iterative_admission
-                .get()
+                .iterative_admission()
                 .unwrap()
                 .is_none()
         );
@@ -117,24 +113,24 @@ fn bytecode_lazy_iterative_admission_refuses_unverified_oversized_and_rest_code(
 fn bytecode_lazy_iterative_admission_restarts_when_decode_is_reinstalled() {
     let mut func = admission_function(0, 1, vec![192, 135]);
     assert_eq!(func.lazy_iterative_admission(0), Some(true));
-    let old = func.lazy_gnu_code.as_ref().unwrap().clone();
+    let old = func.lazy_gnu_code().as_ref().unwrap().clone();
     // Shape changes are finalized before reinstalling the GNU decode cell.
     func.params = FunctionParams::try_from(Value::fixnum((2 << 8) | 1)).unwrap();
     func.arglist = Value::fixnum((2 << 8) | 1);
     func.max_stack = StackDepth::for_test(3);
     func.restore_gnu_decode_policy().unwrap();
-    let restored = func.lazy_gnu_code.as_ref().unwrap().clone();
+    let restored = func.lazy_gnu_code().as_ref().unwrap().clone();
     assert!(!std::sync::Arc::ptr_eq(&old, &restored));
-    assert!(restored.iterative_admission.get().is_none());
+    assert!(restored.iterative_admission().is_none());
     assert_eq!(func.lazy_iterative_admission(0), Some(false));
     assert_eq!(func.lazy_iterative_admission(1), Some(true));
-    let range = restored.iterative_admission.get().unwrap().unwrap();
-    assert_eq!((range.required, range.nonrest), (1, 2));
+    let range = restored.iterative_admission().unwrap().unwrap();
+    assert_eq!(range.bounds_for_test(), (1, 2));
     // Defer is another installer and must also start with a fresh cell.
     func.defer_gnu_decode();
-    let deferred = func.lazy_gnu_code.as_ref().unwrap();
+    let deferred = func.lazy_gnu_code().as_ref().unwrap();
     assert!(!std::sync::Arc::ptr_eq(&restored, deferred));
-    assert!(deferred.iterative_admission.get().is_none());
+    assert!(deferred.iterative_admission().is_none());
     assert_eq!(func.lazy_iterative_admission(2), Some(true));
 }
 
@@ -146,11 +142,11 @@ fn bytecode_lazy_iterative_admission_preserves_shared_layout_and_eager_fallback(
         proof: OnceLock<super::super::decode::StackProof>,
     }
     assert_eq!(
-        std::mem::offset_of!(LazyGnuCode, decoded),
+        LazyGnuCode::offset_of_decoded(),
         std::mem::offset_of!(OriginalPrefix, decoded)
     );
     assert_eq!(
-        std::mem::offset_of!(LazyGnuCode, proof),
+        LazyGnuCode::offset_of_proof(),
         std::mem::offset_of!(OriginalPrefix, proof)
     );
     // The decoded payload the hot projection returns: run_loop inlines these
@@ -161,15 +157,15 @@ fn bytecode_lazy_iterative_admission_preserves_shared_layout_and_eager_fallback(
         stack_verified: bool,
     }
     assert_eq!(
-        std::mem::offset_of!(DecodedGnuCode, ops),
+        DecodedGnuCode::offset_of_ops(),
         std::mem::offset_of!(OriginalDecoded, ops)
     );
     assert_eq!(
-        std::mem::offset_of!(DecodedGnuCode, byte_offset_map),
+        DecodedGnuCode::offset_of_byte_offset_map(),
         std::mem::offset_of!(OriginalDecoded, byte_offset_map)
     );
     assert_eq!(
-        std::mem::offset_of!(DecodedGnuCode, stack_verified),
+        DecodedGnuCode::offset_of_stack_verified(),
         std::mem::offset_of!(OriginalDecoded, stack_verified)
     );
     // The enclosing function projection: the VM admission/decode path reads
@@ -232,11 +228,120 @@ fn bytecode_lazy_iterative_admission_preserves_shared_layout_and_eager_fallback(
         std::mem::offset_of!(OriginalFunction, gnu_bytecode_bytes)
     );
     assert_eq!(
-        std::mem::offset_of!(ByteCodeFunction, lazy_gnu_code),
+        ByteCodeFunction::offset_of_lazy_gnu_code(),
         std::mem::offset_of!(OriginalFunction, lazy_gnu_code)
     );
     fn require_shared<T: Send + Sync>() {}
     require_shared::<LazyGnuCode>();
     let eager = ByteCodeFunction::new(LambdaParams::simple(vec![]));
     assert_eq!(eager.lazy_iterative_admission(0), None);
+}
+
+/// The peek answers exactly what the probe answers without writing, and
+/// reports `Unknown` only where the probe would initialize the shared cell.
+/// It never decodes, verifies or publishes, so a parallel owner can classify
+/// a call to a function another owner is running.
+#[test]
+fn bytecode_the_admission_peek_answers_like_the_probe_without_writing() {
+    let func = admission_function((2 << 8) | 1, 3, vec![192, 135]);
+    let lazy = func.lazy_gnu_code().as_ref().unwrap();
+    let cold =
+        |lazy: &LazyGnuCode| lazy.decoded().is_none() && lazy.iterative_admission().is_none();
+    // Wrong arity is a pure refusal; an admissible arity needs the cell.
+    assert_eq!(
+        func.peek_lazy_iterative_admission(0),
+        LazyAdmissionPeek::Known(false)
+    );
+    assert_eq!(
+        func.peek_lazy_iterative_admission(3),
+        LazyAdmissionPeek::Known(false)
+    );
+    assert_eq!(
+        func.peek_lazy_iterative_admission(1),
+        LazyAdmissionPeek::Unknown
+    );
+    assert!(cold(lazy), "the peek decoded or published");
+    assert_eq!(
+        crate::emacs_core::bytecode::Vm::iterative_admission_if_known(&func, 1),
+        None
+    );
+    assert!(
+        cold(lazy),
+        "iterative_admission_if_known decoded or published"
+    );
+    // The probe initializes; the peek then reads the published answer.
+    assert_eq!(func.lazy_iterative_admission(1), Some(true));
+    for (nargs, admitted) in [(0, false), (1, true), (2, true), (3, false)] {
+        assert_eq!(
+            func.peek_lazy_iterative_admission(nargs),
+            LazyAdmissionPeek::Known(admitted)
+        );
+        assert_eq!(
+            crate::emacs_core::bytecode::Vm::iterative_admission_if_known(&func, nargs),
+            Some(admitted)
+        );
+        assert_eq!(func.lazy_iterative_admission(nargs), Some(admitted));
+    }
+    // A captured clone is refused without touching the shared cell.
+    let fresh = admission_function(0, 1, vec![192, 135]);
+    let mut captured = fresh.clone();
+    captured.env = Some(Value::NIL);
+    assert_eq!(
+        captured.peek_lazy_iterative_admission(0),
+        LazyAdmissionPeek::Known(false)
+    );
+    assert!(cold(fresh.lazy_gnu_code().as_ref().unwrap()));
+}
+
+/// Over the refusal shapes, whatever the peek knows before the probe runs is
+/// what the probe then answers, and its `Unknown` becomes the probe's
+/// published answer.
+#[test]
+fn bytecode_the_admission_peek_agrees_with_the_probe_on_every_shape() {
+    let shapes = [
+        admission_function(0, 1, vec![192, 135]),
+        admission_function((2 << 8) | 1, 3, vec![192, 135]),
+        // Unverified: Pop at entry underflows.
+        admission_function(0, 1, vec![136, 135]),
+        admission_function(
+            0,
+            StackDepth::ITERATIVE_FRAME_LIMIT.get() + 1,
+            vec![192, 135],
+        ),
+        // &rest.
+        admission_function(128, 2, vec![192, 135]),
+    ];
+    for (index, func) in shapes.iter().enumerate() {
+        for nargs in 0..4 {
+            let before = func.peek_lazy_iterative_admission(nargs);
+            let probe = func.lazy_iterative_admission(nargs).expect("lazy code");
+            let after = func.peek_lazy_iterative_admission(nargs);
+            match before {
+                LazyAdmissionPeek::Known(admitted) => {
+                    assert_eq!(admitted, probe, "shape {index} nargs {nargs}")
+                }
+                LazyAdmissionPeek::Unknown => {}
+                LazyAdmissionPeek::Eager => panic!("shape {index} is lazy"),
+            }
+            assert_eq!(
+                after,
+                LazyAdmissionPeek::Known(probe),
+                "shape {index} nargs {nargs}"
+            );
+        }
+    }
+    // Eager code has no lazy contract; the eager predicate decides.
+    let eager = ByteCodeFunction::new(FunctionParams::try_from(Value::fixnum(0)).unwrap());
+    assert_eq!(
+        eager.peek_lazy_iterative_admission(0),
+        LazyAdmissionPeek::Eager
+    );
+    assert_eq!(
+        crate::emacs_core::bytecode::Vm::iterative_admission_if_known(&eager, 0),
+        Some(
+            crate::emacs_core::bytecode::Vm::can_enter_eager_interpreter_frame_iteratively(
+                &eager, 0
+            )
+        )
+    );
 }

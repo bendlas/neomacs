@@ -42,6 +42,12 @@ use super::*;
 const CONS_RECORDING_INACTIVE: usize = 2;
 const CONS_RECORDING_MIXED: usize = 4;
 
+#[path = "owner_era_reserve.rs"]
+pub(super) mod owner_era_reserve;
+pub(super) use owner_era_reserve::{
+    GrantOutcome, MeasuredInterval, OwnerEraReserve, RefillDisclosure, ReserveError,
+};
+
 /// The most cells one cons region takes (2 KiB).
 pub(super) const CONS_REGION_MAX_CELLS: usize = 128;
 /// The most slots one float region takes (2 KiB of slots, 1.5 KiB charged:
@@ -418,6 +424,7 @@ impl TaggedHeap {
     }
 
     /// Whether any allocation region is open.
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
     pub(crate) fn alloc_regions_open(&self) -> bool {
         self.region_book.cons != ConsRegionSource::Closed
             || self.region_book.float != FloatRegionSource::Closed
@@ -644,7 +651,13 @@ impl TaggedHeap {
     }
 
     /// Test hook: the open cons region, `(cursor, limit)` (zeros when closed).
+    ///
+    /// Copied cursors only. The live region catalog stays internal.
+    /// TEST-SUPPORT-VIS: eval's admission allocator oracle reads this pair.
+    /// No public path returns it. `RunAccess::cons_region_for_test` is a
+    /// different owner and a 3-tuple.
     #[cfg(any(test, feature = "test-support"))]
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
     pub(crate) fn cons_region_for_test(&self) -> (usize, usize) {
         (self.jit.cons_cur.get(), self.jit.cons_lim.get())
     }
@@ -656,8 +669,7 @@ impl TaggedHeap {
         (self.jit.float_cur.get(), self.jit.float_lim.get())
     }
 
-    /// Test hook: the live-cons count, exact while a region is open.
-    #[cfg(any(test, feature = "test-support"))]
+    /// Return the live-cons count, excluding unused cells in an open region.
     #[cfg_attr(feature = "test-support", visibility::make(pub))]
     pub(crate) fn cons_live_count_exact(&self) -> usize {
         self.cons_live_count - self.open_cons_unused()

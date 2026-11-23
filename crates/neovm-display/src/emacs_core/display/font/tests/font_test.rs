@@ -350,7 +350,7 @@ fn font_c_pure_primitives_validate_and_project_font_values() {
         Value::NIL
     );
 
-    let err = font_match_p(vec![Value::NIL, font_spec]).unwrap_err();
+    let err = call_font_match_p(vec![Value::NIL, font_spec]).unwrap_err();
     assert!(
         if matches!(err.kind(), FlowRef::Signal(sig) if sig.symbol_name() == "wrong-type-argument")
         {
@@ -426,6 +426,37 @@ impl DisplayHost for CapturingFontAtDisplayHost {
         request: FontResolveRequest,
     ) -> Result<Option<ResolvedFontMatch>, String> {
         *self.last_request.borrow_mut() = Some(request);
+        Ok(None)
+    }
+}
+
+struct SymbolPolicyCapturingHost {
+    published: Rc<RefCell<Vec<(bool, Option<Value>)>>>,
+}
+
+impl DisplayHost for SymbolPolicyCapturingHost {
+    fn realize_gui_frame(&mut self, _request: GuiFrameHostRequest) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn resize_gui_frame(&mut self, _request: GuiFrameHostRequest) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn synchronize_symbol_font_policy(
+        &mut self,
+        use_primary_font: bool,
+        char_script_table: Option<Value>,
+    ) {
+        self.published
+            .borrow_mut()
+            .push((use_primary_font, char_script_table));
+    }
+
+    fn resolve_font_for_char(
+        &mut self,
+        _request: FontResolveRequest,
+    ) -> Result<Option<ResolvedFontMatch>, String> {
         Ok(None)
     }
 }
@@ -1140,7 +1171,8 @@ fn font_xlfd_name_too_many_args() {
 #[test]
 fn close_font_requires_font_object() {
     crate::test_utils::init_test_tracing();
-    let wrong_nil = close_font(vec![Value::NIL]).unwrap_err();
+    let mut eval = neovm_eval::emacs_core::eval::Context::new(crate::test_utils::unit_runtime());
+    let wrong_nil = close_font(&mut eval, vec![Value::NIL]).unwrap_err();
     match wrong_nil.into_kind() {
         FlowKind::Signal(sig) => {
             assert_eq!(sig.symbol_name(), "wrong-type-argument");
@@ -1149,7 +1181,7 @@ fn close_font_requires_font_object() {
         other => panic!("expected wrong-type-argument, got {other:?}"),
     }
 
-    let wrong_spec = close_font(vec![font_spec(vec![]).unwrap()]).unwrap_err();
+    let wrong_spec = close_font(&mut eval, vec![font_spec(vec![]).unwrap()]).unwrap_err();
     match wrong_spec.into_kind() {
         FlowKind::Signal(sig) => {
             assert_eq!(sig.symbol_name(), "wrong-type-argument");
@@ -1162,13 +1194,17 @@ fn close_font_requires_font_object() {
 #[test]
 fn close_font_accepts_opaque_font_object_and_checks_arity() {
     crate::test_utils::init_test_tracing();
-    let _eval = neovm_eval::emacs_core::eval::Context::new(crate::test_utils::unit_runtime()); // sets up heap
+    let mut eval = neovm_eval::emacs_core::eval::Context::new(crate::test_utils::unit_runtime()); // sets up heap
     let font_obj = build_font_object(&RuntimeFace::new("default"));
-    assert!(close_font(vec![font_obj]).unwrap().is_nil());
-    assert!(close_font(vec![font_obj, Value::NIL]).unwrap().is_nil());
+    assert!(close_font(&mut eval, vec![font_obj]).unwrap().is_nil());
+    assert!(
+        close_font(&mut eval, vec![font_obj, Value::NIL])
+            .unwrap()
+            .is_nil()
+    );
 
-    assert!(close_font(vec![]).is_err());
-    assert!(close_font(vec![Value::NIL, Value::NIL, Value::NIL]).is_err());
+    assert!(close_font(&mut eval, vec![]).is_err());
+    assert!(close_font(&mut eval, vec![Value::NIL, Value::NIL, Value::NIL]).is_err());
 }
 
 #[test]
@@ -1429,11 +1465,12 @@ fn font_at_eval_prefers_backend_selected_font_match_when_available() {
             .as_bare_symbol_name(),
         Some("Noto Sans Mono CJK SC")
     );
-    assert_eq!(
+    // FONT_FILE_INDEX is an object-only slot in GNU (src/font.h), so
+    // `font-get' on a font-object does not return it; font-info does.
+    assert!(
         font_get(vec![font, Value::keyword("file")])
             .unwrap()
-            .as_utf8_str(),
-        Some("/tmp/NotoSansMonoCJKsc-Regular.otf")
+            .is_nil()
     );
     let info = font_info(&mut eval, vec![font]).unwrap();
     let values = info.as_vector_data().expect("font info vector");
@@ -1524,6 +1561,47 @@ fn internal_char_font_uses_explicit_character_at_a_buffer_position() {
     .unwrap();
     assert!(result.cons_car().is_font_object());
     assert_eq!(result.cons_cdr(), Value::fixnum(0x2A));
+}
+
+#[test]
+fn char_font_resolution_publishes_the_live_symbol_font_policy_to_the_host() {
+    // GNU `face_for_char` decides primary-font reuse for symbols from the
+    // live `use-default-font-for-symbols` and `char-script-table` on every
+    // character lookup (src/fontset.c:930-948 at
+    // a360712c9d272d950d8d8255ef74570f7e90b7d9), keeping the ASCII face's
+    // font and opening nothing. The display host owns a separate
+    // font-selection state with no other policy source, so the evaluator
+    // must publish both inputs where GNU reads them. Without this sync a
+    // covered symbol falls through to fontset fallback, which materializes
+    // another font and changes the connection's smallest-opened-font height.
+    crate::test_utils::init_test_tracing();
+    let mut eval = neovm_eval::emacs_core::eval::Context::new(crate::test_utils::unit_runtime());
+    ensure_selected_gui_frame(&mut eval);
+    let published: Rc<RefCell<Vec<(bool, Option<Value>)>>> = Rc::default();
+    eval.set_display_host(Box::new(SymbolPolicyCapturingHost {
+        published: Rc::clone(&published),
+    }));
+
+    internal_char_font(&mut eval, vec![Value::NIL, Value::fixnum(0x2018)]).unwrap();
+    let live_table = neovm_eval::emacs_core::builtins::symbols::builtin_symbol_value_1(
+        &mut eval,
+        Value::symbol(neovm_value::intern::WellKnown::CharScriptTable),
+    )
+    .expect("char-script-table is registered");
+    assert_eq!(
+        published.borrow().as_slice(),
+        &[(true, Some(live_table))],
+        "the DEFVAR_BOOL default must publish symbol reuse with the live table"
+    );
+
+    eval.eval_str("(setq use-default-font-for-symbols nil)")
+        .expect("disable the symbol reuse policy");
+    internal_char_font(&mut eval, vec![Value::NIL, Value::fixnum(0x2018)]).unwrap();
+    assert_eq!(
+        published.borrow().last(),
+        Some(&(false, Some(live_table))),
+        "a live setq must reach the host on the next character lookup"
+    );
 }
 
 #[test]
@@ -1905,6 +1983,7 @@ fn opened_font_retains_exact_backend_identity_and_variations() {
                 descent_px: 6.0,
                 space_advance_px: 9.0,
                 glyph_advance: Default::default(),
+                spacing: None,
             },
             foundry: Some(LispString::from_utf8("TEST")),
             slant: FontSlant::Normal,
@@ -1919,12 +1998,19 @@ fn opened_font_retains_exact_backend_identity_and_variations() {
         object.as_font_data().expect("native font payload").identity,
         identity
     );
-    assert_eq!(
+    // GNU's Ffont_get (src/font.c) reads only the font property indices and
+    // FONT_EXTRA_INDEX; the object-only FONT_FULLNAME_INDEX slot (src/font.h)
+    // is exposed through `font-info', not `font-get'.
+    assert!(
         font_get(vec![object, Value::keyword("full-name")])
             .unwrap()
-            .as_utf8_str(),
-        Some("Variable Sans Semibold")
+            .is_nil()
     );
+    let info = OpenedFont::decode(object)
+        .expect("opened font payload")
+        .info_vector();
+    let values = info.as_vector_data().expect("font info vector");
+    assert_eq!(values[1].as_utf8_str(), Some("Variable Sans Semibold"));
     assert_eq!(
         font_get(vec![object, Value::keyword("postscript-name")])
             .unwrap()
@@ -2061,19 +2147,95 @@ fn font_shape_gstring_fills_slots_through_the_installed_shaper() {
 
     let shaped = font_shape_gstring(&mut eval, vec![gstring.clone(), Value::NIL])
         .expect("shaping should not signal");
-    assert!(
-        shaped == gstring,
-        "GNU returns the gstring itself after shaping"
-    );
+    // GNU `Ffont_shape_gstring` ends in `composition_gstring_put_cache`
+    // (src/font.c:4685), which stores and returns a COPY of the header and
+    // shaped glyphs with its ID slot set (src/composite.c:663-669).  The
+    // input object keeps its nil ID, so it is not the returned gstring.
+    assert_ne!(shaped.bits(), gstring.bits(), "GNU returns the cached copy");
     let slots = shaped.as_vector_data().expect("gstring vector");
-    // The shape id (slot 1) is the composition cache's bookkeeping — that
-    // cache is not yet implemented in this port, so it stays nil here.
-    assert!(slots[3].is_nil(), "the glyph vector is truncated at n=1");
+    assert!(
+        slots[1].as_int().is_some(),
+        "the cached copy carries its shape id"
+    );
+    assert_eq!(slots.len(), 3, "the copy holds exactly the shaped glyphs");
     let glyph = slots[2].as_vector_data().expect("first glyph slot");
     assert_eq!(glyph[0], Value::fixnum(0), "from");
     assert_eq!(glyph[1], Value::fixnum(1), "to");
     assert_eq!(glyph[3], Value::fixnum(0xF1), "the shaper's glyph code");
     assert_eq!(glyph[4], Value::fixnum(13), "the shaper's advance");
+}
+
+#[test]
+fn font_shape_gstring_accepts_several_glyphs_in_one_cluster() {
+    // GNU's coverage rule (src/font.c Ffont_shape_gstring) compares a glyph's
+    // FROM with the PREVIOUS GLYPH's FROM: glyphs of one grapheme cluster all
+    // share a single from/to pair, and that `to` may span more than one
+    // character.  Comparing against the previous TO instead rejected a
+    // shaped base+mark cluster such as Devanagari "ते" (two glyphs, from=0
+    // to=1), so find-composition returned nil for a composition the display
+    // matrix had drawn (issue #785).
+    crate::test_utils::init_test_tracing();
+    let mut eval = Context::new(crate::test_utils::unit_runtime());
+
+    let font = build_font_object(&RuntimeFace::new("default"));
+    let gstring = neovm_text::emacs_core::composite::composition_get_gstring(
+        &mut eval,
+        vec![
+            Value::fixnum(0),
+            Value::fixnum(3),
+            font,
+            Value::string("abc"),
+        ],
+    )
+    .expect("composition-get-gstring should build a GNU-shaped gstring");
+
+    // "ab" is one cluster with two glyphs (from=0 to=1); "c" is its own
+    // cluster (from=2 to=2).
+    eval.font_shape_fn = Some(Box::new(|_eval, gstring, _direction| {
+        let Some(slots) = gstring.as_vector_data() else {
+            return crate::emacs_core::font::GstringShapeOutcome::NotShapable;
+        };
+        if slots.len() < 5 {
+            return crate::emacs_core::font::GstringShapeOutcome::NeedLargerGlyphs;
+        }
+        let glyph = |from: i64, to: i64, code: i64, width: i64| {
+            Value::vector(vec![
+                Value::fixnum(from),
+                Value::fixnum(to),
+                Value::NIL,
+                Value::fixnum(code),
+                Value::fixnum(width),
+                Value::NIL,
+                Value::NIL,
+                Value::NIL,
+                Value::NIL,
+                Value::NIL,
+            ])
+        };
+        gstring.set_vector_slot(2, glyph(0, 1, 0xE1, 7));
+        gstring.set_vector_slot(3, glyph(0, 1, 0xE2, 0));
+        gstring.set_vector_slot(4, glyph(2, 2, 0xE3, 9));
+        gstring.set_vector_slot(5, Value::NIL);
+        crate::emacs_core::font::GstringShapeOutcome::Shaped(3)
+    }));
+
+    let shaped = font_shape_gstring(&mut eval, vec![gstring.clone(), Value::NIL])
+        .expect("a shared-cluster gstring must not signal");
+    assert!(
+        !shaped.is_nil(),
+        "a multi-glyph cluster whose to spans its characters must shape"
+    );
+    let slots = shaped.as_vector_data().expect("gstring vector");
+    let first = slots[2].as_vector_data().expect("first glyph");
+    let second = slots[3].as_vector_data().expect("second glyph");
+    let third = slots[4].as_vector_data().expect("third glyph");
+    assert_eq!((first[0].as_int(), first[1].as_int()), (Some(0), Some(1)));
+    assert_eq!(
+        (second[0].as_int(), second[1].as_int()),
+        (Some(0), Some(1)),
+        "same cluster keeps the same from/to"
+    );
+    assert_eq!((third[0].as_int(), third[1].as_int()), (Some(2), Some(2)));
 }
 
 #[test]
@@ -2135,7 +2297,12 @@ fn font_shape_gstring_adjusts_zero_width_clusters() {
     let slots = shaped.as_vector_data().expect("gstring vector");
     for index in [2usize, 3usize] {
         let glyph = slots[index].as_vector_data().expect("glyph slot");
-        let adjustment = glyph[5].as_vector_data().expect("zero-width cluster must             get its last glyph's ADJUSTMENT set to [0 0 width+1]");
+        // GNU's LGLYPH layout (lisp/composite.el `lglyph-adjustment`) is
+        // index 9; slots 5..8 are lbearing/rbearing/ascent/descent.
+        assert!(glyph[5].is_nil(), "slot 5 is LBEARING, not the adjustment");
+        let adjustment = glyph[9]
+            .as_vector_data()
+            .expect("zero-width cluster must get its last glyph's ADJUSTMENT set to [0 0 width+1]");
         assert_eq!(adjustment[0], Value::fixnum(0));
         assert_eq!(adjustment[1], Value::fixnum(0));
         assert_eq!(adjustment[2], Value::fixnum(1), "width + 1");
@@ -2203,6 +2370,173 @@ fn font_shape_gstring_caches_by_header_and_returns_the_cached_gstring() {
 }
 
 #[test]
+fn font_shape_gstring_cache_key_separates_same_family_and_pixel_weight() {
+    // GNU keys the shaped-gstring cache on the whole header
+    // `[FONT-OBJECT C1 ...]` under `equal`
+    // (`composition_gstring_put_cache`, src/composite.c).  Two font objects
+    // with the same family and pixel size but different weights must not
+    // share an entry: a cached bold width would otherwise be reused for the
+    // regular face (and vice versa).
+    crate::test_utils::init_test_tracing();
+    use neovm_text::emacs_core::text_host::TextHost;
+    let mut eval = Context::new(crate::test_utils::unit_runtime());
+    let regular = build_font_object(&RuntimeFace::new("default"));
+    let mut bold_face = RuntimeFace::new("default");
+    bold_face.weight = Some(neovm_value::display_vocab::FontWeight::Bold);
+    let bold = build_font_object(&bold_face);
+
+    let mut next_width = 7i64;
+    eval.font_shape_fn = Some(Box::new(move |_eval, gstring, _direction| {
+        let width = next_width;
+        next_width += 2;
+        gstring.set_vector_slot(
+            2,
+            Value::vector(vec![
+                Value::fixnum(0),
+                Value::fixnum(1),
+                Value::fixnum(0x66),
+                Value::fixnum(0x66),
+                Value::fixnum(width),
+                Value::NIL,
+                Value::NIL,
+                Value::NIL,
+                Value::NIL,
+                Value::NIL,
+            ]),
+        );
+        gstring.set_vector_slot(3, Value::NIL);
+        crate::emacs_core::font::GstringShapeOutcome::Shaped(1)
+    }));
+    let build = |eval: &mut Context, font: Value| {
+        neovm_text::emacs_core::composite::composition_get_gstring(
+            eval,
+            vec![
+                Value::fixnum(0),
+                Value::fixnum(2),
+                font,
+                Value::string("fi"),
+            ],
+        )
+        .expect("gstring")
+    };
+
+    let input = build(&mut eval, regular);
+    let regular_gstring =
+        font_shape_gstring(&mut eval, vec![input, Value::NIL]).expect("regular shaping");
+    let input = build(&mut eval, bold);
+    let bold_gstring =
+        font_shape_gstring(&mut eval, vec![input, Value::NIL]).expect("bold shaping");
+
+    assert_ne!(
+        regular_gstring.bits(),
+        bold_gstring.bits(),
+        "the two weights must not share a cached gstring"
+    );
+    assert_eq!(
+        eval.gstring_shape_cache_mut().len(),
+        2,
+        "the face weight is part of the cache key"
+    );
+    let width_of = |gstring: Value| {
+        gstring.as_vector_data().expect("gstring")[2]
+            .as_vector_data()
+            .expect("glyph")[4]
+            .as_int()
+    };
+    assert_eq!(width_of(regular_gstring), Some(7));
+    assert_eq!(width_of(bold_gstring), Some(9));
+    let header_of = |gstring: Value| gstring.as_vector_data().expect("gstring")[0];
+    let regular_hit = eval
+        .composition_gstring_cache_lookup(header_of(regular_gstring))
+        .expect("regular header must hit its own entry");
+    let bold_hit = eval
+        .composition_gstring_cache_lookup(header_of(bold_gstring))
+        .expect("bold header must hit its own entry");
+    assert_eq!(regular_hit.bits(), regular_gstring.bits());
+    assert_eq!(bold_hit.bits(), bold_gstring.bits());
+}
+
+#[test]
+fn gstring_cache_key_ignores_font_realization_identity() {
+    // Two separately opened font objects for the same face carry equal Lisp
+    // state but distinct heap payloads: the OTF capability list is rebuilt
+    // for every realization, so its identity bits differ.  GNU's key is
+    // `equal` over the header (src/composite.c:640-669), so a re-realization
+    // of the same font must still hit the first one's shaped gstring.
+    crate::test_utils::init_test_tracing();
+    let _eval = Context::new(crate::test_utils::unit_runtime());
+    let a = opened_font_with_capability(arab_capability());
+    let b = opened_font_with_capability(arab_capability());
+    assert_ne!(a.bits(), b.bits(), "distinct font objects");
+    let header = |font: Value| Value::vector(vec![font, Value::fixnum(0x66)]);
+    let key_a = neovm_value::display_vocab::gstring_cache_key_from_header(&header(a))
+        .expect("key for the first realization");
+    let key_b = neovm_value::display_vocab::gstring_cache_key_from_header(&header(b))
+        .expect("key for the second realization");
+    assert_eq!(
+        key_a, key_b,
+        "the same face realized twice must share one cache key"
+    );
+}
+
+#[test]
+fn clear_composition_cache_empties_the_shaped_gstring_table() {
+    // GNU `Fclear_composition_cache` replaces the whole gstring table and
+    // returns `(clear-face-cache t)` (src/composite.c:697-707), so the next
+    // automatic-composition search shapes again instead of reusing a gstring
+    // whose font may be gone.
+    crate::test_utils::init_test_tracing();
+    let mut eval = Context::new(crate::test_utils::unit_runtime());
+    let font = build_font_object(&RuntimeFace::new("default"));
+    eval.font_shape_fn = Some(Box::new(|_eval, gstring, _direction| {
+        gstring.set_vector_slot(
+            2,
+            Value::vector(vec![
+                Value::fixnum(0),
+                Value::fixnum(1),
+                Value::fixnum(0x66),
+                Value::fixnum(0x66),
+                Value::fixnum(7),
+                Value::NIL,
+                Value::NIL,
+                Value::NIL,
+                Value::NIL,
+                Value::NIL,
+            ]),
+        );
+        gstring.set_vector_slot(3, Value::NIL);
+        crate::emacs_core::font::GstringShapeOutcome::Shaped(1)
+    }));
+    let gstring = neovm_text::emacs_core::composite::composition_get_gstring(
+        &mut eval,
+        vec![
+            Value::fixnum(0),
+            Value::fixnum(2),
+            font,
+            Value::string("fi"),
+        ],
+    )
+    .expect("gstring");
+    font_shape_gstring(&mut eval, vec![gstring, Value::NIL]).expect("shaping");
+    assert_eq!(eval.gstring_shape_cache_mut().len(), 1);
+    let face_change_before = eval.face_change_count();
+    let result = neovm_text::emacs_core::composite::clear_cache(&mut eval, vec![])
+        .expect("clear-composition-cache");
+    assert!(
+        eval.gstring_shape_cache_mut().is_empty(),
+        "clear-composition-cache must drop every shaped gstring"
+    );
+    assert!(
+        result.is_nil(),
+        "clear-face-cache returns nil (src/xfaces.c Fclear_face_cache)"
+    );
+    assert!(
+        eval.face_change_count() > face_change_before,
+        "GNU forces face re-realization after clearing the composition cache"
+    );
+}
+
+#[test]
 fn font_shape_gstring_cache_is_the_sole_edge_across_minor_and_full_gc() {
     crate::test_utils::init_test_tracing();
     let mut eval = Context::new(crate::test_utils::unit_runtime());
@@ -2247,9 +2581,18 @@ fn font_shape_gstring_cache_is_the_sole_edge_across_minor_and_full_gc() {
         identity_bits: usize,
         slot_bits: Vec<usize>,
     }
-    let (cached_bits, snapshots) = eval.with_gc_inhibited(|eval| {
+    let (cached_bits, header_bits, snapshots) = eval.with_gc_inhibited(|eval| {
         let input = build(eval);
         let cached = font_shape_gstring(eval, vec![input, Value::NIL]).expect("first shaping");
+        let header_bits = cached
+            .as_vector_data()
+            .expect("cached gstring")
+            .first()
+            .and_then(|header| header.as_vector_data())
+            .expect("cached header")
+            .iter()
+            .map(|value| value.bits())
+            .collect::<Vec<_>>();
         let mut pending = vec![cached];
         let mut snapshots = Vec::new();
         while let Some(vector) = pending.pop() {
@@ -2260,7 +2603,7 @@ fn font_shape_gstring_cache_is_the_sole_edge_across_minor_and_full_gc() {
             });
             pending.extend(slots.iter().copied().filter(|slot| slot.is_vector()));
         }
-        (cached.bits(), snapshots)
+        (cached.bits(), header_bits, snapshots)
     });
     // Only native integer snapshots escape setup: no Lisp variable, scratch
     // root, callback capture, argument vector or other owner retains the graph.
@@ -2332,7 +2675,16 @@ fn font_shape_gstring_cache_is_the_sole_edge_across_minor_and_full_gc() {
     check_cached_graph(&eval);
 
     eval.with_gc_inhibited(|eval| {
-        let fresh = build(eval);
+        // `composition-get-gstring` now returns the cached gstring for this
+        // header (GNU `gstring_hash_table`), so a fresh input is built
+        // directly: the same header elements, a nil ID and no glyphs.
+        let header = Value::vector(
+            header_bits
+                .iter()
+                .map(|bits| unsafe { Value::from_bits(*bits) })
+                .collect(),
+        );
+        let fresh = Value::vector(vec![header, Value::NIL]);
         assert_ne!(fresh.bits(), cached_bits, "lookup must use a fresh input");
         let hit = font_shape_gstring(eval, vec![fresh, Value::NIL]).expect("same-key hit");
         assert_eq!(hit.bits(), cached_bits, "cache hit must preserve identity");
@@ -2452,35 +2804,6 @@ fn font_get_wrong_arity() {
 fn font_put_wrong_arity() {
     crate::test_utils::init_test_tracing();
     assert!(font_put(vec![Value::NIL, Value::NIL]).is_err());
-}
-
-#[test]
-fn bounded_family_alternatives_preserve_order_and_refuse_excess_payload() {
-    crate::test_utils::init_test_tracing();
-    crate::emacs_core::xfaces::builtin_internal_set_alternative_font_family_alist(vec![
-        Value::list(vec![Value::list(vec![
-            Value::string("Fixture"),
-            Value::string("Second"),
-            Value::string("Third"),
-        ])]),
-    ])
-    .unwrap();
-    assert_eq!(
-        super::bounded_alternative_font_families("fixture", 8, 256),
-        Some(super::alternative_font_families("fixture"))
-    );
-    assert_eq!(
-        super::bounded_alternative_font_families("fixture", 2, 256),
-        None
-    );
-    assert_eq!(
-        super::bounded_alternative_font_families("fixture", 8, 8),
-        None
-    );
-    assert_eq!(
-        super::bounded_alternative_font_families("Absent", 0, 256),
-        None
-    );
 }
 
 // GNU font.c:4634-4700 keeps the font driver's shape method installed when
@@ -2694,7 +3017,7 @@ fn x_list_fonts_returns_sized_catalog_names_and_filters_ignored_fonts_before_lim
     let names = list_to_vec(&names).unwrap();
     assert_eq!(names.len(), 1);
     assert!(names[0].as_utf8_str().unwrap().contains("-bold-"));
-    let uninterned = Value::from_sym_id(neovm_value::intern::intern_uninterned("ftcrhb"));
+    let uninterned = Value::from_sym_id(neovm_value::intern::make_uninterned_symbol("ftcrhb"));
     let driver_spec = font_spec(vec![Value::keyword("type"), uninterned]).unwrap();
     let entities =
         list_fonts_for_pattern(&mut eval, vec![driver_spec, Value::NIL, Value::fixnum(1)]).unwrap();
@@ -2737,6 +3060,75 @@ fn x_list_fonts_returns_sized_catalog_names_and_filters_ignored_fonts_before_lim
             )]
         )
         .is_err()
+    );
+}
+
+#[test]
+fn list_fonts_forwards_the_otf_requirement_and_returns_entities() {
+    crate::test_utils::init_test_tracing();
+    let mut eval = Context::new(crate::test_utils::unit_runtime());
+    ensure_selected_gui_frame(&mut eval);
+    let queries = Rc::new(RefCell::new(Vec::new()));
+    let listed = neovm_eval::emacs_core::eval::ListedFontEntity {
+        driver: Some(intern("ftcrhb")),
+        font: ResolvedFontSpecMatch {
+            coverage_handle: None,
+            family: LispString::from_utf8("Hack"),
+            foundry: Some(LispString::from_utf8("SRC")),
+            registry: Some(LispString::from_utf8("iso10646-1")),
+            file: None,
+            weight: Some(FontWeight::NORMAL),
+            slant: Some(FontSlant::Normal),
+            width: Some(FontWidth::Normal),
+            spacing: Some(100),
+            postscript_name: None,
+        },
+        pixel_size: Some(0),
+        average_width: Some(0),
+    };
+    eval.set_display_host(Box::new(ListingFontDisplayHost {
+        queries: Rc::clone(&queries),
+        fonts: vec![listed],
+    }));
+    let otf = Value::list(vec![
+        Value::symbol("arab"),
+        Value::NIL,
+        Value::list(vec![Value::symbol("init")]),
+    ]);
+    let spec = font_spec(vec![
+        Value::keyword("family"),
+        Value::string("Hack"),
+        Value::keyword("otf"),
+        otf,
+    ])
+    .unwrap();
+    // GNU `list-fonts` is the entity enumeration `find-font` uses, so the
+    // public builtin must reach the same host path and carry `:otf`.
+    let entities = list_fonts(&mut eval, vec![spec]).unwrap();
+    assert_eq!(list_to_vec(&entities).unwrap().len(), 1);
+    let captured = queries.borrow();
+    assert_eq!(
+        captured[0].specification.otf,
+        Some(
+            neovm_eval::emacs_core::eval::data::fontset_state::StoredOtfSpec {
+                script: "arab".to_owned(),
+                langsys:
+                    neovm_eval::emacs_core::eval::data::fontset_state::StoredOtfLangsys::Default,
+                gsub: Some(
+                    neovm_eval::emacs_core::eval::data::fontset_state::StoredOtfFeatures {
+                        required: vec!["init".to_owned()],
+                        forbidden: Vec::new(),
+                    }
+                ),
+                gpos: None,
+            }
+        )
+    );
+    drop(captured);
+    assert!(
+        list_fonts(&mut eval, vec![spec, Value::NIL, Value::fixnum(0)])
+            .unwrap()
+            .is_nil()
     );
 }
 
@@ -3094,4 +3486,543 @@ fn listing_complete_xlfd_point_field_overflow_matches_64_bit_glibc() {
         ("9223372036854775808", None),
         ("9999999999999999999999999999999999999999", None),
     ]);
+}
+
+// --- GNU `font_prop_validate_otf` (src/font.c:666-700) ---
+
+fn otf_spec_value(script: &'static str, rest: Vec<Value>) -> Value {
+    let mut items = vec![Value::symbol(script)];
+    items.extend(rest);
+    Value::list(items)
+}
+
+fn otf_feature_list(features: &[&'static str]) -> Value {
+    Value::list(features.iter().map(|tag| Value::symbol(*tag)).collect())
+}
+
+fn assert_invalid_otf(value: Value) {
+    let error = font_spec(vec![Value::keyword("otf"), value]).unwrap_err();
+    let neovm_value::error::FlowRef::Signal(signal) = error.kind() else {
+        panic!("expected a signal for malformed :otf");
+    };
+    assert_eq!(signal.symbol, intern("error"));
+    assert_eq!(signal.data.len(), 2);
+    assert_eq!(signal.data[0].as_utf8_str(), Some("invalid font property"));
+    let pair = signal.data[1];
+    assert!(pair.is_cons());
+    assert_eq!(pair.cons_car(), Value::keyword("otf"));
+    assert_eq!(pair.cons_cdr(), value);
+}
+
+#[test]
+fn font_spec_otf_accepts_every_gnu_shape() {
+    crate::test_utils::init_test_tracing();
+    let gsub = otf_feature_list(&["init", "medi"]);
+    let gpos = otf_feature_list(&["kern"]);
+    let accepted = vec![
+        otf_spec_value("arab", vec![]),
+        otf_spec_value("arab", vec![Value::NIL]),
+        otf_spec_value("arab", vec![Value::symbol("URD "), gsub.clone()]),
+        otf_spec_value("arab", vec![Value::NIL, gsub.clone(), gpos.clone()]),
+        otf_spec_value("arab", vec![Value::NIL, Value::NIL, gpos.clone()]),
+        // `nil` separates required from forbidden features.
+        otf_spec_value(
+            "arab",
+            vec![
+                Value::NIL,
+                Value::list(vec![
+                    Value::symbol("init"),
+                    Value::NIL,
+                    Value::symbol("liga"),
+                ]),
+            ],
+        ),
+    ];
+    for value in accepted {
+        let spec = font_spec(vec![Value::keyword("otf"), value]).expect("GNU-valid :otf");
+        assert_eq!(
+            font_get(vec![spec, Value::keyword("otf")]).unwrap(),
+            value,
+            "font-get must return the stored :otf value unchanged"
+        );
+    }
+}
+
+#[test]
+fn font_spec_otf_rejects_malformed_shapes_with_gnu_error_data() {
+    crate::test_utils::init_test_tracing();
+    let symbol_item = Value::list(vec![Value::symbol("init")]);
+    let malformed = vec![
+        Value::fixnum(1),
+        Value::list(vec![Value::string("arab")]),
+        Value::cons(Value::symbol("arab"), Value::symbol("tail")),
+        otf_spec_value(
+            "arab",
+            vec![Value::NIL, Value::list(vec![Value::string("init")])],
+        ),
+        otf_spec_value("arab", vec![Value::NIL, Value::fixnum(1)]),
+        otf_spec_value(
+            "arab",
+            vec![
+                Value::NIL,
+                Value::cons(Value::symbol("init"), Value::symbol("tail")),
+            ],
+        ),
+        otf_spec_value("arab", vec![Value::NIL, symbol_item, Value::fixnum(1)]),
+    ];
+    for value in malformed {
+        assert_invalid_otf(value);
+    }
+}
+
+#[test]
+fn font_spec_otf_reproduces_the_second_slot_validation_quirk() {
+    crate::test_utils::init_test_tracing();
+    // GNU re-tests XCAR (val) instead of the LANGSYS element, so a non-symbol
+    // LANGSYS is accepted by `font-spec` even though no font can match it.
+    for langsys in [
+        Value::string("URD "),
+        Value::fixnum(7),
+        Value::list(vec![Value::symbol("x")]),
+    ] {
+        let value = otf_spec_value("arab", vec![langsys, otf_feature_list(&["init"])]);
+        font_spec(vec![Value::keyword("otf"), value])
+            .expect("GNU accepts a non-symbol LANGSYS through the XCAR quirk");
+    }
+}
+
+#[test]
+fn font_spec_otf_accepts_nil() {
+    crate::test_utils::init_test_tracing();
+    // GNU's font_prop_validate returns a nil VAL before any validator runs.
+    let spec = font_spec(vec![Value::keyword("otf"), Value::NIL]).expect("nil :otf is accepted");
+    assert!(
+        font_get(vec![spec, Value::keyword("otf")])
+            .unwrap()
+            .is_nil()
+    );
+    let empty = font_spec(Vec::new()).unwrap();
+    assert!(
+        font_put(vec![empty, Value::keyword("otf"), Value::NIL])
+            .unwrap()
+            .is_nil()
+    );
+}
+
+#[test]
+fn font_put_otf_validates_like_font_spec() {
+    crate::test_utils::init_test_tracing();
+    let spec = font_spec(Vec::new()).unwrap();
+    let value = otf_spec_value("arab", vec![Value::NIL, otf_feature_list(&["init"])]);
+    assert_eq!(
+        font_put(vec![spec, Value::keyword("otf"), value]).unwrap(),
+        value
+    );
+    let spec = font_spec(Vec::new()).unwrap();
+    let error = font_put(vec![
+        spec,
+        Value::keyword("otf"),
+        Value::list(vec![Value::fixnum(1)]),
+    ])
+    .unwrap_err();
+    let neovm_value::error::FlowRef::Signal(signal) = error.kind() else {
+        panic!("expected invalid font property signal");
+    };
+    assert_eq!(signal.symbol, intern("error"));
+    assert_eq!(signal.data.len(), 2);
+}
+
+// --- GNU `font_match_p` (`src/font.c:2433-2540`) :otf arm ---
+
+fn call_font_match_p(args: Vec<Value>) -> EvalResult {
+    let mut eval = Context::new(crate::test_utils::unit_runtime());
+    font_match_p(&mut eval, args)
+}
+
+fn otf_side(
+    entries: &[(&str, &[(Option<&str>, &[&str])])],
+) -> neovm_eval::emacs_core::eval::OtfSideCapability {
+    entries
+        .iter()
+        .map(|(script, lang_syses)| {
+            (
+                (*script).to_owned(),
+                lang_syses
+                    .iter()
+                    .map(|(tag, features)| {
+                        (
+                            tag.map(str::to_owned),
+                            features.iter().map(|tag| (*tag).to_owned()).collect(),
+                        )
+                    })
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+fn opened_font_with_capability(capability: FontOtfCapability) -> Value {
+    let fields = font_object_property_fields(&RuntimeFace::new("default"), Some(16));
+    finish_opened_font(
+        fields,
+        None,
+        None,
+        OpenedFontMetrics::fallback(16),
+        otf_capability_to_lisp(&capability),
+        neomacs_display_protocol::font::ResolvedFontIdentity::from_memory(
+            neomacs_display_protocol::font::FontBackendKind::Fontconfig,
+            "test:otf".to_string(),
+            0,
+            None,
+        ),
+    )
+}
+
+fn arab_capability() -> FontOtfCapability {
+    FontOtfCapability {
+        gsub: otf_side(&[(
+            "arab",
+            &[(None, &["init", "fina"]), (Some("URD "), &["fina", "rtlm"])],
+        )]),
+        gpos: otf_side(&[("arab", &[(None, &["kern"])])]),
+    }
+}
+
+#[test]
+fn font_match_p_checks_gsub_and_gpos_features_on_opened_fonts() {
+    crate::test_utils::init_test_tracing();
+    let font = opened_font_with_capability(arab_capability());
+    let cases = [
+        (
+            Value::list(vec![
+                Value::symbol("arab"),
+                Value::NIL,
+                Value::list(vec![Value::symbol("init")]),
+            ]),
+            true,
+        ),
+        (
+            Value::list(vec![
+                Value::symbol("arab"),
+                Value::NIL,
+                Value::list(vec![Value::symbol("zzzz")]),
+            ]),
+            false,
+        ),
+        (
+            Value::list(vec![
+                Value::symbol("zzzz"),
+                Value::NIL,
+                Value::list(vec![Value::symbol("init")]),
+            ]),
+            false,
+        ),
+        (
+            Value::list(vec![
+                Value::symbol("arab"),
+                Value::NIL,
+                Value::NIL,
+                Value::list(vec![Value::symbol("kern")]),
+            ]),
+            true,
+        ),
+        (
+            Value::list(vec![
+                Value::symbol("arab"),
+                Value::NIL,
+                Value::NIL,
+                Value::list(vec![Value::symbol("mark")]),
+            ]),
+            false,
+        ),
+        // A forbidden feature present in GSUB rejects the font.
+        (
+            Value::list(vec![
+                Value::symbol("arab"),
+                Value::NIL,
+                Value::list(vec![
+                    Value::symbol("init"),
+                    Value::NIL,
+                    Value::symbol("fina"),
+                ]),
+            ]),
+            false,
+        ),
+        // A forbidden feature absent from GSUB still matches.
+        (
+            Value::list(vec![
+                Value::symbol("arab"),
+                Value::NIL,
+                Value::list(vec![
+                    Value::symbol("init"),
+                    Value::NIL,
+                    Value::symbol("zzzz"),
+                ]),
+            ]),
+            true,
+        ),
+        // A named langsys must exist and carries its own features.
+        (
+            Value::list(vec![
+                Value::symbol("arab"),
+                Value::symbol("URD "),
+                Value::list(vec![Value::symbol("rtlm")]),
+            ]),
+            true,
+        ),
+        (
+            Value::list(vec![
+                Value::symbol("arab"),
+                Value::symbol("ZZZ "),
+                Value::list(vec![Value::symbol("init")]),
+            ]),
+            false,
+        ),
+    ];
+    for (otf, expected) in cases {
+        let spec = font_spec(vec![Value::keyword("otf"), otf]).unwrap();
+        assert_eq!(
+            call_font_match_p(vec![spec, font]).unwrap(),
+            if expected { Value::T } else { Value::NIL },
+            "{otf:?}"
+        );
+    }
+}
+
+#[test]
+fn font_match_p_applies_otf_only_to_opened_font_objects() {
+    crate::test_utils::init_test_tracing();
+    let entity = build_font_entity_for_spec_match(&ResolvedFontSpecMatch {
+        coverage_handle: None,
+        family: LispString::from_utf8("Hack"),
+        foundry: None,
+        registry: Some(LispString::from_utf8("iso10646-1")),
+        file: None,
+        weight: Some(FontWeight::NORMAL),
+        slant: Some(FontSlant::Normal),
+        width: Some(FontWidth::Normal),
+        spacing: None,
+        postscript_name: None,
+    });
+    let otf_only = font_spec(vec![
+        Value::keyword("otf"),
+        Value::list(vec![Value::symbol("arab")]),
+    ])
+    .unwrap();
+    // GNU requires FONT_OBJECT_P for the :otf arm.
+    assert!(call_font_match_p(vec![otf_only, entity]).unwrap().is_nil());
+
+    let named = font_spec(vec![Value::keyword("family"), Value::string("Hack")]).unwrap();
+    assert_eq!(call_font_match_p(vec![named, entity]).unwrap(), Value::T);
+    let other = font_spec(vec![Value::keyword("family"), Value::string("Other")]).unwrap();
+    assert!(call_font_match_p(vec![other, entity]).unwrap().is_nil());
+    assert_eq!(
+        call_font_match_p(vec![font_spec(Vec::new()).unwrap(), entity]).unwrap(),
+        Value::T
+    );
+}
+
+#[test]
+fn font_match_p_rejects_a_missing_capability_for_otf_specs() {
+    crate::test_utils::init_test_tracing();
+    let font = build_font_object(&RuntimeFace::new("default"));
+    let spec = font_spec(vec![
+        Value::keyword("otf"),
+        Value::list(vec![Value::symbol("arab"), Value::NIL, Value::NIL]),
+    ])
+    .unwrap();
+    assert!(call_font_match_p(vec![spec, font]).unwrap().is_nil());
+}
+
+#[test]
+fn font_match_p_validates_font_arguments_like_gnu() {
+    crate::test_utils::init_test_tracing();
+    let spec = font_spec(Vec::new()).unwrap();
+    let error = call_font_match_p(vec![spec, Value::fixnum(1)]).unwrap_err();
+    let neovm_value::error::FlowRef::Signal(signal) = error.kind() else {
+        panic!("expected wrong-type-argument");
+    };
+    assert_eq!(signal.symbol, intern("wrong-type-argument"));
+    assert_eq!(signal.data[0], Value::symbol("font"));
+    let error = call_font_match_p(vec![Value::fixnum(1), spec]).unwrap_err();
+    let neovm_value::error::FlowRef::Signal(signal) = error.kind() else {
+        panic!("expected wrong-type-argument");
+    };
+    assert_eq!(signal.symbol, intern("wrong-type-argument"));
+    assert_eq!(signal.data[0], Value::symbol("font-spec"));
+}
+
+#[test]
+fn font_get_returns_the_driver_capability_for_opened_fonts() {
+    crate::test_utils::init_test_tracing();
+    let capability = arab_capability();
+    let font = opened_font_with_capability(capability.clone());
+    let expected = otf_capability_to_lisp(&capability).cons_cdr();
+    assert_eq!(
+        font_get(vec![font, Value::keyword("otf")]).unwrap(),
+        expected
+    );
+    let plain = build_font_object(&RuntimeFace::new("default"));
+    assert!(
+        font_get(vec![plain, Value::keyword("otf")])
+            .unwrap()
+            .is_nil()
+    );
+    let stored = Value::list(vec![Value::symbol("arab")]);
+    let spec = font_spec(vec![Value::keyword("otf"), stored]).unwrap();
+    assert_eq!(font_get(vec![spec, Value::keyword("otf")]).unwrap(), stored);
+}
+
+#[test]
+fn find_font_named_langsys_request_neither_errors_nor_crashes() {
+    crate::test_utils::init_test_tracing();
+    // GNU Emacs 31.1 segfaults when find-font/list-fonts reaches
+    // `hbotf_check_features` with a named LANGSYS (an out-of-bounds read at
+    // src/ftfont.c:3054-3066), so the form is GNU-UNDEFINED with no parity
+    // row. The contract is that the named language system is carried into
+    // matching unchanged: a symbol stays a named langsys, while the
+    // validator's non-symbol quirk can never `eq` a tag and makes the
+    // requirement unmatchable. Neomacs must build that request without
+    // crashing or signalling; the resolver then returns the matching font or
+    // nil (covered by the layout-engine fixture test).
+    let mut eval = Context::new(crate::test_utils::unit_runtime());
+    let spec = font_spec(vec![
+        Value::keyword("otf"),
+        Value::list(vec![
+            Value::symbol("arab"),
+            Value::symbol("URD "),
+            Value::list(vec![Value::symbol("rtlm")]),
+        ]),
+    ])
+    .unwrap();
+    let request =
+        font_spec_resolve_request(&mut eval, &spec, None).expect("named LANGSYS must not error");
+    let otf = request.otf.expect("the requirement reaches the request");
+    assert!(matches!(
+        otf.langsys,
+        neovm_eval::emacs_core::eval::data::fontset_state::StoredOtfLangsys::Named(ref tag)
+            if tag == "URD "
+    ));
+
+    let quirk = font_spec(vec![
+        Value::keyword("otf"),
+        Value::list(vec![
+            Value::symbol("arab"),
+            Value::string("URD "),
+            Value::list(vec![Value::symbol("rtlm")]),
+        ]),
+    ])
+    .unwrap();
+    let request = font_spec_resolve_request(&mut eval, &quirk, None)
+        .expect("the validator quirk must not error");
+    assert!(matches!(
+        request.otf.expect("requirement").langsys,
+        neovm_eval::emacs_core::eval::data::fontset_state::StoredOtfLangsys::Unmatchable
+    ));
+}
+
+fn named_entity(family: &str, weight: FontWeight, size: i64) -> Value {
+    let entity = build_font_entity_for_spec_match(&ResolvedFontSpecMatch {
+        coverage_handle: None,
+        family: LispString::from_utf8(family),
+        foundry: None,
+        registry: Some(LispString::from_utf8("iso10646-1")),
+        file: None,
+        weight: Some(weight),
+        slant: Some(FontSlant::Normal),
+        width: Some(FontWidth::Normal),
+        spacing: None,
+        postscript_name: None,
+    });
+    font_put_entity_field(entity, "size", Value::fixnum(size));
+    entity
+}
+
+#[test]
+fn font_match_p_scores_style_at_gnu_granularity_and_size_exactly() {
+    crate::test_utils::init_test_tracing();
+    let entity = named_entity("Hack", FontWeight::NORMAL, 16);
+    // GNU font_score compares the style-table code (the stored value shifted
+    // right by its alias bits); the same row matches, a different row rejects.
+    let same = font_spec(vec![
+        Value::keyword("family"),
+        Value::string("Hack"),
+        Value::keyword("weight"),
+        Value::symbol("regular"),
+    ])
+    .unwrap();
+    assert_eq!(call_font_match_p(vec![same, entity]).unwrap(), Value::T);
+    let different = font_spec(vec![
+        Value::keyword("family"),
+        Value::string("Hack"),
+        Value::keyword("weight"),
+        Value::symbol("bold"),
+    ])
+    .unwrap();
+    assert!(call_font_match_p(vec![different, entity]).unwrap().is_nil());
+
+    // A positive entity size is scored exactly: any different pixel size is
+    // a positive score, and a factor-of-two difference is rejected outright.
+    for (size, expected) in [(16, true), (13, false), (40, false)] {
+        let spec = font_spec(vec![
+            Value::keyword("family"),
+            Value::string("Hack"),
+            Value::keyword("size"),
+            Value::fixnum(size),
+        ])
+        .unwrap();
+        assert_eq!(
+            call_font_match_p(vec![spec, entity]).unwrap(),
+            if expected { Value::T } else { Value::NIL },
+            "size {size}"
+        );
+    }
+}
+
+#[test]
+fn font_match_p_lang_arm_uses_the_fonts_lang_extra() {
+    crate::test_utils::init_test_tracing();
+    let entity = named_entity("Hack", FontWeight::NORMAL, 0);
+    let spec = |lang: Value| {
+        font_spec(vec![
+            Value::keyword("family"),
+            Value::string("Hack"),
+            Value::keyword("lang"),
+            lang,
+        ])
+        .unwrap()
+    };
+    // The entity has no :lang extra, so GNU's assq miss rejects the spec.
+    assert!(
+        call_font_match_p(vec![spec(Value::symbol("ja")), entity])
+            .unwrap()
+            .is_nil()
+    );
+    // GNU's single-symbol branch tests `memq (val, XCDR (val2))`, so the
+    // font's stored language value must have the languages in its cdr.
+    font_put_entity_field(
+        entity,
+        "lang",
+        Value::list(vec![Value::NIL, Value::symbol("ja")]),
+    );
+    // A single spec symbol must be `memq` in the font's language cdr.
+    assert_eq!(
+        call_font_match_p(vec![spec(Value::symbol("ja")), entity]).unwrap(),
+        Value::T
+    );
+    assert!(
+        call_font_match_p(vec![spec(Value::symbol("en")), entity])
+            .unwrap()
+            .is_nil()
+    );
+    // GNU validates :lang with font_prop_validate_symbol, so a list is not a
+    // valid font-spec value even though font_spec_match has a list arm for
+    // internally built specs.
+    assert!(
+        font_spec(vec![
+            Value::keyword("lang"),
+            Value::list(vec![Value::symbol("ja")])
+        ])
+        .is_err()
+    );
 }

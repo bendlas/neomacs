@@ -37,18 +37,18 @@ fn external_roots(heap: &TaggedHeap) -> Vec<usize> {
 }
 
 fn snapshot(context: &Context, target: ThreadId) -> MailboxSnapshot {
-    let children = &context
+    let children = context
         .threads
         .get_thread(target.native_key())
         .unwrap()
-        .children;
+        .children();
     MailboxSnapshot {
         events: children
-            .stored_events
+            .stored_events()
             .iter()
             .map(|event| EventWords(event.values().map(Value::bits)))
             .collect(),
-        capacity: EventCapacity(children.stored_events.capacity()),
+        capacity: EventCapacity(children.stored_events().capacity()),
         debt: AllocationDebt(context.tagged_heap.bytes_since_gc_exact()),
         remembered: RememberedOwners(context.tagged_heap.remembered_log_len_for_test()),
         external_roots: external_roots(&context.tagged_heap),
@@ -64,7 +64,8 @@ fn share(context: &Context, values: [Value; 3]) -> InFlightThreadEvent {
 }
 
 fn world() -> Context {
-    let mut context = Context::new_with_threading(ThreadingMode::Sim);
+    let mut context =
+        Context::new_with_threading(ThreadingMode::Sim, crate::test_utils::unit_runtime());
     context.gc_stress = false;
     context.gc_collect_exact();
     context.tagged_heap.set_gc_threshold(usize::MAX);
@@ -120,13 +121,36 @@ fn refuses_foreign_field(field: ForeignField) {
         ForeignField::Data => event.data = foreign_root,
     }
     let foreign_before = external_roots(&foreign);
-    assert!(context.tagged_heap.take_satb_shared_for_test().is_empty());
-    context.tagged_heap.set_concurrent_active_for_test(true);
+    assert!(
+        unsafe {
+            // SAFETY: serial unit fixture; no concurrent marker is running on this heap.
+            neovm_value::test_support::authority::take_satb_shared_for_test(
+                &mut *context.tagged_heap,
+            )
+        }
+        .is_empty()
+    );
+    // SAFETY: serial unit fixture; no concurrent marker is running on this heap.
+    unsafe {
+        neovm_value::test_support::authority::set_concurrent_active_for_test(
+            &mut *context.tagged_heap,
+            true,
+        );
+    };
     let before = snapshot(&context, target);
     let result = context.threads.queue_thread_event(target, &event);
     let after = snapshot(&context, target);
-    let preimages = context.tagged_heap.take_satb_shared_for_test();
-    context.tagged_heap.set_concurrent_active_for_test(false);
+    let preimages = unsafe {
+        // SAFETY: serial unit fixture; no concurrent marker is running on this heap.
+        neovm_value::test_support::authority::take_satb_shared_for_test(&mut *context.tagged_heap)
+    };
+    // SAFETY: serial unit fixture; no concurrent marker is running on this heap.
+    unsafe {
+        neovm_value::test_support::authority::set_concurrent_active_for_test(
+            &mut *context.tagged_heap,
+            false,
+        );
+    };
 
     assert_eq!(
         result,
@@ -238,8 +262,8 @@ fn p15_mailbox_main_event_alone_retains_completed_sender_until_consumption() {
             .threads
             .get_thread(0)
             .unwrap()
-            .children
-            .stored_events
+            .children()
+            .stored_events()
             .is_empty()
     );
     context.gc_collect_exact();
@@ -376,11 +400,34 @@ fn p15_mailbox_delivery_records_every_stored_satb_preimage() {
     drop(event);
     context.gc_collect_exact();
     assert_vectors_live(&context, values);
-    assert!(context.tagged_heap.take_satb_shared_for_test().is_empty());
-    context.tagged_heap.set_concurrent_active_for_test(true);
+    assert!(
+        unsafe {
+            // SAFETY: serial unit fixture; no concurrent marker is running on this heap.
+            neovm_value::test_support::authority::take_satb_shared_for_test(
+                &mut *context.tagged_heap,
+            )
+        }
+        .is_empty()
+    );
+    // SAFETY: serial unit fixture; no concurrent marker is running on this heap.
+    unsafe {
+        neovm_value::test_support::authority::set_concurrent_active_for_test(
+            &mut *context.tagged_heap,
+            true,
+        );
+    };
     let receipt = context.threads.take_thread_events(target).unwrap();
-    let preimages = context.tagged_heap.take_satb_shared_for_test();
-    context.tagged_heap.set_concurrent_active_for_test(false);
+    let preimages = unsafe {
+        // SAFETY: serial unit fixture; no concurrent marker is running on this heap.
+        neovm_value::test_support::authority::take_satb_shared_for_test(&mut *context.tagged_heap)
+    };
+    // SAFETY: serial unit fixture; no concurrent marker is running on this heap.
+    unsafe {
+        neovm_value::test_support::authority::set_concurrent_active_for_test(
+            &mut *context.tagged_heap,
+            false,
+        );
+    };
     for value in values {
         assert!(
             preimages.contains(&value),

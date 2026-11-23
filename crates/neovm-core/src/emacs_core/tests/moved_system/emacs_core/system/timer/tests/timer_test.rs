@@ -1,8 +1,10 @@
 use neovm_display::window::DisplayFrameManagerExt;
+use neovm_value::intern::intern;
 use neovm_value::value::Value;
 fn test_ob() -> neovm_value::symbol::Obarray {
     neovm_value::symbol::Obarray::new()
 }
+use neovm_eval::emacs_core::builtins::misc_eval::builtin_sleep_for;
 use neovm_eval::emacs_core::eval::Context;
 use neovm_system::emacs_core::timer::*;
 use neovm_value::error::{FlowRef, FlowResultExt};
@@ -99,7 +101,7 @@ fn gnu_timer_before(delay: Duration, callback: &str) -> Value {
         Value::fixnum(secs & 0xFFFF),
         Value::fixnum(when.subsec_micros() as i64),
         Value::NIL,
-        Value::symbol(callback),
+        Value::from_sym_id(intern(callback)),
         Value::NIL,
         Value::NIL,
         Value::fixnum(0),

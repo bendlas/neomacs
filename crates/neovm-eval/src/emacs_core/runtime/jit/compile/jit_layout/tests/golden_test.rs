@@ -40,7 +40,7 @@ fn entry_words(entry: &SpecBinding) -> [u64; ENTRY_WORDS] {
     let (template, small, fields): (EntryTemplate, u32, Vec<(*const u8, u64)>) = match entry {
         SpecBinding::Let { sym_id, old_value } => (
             binds.let_,
-            sym_id.0,
+            sym_id.to_raw(),
             vec![(
                 std::ptr::from_ref(old_value).cast(),
                 old_value.as_plain().bits() as u64,
@@ -52,7 +52,7 @@ fn entry_words(entry: &SpecBinding) -> [u64; ENTRY_WORDS] {
             buffer_id,
         } => (
             binds.let_local,
-            sym_id.0,
+            sym_id.to_raw(),
             vec![
                 (
                     std::ptr::from_ref(old_value).cast(),
@@ -67,7 +67,7 @@ fn entry_words(entry: &SpecBinding) -> [u64; ENTRY_WORDS] {
             buffer_id,
         } => (
             binds.let_default,
-            sym_id.0,
+            sym_id.to_raw(),
             vec![
                 (
                     std::ptr::from_ref(old_value).cast(),
@@ -280,7 +280,13 @@ fn backtrace_templates_match_the_shim_and_decode_in_rust() {
             .backtrace_entry_values(&ev.specpdl[0])
             .expect("the JIT frame is inspectable");
         assert_eq!(f, function);
-        let want: Vec<Value> = args.iter().map(|&b| Value::from_bits(b as usize)).collect();
+        let want: Vec<Value> = args
+            .iter()
+            .map(|&b| unsafe {
+                /* SAFETY: inverse of Value::bits on this live value */
+                Value::from_bits(b as usize)
+            })
+            .collect();
         assert_eq!(a.as_slice(), want.as_slice(), "nargs {nargs}");
         assert!(!debug && !unevalled);
         assert!(
@@ -328,7 +334,7 @@ fn let_templates_match_rust_built_entries() {
         old_value: SavedBindingValue::from_plain(Value::fixnum(7)),
     };
     let words = entry_words(&entry);
-    assert!(layout.let_.matches(&words, sym.0));
+    assert!(layout.let_.matches(&words, sym.to_raw()));
     assert_eq!(
         words[layout.let_.field(0) as usize / WORD],
         Value::fixnum(7).bits() as u64
@@ -339,8 +345,8 @@ fn let_templates_match_rust_built_entries() {
         buffer_id: BufferId(3),
     };
     let words = entry_words(&local);
-    assert!(layout.let_local.matches(&words, sym.0));
-    assert!(!layout.let_.matches(&words, sym.0));
+    assert!(layout.let_local.matches(&words, sym.to_raw()));
+    assert!(!layout.let_.matches(&words, sym.to_raw()));
     assert_eq!(words[layout.let_local.field(1) as usize / WORD], 3);
     let default = SpecBinding::LetDefault {
         sym_id: sym,
@@ -348,7 +354,7 @@ fn let_templates_match_rust_built_entries() {
         buffer_id: SavedBufferId::from_option(Some(BufferId(4))),
     };
     let words = entry_words(&default);
-    assert!(layout.let_default.matches(&words, sym.0));
+    assert!(layout.let_default.matches(&words, sym.to_raw()));
     assert_eq!(words[layout.let_default.field(1) as usize / WORD], 4);
 }
 
@@ -379,7 +385,7 @@ fn binding_record_images_preserve_unbound_values_and_optional_buffers() {
                 else {
                     panic!("the JIT image must decode as LetDefault");
                 };
-                assert_eq!(got_sym.0, sym_id);
+                assert_eq!(got_sym.to_raw(), sym_id);
                 assert_eq!(got_value.as_plain(), old_value);
                 assert_eq!(got_buffer.get(), buffer);
                 assert_eq!(entry_words(decoded), image);
@@ -421,6 +427,7 @@ fn tiny_function() -> Value {
 /// field's own bit pattern, the same for every function sharing the source.
 #[test]
 fn the_runtime_word_is_the_field_and_the_constant_base_is_the_pool() {
+    let _harness = crate::test_utils::unit_harness();
     let f = tiny_function();
     crate::emacs_core::eval::push_scratch_gc_root(f);
     let g = tiny_function();
@@ -449,6 +456,7 @@ fn the_runtime_word_is_the_field_and_the_constant_base_is_the_pool() {
 
 #[test]
 fn heap_words_are_where_compiled_code_reads_them() {
+    let _harness = crate::test_utils::unit_harness();
     let v = Value::make_float(2.5);
     let object = (v.bits() & !neovm_value::tagged::value::TAG_MASK) as *const u8;
     // SAFETY: a live float object; its value word is at FLOAT_VALUE_OFFSET.
@@ -522,7 +530,11 @@ fn variable_words_are_where_compiled_code_reads_them() {
     let loc = intern("neovm--jl-loc");
     let blv = ev.obarray.blv(loc).expect("buffer-local");
     let base = std::ptr::from_ref(blv).cast::<u8>();
-    let buffer = ev.buffers.current_buffer_id().expect("a current buffer");
+    let buffer = ev
+        .edit
+        .buffers
+        .current_buffer_id()
+        .expect("a current buffer");
     assert_eq!(words_at(base, BLV_WHERE_BUF_ID_OFFSET), buffer.0 as usize);
     assert_eq!(words_at(base, BLV_VALCELL_OFFSET), blv.valcell.get().bits());
     assert_eq!(words_at(base, BLV_DEFCELL_OFFSET), blv.defcell.get().bits());
@@ -560,10 +572,10 @@ fn variable_words_are_where_compiled_code_reads_them() {
             ctx,
             CONTEXT_BUFFERS_OFFSET + buffer_walk::BUFFER_MANAGER_CURRENT_PTR_OFFSET
         ),
-        std::ptr::from_ref(ev.buffers.current_buffer().expect("a current buffer")) as usize
+        std::ptr::from_ref(ev.edit.buffers.current_buffer().expect("a current buffer")) as usize
     );
-    let other = ev.buffers.create_buffer("neovm--jl-other");
-    ev.buffers.switch_current(other);
+    let other = ev.edit.buffers.create_buffer("neovm--jl-other");
+    ev.edit.buffers.switch_current(other);
     let ctx = std::ptr::from_ref(&ev).cast::<u8>();
     assert_eq!(
         words_at(ctx, CONTEXT_CURRENT_BUFFER_RAW_OFFSET),
@@ -574,10 +586,10 @@ fn variable_words_are_where_compiled_code_reads_them() {
             ctx,
             CONTEXT_BUFFERS_OFFSET + buffer_walk::BUFFER_MANAGER_CURRENT_PTR_OFFSET
         ),
-        std::ptr::from_ref(ev.buffers.current_buffer().expect("a switched buffer")) as usize
+        std::ptr::from_ref(ev.edit.buffers.current_buffer().expect("a switched buffer")) as usize
     );
-    ev.buffers.kill_buffer(other);
-    assert_eq!(ev.buffers.current_buffer_id(), None);
+    ev.edit.buffers.kill_buffer(other);
+    assert_eq!(ev.edit.buffers.current_buffer_id(), None);
     let ctx = std::ptr::from_ref(&ev).cast::<u8>();
     assert_eq!(words_at(ctx, CONTEXT_CURRENT_BUFFER_RAW_OFFSET), 0);
     assert_eq!(
@@ -594,7 +606,7 @@ fn variable_words_are_where_compiled_code_reads_them() {
     ev.obarray.define_int_variable("neovm--jl-int", 7);
     let bool_fwd = ev.obarray.forwarder(intern("neovm--jl-bool")).expect("fwd");
     let int_fwd = ev.obarray.forwarder(intern("neovm--jl-int")).expect("fwd");
-    let bool_base = bool_fwd.as_ptr().cast::<u8>();
+    let bool_base = bool_fwd.address() as *const u8;
     // SAFETY: the offset is pinned to this live AtomicBool field.
     let bool_slot = unsafe {
         &*bool_base
@@ -603,7 +615,7 @@ fn variable_words_are_where_compiled_code_reads_them() {
     };
     assert!(bool_slot.load(std::sync::atomic::Ordering::Relaxed));
     assert_eq!(
-        atomic_word_at(int_fwd.as_ptr().cast(), LISP_INT_FWD_VALUE_OFFSET),
+        atomic_word_at(int_fwd.address() as *const u8, LISP_INT_FWD_VALUE_OFFSET),
         Value::fixnum(7).bits()
     );
     let obj = neovm_value::forward::alloc_objfwd(Value::fixnum(9));
