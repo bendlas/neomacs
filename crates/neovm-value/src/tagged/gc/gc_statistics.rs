@@ -17,7 +17,7 @@ fn arena_free_slots<T: PagedObject>(arena: &ObjectArena<T>) -> usize {
         .pages
         .len()
         .saturating_mul(ObjectPage::<T>::SLOTS)
-        .saturating_sub(arena.pages.iter().map(|page| page.allocated).sum())
+        .saturating_sub(arena.pages.iter().map(|page| page.allocated()).sum())
 }
 
 fn visit_arena<T: PagedObject>(arena: &ObjectArena<T>, visit: &mut impl FnMut(*const GcHeader)) {
@@ -25,7 +25,7 @@ fn visit_arena<T: PagedObject>(arena: &ObjectArena<T>, visit: &mut impl FnMut(*c
     // whether an allocated object belongs to the logical image.
     for page in &arena.pages {
         for word_index in 0..ObjectPage::<T>::ALLOC_WORDS {
-            let mut bits = page.alloc_bits[word_index];
+            let mut bits = page.alloc_bits()[word_index];
             while bits != 0 {
                 let bit = bits.trailing_zeros() as usize;
                 bits &= bits - 1;
@@ -101,7 +101,7 @@ impl TaggedHeap {
         let bumped: usize = self
             .cons_blocks
             .iter()
-            .map(|block| block.next_index as usize)
+            .map(|block| block.next_index())
             .sum();
         let free: usize = self
             .cons_allocator
@@ -136,7 +136,8 @@ impl TaggedHeap {
                 .count(),
             ..GcObjectCounts::default()
         };
-        let mut visit = |header| self.note_runtime_gc_object(header, &mut counts);
+        // SAFETY: `visit_arena` yields only live initialized `GcHeader` pointers owned by `self`.
+        let mut visit = |header| unsafe { self.note_runtime_gc_object(header, &mut counts) };
         visit_arena(&self.string_arena, &mut visit);
         visit_arena(&self.float_arena, &mut visit);
         visit_arena(&self.vector_arena, &mut visit);
@@ -153,7 +154,9 @@ impl TaggedHeap {
         counts
     }
 
-    fn note_runtime_gc_object(&self, header: *const GcHeader, counts: &mut GcObjectCounts) {
+    /// # Safety
+    /// `header` must point to a live, initialized GC object header.
+    unsafe fn note_runtime_gc_object(&self, header: *const GcHeader, counts: &mut GcObjectCounts) {
         // SAFETY: arena allocation bits or exact Box ownership established a
         // live initialized header. Capture runs at stopped post-sweep
         // publication or before activation publishes this heap; no mutator

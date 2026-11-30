@@ -57,10 +57,10 @@ fn unary(ops: Vec<Op>, constants: Vec<Value>) -> ByteCodeFunction {
         optional: Vec::new(),
         rest: None,
     });
-    f.lexical = true;
-    f.ops = ops;
-    f.constants = constants.into();
-    f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(8);
+    f.set_lexical(true);
+    f.set_ops(ops);
+    f.set_constants(constants.into());
+    f.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(8));
     f.seal_hand_assembled_ops();
     f
 }
@@ -132,10 +132,10 @@ impl Fixture {
 
         let mut ctx = Context::new_minimal_vm_harness(crate::test_utils::unit_runtime());
         let (body, answer) = build(&mut ctx);
-        let hash = aot::leaf_content_hash(body.executable_ops(), &body.constants, 1)
+        let hash = aot::leaf_content_hash(body.executable_ops(), body.constants(), 1)
             .expect("hashable AOT member");
         let ops = Box::leak(body.executable_ops().to_vec().into_boxed_slice());
-        let constants = Box::leak(body.constants.to_vec().into_boxed_slice());
+        let constants = Box::leak(body.constants().to_vec().into_boxed_slice());
         let (object, built) = aot::build_preload_object(
             &[aot::LoadupLeaf {
                 name: MEMBER.into(),
@@ -362,13 +362,13 @@ fn cached_symbol_calls_reach_request(t2: bool) {
     // MIR pure inliner otherwise removes this tiny symbol call even with the
     // bytecode fuser disabled. StackRef skips the missing optional's nil slot.
     let mut params = caller
-        .params
+        .params()
         .named()
         .expect("named fixture parameters")
         .clone();
     // SAFETY: test placeholder id, never resolved (peer seal N8).
     params.optional.push(unsafe { SymId::from_raw(2) });
-    caller.params = params.into();
+    caller.set_params(params.into());
     let caller = Value::make_bytecode(caller);
     f.ctx
         .obarray
@@ -476,7 +476,7 @@ fn aot_retier_pending_upgrade_serves_and_roots_old_until_publication() {
     }
     assert_eq!(cache::cache_entry_kind_for_test(f.id()), "upgrading");
     let data = f.data();
-    assert!(cache::resolve_compiled_leaf_ptr(&mut f.ctx, data).is_none());
+    assert!(unsafe { cache::resolve_compiled_leaf_ptr(&mut f.ctx, data) }.is_none());
     let mut roots = Vec::new();
     cache::collect_jit_reloc_gc_roots(&mut roots);
     assert!(
@@ -508,13 +508,13 @@ fn aot_retier_call_glue_preserves_native_admission_with_the_profit_gate_on() {
             // A non-inlinable callee leaves actual call glue at the member's
             // profit gate. The required argument is beneath optional nil.
             let mut params = callee
-                .params
+                .params()
                 .named()
                 .expect("named fixture parameters")
                 .clone();
             // SAFETY: test placeholder id, never resolved (peer seal N8).
             params.optional.push(unsafe { SymId::from_raw(2) });
-            callee.params = params.into();
+            callee.set_params(params.into());
             let callee = Value::make_bytecode(callee);
             ctx.obarray.set_symbol_function_id(callee_name, callee);
             (
@@ -527,7 +527,7 @@ fn aot_retier_call_glue_preserves_native_admission_with_the_profit_gate_on() {
         });
         assert!(compile::body_is_call_heavy(
             f.data().executable_ops(),
-            &f.data().constants,
+            f.data().constants(),
         ));
         compile::force_profit_gate_for_test(true);
         f.run();

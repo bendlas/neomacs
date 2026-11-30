@@ -49,6 +49,10 @@ pub struct MonitorInfo {
     pub y: i32,
     pub width: i32,
     pub height: i32,
+    /// Optional usable workarea `[x, y, width, height]` in the same coordinate
+    /// convention as `(x, y, width, height)` (for example macOS `visibleFrame`
+    /// excluding menu bar and Dock). Falls back to full monitor geometry when `None`.
+    pub workarea: Option<[i32; 4]>,
     pub scale: f64,
     pub width_mm: i32,
     pub height_mm: i32,
@@ -166,6 +170,18 @@ pub enum InputEvent {
         request_id: GuiResizeRequestId,
         emacs_frame_id: u64,
     },
+    /// Native window outer top-left position changed (in Emacs display pixels:
+    /// macOS points on AppKit, physical pixels on X11).
+    WindowMoved {
+        x: i32,
+        y: i32,
+        emacs_frame_id: u64,
+    },
+    /// Native window fullscreen/maximized state changed externally or via WM.
+    WindowFullscreenChanged {
+        mode: WindowFullscreenMode,
+        emacs_frame_id: u64,
+    },
     WindowClose {
         /// Emacs frame_id of the window being closed
         emacs_frame_id: u64,
@@ -229,20 +245,17 @@ pub enum InputEvent {
         index: i32,
         token: Option<neomacs_display_protocol::menu::MenuToken>,
     },
-    /// File(s) dropped onto the window.
+    /// File(s) dropped onto a frame window.
     ///
-    /// Carries no position. GNU builds a drop's position with
-    /// `make_lispy_position` (src/keyboard.c, `DRAG_N_DROP_EVENT`) — the same
-    /// posn a mouse click gets, naming the window, the part of it, and the
-    /// buffer position under the pointer — so the eventual target here is the
-    /// presentation-qualified route `PresentedPointer` already takes, not a
-    /// pair of surface coordinates. A pair sitting here would be the wrong
-    /// answer waiting to be used: it is the pointer's position on the root
-    /// surface, while everything a drop has to be resolved against belongs to
-    /// the presentation, and the two are different pixels for the length of a
-    /// pane morph.
+    /// Carries the same presentation-qualified `(position, target)` pair as
+    /// [`PositionedPointerInput`] so the evaluator resolves the drop location
+    /// against the immutable displayed presentation (mirroring GNU's
+    /// `make_lispy_position` in `src/keyboard.c`, `DRAG_N_DROP_EVENT`) rather
+    /// than bare root-surface coordinates.
     FileDrop {
         paths: Vec<String>,
+        position: PointerPosition,
+        target: PointerTarget,
     },
     /// Toolbar button clicked (index into toolbar items)
     ToolBarClick {
@@ -369,6 +382,10 @@ pub enum LifecycleCommand {
 pub enum WindowCommand {
     /// Wake presentation after a synchronous CPU opacity control operation.
     RefreshFrameOpacity,
+    /// Consume the latest complete auxiliary coverage snapshot for this frame.
+    PublishScrollCoverage {
+        frame: neomacs_display_protocol::DisplayFrameId,
+    },
     /// Paint an evaluator-resolved viewport while canonical layout is pending.
     ScrollPreview(neomacs_display_protocol::scroll_coverage::ResolvedScrollIntent),
     /// Scroll blit pixels within pixel buffer
@@ -405,6 +422,23 @@ pub enum WindowCommand {
     SetWindowVisibility {
         frame: FrameRef,
         visibility: WindowVisibility,
+    },
+    /// Perform a macOS NSApplication hide/unhide/activate/hide-others action
+    /// (`ns-hide-emacs` / `ns-hide-others`, GNU `src/nsfns.m:2161-2201`).
+    NsHideApplication {
+        action: neomacs_display_protocol::NsApplicationHideAction,
+    },
+    /// Run a modal macOS `NSOpenPanel` / `NSSavePanel` (`ns-read-file-name`,
+    /// GNU `src/nsfns.m:1758-1883`) on the AppKit main thread and send back
+    /// the chosen path (`Some(path)`) or `None` if cancelled.
+    NsRunFilePanel {
+        request: neomacs_display_protocol::NsFilePanelRequest,
+        reply: crossbeam_channel::Sender<Option<String>>,
+    },
+    /// Show a modeless macOS panel (`ns-popup-color-panel` /
+    /// `ns-show-character-palette`, GNU `src/nsfns.m:1705-1713, 3745-3756`).
+    NsShowPanel {
+        panel: neomacs_display_protocol::NsPanelKind,
     },
     /// Move a GUI frame's outer window to Emacs pixel coordinates.
     /// `frame.raw_id() == 0` also targets the adopted primary window.
@@ -518,6 +552,8 @@ pub enum AssetCommand {
         realization: ImageRealization,
         /// Colors used by face-sensitive image formats and image-cache identity.
         colors: ImageColorContext,
+        /// XPM `:color-symbols` alist (`src/image.c:6432, 6488-6502`).
+        color_symbols: neomacs_display_protocol::ImageColorSymbols,
         mask: ImageMaskPolicy,
         /// Whether the renderer may materialize animation this source
         /// computes itself (SVG SMIL). The disabled default is GNU's
@@ -546,6 +582,8 @@ pub enum AssetCommand {
         realization: ImageRealization,
         /// Colors used by face-sensitive image formats and image-cache identity.
         colors: ImageColorContext,
+        /// XPM `:color-symbols` alist (`src/image.c:6432, 6488-6502`).
+        color_symbols: neomacs_display_protocol::ImageColorSymbols,
         mask: ImageMaskPolicy,
         /// See [`AssetCommand::ImageLoadFile::animation`].
         animation: neomacs_display_protocol::ImageAnimationPolicy,
@@ -594,6 +632,11 @@ pub enum AssetCommand {
         /// Admission ticket of the shared decoder at clear time. Decodes
         /// submitted after it were requested after the clear and survive.
         through: u64,
+        /// Highest presentation ID issued by the evaluator when the clear ran.
+        /// Chrome/toolbar icons remain unrealized until a strictly newer frame
+        /// presentation arrives, so stale or pre-clear queued frames cannot
+        /// repopulate the cleared image cache before the next redisplay.
+        cleared_after_presentation: u64,
     },
     /// Recompute the renderer's retained-image usage and publish it, then
     /// acknowledge.
@@ -615,6 +658,14 @@ pub enum AssetCommand {
     /// a healthy device. Sent by the hidden `neomacs--debug-lose-device`
     /// builtin; never used in production paths.
     DebugSimulateDeviceLoss,
+    /// On-demand diagnostic snapshot of the render thread's last-presented
+    /// cursor, window, and cursor-context row state for every live frame
+    /// (`M-x neomacs-dump-display-state` / `neomacs--frame-snapshot`
+    /// `'display-debug`).
+    CaptureDisplayDebugState {
+        reply:
+            crossbeam_channel::Sender<Vec<neomacs_display_protocol::PresentedFrameDebugSnapshot>>,
+    },
     /// Backend-neutral embedded-browser operation.
     WebView(neomacs_webview::WebViewCommand),
     /// Create a shader surface (docs/display-engine/SHADER_SURFACES.md)
@@ -1123,6 +1174,16 @@ pub struct ThreadComms {
     pub tooltip_context: Arc<neomacs_display_protocol::tooltip::TooltipContext>,
     pub frame_opacity: Arc<Mutex<FrameOpacityState>>,
     pub native_window_ids: SharedNativeWindowIds,
+    /// Latest complete auxiliary snapshot per logical frame. An occupied
+    /// slot has exactly one queued PublishScrollCoverage wake.
+    pub auxiliary_scroll_coverage: Arc<
+        Mutex<
+            std::collections::HashMap<
+                neomacs_display_protocol::DisplayFrameId,
+                neomacs_display_protocol::scroll_coverage::AuxiliaryScrollCoverage,
+            >,
+        >,
+    >,
     image_decoder: Option<neomacs_renderer_wgpu::ImageDecoder>,
 }
 
@@ -1144,6 +1205,7 @@ impl ThreadComms {
             tooltip_context: Arc::default(),
             frame_opacity: Arc::default(),
             native_window_ids: Arc::default(),
+            auxiliary_scroll_coverage: Arc::default(),
             image_decoder: None,
         }
     }
@@ -1160,6 +1222,7 @@ impl ThreadComms {
         let emacs = EmacsComms {
             tooltip_context: self.tooltip_context.clone(),
             frame_opacity: Arc::clone(&self.frame_opacity),
+            auxiliary_scroll_coverage: Arc::clone(&self.auxiliary_scroll_coverage),
             frame_tx: self.frame_tx,
             cmd_tx: self.cmd_tx,
             input_rx: self.input_rx,
@@ -1172,6 +1235,7 @@ impl ThreadComms {
             image_decoder: self.image_decoder,
             tooltip_context: self.tooltip_context,
             frame_opacity: self.frame_opacity,
+            auxiliary_scroll_coverage: self.auxiliary_scroll_coverage,
             frame_rx: self.frame_rx,
             cmd_rx: self.cmd_rx,
             input_tx: self.input_tx,
@@ -1198,6 +1262,16 @@ pub struct EmacsComms {
     pub tooltip_context: Arc<neomacs_display_protocol::tooltip::TooltipContext>,
     pub frame_opacity: Arc<Mutex<FrameOpacityState>>,
     pub native_window_ids: SharedNativeWindowIds,
+    /// Latest complete auxiliary snapshot per logical frame. An occupied
+    /// slot has exactly one queued PublishScrollCoverage wake.
+    pub auxiliary_scroll_coverage: Arc<
+        Mutex<
+            std::collections::HashMap<
+                neomacs_display_protocol::DisplayFrameId,
+                neomacs_display_protocol::scroll_coverage::AuxiliaryScrollCoverage,
+            >,
+        >,
+    >,
 }
 
 /// Render thread communication handle
@@ -1211,9 +1285,30 @@ pub struct RenderComms {
     pub tooltip_context: Arc<neomacs_display_protocol::tooltip::TooltipContext>,
     pub frame_opacity: Arc<Mutex<FrameOpacityState>>,
     pub native_window_ids: SharedNativeWindowIds,
+    /// Latest complete auxiliary snapshot per logical frame. An occupied
+    /// slot has exactly one queued PublishScrollCoverage wake.
+    pub auxiliary_scroll_coverage: Arc<
+        Mutex<
+            std::collections::HashMap<
+                neomacs_display_protocol::DisplayFrameId,
+                neomacs_display_protocol::scroll_coverage::AuxiliaryScrollCoverage,
+            >,
+        >,
+    >,
 }
 
 impl RenderComms {
+    /// Remove under the slot lock; callers apply after this guard is released.
+    pub fn take_scroll_coverage(
+        &self,
+        frame: neomacs_display_protocol::DisplayFrameId,
+    ) -> Option<neomacs_display_protocol::scroll_coverage::AuxiliaryScrollCoverage> {
+        self.auxiliary_scroll_coverage
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&frame)
+    }
+
     fn observe_scroll_input(event: InputEvent) -> InputEvent {
         #[cfg(target_os = "linux")]
         if neomacs_display_protocol::input_latency::enabled() {
@@ -1281,6 +1376,8 @@ impl RenderComms {
             event,
             InputEvent::WindowResize { .. }
                 | InputEvent::WindowResizeRequestCompleted { .. }
+                | InputEvent::WindowMoved { .. }
+                | InputEvent::WindowFullscreenChanged { .. }
                 | InputEvent::WindowClose { .. }
                 | InputEvent::ApplicationQuit { .. }
                 | InputEvent::WindowFocus { .. }
@@ -1304,6 +1401,8 @@ impl RenderComms {
             },
             InputEvent::WindowResize { .. } => "window-resize",
             InputEvent::WindowResizeRequestCompleted { .. } => "window-resize-request-completed",
+            InputEvent::WindowMoved { .. } => "window-moved",
+            InputEvent::WindowFullscreenChanged { .. } => "window-fullscreen-changed",
             InputEvent::WindowClose { .. } => "window-close",
             InputEvent::WindowFocus { .. } => "window-focus",
             InputEvent::MonitorsChanged { .. } => "monitors-changed",
@@ -1436,3 +1535,7 @@ mod tests;
 #[cfg(test)]
 #[path = "tests/positioned_input_test.rs"]
 mod positioned_input_test;
+
+#[cfg(test)]
+#[path = "thread_comm/tests/auxiliary_scroll_coverage_test.rs"]
+mod auxiliary_scroll_coverage_tests;

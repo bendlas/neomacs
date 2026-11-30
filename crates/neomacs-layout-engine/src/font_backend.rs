@@ -597,6 +597,21 @@ pub trait FontBackend: Send {
     /// [`crate::font::resolver::FontResolver`]'s responsibility.
     fn list_candidates(&self, query: &FontCandidateQuery) -> Vec<FontCandidate>;
 
+    /// Rank of each candidate in `FcFontSort` order for the default face and
+    /// a language.
+    ///
+    /// The slice is parallel to `candidates`. An empty return, or a `None`
+    /// rank, leaves that candidate unranked. Unranked equal scores keep the
+    /// driver's list order. Scoring is unchanged; only equal scores use this.
+    fn equal_score_sort_ranks(
+        &self,
+        _default_family: &str,
+        _lang: &str,
+        _candidates: &[FontCandidate],
+    ) -> Vec<Option<u32>> {
+        Vec::new()
+    }
+
     /// Enumerate only an already chosen identity, without selecting a family
     /// substitute. Native adapters can discard unrelated catalog entries
     /// before opening files to establish their renderer identities.
@@ -636,6 +651,21 @@ pub trait FontBackend: Send {
     /// point. Implementations must coalesce OS callbacks or rate-limit native
     /// polling; this method is called from the evaluator redisplay path.
     fn poll_catalog_change(&mut self) -> crate::font::catalog::FontCatalogChange;
+
+    /// Force an immediate native catalog freshness check and invalidate
+    /// backend caches, bypassing steady-state rate limits and publishing an
+    /// invalidation edge to peer services. Used by Lisp `(clear-font-cache)`.
+    fn force_refresh_catalog(&mut self) -> crate::font::catalog::FontCatalogChange {
+        self.advance_catalog_generation();
+        crate::font::catalog::FontCatalogChange::Changed
+    }
+
+    /// Process-wide id of the native catalog publication this backend
+    /// observes. `0` means the backend has no shared counter, so each
+    /// `Changed` poll is its own event.
+    fn published_catalog_generation(&self) -> u64 {
+        0
+    }
 
     /// Advance to a fresh view of the platform font catalog.
     ///

@@ -126,6 +126,16 @@ impl FontBackend for DirectWriteBackend {
     fn poll_catalog_change(&mut self) -> crate::font::catalog::FontCatalogChange {
         self.catalog.poll()
     }
+
+    fn force_refresh_catalog(&mut self) -> crate::font::catalog::FontCatalogChange {
+        let change = self.catalog.force_refresh();
+        self.advance_catalog_generation();
+        change
+    }
+
+    fn published_catalog_generation(&self) -> u64 {
+        self.catalog.published_generation()
+    }
 }
 
 fn font_supports_required(font: &Font, required: &RequiredFontCoverage) -> bool {

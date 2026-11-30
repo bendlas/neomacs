@@ -264,8 +264,8 @@ fn active_minibuffer_window_tracks_live_minibuffer_state() {
     let buf = ev.edit.buffers.create_buffer("*scratch*");
     ev.frame_manager_mut().create_frame("F1", 800, 600, buf);
 
-    let (ef_frames, ef_buffers) = ev.frame_manager_and_buffers_mut();
-    let fid = super::ensure_selected_frame_id_in_state(ef_frames, ef_buffers);
+    let (ef_frames, mut ef_buffers) = ev.frame_manager_and_buffer_view_mut();
+    let fid = super::ensure_selected_frame_id_in_state(ef_frames, &mut ef_buffers);
     let minibuffer_buffer_id = {
         let frame = ev.frame_manager().get(fid).expect("selected frame");
         let minibuffer_wid = frame.minibuffer_window.expect("minibuffer window");
@@ -553,13 +553,17 @@ fn selected_window_sync_prefers_live_current_buffer_point_before_resync() {
         + 1;
     assert_eq!(pre_buffer_point, 5);
 
-    let (rw_frames, rw_buffers) = ev.frame_manager_and_buffers_mut();
+    let (rw_frames, mut rw_buffers) = ev.frame_manager_and_buffer_view_mut();
     crate::emacs_core::window_cmds::remember_selected_window_point_in_state(
-        rw_frames, rw_buffers, frame_id,
+        rw_frames,
+        &mut rw_buffers,
+        frame_id,
     );
-    let (sw_frames, sw_buffers) = ev.frame_manager_read_and_buffers_mut();
+    let (sw_frames, mut sw_buffers) = ev.frame_manager_read_and_buffer_view_mut();
     crate::emacs_core::window_cmds::sync_selected_window_buffer_in_state(
-        sw_frames, sw_buffers, frame_id,
+        sw_frames,
+        &mut sw_buffers,
+        frame_id,
     );
 
     let selected_point = ev
@@ -1171,8 +1175,8 @@ fn get_buffer_window_finds_selected_window_for_current_buffer() {
 fn get_buffer_window_list_includes_active_minibuffer_by_default() {
     crate::test_utils::init_test_tracing();
     let mut ev = Context::new(crate::test_utils::unit_runtime());
-    let (sb_frames, sb_buffers) = ev.frame_manager_and_buffers_mut();
-    let fid = super::seed_batch_startup_frame_in_state(sb_frames, sb_buffers);
+    let (sb_frames, mut sb_buffers) = ev.frame_manager_and_buffer_view_mut();
+    let fid = super::seed_batch_startup_frame_in_state(sb_frames, &mut sb_buffers);
     let minibuffer_buffer = {
         let frame = ev.frame_manager().get(fid).expect("frame should exist");
         let minibuffer_wid = frame.minibuffer_window.expect("minibuffer window");
@@ -1755,12 +1759,12 @@ fn window_cursor_info_returns_last_redisplay_cursor_geometry() {
     let out = super::builtin_window_cursor_info(&mut ev, vec![]).expect("window-cursor-info");
     let items = out.as_vector_data().expect("cursor-info vector");
     assert_eq!(items.len(), 6);
-    assert_eq!(items[0], Value::symbol("bar"));
-    assert_eq!(items[1], Value::fixnum(11));
-    assert_eq!(items[2], Value::fixnum(29));
-    assert_eq!(items[3], Value::fixnum(3));
-    assert_eq!(items[4], Value::fixnum(16));
-    assert_eq!(items[5], Value::fixnum(12));
+    assert_eq!(items.at(0), Value::symbol("bar"));
+    assert_eq!(items.at(1), Value::fixnum(11));
+    assert_eq!(items.at(2), Value::fixnum(29));
+    assert_eq!(items.at(3), Value::fixnum(3));
+    assert_eq!(items.at(4), Value::fixnum(16));
+    assert_eq!(items.at(5), Value::fixnum(12));
 }
 
 #[test]
@@ -1810,12 +1814,12 @@ fn window_cursor_info_hides_and_restores_live_cursor_geometry() {
     .expect("show cursor");
     let out = super::builtin_window_cursor_info(&mut ev, vec![]).expect("window-cursor-info");
     let items = out.as_vector_data().expect("cursor-info vector");
-    assert_eq!(items[0], Value::symbol("bar"));
-    assert_eq!(items[1], Value::fixnum(11));
-    assert_eq!(items[2], Value::fixnum(29));
-    assert_eq!(items[3], Value::fixnum(3));
-    assert_eq!(items[4], Value::fixnum(16));
-    assert_eq!(items[5], Value::fixnum(12));
+    assert_eq!(items.at(0), Value::symbol("bar"));
+    assert_eq!(items.at(1), Value::fixnum(11));
+    assert_eq!(items.at(2), Value::fixnum(29));
+    assert_eq!(items.at(3), Value::fixnum(3));
+    assert_eq!(items.at(4), Value::fixnum(16));
+    assert_eq!(items.at(5), Value::fixnum(12));
 }
 
 #[test]
@@ -2837,10 +2841,10 @@ fn x_create_frame_root_window_positions_follow_buffer_edits() {
     );
     let old_end = LispCharPos1::from_one_based_usize(input.chars().count() + 1);
     {
-        let (cf_frames, cf_buffers) = ev.frame_manager_and_buffers_mut();
+        let (cf_frames, mut cf_buffers) = ev.frame_manager_and_buffer_view_mut();
         let child = cf_frames.get_mut(child_id).expect("child frame");
         crate::window::window_markers::set_window_point_with_marker(
-            cf_buffers,
+            &mut cf_buffers,
             child.root_window_mut(),
             old_end,
         );
@@ -3850,8 +3854,8 @@ fn modify_frame_parameters_resolves_child_fractional_size_before_position() {
         Value::cons(Value::symbol("minibuffer"), Value::symbol("only")),
         Value::cons(Value::symbol("visibility"), Value::NIL),
     ]);
-    let (xf_frames, xf_buffers, xf_host) = ev.frame_manager_buffers_and_display_host_mut();
-    let child = super::x_create_frame_impl(xf_frames, xf_buffers, xf_host, vec![params], false)
+    let (xf_frames, mut xf_buffers, xf_host) = ev.frame_manager_buffer_view_and_display_host_mut();
+    let child = super::x_create_frame_impl(xf_frames, &mut xf_buffers, xf_host, vec![params], false)
         .expect("x-create-frame");
     let child_id = crate::window::FrameId(child.as_frame_id().expect("child frame"));
 
@@ -4188,7 +4192,17 @@ fn x_create_frame_realizes_the_gui_frame_make_frame_delegates_to() {
         .expect("created opening frame");
     assert_eq!(frame.effective_window_system(), Some(Value::symbol("neo")));
     assert_eq!(frame.width, 800);
-    assert_eq!(frame.height, 500);
+    // Linux adds the menu bar outside the 500px text box and leaves the
+    // still-empty tool bar out (gtkutil.c:1181-1182). Other ports keep the
+    // text box as the realized window.
+    let expected_height = if cfg!(target_os = "linux") {
+        500 + frame.menu_bar_height
+    } else {
+        500
+    };
+    assert_eq!(frame.height, expected_height);
+    #[cfg(target_os = "linux")]
+    assert_eq!(frame.reserved_tool_bar_height(), 0);
     assert_eq!(
         ev.frame_manager()
             .selected_frame()
@@ -4201,7 +4215,7 @@ fn x_create_frame_realizes_the_gui_frame_make_frame_delegates_to() {
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].frame_id, created_id);
     assert_eq!(requests[0].width, 800);
-    assert_eq!(requests[0].height, 500);
+    assert_eq!(requests[0].height, expected_height);
 }
 
 #[test]
@@ -4640,7 +4654,15 @@ fn select_frame_switches_active_kboard_to_frame_terminal() {
         Value::make_frame(secondary.0)
     );
     assert_eq!(ev.command_loop().keyboard.active_terminal_id(), 7);
-    assert_eq!(ev.command_loop().keyboard.input_decode_map(), Value::NIL);
+    // GNU init_kboard (src/keyboard.c:13130) initializes each new terminal's
+    // input-decode-map to a fresh sparse keymap, isolated from terminal 0.
+    let secondary_initial_idm = ev.command_loop().keyboard.input_decode_map();
+    assert_ne!(secondary_initial_idm, Value::symbol("primary-map"));
+    assert_eq!(secondary_initial_idm.cons_car(), Value::symbol("keymap"));
+    assert_eq!(
+        secondary_initial_idm,
+        ev.eval_str("input-decode-map").unwrap()
+    );
 
     ev.command_loop_mut()
         .keyboard
@@ -5275,6 +5297,97 @@ fn set_frame_size_builtins_leave_top_level_tty_size_unchanged() {
 }
 
 #[test]
+fn set_frame_size_builtins_resize_live_top_level_tty_frame_and_honor_pretend() {
+    crate::test_utils::init_test_tracing();
+    let mut ev = Context::new(crate::test_utils::unit_runtime());
+    let buf = ev.edit.buffers.create_buffer("*scratch*");
+    let fid = ev.frame_manager_mut().create_frame("F1", 200, 30, buf);
+    {
+        let frame = ev
+            .frame_manager_mut()
+            .get_mut(fid)
+            .expect("frame should exist");
+        frame.char_width = 1.0;
+        frame.char_height = 1.0;
+        frame.displays_chrome = true;
+        frame.menu_bar_height = 1;
+        frame.set_parameter(Value::symbol("menu-bar-lines"), Value::fixnum(1));
+        frame.resize_pixelwise(200, 30);
+    }
+
+    // GNU `set-frame-size` (`pretend = false`, `src/frame.c:1051-1101`):
+    // updates both frame dimensions (`FRAME_COLS=180`, `FRAME_LINES=30`,
+    // `FRAME_TOTAL_LINES=31`) and TTY device size (`FrameCols=180`,
+    // `FrameRows=31`).
+    let out = ev.eval_str_each("(set-frame-size nil 180 30)");
+    assert!(out[0].is_ok(), "set-frame-size failed: {:?}", out[0]);
+    let frame = ev.frame_manager().get(fid).expect("frame should exist");
+    assert_eq!((frame.width, frame.height), (180, 31));
+    assert_eq!(
+        frame.tty_device_size,
+        Some(crate::window::TtyDeviceSize {
+            cols: 180,
+            rows: 31,
+        })
+    );
+    assert_eq!(frame.parameter("width"), Some(Value::fixnum(180)));
+    assert_eq!(frame.parameter("height"), Some(Value::fixnum(30)));
+    assert_eq!(
+        frame.parameter("neovm--frame-total-cols"),
+        Some(Value::fixnum(180))
+    );
+    assert_eq!(
+        frame.parameter("neovm--frame-total-lines"),
+        Some(Value::fixnum(31))
+    );
+    assert_eq!(
+        *frame.root_window().bounds(),
+        crate::window::Rect::new(0.0, 1.0, 180.0, 29.0)
+    );
+    assert_eq!(
+        *frame.minibuffer_leaf.as_ref().expect("minibuffer").bounds(),
+        crate::window::Rect::new(0.0, 30.0, 180.0, 1.0)
+    );
+
+    // GNU `set-frame-width` / `set-frame-height` with `pretend = t`:
+    // updates frame dimensions and windows, preserves `FrameCols`/`FrameRows`.
+    let out = ev.eval_str_each("(progn (set-frame-width nil 170 t) (set-frame-height nil 28 t))");
+    assert!(out[0].is_ok(), "pretend resize failed: {:?}", out[0]);
+    let frame = ev.frame_manager().get(fid).expect("frame should exist");
+    assert_eq!((frame.width, frame.height), (170, 29));
+    assert_eq!(
+        frame.tty_device_size,
+        Some(crate::window::TtyDeviceSize {
+            cols: 180,
+            rows: 31,
+        })
+    );
+
+    // Non-pretend `set-frame-width` updates only the changed axis on the TTY
+    // device, matching GNU `src/frame.c:1045-1089`.
+    let out = ev.eval_str_each("(set-frame-width nil 160 nil)");
+    assert!(out[0].is_ok(), "set-frame-width failed: {:?}", out[0]);
+    let frame = ev.frame_manager().get(fid).expect("frame should exist");
+    assert_eq!((frame.width, frame.height), (160, 29));
+    assert_eq!(
+        frame.tty_device_size,
+        Some(crate::window::TtyDeviceSize {
+            cols: 160,
+            rows: 31,
+        })
+    );
+
+    // Physical terminal resize clears the explicit TTY device override.
+    ev.frame_manager_mut()
+        .get_mut(fid)
+        .expect("frame should exist")
+        .resize_pixelwise(120, 40);
+    let frame = ev.frame_manager().get(fid).expect("frame should exist");
+    assert_eq!((frame.width, frame.height), (120, 40));
+    assert_eq!(frame.tty_device_size, None);
+}
+
+#[test]
 fn set_frame_size_builtins_resize_live_gui_frames_and_notify_host() {
     crate::test_utils::init_test_tracing();
     let mut ev = Context::new(crate::test_utils::unit_runtime());
@@ -5363,8 +5476,8 @@ fn x_create_frame_minibuffer_only_uses_root_as_minibuffer() {
         Value::cons(Value::symbol("child-frame-border-width"), Value::fixnum(3)),
         Value::cons(Value::symbol("visibility"), Value::NIL),
     ]);
-    let (xf_frames, xf_buffers, xf_host) = ev.frame_manager_buffers_and_display_host_mut();
-    let child = super::x_create_frame_impl(xf_frames, xf_buffers, xf_host, vec![params], false)
+    let (xf_frames, mut xf_buffers, xf_host) = ev.frame_manager_buffer_view_and_display_host_mut();
+    let child = super::x_create_frame_impl(xf_frames, &mut xf_buffers, xf_host, vec![params], false)
         .expect("x-create-frame");
     let child_id = crate::window::FrameId(child.as_frame_id().expect("child frame"));
     let child_frame = ev.frame_manager().get(child_id).expect("child frame");
@@ -5425,8 +5538,8 @@ fn pixelwise_child_frame_resize_preserves_requested_text_pixels() {
         ),
         Value::cons(Value::symbol("visibility"), Value::NIL),
     ]);
-    let (xf_frames, xf_buffers, xf_host) = ev.frame_manager_buffers_and_display_host_mut();
-    let child = super::x_create_frame_impl(xf_frames, xf_buffers, xf_host, vec![params], false)
+    let (xf_frames, mut xf_buffers, xf_host) = ev.frame_manager_buffer_view_and_display_host_mut();
+    let child = super::x_create_frame_impl(xf_frames, &mut xf_buffers, xf_host, vec![params], false)
         .expect("x-create-frame");
     let child_id = crate::window::FrameId(child.as_frame_id().expect("child frame"));
 
@@ -5487,8 +5600,8 @@ fn set_frame_size_and_position_pixelwise_resizes_gui_child_frame() {
         ),
         Value::cons(Value::symbol("visibility"), Value::NIL),
     ]);
-    let (xf_frames, xf_buffers, xf_host) = ev.frame_manager_buffers_and_display_host_mut();
-    let child = super::x_create_frame_impl(xf_frames, xf_buffers, xf_host, vec![params], false)
+    let (xf_frames, mut xf_buffers, xf_host) = ev.frame_manager_buffer_view_and_display_host_mut();
+    let child = super::x_create_frame_impl(xf_frames, &mut xf_buffers, xf_host, vec![params], false)
         .expect("x-create-frame");
     let child_id = crate::window::FrameId(child.as_frame_id().expect("child frame"));
 
@@ -5834,6 +5947,12 @@ fn window_body_pixel_edges_begin_below_rendered_header_and_tab_lines() {
     ev.edit.buffers.set_current(buf);
     let fid = ev.frame_manager_mut().create_frame("F1", 800, 600, buf);
     let wid = ev.frame_manager().get(fid).expect("frame").selected_window;
+
+    // Rendered regions measure requested chrome (GNU WINDOW_*_LINE_HEIGHT
+    // predicates require non-nil buffer formats for header/tab lines).
+    let buffer = ev.edit.buffers.get_mut(buf).expect("buffer");
+    buffer.set_buffer_local("header-line-format", Value::string("HEADER"));
+    buffer.set_buffer_local("tab-line-format", Value::string("TAB"));
 
     {
         let frame = ev.frame_manager_mut().get_mut(fid).expect("frame");
@@ -6227,14 +6346,14 @@ fn scroll_down_page_scans_buffer_once_not_once_per_screen_row() {
         .get(frame_id)
         .expect("scroll frame")
         .selected_window;
-    let (wm_frames, wm_buffers) = ev.frame_manager_and_buffers_mut();
+    let (wm_frames, mut wm_buffers) = ev.frame_manager_and_buffer_view_mut();
     let window = wm_frames
         .get_mut(frame_id)
         .expect("scroll frame")
         .find_window_mut(window_id)
         .expect("scroll window");
-    crate::window::window_markers::set_window_point_with_marker(wm_buffers, window, end);
-    crate::window::window_markers::set_window_start_with_marker(wm_buffers, window, end);
+    crate::window::window_markers::set_window_point_with_marker(&mut wm_buffers, window, end);
+    crate::window::window_markers::set_window_start_with_marker(&mut wm_buffers, window, end);
 
     neovm_edit::test_support::authority::reset_screen_line_scan_steps_for_test();
     neovm_edit::test_support::authority::reset_display_stop_recomputes_for_test();
@@ -6623,6 +6742,7 @@ fn window_lines_pixel_dimensions_returns_nil_without_a_current_matrix() {
     assert!(wlpd(&mut ev, vec![Value::make_window(wid.0)]).is_nil());
     ev.set_variable("noninteractive", Value::NIL);
 
+    drop(ev);
     // A window whose rows were never committed.
     let mut fresh = Context::new(crate::test_utils::unit_runtime());
     let buf = fresh.edit.buffers.create_buffer("*empty*");
@@ -6636,4 +6756,163 @@ fn window_lines_pixel_dimensions_returns_nil_without_a_current_matrix() {
         .expect("frame")
         .selected_window;
     assert!(wlpd(&mut fresh, vec![Value::make_window(wid.0)]).is_nil());
+}
+
+/// #873: GNU's `WINDOW_HEADER_LINE_HEIGHT` / `WINDOW_MODE_LINE_HEIGHT` /
+/// `WINDOW_TAB_LINE_HEIGHT` (window.h:1020-1043) and `window_box_height`
+/// (xdisp.c:1307-1370) check live `window_wants_*_line` before reading the
+/// last redisplay's chrome height. Setting or clearing a chrome format after
+/// a materialized presentation must update chrome and body heights before the
+/// next redisplay.
+#[test]
+fn window_chrome_and_body_heights_reflect_live_format_changes_before_redisplay() {
+    crate::test_utils::init_test_tracing();
+    let mut ev = Context::new(crate::test_utils::unit_runtime());
+    let buf = ev.edit.buffers.create_buffer("*scratch*");
+    ev.edit.buffers.set_current(buf);
+    let fid = ev.frame_manager_mut().create_frame("F1", 800, 612, buf);
+    let wid = ev.frame_manager().get(fid).expect("frame").selected_window;
+
+    {
+        let frame = ev.frame_manager_mut().get_mut(fid).expect("frame");
+        frame.set_window_system(Some(Value::symbol("neo")));
+        frame.char_height = 17.0;
+        frame
+            .find_window_mut(wid)
+            .expect("leaf")
+            .bounds_mut()
+            .height = 595.0;
+        frame
+            .prepare_and_activate_display_presentation_for_test(
+                crate::window::geometry::PresentationId::new(1),
+                vec![crate::window::WindowDisplaySnapshot {
+                    point_rows: None,
+                    window_id: wid,
+                    regions: crate::window::PresentedWindowRegions {
+                        outer: neomacs_display_protocol::types::Rect::new(0.0, 0.0, 800.0, 595.0),
+                        text_body: neomacs_display_protocol::types::Rect::new(
+                            0.0, 0.0, 800.0, 578.0,
+                        ),
+                        mode_line: Some(neomacs_display_protocol::types::Rect::new(
+                            0.0, 578.0, 800.0, 17.0,
+                        )),
+                        ..Default::default()
+                    },
+                    regions_materialized: true,
+                    mode_line_height: 17,
+                    ..crate::window::WindowDisplaySnapshot::default()
+                }],
+            )
+            .expect("presented geometry");
+    }
+
+    assert_eq!(
+        super::builtin_window_mode_line_height(&mut ev, vec![]).expect("baseline mode-line"),
+        Value::fixnum(17)
+    );
+    assert_eq!(
+        super::builtin_window_header_line_height(&mut ev, &vec![]).expect("baseline header-line"),
+        Value::fixnum(0)
+    );
+    assert_eq!(
+        super::builtin_window_body_height(&mut ev, &[Value::NIL, Value::T])
+            .expect("baseline body px"),
+        Value::fixnum(578)
+    );
+
+    // Adding a header line before redisplay estimates its height using
+    // frame.char_height (17) and reduces body/text height immediately.
+    ev.edit
+        .buffers
+        .get_mut(buf)
+        .expect("buffer")
+        .set_buffer_local("header-line-format", Value::string("cursor row walk"));
+    assert_eq!(
+        super::builtin_window_header_line_height(&mut ev, &vec![])
+            .expect("header-line before redisplay"),
+        Value::fixnum(17)
+    );
+    assert_eq!(
+        super::builtin_window_mode_line_height(&mut ev, vec![])
+            .expect("mode-line before redisplay"),
+        Value::fixnum(17)
+    );
+    assert_eq!(
+        super::builtin_window_body_height(&mut ev, &[Value::NIL, Value::T])
+            .expect("body px before redisplay"),
+        Value::fixnum(561)
+    );
+    assert_eq!(
+        super::builtin_window_body_height(&mut ev, &[]).expect("body lines before redisplay"),
+        Value::fixnum(33)
+    );
+    assert_eq!(
+        super::builtin_window_text_height(&mut ev, vec![Value::NIL, Value::T])
+            .expect("text px before redisplay"),
+        Value::fixnum(561)
+    );
+
+    // Clearing mode-line-format before redisplay drops its height to 0
+    // immediately even though the last presentation rendered a mode line.
+    ev.edit
+        .buffers
+        .get_mut(buf)
+        .expect("buffer")
+        .set_buffer_local("mode-line-format", Value::NIL);
+    assert_eq!(
+        super::builtin_window_mode_line_height(&mut ev, vec![])
+            .expect("cleared mode-line before redisplay"),
+        Value::fixnum(0)
+    );
+    assert_eq!(
+        super::builtin_window_body_height(&mut ev, &[Value::NIL, Value::T])
+            .expect("body px after clearing mode-line"),
+        Value::fixnum(578)
+    );
+
+    // With a taller published mode line (23 px), adding a header line before
+    // redisplay keeps the published 23 px mode line and adds 17 px header line.
+    ev.edit
+        .buffers
+        .get_mut(buf)
+        .expect("buffer")
+        .set_buffer_local("mode-line-format", Value::string("MODE"));
+    {
+        let frame = ev.frame_manager_mut().get_mut(fid).expect("frame");
+        frame
+            .prepare_and_activate_display_presentation_for_test(
+                crate::window::geometry::PresentationId::new(2),
+                vec![crate::window::WindowDisplaySnapshot {
+                    point_rows: None,
+                    window_id: wid,
+                    regions: crate::window::PresentedWindowRegions {
+                        outer: neomacs_display_protocol::types::Rect::new(0.0, 0.0, 800.0, 595.0),
+                        text_body: neomacs_display_protocol::types::Rect::new(
+                            0.0, 0.0, 800.0, 572.0,
+                        ),
+                        mode_line: Some(neomacs_display_protocol::types::Rect::new(
+                            0.0, 572.0, 800.0, 23.0,
+                        )),
+                        ..Default::default()
+                    },
+                    regions_materialized: true,
+                    mode_line_height: 23,
+                    ..crate::window::WindowDisplaySnapshot::default()
+                }],
+            )
+            .expect("presented tall mode-line");
+    }
+    assert_eq!(
+        super::builtin_window_mode_line_height(&mut ev, vec![]).expect("tall mode-line"),
+        Value::fixnum(23)
+    );
+    assert_eq!(
+        super::builtin_window_header_line_height(&mut ev, &vec![]).expect("estimated header-line"),
+        Value::fixnum(17)
+    );
+    assert_eq!(
+        super::builtin_window_body_height(&mut ev, &[Value::NIL, Value::T])
+            .expect("body px with tall mode-line and new header-line"),
+        Value::fixnum(555)
+    );
 }

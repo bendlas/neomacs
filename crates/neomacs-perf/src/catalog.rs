@@ -160,7 +160,7 @@ pub enum ScenarioId {
     /// no other row touches it. It uses `call-process` so the row is
     /// deterministic; that reaches the same decoder as the async filters
     /// (`decode_process_run_in_context`) but does NOT cover filter dispatch or
-    /// partial-run carryover.
+    /// partial-run carryover (covered by `ProcessOutputCarryover`).
     ProcessOutput,
     /// Opening a file: decode plus buffer insert, then fontification, timed
     /// apart.
@@ -205,6 +205,48 @@ pub enum ScenarioId {
     /// this row necessarily pays from contaminating the steady-state
     /// number. One operation is one scroll command.
     Scrolling,
+    /// Page up/down (`scroll-up-command`/`scroll-down-command`) over a
+    /// deterministic 2,400-line truncated buffer with 30-column right-margin
+    /// `before-string` overlays, `hl-line-mode`, and dense alternating-face
+    /// graph-lane prefixes pinning the Issue #702 long-line band (mean 179.3
+    /// chars, 55.0% > 200 columns, max 319) on a 200x50 TUI.
+    ///
+    /// Baseline on `8471a2c0d1` (pre-77e, dedicated idle treeroot, GNU 31.1
+    /// oracle `a360712c9d`): Magit `C-v 65536` measured 15.563 ms/key vs GNU
+    /// 5.152 ms/key (3.02x; `overlay_live_records` = 961,030 over 200 frames),
+    /// while `C-n 65536` in the same 71,459-overlay buffer stayed flat at
+    /// 1.38x GNU. See `docs/performance/2026-11-26-issue-702-long-line-scroll-attribution.md`.
+    ///
+    /// Deliberately absent from `STANDARD_SCENARIOS` so it does not shift the
+    /// standard board's geometric mean; gated via `SuiteId::ScrollingLongLinesGuard`
+    /// on retired user-space instructions (+2.0% budget, `CounterScope::EditLoop`).
+    ScrollingLongLines,
+    /// Font-locked CJK buffer on a GUI frame, then one pulse of face writes.
+    ///
+    /// Each step writes `pulse-highlight-face`'s background and calls
+    /// `redisplay`, so layout sees the face change. `lisp/pulse.el` does
+    /// those writes from a timer (`pulse-iterations`, default 10). The
+    /// fixture shows sixty distinct CJK characters and rejects a run whose
+    /// window does not display that line. This row has not been timed.
+    ///
+    /// Deliberately absent from `STANDARD_SCENARIOS`. It has no measured
+    /// baseline, and an unmeasured row would move the board's geometric mean.
+    CjkFontLockPulse,
+    /// Asynchronous subprocess output through a Lisp filter with deterministic
+    /// partial-run carryover across every chunk boundary.
+    ///
+    /// `ProcessOutput` uses `call-process` (single `SourceBlock::Last` read)
+    /// and therefore never exercises async `:filter` dispatch, sticky EOL
+    /// resolution across reads, or `coding->carryover`. This row streams 64
+    /// `<= PIPE_BUF` (4096 B) chunks in lockstep through an async pipe `cat`
+    /// process, splitting 2-/3-/4-byte UTF-8 sequences and trailing-CR DOS
+    /// newlines across all 63 chunk boundaries, and rejects any run whose
+    /// filter-call count, carryover-boundary count, `last-coding-system-used`,
+    /// or decoded checksum drifts.
+    ///
+    /// Deliberately absent from `STANDARD_SCENARIOS` until it has a measured
+    /// baseline so it does not move the board's geometric mean.
+    ProcessOutputCarryover,
 }
 
 impl ScenarioId {
@@ -778,7 +820,46 @@ const SCENARIOS: &[ScenarioSpec] = &[
         primary_metric: MetricName::PerOperationWallTime,
         cross_editor_parity_metrics: &[],
     },
+    ScenarioSpec {
+        id: ScenarioId::CjkFontLockPulse,
+        description: "GUI redisplay of a font-locked CJK buffer after each pulse face-background write",
+        default_frontend: Frontend::Gui {
+            width: 1200,
+            height: 800,
+        },
+        default_iterations: NonZeroU32::new(5).expect("non-zero scenario default"),
+        primary_metric: MetricName::PerOperationWallTime,
+        cross_editor_parity_metrics: &[],
+    },
+    ScenarioSpec {
+        id: ScenarioId::ProcessOutputCarryover,
+        description: "Async pipe subprocess output through a Lisp filter with 63 UTF-8 and CRLF partial-run carryover boundaries per iteration",
+        default_frontend: Frontend::Batch,
+        default_iterations: NonZeroU32::new(20).expect("non-zero scenario default"),
+        primary_metric: MetricName::PerOperationWallTime,
+        cross_editor_parity_metrics: &[],
+    },
+    ScenarioSpec {
+        id: ScenarioId::ScrollingLongLines,
+        description: "Truncated page scrolling over a deterministic pre-propertized long-line band (mean 179.3 chars, 55% > 200 cols, max 319) with 30-col right-margin overlays and hl-line-mode (Issue #702 layout/truncation/horizon/right-edge slice; fundamental-mode, excludes jit-lock RowsFontificationDemand)",
+        default_frontend: Frontend::Tui {
+            rows: 50,
+            columns: 200,
+        },
+        default_iterations: NonZeroU32::new(2).expect("non-zero scenario default"),
+        primary_metric: MetricName::PerOperationWallTime,
+        cross_editor_parity_metrics: &[],
+    },
 ];
+
+impl ScenarioId {
+    /// Whether this scenario enforces the calibrated-cohort high-load local
+    /// refusal gate (`loadavg_1m >= LOCAL_HIGH_LOAD_THRESHOLD` refuses unless
+    /// `--allow-local` is passed, stamping `provenance = local-UNTRUSTED`).
+    pub const fn enforces_cohort_load_gate(self) -> bool {
+        matches!(self, Self::ScrollingLongLines)
+    }
+}
 
 pub fn scenarios() -> &'static [ScenarioSpec] {
     SCENARIOS
@@ -847,6 +928,9 @@ pub const fn scenario(id: ScenarioId) -> &'static ScenarioSpec {
         ScenarioId::OrgEditingHeavy => &SCENARIOS[17],
         ScenarioId::MxTabCompletionSteady => &SCENARIOS[52],
         ScenarioId::Scrolling => &SCENARIOS[53],
+        ScenarioId::CjkFontLockPulse => &SCENARIOS[54],
+        ScenarioId::ProcessOutputCarryover => &SCENARIOS[55],
+        ScenarioId::ScrollingLongLines => &SCENARIOS[56],
     }
 }
 

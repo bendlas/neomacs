@@ -1109,7 +1109,7 @@ pub fn builtin_register_code_conversion_map(
         let plist = eval
             .obarray()
             .get_by_id(sym_id)
-            .map(|s| s.plist.get())
+            .map(|s| s.plist())
             .unwrap_or(Value::NIL);
         neovm_value::plist::plist_check(plist)?;
     }
@@ -2355,7 +2355,7 @@ pub(crate) fn check_obarray_reader(value: Value) -> Result<Value, Value> {
 
     if value.is_vector() {
         let slots = value.as_vector_data().unwrap();
-        if let Some(slot0) = slots.first().copied() {
+        if let Some(slot0) = slots.first() {
             if is_obarray_value(slot0) {
                 return Ok(slot0);
             }
@@ -2460,9 +2460,7 @@ pub fn obarray_bucket(value: Value, idx: usize) -> Option<Value> {
             .as_obarray_obj()
             .and_then(|obj| obj.buckets.get(idx).copied());
     }
-    value
-        .as_vector_data()
-        .and_then(|items| items.get(idx).copied())
+    value.as_vector_data().and_then(|items| items.get(idx))
 }
 
 #[doc(hidden)]
@@ -2565,9 +2563,8 @@ pub fn builtin_redisplay(
 }
 
 #[doc(hidden)]
-pub fn builtin_suspend_emacs(args: Vec<Value>) -> EvalResult {
-    expect_args_range("suspend-emacs", &args, 0, 1)?;
-    Ok(Value::NIL)
+pub fn builtin_suspend_emacs(eval: &mut super::eval::Context, args: Vec<Value>) -> EvalResult {
+    super::eval::lifecycle::suspend_emacs(eval, args)
 }
 
 #[doc(hidden)]
@@ -2961,7 +2958,7 @@ pub fn builtin_open_font(eval: &mut super::eval::Context, args: Vec<Value>) -> E
     let entity = args[0];
     let mut entity_fields: Vec<Value> = entity
         .as_vector_data()
-        .map(|fields| fields.iter().copied().collect())
+        .map(|fields| fields.to_vec())
         .unwrap_or_default();
     let is_font_entity = entity_fields
         .first()
@@ -3928,7 +3925,7 @@ fn compare_value_sequences(
     };
 
     for (left, right) in left_values.iter().zip(right_values.iter()) {
-        let cmp = compare_value_lt_inner(eval, left, right, maxdepth)?;
+        let cmp = compare_value_lt_inner(eval, &left, &right, maxdepth)?;
         if cmp != Ordering::Equal {
             return Ok(cmp);
         }
@@ -4202,10 +4199,10 @@ pub fn builtin_variable_binding_locus(
                     }
                 }
                 if let Some(blv) = ctx.obarray.blv(resolved)
-                    && blv.found
-                    && !blv.where_buf.get().is_nil()
+                    && blv.found.get()
+                    && !blv.where_buf().is_nil()
                 {
-                    return Ok(blv.where_buf.get());
+                    return Ok(blv.where_buf());
                 }
             }
             ValueCell::Forwarded(fwd) => {
@@ -4283,7 +4280,7 @@ fn stored_interactive_spec_value(spec: Value) -> Value {
     if let Some(items) = spec.as_vector_data()
         && let Some(first) = items.first()
     {
-        return *first;
+        return first;
     }
     spec
 }
@@ -4387,7 +4384,7 @@ fn interactive_form_from_bytecode_value(function: Value) -> Option<Value> {
         if items.len() <= 5 {
             return None;
         }
-        let spec_val = stored_interactive_spec_value(items[5]);
+        let spec_val = stored_interactive_spec_value(items.at(5));
         return Some(Value::list(vec![
             Value::symbol(&INTERACTIVE_FORM_SYMBOL),
             spec_val,
@@ -5921,11 +5918,11 @@ fn adopt_make_byte_code_slot_objects(function: Value, code: Value, constants: Va
     let Some(bc) = function.get_bytecode_data() else {
         return;
     };
-    if bc.gnu_bytecode_bytes.is_some() {
+    if bc.gnu_bytecode_bytes().is_some() {
         install_bytecode_slot_object(function, ByteCodeSlotObject::Code, code);
     }
-    let pool = bc.constants.as_slice();
-    if bc.env.is_none()
+    let pool = bc.constants().as_slice();
+    if bc.env().is_none()
         && constants.as_vector_data().is_some_and(|items| {
             items.len() == pool.len() && items.iter().zip(pool).all(|(a, b)| a.bits() == b.bits())
         })
@@ -6247,7 +6244,7 @@ fn build_byte_code_function(
     match timing {
         GnuDecodeTiming::Deferred => {
             bc.defer_gnu_decode();
-            if !bc.ops.is_empty() {
+            if !bc.ops().is_empty() {
                 // Eager decode policy kept the instructions resident; prove
                 // them now that every shape field is final. (The lazy path
                 // proves at decode.)
@@ -6457,10 +6454,18 @@ pub fn builtin_make_closure(args: &[Value]) -> EvalResult {
         )
     })?;
 
-    if let Some(env_val) = proto.env {
+    if let Some(env_val) = proto.env() {
         // NeoVM-compiled: replace first N values in env alist
         let mut new_bc = proto.clone();
-        new_bc.env = Some(replace_env_alist_values(env_val, closure_vars));
+        // Ops bytes are unchanged. set_env drops the certificate; restore
+        // the seal and recompute the stack proof for the new alist.
+        let keep_seal = new_bc.ops_sealed();
+        new_bc.set_env(Some(replace_env_alist_values(env_val, closure_vars)));
+        if keep_seal {
+            /* SAFETY: ops bytes are unchanged. seal_ops already succeeded on this function, and clone copied those ops. set_env only cleared the flag. */
+            unsafe { new_bc.mark_ops_sealed() };
+            new_bc.refresh_stack_verification();
+        }
         return Ok(share_prototype_code(
             *prototype,
             Value::make_bytecode(new_bc),
@@ -6473,7 +6478,7 @@ pub fn builtin_make_closure(args: &[Value]) -> EvalResult {
     // GNU .elc: a fresh constant vector (GNU copies it per call too — the
     // captured prefix is per instance), built in one pass: the captured
     // values, then the prototype's tail.
-    let proto_constants = proto.constants.as_slice();
+    let proto_constants = proto.constants().as_slice();
     if closure_vars.len() > proto_constants.len() {
         return Err(signal(
             "error",
@@ -6565,7 +6570,8 @@ fn make_closure_in_place() -> bool {
 /// `make-closure` of a GNU prototype the former way, kept for the
 /// `NEOVM_MAKE_CLOSURE_IN_PLACE=off` A/B: clone the whole prototype (its
 /// constant pool included), patch the captured prefix in the copy, and
-/// move the copy into the heap.
+/// move the copy into the heap. The patch writes values only.
+/// `constants_mut` would drop the seal and replace the shared lazy cell.
 #[inline(never)]
 fn make_closure_by_clone(
     prototype: Value,
@@ -6573,15 +6579,13 @@ fn make_closure_by_clone(
     closure_vars: &[Value],
 ) -> EvalResult {
     let mut new_bc = proto.clone();
-    if closure_vars.len() > new_bc.constants.len() {
+    if closure_vars.len() > new_bc.constants().len() {
         return Err(signal(
             "error",
             vec![Value::string("Closure vars do not fit in constvec")],
         ));
     }
-    for (i, var) in closure_vars.iter().enumerate() {
-        new_bc.constants[i] = *var;
-    }
+    new_bc.overwrite_constant_prefix(closure_vars);
     #[cfg(feature = "jit")]
     if let Some(id) = new_bc.jit_runtime().note_patched_prefix(closure_vars.len()) {
         crate::emacs_core::jit::cache::evict_compiled(id);

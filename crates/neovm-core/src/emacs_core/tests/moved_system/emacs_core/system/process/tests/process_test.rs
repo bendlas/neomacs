@@ -669,17 +669,15 @@ fn epipe_closes_the_exact_selected_pty_writer() {
         vec![],
         crate::emacs_core::process::ProcessCodingSystems::gnu_make_process_initial(),
     );
-    pm.processes
-        .get_mut(&id)
+    pm.get_mut(id)
         .expect("process")
-        .live_io
-        .pty_writer = Some(Box::new(BrokenPipeWriter));
+        .set_pty_writer(Some(Box::new(BrokenPipeWriter)));
 
     assert!(pm.write_process_input_once(id, b"x").is_err());
 
-    let process = pm.processes.get(&id).expect("process remains live");
+    let process = pm.get(id).expect("process remains live");
     assert!(
-        process.live_io.pty_writer.is_none(),
+        process.live_io().pty_writer().is_none(),
         "EPIPE must close the selected PTY endpoint, not an unrelated child stdin"
     );
     assert_eq!(
@@ -712,7 +710,7 @@ fn send_eof_after_epipe_installs_discard_sink_and_clears_queued_input() {
         vec![],
         crate::emacs_core::process::ProcessCodingSystems::gnu_make_process_initial(),
     );
-    let proc = pm.processes.get_mut(&id).expect("process");
+    let proc = pm.get_mut(id).expect("process");
     proc.input_disposition = ProcessInputDisposition::Disconnected;
     proc.write_queue = write_queue_push(
         Value::NIL,
@@ -720,7 +718,7 @@ fn send_eof_after_epipe_installs_discard_sink_and_clears_queued_input() {
         false,
     );
 
-    send_eof_to_process(pm.processes.get_mut(&id).expect("process"))
+    send_eof_to_process(pm.get_mut(id).expect("process"))
         .expect("GNU installs /dev/null even when the old outfd is already -1");
 
     assert_eq!(
@@ -749,10 +747,7 @@ fn sends_after_epipe_do_not_accumulate_unsendable_input() {
         vec![],
         crate::emacs_core::process::ProcessCodingSystems::gnu_make_process_initial(),
     );
-    pm.processes
-        .get_mut(&id)
-        .expect("process")
-        .input_disposition = ProcessInputDisposition::Disconnected;
+    pm.get_mut(id).expect("process").input_disposition = ProcessInputDisposition::Disconnected;
 
     pm.send_input(id, &LispString::from_utf8("one"))
         .expect("process still exists");
@@ -959,7 +954,7 @@ fn process_send_region_accepts_get_process_designators_like_gnu() {
     ] {
         builtin_process_send_region_impl(
             &mut pm,
-            &mut buffers,
+            &mut crate::buffer::BufferManagerMut::new(&mut buffers),
             vec![target, Value::fixnum(1), Value::fixnum(4)],
         )
         .expect("process-send-region");
@@ -1514,7 +1509,7 @@ fn connection_process_mutators_keep_childp_plist_in_sync() {
 
     builtin_set_process_buffer_impl(
         &mut pm,
-        &mut buffers,
+        &mut crate::buffer::BufferManagerMut::new(&mut buffers),
         vec![Value::make_process(id), Value::NIL],
     )
     .expect("set-process-buffer");
@@ -1611,7 +1606,7 @@ fn process_buffer_storage_uses_buffer_objects() {
 
     builtin_set_process_buffer_impl(
         &mut pm,
-        &mut buffers,
+        &mut crate::buffer::BufferManagerMut::new(&mut buffers),
         vec![Value::make_process(id), Value::NIL],
     )
     .expect("set-process-buffer should accept nil");
@@ -1646,7 +1641,7 @@ fn process_mark_storage_uses_marker_objects() {
 
     builtin_set_process_buffer_impl(
         &mut pm,
-        &mut buffers,
+        &mut crate::buffer::BufferManagerMut::new(&mut buffers),
         vec![Value::make_process(id), Value::make_buffer(first)],
     )
     .expect("attach first process buffer");
@@ -1665,7 +1660,7 @@ fn process_mark_storage_uses_marker_objects() {
 
     builtin_set_process_buffer_impl(
         &mut pm,
-        &mut buffers,
+        &mut crate::buffer::BufferManagerMut::new(&mut buffers),
         vec![Value::make_process(id), Value::make_buffer(second)],
     )
     .expect("attach second process buffer");
@@ -1695,9 +1690,9 @@ fn internal_default_process_filter_moves_stored_process_mark() {
         vec![],
         crate::emacs_core::process::ProcessCodingSystems::gnu_make_process_initial(),
     );
-    let (processes, buffers) = ev.processes_and_buffers_mut();
+    let (processes, mut buffers) = ev.processes_and_buffer_view_mut();
     processes
-        .sync_process_mark(buffers, pid)
+        .sync_process_mark(&mut buffers, pid)
         .expect("sync process mark");
     assert_eq!(
         eval_one_in_context(
@@ -1798,9 +1793,9 @@ fn internal_default_process_sentinel_inserts_status_at_process_mark() {
         vec![],
         crate::emacs_core::process::ProcessCodingSystems::gnu_make_process_initial(),
     );
-    let (processes, buffers) = ev.processes_and_buffers_mut();
+    let (processes, mut buffers) = ev.processes_and_buffer_view_mut();
     processes
-        .sync_process_mark(buffers, pid)
+        .sync_process_mark(&mut buffers, pid)
         .expect("sync process mark");
     let mark = builtin_process_mark_impl(
         &ev.processes(),
@@ -1862,9 +1857,9 @@ fn process_status_notification_runs_default_sentinel_and_reaps() {
         vec![],
         crate::emacs_core::process::ProcessCodingSystems::gnu_make_process_initial(),
     );
-    let (processes, buffers) = ev.processes_and_buffers_mut();
+    let (processes, mut buffers) = ev.processes_and_buffer_view_mut();
     processes
-        .sync_process_mark(buffers, pid)
+        .sync_process_mark(&mut buffers, pid)
         .expect("sync process mark");
     ev.processes_mut()
         .set_child_status_pending(pid, process_status_exit_value(0));
@@ -1923,7 +1918,7 @@ fn make_process_stores_pipe_stderr_process_value() {
     let threads = neovm_eval::emacs_core::threads::ThreadManager::new();
     let process = builtin_make_process_impl(
         &mut pm,
-        &mut buffers,
+        &mut crate::buffer::BufferManagerMut::new(&mut buffers),
         &threads,
         vec![
             Value::keyword(":name"),
@@ -2133,7 +2128,7 @@ fn make_process_stderr_pipe_name_preserves_raw_unibyte_owner_bytes() {
     let threads = neovm_eval::emacs_core::threads::ThreadManager::new();
     let process = builtin_make_process_impl(
         &mut pm,
-        &mut buffers,
+        &mut crate::buffer::BufferManagerMut::new(&mut buffers),
         &threads,
         vec![
             Value::keyword(":name"),
@@ -2177,7 +2172,7 @@ fn make_process_accepts_existing_pipe_process_for_stderr() {
     let threads = neovm_eval::emacs_core::threads::ThreadManager::new();
     let stderrproc = builtin_make_pipe_process_impl(
         &mut pm,
-        &mut buffers,
+        &mut crate::buffer::BufferManagerMut::new(&mut buffers),
         &threads,
         None,
         crate::emacs_core::process::ConnectionProcessCodingVariables::unbound(),
@@ -2192,7 +2187,7 @@ fn make_process_accepts_existing_pipe_process_for_stderr() {
     .expect("make-pipe-process");
     let process = builtin_make_process_impl(
         &mut pm,
-        &mut buffers,
+        &mut crate::buffer::BufferManagerMut::new(&mut buffers),
         &threads,
         vec![
             Value::keyword(":name"),
@@ -2219,7 +2214,7 @@ fn make_process_merges_stderr_when_deleted_stderr_pipe_is_stale() {
     let threads = neovm_eval::emacs_core::threads::ThreadManager::new();
     let stderrproc = builtin_make_pipe_process_impl(
         &mut pm,
-        &mut buffers,
+        &mut crate::buffer::BufferManagerMut::new(&mut buffers),
         &threads,
         None,
         ConnectionProcessCodingVariables::unbound(),
@@ -2237,7 +2232,7 @@ fn make_process_merges_stderr_when_deleted_stderr_pipe_is_stale() {
 
     let process = builtin_make_process_impl(
         &mut pm,
-        &mut buffers,
+        &mut crate::buffer::BufferManagerMut::new(&mut buffers),
         &threads,
         vec![
             Value::keyword(":name"),
@@ -2280,7 +2275,7 @@ fn make_process_merges_stderr_when_pipe_writer_was_already_consumed() {
     let threads = neovm_eval::emacs_core::threads::ThreadManager::new();
     let stderrproc = builtin_make_pipe_process_impl(
         &mut pm,
-        &mut buffers,
+        &mut crate::buffer::BufferManagerMut::new(&mut buffers),
         &threads,
         None,
         ConnectionProcessCodingVariables::unbound(),
@@ -2296,7 +2291,7 @@ fn make_process_merges_stderr_when_pipe_writer_was_already_consumed() {
 
     let first = builtin_make_process_impl(
         &mut pm,
-        &mut buffers,
+        &mut crate::buffer::BufferManagerMut::new(&mut buffers),
         &threads,
         vec![
             Value::keyword(":name"),
@@ -2316,7 +2311,7 @@ fn make_process_merges_stderr_when_pipe_writer_was_already_consumed() {
 
     let second = builtin_make_process_impl(
         &mut pm,
-        &mut buffers,
+        &mut crate::buffer::BufferManagerMut::new(&mut buffers),
         &threads,
         vec![
             Value::keyword(":name"),
@@ -2365,7 +2360,7 @@ fn stderr_pipe_uses_child_stdout_as_its_live_source() {
     let threads = neovm_eval::emacs_core::threads::ThreadManager::new();
     let stderrproc = builtin_make_pipe_process_impl(
         &mut pm,
-        &mut buffers,
+        &mut crate::buffer::BufferManagerMut::new(&mut buffers),
         &threads,
         None,
         ConnectionProcessCodingVariables::unbound(),
@@ -2381,7 +2376,7 @@ fn stderr_pipe_uses_child_stdout_as_its_live_source() {
     let stderr_id = stderrproc.as_process_id().expect("stderr pipe process id");
     let process = builtin_make_process_impl(
         &mut pm,
-        &mut buffers,
+        &mut crate::buffer::BufferManagerMut::new(&mut buffers),
         &threads,
         vec![
             Value::keyword(":name"),
@@ -2405,8 +2400,8 @@ fn stderr_pipe_uses_child_stdout_as_its_live_source() {
     );
     assert!(pm.get(stderr_id).is_some_and(|proc| {
         proc.kind == ProcessKind::Pipe
-            && proc.live_io.child_stdout.is_some()
-            && !proc.live_io.child.has_child()
+            && proc.live_io().child_stdout().is_some()
+            && !proc.live_io().child().has_child()
     }));
     assert!(pm.live_process_ids().contains(&stderr_id));
     assert!(pm.live_process_ids().contains(&owner_id));
@@ -2493,8 +2488,7 @@ fn stderr_pipe_wait_notifies_a_pending_owner_stop_first() {
     eval.processes_mut()
         .get_mut(stderr_id)
         .expect("stderr pipe")
-        .live_io
-        .stderr_pipe_owner = Some(owner_id);
+        .set_stderr_pipe_owner(Some(owner_id));
 
     let mut outcome = ProcessOutputServiceOutcome::default();
     let pipe_may_notify = eval
@@ -2539,11 +2533,11 @@ fn module_pipe_service_polling_is_nonblocking_before_write_and_services_data() {
     let worker = std::thread::spawn(move || {
         let mut ev = crate::emacs_core::eval_hook_installers::new_context();
         let (buffer_id, id, fd) = {
-            let (processes, threads, buffers) = ev.processes_threads_and_buffers_mut();
+            let (processes, threads, mut buffers) = ev.processes_threads_and_buffer_view_mut();
             let buffer_id = buffers.create_buffer(" *module-service-idle*");
             let process = builtin_make_pipe_process_impl(
                 processes,
-                buffers,
+                &mut buffers,
                 threads,
                 None,
                 ConnectionProcessCodingVariables::unbound(),
@@ -2626,7 +2620,7 @@ fn module_channel_writes_to_make_pipe_process() {
     let threads = neovm_eval::emacs_core::threads::ThreadManager::new();
     let process = builtin_make_pipe_process_impl(
         &mut processes,
-        &mut buffers,
+        &mut crate::buffer::BufferManagerMut::new(&mut buffers),
         &threads,
         None,
         ConnectionProcessCodingVariables::unbound(),
@@ -2729,7 +2723,7 @@ fn stderr_pipe_writer_is_restored_after_pipe_spawn_failure() {
     let threads = neovm_eval::emacs_core::threads::ThreadManager::new();
     let stderrproc = builtin_make_pipe_process_impl(
         &mut processes,
-        &mut buffers,
+        &mut crate::buffer::BufferManagerMut::new(&mut buffers),
         &threads,
         None,
         ConnectionProcessCodingVariables::unbound(),
@@ -2744,7 +2738,7 @@ fn stderr_pipe_writer_is_restored_after_pipe_spawn_failure() {
     .expect("make-pipe-process");
     let result = builtin_make_process_impl(
         &mut processes,
-        &mut buffers,
+        &mut crate::buffer::BufferManagerMut::new(&mut buffers),
         &threads,
         vec![
             Value::keyword(":name"),
@@ -2806,7 +2800,7 @@ fn stderr_pipe_writer_is_restored_after_pty_spawn_failure() {
     let threads = neovm_eval::emacs_core::threads::ThreadManager::new();
     let stderrproc = builtin_make_pipe_process_impl(
         &mut processes,
-        &mut buffers,
+        &mut crate::buffer::BufferManagerMut::new(&mut buffers),
         &threads,
         None,
         ConnectionProcessCodingVariables::unbound(),
@@ -2821,7 +2815,7 @@ fn stderr_pipe_writer_is_restored_after_pty_spawn_failure() {
     .expect("make-pipe-process");
     let result = builtin_make_process_impl(
         &mut processes,
-        &mut buffers,
+        &mut crate::buffer::BufferManagerMut::new(&mut buffers),
         &threads,
         vec![
             Value::keyword(":name"),
@@ -3790,31 +3784,66 @@ fn reaped_pty_process_releases_live_io_but_preserves_stale_status() {
 #[test]
 fn terminal_pty_process_releases_live_io_when_exit_record_is_retained() {
     crate::test_utils::init_test_tracing();
+    // The SIGCHLD latch is what lets `process-status` publish `exit` with no
+    // wait. GNU installs it before any child is forked (process.c:8640-8643).
+    crate::emacs_core::os_signal::install();
     let sh = find_bin("sh");
     let mut ev = crate::emacs_core::eval_hook_installers::new_context();
     let baseline_ptmx = open_ptmx_descriptor_count();
 
-    let result = eval_one_in_context(
+    // Spawn only. `process-id` does not call `update_status`, so the child
+    // can exit and stay unreaped while the master is still open.
+    let spawned = eval_one_in_context(
         &mut ev,
         &format!(
-            r#"(let ((delete-exited-processes nil)
-                     (proc (make-process
-                            :name "retained-terminal-pty-resource-owner"
-                            :command (list "{sh}" "-c" "exit 0")
-                            :connection-type 'pty)))
-                 (while (eq (process-status proc) 'run)
-                   (accept-process-output proc 0.1))
-                 (list (process-status proc)
-                       (eq proc
-                           (get-process "retained-terminal-pty-resource-owner"))))"#
+            r#"(progn
+                 (setq delete-exited-processes nil)
+                 (process-id
+                  (make-process
+                   :name "retained-terminal-pty-resource-owner"
+                   :command (list "{sh}" "-c" "exit 0")
+                   :connection-type 'pty)))"#
         ),
     );
+    let os_pid: u32 = spawned
+        .strip_prefix("OK ")
+        .and_then(|text| text.trim().parse().ok())
+        .unwrap_or_else(|| panic!("spawn must return the child pid, got {spawned}"));
 
-    assert_eq!(result, "OK (exit t)");
+    // Kernel control, same rule as ledger 187: the child has exited and nobody
+    // has waitpid'd it, so `status_notify` has not run and has not closed the
+    // master. A loaded machine used to win this race inside the old
+    // `(while (eq (process-status proc) 'run) (accept-process-output ...))`
+    // loop; this wait makes that schedule the only one.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !pw187_is_zombie(os_pid, 0) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        pw187_is_zombie(os_pid, 0),
+        "control: the child must be exited and unreaped before process-status observes it"
+    );
+
+    // `process-status` only publishes the exit (GNU `update_status`,
+    // process.c:1188-1189). The master stays open until one wait runs
+    // `status_notify`, which deactivates and, with `delete-exited-processes`
+    // nil, leaves the record listed (process.c:7926-7930).
+    let result = eval_one_in_context(
+        &mut ev,
+        r#"(let ((proc (get-process "retained-terminal-pty-resource-owner")))
+             (let ((observed (process-status proc)))
+               (accept-process-output proc 0.1)
+               (list observed
+                     (process-status proc)
+                     (eq proc
+                         (get-process "retained-terminal-pty-resource-owner")))))"#,
+    );
+
+    assert_eq!(result, "OK (exit exit t)");
     assert_eq!(
         open_ptmx_descriptor_count(),
         baseline_ptmx,
-        "terminal status must deactivate live PTY I/O even when the Lisp record is retained"
+        "status_notify must release the PTY master while the retained record stays listed"
     );
 }
 
@@ -9322,12 +9351,12 @@ fn make_network_process_nowait_hostname_dns_failure_is_async_like_gnu() {
         ProcessKeyword::Nowait.value(),
         Value::T,
     ]);
-    proc.live_io.pending_network_connect = Some(PendingNetworkConnect::Dns(PendingDnsRequest {
+    proc.set_pending_network_connect(Some(PendingNetworkConnect::Dns(PendingDnsRequest {
         host: "-bad.example".to_string(),
         receiver,
         ready: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
         socket_options: Vec::new(),
-    }));
+    })));
 
     let outcome = eval
         .wait_for_process_output(ProcessOutputWaitRequest::new(
@@ -9339,9 +9368,9 @@ fn make_network_process_nowait_hostname_dns_failure_is_async_like_gnu() {
         .expect("wait for dns failure");
 
     assert_eq!(outcome, ProcessOutputWaitOutcome::NoProcessActivity);
-    let (processes, buffers) = eval.processes_and_buffers_mut();
+    let (processes, buffers) = eval.processes_and_buffer_view_mut();
     assert_eq!(
-        builtin_process_status_impl(processes, buffers, vec![Value::make_process(id)])
+        builtin_process_status_impl(processes, &buffers, vec![Value::make_process(id)])
             .expect("status"),
         Value::symbol("failed")
     );
@@ -9550,10 +9579,10 @@ fn process_contact_no_block_returns_nil_for_pending_nowait_network_like_gnu() {
             Value::fixnum(9),
         ]),
     ]);
-    proc.live_io.pending_network_connect = Some(PendingNetworkConnect::Tcp {
+    proc.set_pending_network_connect(Some(PendingNetworkConnect::Tcp {
         remaining_addrs: Vec::new(),
         socket_options: Vec::new(),
-    });
+    }));
     let process = Value::make_process(id);
 
     assert_eq!(
@@ -9807,8 +9836,9 @@ fn readable_network_process(
     );
     let (socket, mut peer) = std::os::unix::net::UnixStream::pair().expect("socket pair");
     let proc = pm.get_mut(id).expect("connection record");
-    proc.live_io.network_socket =
-        Some(neovm_eval::emacs_core::eval::data::process_state::NetworkSocket::UnixStream(socket));
+    proc.live_io_mut().set_network_socket(Some(
+        neovm_eval::emacs_core::eval::data::process_state::NetworkSocket::UnixStream(socket),
+    ));
     if stopped {
         // What `make-network-process :stop t` stores before it registers.
         proc.command = Value::T;
@@ -10834,8 +10864,18 @@ fn process_network_interface_and_signal_runtime_surface() {
            ;; the host's first IPv4 interface stands in for the old
            ;; hard-coded "lo", a Linux-only name.  On a host with no IPv4
            ;; interface the dependent probes are skipped rather than failing.
+           ;; Pick the SHORTEST IPv4 interface name, not the first: the
+           ;; NUL-truncation probe below appends two bytes, and GNU's
+           ;; Fnetwork_interface_info signals "Interface name too long" once
+           ;; SBYTES >= sizeof ifr_name (IFNAMSIZ = 16).  A docker bridge
+           ;; (`br-' + 12 hex = 15 bytes) listed first made the probe signal
+           ;; on GNU 31.1 too (2026-11-30), so the choice was host-dependent.
            (let* ((ifname (and (fboundp 'network-interface-list)
-                               (car (car (network-interface-list nil 'ipv4))))))
+                               (let ((best nil))
+                                 (dolist (entry (network-interface-list nil 'ipv4) best)
+                                   (when (or (null best)
+                                             (< (length (car entry)) (length best)))
+                                     (setq best (car entry))))))))
              (list
               (format-network-address [127 0 0 1 80])
               (format-network-address [127 0 0 1 80] t)
@@ -10960,6 +11000,9 @@ fn process_network_interface_and_signal_runtime_surface() {
                     (and (= (length addr) (length bc))
                          (= (length addr) (length mask)))))
               (or (null ifname)
+                  ;; IFNAME + NUL + "x" must stay below IFNAMSIZ bytes, else
+                  ;; GNU signals "Interface name too long" before truncating.
+                  (>= (string-bytes ifname) 14)
                   (equal (network-interface-info (concat ifname (string 0) "x"))
                          (network-interface-info ifname)))
               (condition-case err (network-interface-info nil) (error err))
@@ -11230,6 +11273,175 @@ fn read_process_output_carries_split_decode_sequences_between_chunks() {
     assert_eq!(
         result,
         "OK (((1 (233)) (1 (88))) ((1 (4194243))) ((1 (10)) (1 (88))))"
+    );
+}
+
+#[test]
+fn huge_read_process_output_max_delivers_bytes_without_per_read_oversized_scratch() {
+    crate::test_utils::init_test_tracing();
+    let mut eval = crate::test_utils::runtime_startup_context();
+    let out = eval
+        .eval_str(
+            r#"(let ((run-probe
+                      (lambda (kind max)
+                        (let ((received "")
+                              (p nil))
+                          (unwind-protect
+                              (progn
+                                (let ((read-process-output-max max)
+                                      (process-connection-type (eq kind 'pty)))
+                                  (setq p
+                                        (make-process
+                                         :name (format "readmax-896-%s-%d" kind max)
+                                         :buffer nil
+                                         :connection-type kind
+                                         :command (list "/bin/sh" "-c"
+                                                        "for i in $(seq 1 20); do printf 'chunk-%02d\\n' \"$i\"; sleep 0.005; done")
+                                         :noquery t
+                                         :filter (lambda (_ string)
+                                                   (setq received (concat received string))))))
+                                (while (process-live-p p)
+                                  (accept-process-output p 1))
+                                (while (accept-process-output p 0))
+                                received)
+                            (when p
+                              (ignore-errors
+                                (delete-process p))))))))
+                 (let ((pipe-small (funcall run-probe 'pipe 65536))
+                       (pipe-huge  (funcall run-probe 'pipe 10485760000))
+                       (pty-small  (funcall run-probe 'pty 65536))
+                       (pty-huge   (funcall run-probe 'pty 10485760000)))
+                   (list (equal pipe-small pipe-huge)
+                         (equal pty-small pty-huge)
+                         (length pipe-huge)
+                         (length pty-huge)
+                         pipe-huge)))"#,
+        )
+        .expect("huge read-process-output-max pipe+pty probes should succeed");
+    let items = crate::emacs_core::value::list_to_vec(&out).expect("5-element list");
+    assert_eq!(items.len(), 5);
+    assert!(
+        items[0].is_truthy(),
+        "pipe bytes at 65536 and 10485760000 must match"
+    );
+    assert!(
+        items[1].is_truthy(),
+        "pty bytes at 65536 and 10485760000 must match"
+    );
+    assert_eq!(items[2].as_int(), Some(180));
+    assert_eq!(items[3].as_int(), Some(180));
+    let expected: String = (1..=20).map(|i| format!("chunk-{i:02}\n")).collect();
+    assert_eq!(items[4].as_utf8_str(), Some(expected.as_str()));
+
+    let peak = eval.processes().read_scratch_peak_capacity_for_test();
+    assert!(
+        peak > 0,
+        "test must actually exercise process output reads into read_scratch"
+    );
+    assert!(
+        peak <= neovm_eval::emacs_core::eval::data::process_state::READ_SCRATCH_RETAIN_CAP,
+        "peak read_scratch capacity ({peak}) must stay <= READ_SCRATCH_RETAIN_CAP ({}) even at read-process-output-max=10485760000 (#896)",
+        neovm_eval::emacs_core::eval::data::process_state::READ_SCRATCH_RETAIN_CAP
+    );
+}
+
+#[test]
+fn idle_network_server_poll_allocates_zero_read_scratch_and_still_accepts_clients() {
+    crate::test_utils::init_test_tracing();
+    let mut eval = crate::test_utils::runtime_startup_context();
+    // Create an idle IPv4 listener with huge read-process-output-max and poll it 10 times.
+    let port_val = eval
+        .eval_str(
+            r#"(progn
+                 (setq read-process-output-max 10485760000)
+                 (setq test-897-log nil)
+                 (setq test-897-received "")
+                 (setq test-897-srv
+                       (make-network-process
+                        :name "idle-srv-897"
+                        :server t
+                        :host "127.0.0.1"
+                        :service t
+                        :family 'ipv4
+                        :noquery t
+                        :log (lambda (_server client _msg)
+                               (push (process-name client) test-897-log))
+                        :filter (lambda (_proc string)
+                                  (setq test-897-received
+                                        (concat test-897-received string)))))
+                 (dotimes (_ 10)
+                   (accept-process-output nil 0.005))
+                 (process-contact test-897-srv :service))"#,
+        )
+        .expect("idle network server polls should succeed");
+    assert_eq!(
+        eval.processes().read_scratch_peak_capacity_for_test(),
+        0,
+        "polling an idle Qlisten network server must never allocate read_scratch (#897)"
+    );
+
+    // Now connect a real client, send bytes, and verify accept + read still work.
+    let port = port_val.as_int().expect("server port integer") as u16;
+    let mut client =
+        std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect to test-897-srv");
+    use std::io::Write;
+    client
+        .write_all(b"hello-897")
+        .expect("write payload to server");
+    drop(client);
+
+    let log_and_data = eval
+        .eval_str(
+            r#"(progn
+                 (let ((deadline (+ (float-time) 2.0)))
+                   (while (and (< (float-time) deadline)
+                               (not (equal test-897-received "hello-897")))
+                     (accept-process-output nil 0.02)))
+                 (delete-process test-897-srv)
+                 (list (length test-897-log) test-897-received))"#,
+        )
+        .expect("server should accept client and receive payload");
+    let items = crate::emacs_core::value::list_to_vec(&log_and_data).expect("2-element list");
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].as_int(), Some(1));
+    assert_eq!(items[1].as_utf8_str(), Some("hello-897"));
+    assert!(
+        eval.processes().read_scratch_peak_capacity_for_test()
+            <= neovm_eval::emacs_core::eval::data::process_state::READ_SCRATCH_RETAIN_CAP,
+        "peak read_scratch capacity must stay bounded after client read"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn idle_subprocess_poll_allocates_zero_read_scratch() {
+    crate::test_utils::init_test_tracing();
+    let mut eval = crate::test_utils::runtime_startup_context();
+    eval.eval_str(
+        r#"(let ((p nil))
+             (unwind-protect
+                 (progn
+                   (let ((read-process-output-max 10485760000)
+                         (process-connection-type nil))
+                     (setq p
+                           (make-process
+                            :name "idle-sub-897"
+                            :buffer nil
+                            :connection-type 'pipe
+                            :command (list "/bin/sh" "-c" "sleep 5")
+                            :noquery t
+                            :filter (lambda (_proc _string) nil))))
+                   (dotimes (_ 5)
+                     (accept-process-output p 0.005)))
+               (when p
+                 (ignore-errors
+                   (delete-process p)))))"#,
+    )
+    .expect("idle subprocess poll should succeed");
+    assert_eq!(
+        eval.processes().read_scratch_peak_capacity_for_test(),
+        0,
+        "polling an idle subprocess pipe must never allocate read_scratch (#897)"
     );
 }
 
@@ -11598,8 +11810,8 @@ fn adaptive_read_other_process_output_wakes_before_delay() {
         .processes()
         .get(peer_id)
         .expect("peer")
-        .live_io
-        .child
+        .live_io()
+        .child()
         .stdin()
         .expect("peer stdin")
         .try_clone()
@@ -11755,9 +11967,9 @@ fn internal_default_process_filter_inserts_while_another_buffer_is_read_only() {
         vec![],
         crate::emacs_core::process::ProcessCodingSystems::gnu_make_process_initial(),
     );
-    let (processes, buffers) = ev.processes_and_buffers_mut();
+    let (processes, mut buffers) = ev.processes_and_buffer_view_mut();
     processes
-        .sync_process_mark(buffers, pid)
+        .sync_process_mark(&mut buffers, pid)
         .expect("sync process mark");
 
     // A different, read-only buffer is current -- the blamed source file.
@@ -12034,18 +12246,18 @@ fn wait_for_stderr_fixture_exit(eval: &mut Context, owner: Value) {
     eval.processes_mut()
         .get_mut(id)
         .expect("fixture process exists")
-        .live_io
-        .child
+        .live_io_mut()
+        .child_mut()
         .stdin_mut()
         .expect("fixture uses pipe stdin")
         .write_all(b"ready\n")
         .expect("release fixture child");
-    let child = &eval
+    let child = eval
         .processes()
         .get(id)
         .expect("fixture process exists")
-        .live_io
-        .child;
+        .live_io()
+        .child();
     let pid = child
         .pid_if_unreaped()
         .expect("fixture owns a live child pid");
@@ -12086,7 +12298,7 @@ fn with_stderr_fixture_child<T>(
     let id = owner.as_process_id().expect("fixture owner is a process");
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(eval)));
     if let Some(process) = eval.processes_mut().get_mut(id) {
-        let child = &mut process.live_io.child;
+        let child = process.live_io_mut().child_mut();
         child.poll_status();
         if child.pid_if_unreaped().is_some() {
             child.kill_handle();
@@ -12134,8 +12346,8 @@ fn stderr_fixture_assertion_failure_kills_and_reaps_its_owned_child() {
         eval.processes()
             .get(id)
             .expect("fixture process exists")
-            .live_io
-            .child
+            .live_io()
+            .child()
             .pid_if_unreaped()
             .is_none(),
         "fixture child must be reaped"
@@ -15519,7 +15731,7 @@ fn signal_process_reads_an_integer_as_an_os_pid_like_gnu() {
             assert_eq!(id, expected_id);
             let record = processes.get(id).expect("our synthetic process record");
             assert!(record.os_pid.is_none());
-            assert!(!record.live_io.child.has_child());
+            assert!(!record.live_io().child().has_child());
 
             let pid = i64::try_from(id).expect("small ProcessId fits literal PID domain");
             let literal = Value::fixnum(pid);
@@ -15549,6 +15761,7 @@ fn signal_process_reads_an_integer_as_an_os_pid_like_gnu() {
             }
         }
     }
+    drop(_ctx);
 
     let sh = find_bin("sh");
     let result = eval_one(&format!(
@@ -16606,7 +16819,7 @@ fn pw187_kill_path_pid(
 ) -> Option<u32> {
     processes
         .get(id)
-        .and_then(|proc| proc.live_io.child.pid_if_unreaped())
+        .and_then(|proc| proc.live_io().child().pid_if_unreaped())
 }
 
 /// Observe only a child created by the calling test, without consuming the
@@ -17350,8 +17563,8 @@ fn a_childs_own_descriptor_returns_the_block_which_is_what_gnu_uses_sigchld_for(
         .processes()
         .get(child)
         .expect("owned child")
-        .live_io
-        .child
+        .live_io()
+        .child()
         .stdin()
         .expect("owned child gate input")
         .try_clone()
@@ -17396,6 +17609,7 @@ fn a_childs_own_descriptor_returns_the_block_which_is_what_gnu_uses_sigchld_for(
     // `ErrorKind::Interrupted` and re-enters (polling-3.11.0/src/lib.rs:
     // 751-764), so even a delivery that DID interrupt the syscall would not
     // shorten the block.
+    drop(eval);
     let mut eval = crate::emacs_core::eval_hook_installers::new_context();
     disarm_sigchld_for_test();
     let (signal_ready, signal_wait) = std::sync::mpsc::channel();
@@ -19204,11 +19418,11 @@ fn garbage_collect_reclaims_a_dead_process_nothing_refers_to() {
         ),
     );
     assert_eq!(setup, "OK (t exit t 1)");
-    assert_eq!(ev.processes().deleted_processes.len(), 1);
+    assert_eq!(ev.processes().deleted_process_map().len(), 1);
 
     let after = ev.eval_str("(progn (garbage-collect) (hash-table-count retired-payloads))");
     assert_eq!(format_eval_result(&after), "OK 0");
-    assert_eq!(ev.processes().deleted_processes.len(), 0);
+    assert_eq!(ev.processes().deleted_process_map().len(), 0);
 }
 
 /// #776: GNU keeps a killed process's sentinel, filter and plist as long as Lisp
@@ -19291,7 +19505,7 @@ fn automatic_cycles_keep_a_dead_but_referenced_processes_fields() {
              (null (get-process "retired-live-ref")))"#,
     );
     assert_eq!(killed, "OK t");
-    assert_eq!(ev.processes().deleted_processes.len(), 1);
+    assert_eq!(ev.processes().deleted_process_map().len(), 1);
     // Read the process while a concurrent mark is in flight between safe
     // points (the recipe of gc_safe_point_runs_concurrent_cycles_without_a_
     // dump). A dead but referenced process must resolve at that instant: the
@@ -19699,7 +19913,7 @@ fn explicit_gc_inside_an_in_flight_automatic_cycle_keeps_referenced_processes() 
         "an explicit GC must leave no retired id armed"
     );
     assert_eq!(
-        ev.processes().deleted_processes.len(),
+        ev.processes().deleted_process_map().len(),
         1,
         "the explicit GC must reclaim the unreferenced record and restore the referenced one"
     );
@@ -19779,7 +19993,7 @@ fn a_referenced_dead_process_forces_at_most_one_major() {
              (null (get-process "forced-once")))"#,
     );
     assert_eq!(killed, "OK t");
-    assert_eq!(ev.processes().deleted_processes.len(), 1);
+    assert_eq!(ev.processes().deleted_process_map().len(), 1);
 
     // The cycle right after retirement is the one forced major.
     drive_one_automatic_cycle(&mut ev);
@@ -19817,7 +20031,7 @@ fn a_referenced_dead_process_forces_at_most_one_major() {
         );
         assert_eq!(format_eval_result(&alive[0]), "OK (\"forced-once\" 1)");
     }
-    assert_eq!(ev.processes().deleted_processes.len(), 1);
+    assert_eq!(ev.processes().deleted_process_map().len(), 1);
 }
 
 /// Once the deciding major has run, a dropped reference to the old dead
@@ -19878,24 +20092,24 @@ fn a_dropped_reference_to_a_decided_dead_process_frees_at_the_next_due_major() {
              (null (get-process "decided-once")))"#,
     );
     assert_eq!(killed, "OK t");
-    assert_eq!(ev.processes().deleted_processes.len(), 1);
+    assert_eq!(ev.processes().deleted_process_map().len(), 1);
 
     // The forced major settles the record while Lisp still references it.
     drive_one_automatic_cycle(&mut ev);
     let kept = ev.eval_str_each("(mapcar #'hash-table-count decided-payloads)");
     assert_eq!(format_eval_result(&kept[0]), "OK (1 1 1)");
-    assert_eq!(ev.processes().deleted_processes.len(), 1);
+    assert_eq!(ev.processes().deleted_process_map().len(), 1);
 
     // Drop the last reference. No major is forced for this decided record;
     // reclamation waits for the next naturally due major.
     ev.eval_str_each("(setq decided-proc nil)");
     let mut cycles = 0;
-    while ev.processes().deleted_processes.len() > 0 && cycles < 400 {
+    while ev.processes().deleted_process_map().len() > 0 && cycles < 400 {
         drive_one_automatic_cycle(&mut ev);
         cycles += 1;
     }
     assert_eq!(
-        ev.processes().deleted_processes.len(),
+        ev.processes().deleted_process_map().len(),
         0,
         "a naturally due major must reclaim the decided record"
     );
@@ -20003,7 +20217,7 @@ fn automatic_consing_collections_reclaim_a_dead_processes_fields() {
     );
     assert_eq!(killed, "OK (t \"retired-fields-auto\" (1 1 1))");
     ev.eval_str_each("(setq retired-fields-proc nil)");
-    assert_eq!(ev.processes().deleted_processes.len(), 1);
+    assert_eq!(ev.processes().deleted_process_map().len(), 1);
 
     // Only automatic collections from here: a tiny threshold plus consing,
     // driven through the evaluator's safe points. No `garbage-collect`.
@@ -20025,7 +20239,7 @@ fn automatic_consing_collections_reclaim_a_dead_processes_fields() {
     let advanced = ev.eval_str_each("(> gcs-done 0)");
     assert_eq!(format_eval_result(&advanced[0]), "OK t");
     assert_eq!(
-        ev.processes().deleted_processes.len(),
+        ev.processes().deleted_process_map().len(),
         0,
         "the automatic cycle must drop the retired record"
     );
@@ -20134,7 +20348,7 @@ fn an_automatic_collection_reclaims_a_dead_process_nothing_refers_to() {
         ),
     );
     assert_eq!(setup, "OK (t exit t 1)");
-    assert_eq!(ev.processes().deleted_processes.len(), 1);
+    assert_eq!(ev.processes().deleted_process_map().len(), 1);
 
     // SAFETY: the fixture Context is between evaluations and this test holds
     // it exclusively; no callback or collector runs across the switch.
@@ -20149,7 +20363,7 @@ fn an_automatic_collection_reclaims_a_dead_process_nothing_refers_to() {
     let after = ev.eval_str("(hash-table-count retired-payloads)");
     assert_eq!(format_eval_result(&after), "OK 0");
     assert_eq!(
-        ev.processes().deleted_processes.len(),
+        ev.processes().deleted_process_map().len(),
         0,
         "the automatic cycle must drop the retired record"
     );
@@ -20218,7 +20432,7 @@ fn a_dead_process_lisp_still_holds_keeps_every_field_across_garbage_collect() {
                  (eq retired-held retired-held))"#,
     );
     assert_eq!(format_eval_result(&fields_after), result);
-    assert_eq!(ev.processes().deleted_processes.len(), 1);
+    assert_eq!(ev.processes().deleted_process_map().len(), 1);
 }
 
 #[test]
@@ -20249,11 +20463,11 @@ fn garbage_collect_reclaims_a_dead_process_whose_own_fields_refer_to_it() {
         ),
     );
     assert_eq!(setup, "OK t");
-    assert_eq!(ev.processes().deleted_processes.len(), 1);
+    assert_eq!(ev.processes().deleted_process_map().len(), 1);
 
     let after = ev.eval_str("(progn (garbage-collect) (hash-table-count retired-payloads))");
     assert_eq!(format_eval_result(&after), "OK 0");
-    assert_eq!(ev.processes().deleted_processes.len(), 0);
+    assert_eq!(ev.processes().deleted_process_map().len(), 0);
 }
 
 #[test]
@@ -20306,11 +20520,11 @@ fn a_dead_process_reached_only_through_another_dead_process_is_kept_with_it() {
         ),
     );
     assert_eq!(result, r#"OK ("retired-inner" exit ("inner payload") 0)"#);
-    assert_eq!(ev.processes().deleted_processes.len(), 2);
+    assert_eq!(ev.processes().deleted_process_map().len(), 2);
 
     let after = ev.eval_str("(progn (setq retired-outer nil) (garbage-collect) t)");
     assert_eq!(format_eval_result(&after), "OK t");
-    assert_eq!(ev.processes().deleted_processes.len(), 0);
+    assert_eq!(ev.processes().deleted_process_map().len(), 0);
 }
 
 #[test]
@@ -20364,9 +20578,1988 @@ fn a_thousand_short_lived_processes_leave_nothing_retired_after_garbage_collect(
         .parse()
         .expect("payload count from the retired-wait result");
     assert!(alive_before <= 1000, "payloads alive: {alive_before}");
-    assert!(ev.processes().deleted_processes.len() <= 1000);
+    assert!(ev.processes().deleted_process_map().len() <= 1000);
 
     let after = ev.eval_str("(progn (garbage-collect) (hash-table-count retired-payloads))");
     assert_eq!(format_eval_result(&after), "OK 0");
-    assert_eq!(ev.processes().deleted_processes.len(), 0);
+    assert_eq!(ev.processes().deleted_process_map().len(), 0);
+}
+
+/// Behavioural epoll regression for B5 (b) (`process-send-eof`):
+/// keeping a `dup` (`try_clone`) of the child stdin pipe open across
+/// `process-send-eof` keeps the kernel open file description alive in Linux
+/// epoll unless `poller.delete(stdin)` ran BEFORE closing `stdin`.
+#[cfg(target_os = "linux")]
+#[test]
+fn b5_process_send_eof_unregisters_stdin_from_poller_before_closing() {
+    crate::test_utils::init_test_tracing();
+    let sleep = find_bin("sleep");
+    let mut eval = crate::emacs_core::eval_hook_installers::new_context();
+    let proc_val = eval
+        .eval_str(&format!(
+            r#"(make-process :name "b5-eof-poller" :command '("{sleep}" "5") :connection-type 'pipe)"#,
+        ))
+        .expect("spawn sleep");
+    let id = proc_val.as_process_id().expect("process id");
+    let poller = eval.processes().wait_backend.poller_arc().expect("poller");
+    let keep_open = {
+        let stdin = eval
+            .processes()
+            .get(id)
+            .expect("proc")
+            .live_io()
+            .child()
+            .stdin()
+            .expect("pipe stdin");
+        stdin
+            .register(
+                &poller,
+                polling::Event::writable(id as usize),
+                polling::PollMode::Level,
+            )
+            .expect("register pipe stdin writable");
+        stdin.try_clone().expect("dup stdin")
+    };
+
+    let mut events = polling::Events::new();
+    poller
+        .wait(&mut events, Some(Duration::from_millis(200)))
+        .expect("poll before eof");
+    assert!(
+        events.iter().any(|ev| ev.key == id as usize),
+        "registered pipe stdin must report writable before process-send-eof"
+    );
+
+    eval.obarray_mut().set_symbol_value("b5-eof-proc", proc_val);
+    eval.eval_str("(process-send-eof b5-eof-proc)")
+        .expect("process-send-eof");
+
+    events.clear();
+    poller
+        .wait(&mut events, Some(Duration::ZERO))
+        .expect("poll after eof");
+    assert!(
+        events.iter().all(|ev| ev.key != id as usize),
+        "stale epoll event remained after process-send-eof: stdin was not unregistered before close"
+    );
+
+    drop(keep_open);
+    eval.eval_str("(delete-process b5-eof-proc)")
+        .expect("delete-process");
+}
+
+/// Behavioural epoll regression for B5 (a) (`gnutls-deinit`) and F3.4
+/// (`gnutls-boot` failure): keeping a `dup` (`try_clone`) of the TCP socket
+/// open proves `poller.delete` ran BEFORE dropping the socket.
+#[cfg(target_os = "linux")]
+#[test]
+fn b5_gnutls_deinit_and_boot_failure_unregister_socket_before_dropping() {
+    use crate::emacs_core::moved_system::tls_tests_runtime_test_rs::loopback;
+    use std::net::{TcpListener, TcpStream};
+
+    crate::test_utils::init_test_tracing();
+    let mut eval = crate::emacs_core::eval_hook_installers::new_context();
+    let poller = eval.processes().wait_backend.poller_arc().expect("poller");
+
+    // --- Part 1: gnutls-deinit unregisters TLS TCP socket before drop ---
+    let tls_peer = loopback::TlsPeer::spawn(1, Duration::ZERO, false);
+    let id1 = eval.processes_mut().create_process_with_kind(
+        "b5-tls-deinit".into(),
+        Value::NIL,
+        "network".into(),
+        vec![],
+        ProcessKindWithoutDevice::Network,
+        crate::emacs_core::process::ProcessCodingSystems::gnu_make_process_initial(),
+    );
+    let client1 = TcpStream::connect(("127.0.0.1", tls_peer.port)).expect("connect tls loopback");
+    let keep_open1 = client1.try_clone().expect("dup client1");
+    {
+        let proc = eval.processes_mut().get_mut(id1).expect("proc1");
+        proc.live_io_mut()
+            .set_network_socket(Some(NetworkSocket::TcpStream(client1)));
+    }
+    eval.obarray_mut()
+        .set_symbol_value("b5-tls-p1", Value::make_process(id1));
+    eval.eval_str(&format!(
+        r#"(gnutls-boot b5-tls-p1 'gnutls-x509pki '(:hostname "localhost" :trustfiles ("{}") :complete-negotiation t))"#,
+        loopback::resources().join("ca.pem").display()
+    ))
+    .expect("gnutls-boot completes handshake against loopback TlsPeer");
+    // Ensure writable interest is active so epoll reports ready immediately.
+    {
+        let tls = eval
+            .processes()
+            .get(id1)
+            .expect("proc1")
+            .live_io()
+            .tls_stream()
+            .expect("tls stream");
+        let _ = tls.modify(
+            &poller,
+            polling::Event::all(id1 as usize),
+            polling::PollMode::Level,
+        );
+    }
+
+    let mut events = polling::Events::new();
+    poller
+        .wait(&mut events, Some(Duration::from_millis(200)))
+        .expect("poll before gnutls-deinit");
+    assert!(
+        events.iter().any(|ev| ev.key == id1 as usize),
+        "registered TLS socket must report writable before gnutls-deinit"
+    );
+
+    let deinit_ret = eval
+        .eval_str("(gnutls-deinit b5-tls-p1)")
+        .expect("gnutls-deinit");
+    assert!(deinit_ret.is_truthy());
+
+    // `gnutls-deinit` unregisters the old TLS `Event::all` registration via
+    // `PollRegistration::into_inner`, unwraps the TCP socket into
+    // `PollRegistration<NetworkSocket>`, and re-registers read-only interest
+    // (`Event::readable`).  The old writable interest must be gone immediately
+    // (though `readable` may fire because `TlsPeer` sends data/EOF), and
+    // `delete-process` must unregister the restored socket before drop even
+    // while `keep_open1` holds the underlying file description open.
+    {
+        let proc = eval.processes().get(id1).expect("proc1 still open");
+        assert!(proc.live_io().tls_stream().is_none());
+        assert!(proc.live_io().network_socket().is_some());
+    }
+    events.clear();
+    poller
+        .wait(&mut events, Some(Duration::ZERO))
+        .expect("poll after gnutls-deinit");
+    assert!(
+        events
+            .iter()
+            .all(|ev| ev.key != id1 as usize || !ev.writable),
+        "stale writable epoll event remained after gnutls-deinit: old TLS PollRegistration was not unregistered"
+    );
+
+    eval.eval_str("(delete-process b5-tls-p1)")
+        .expect("delete-process after gnutls-deinit");
+    events.clear();
+    poller
+        .wait(&mut events, Some(Duration::ZERO))
+        .expect("poll after delete-process");
+    assert!(
+        events.iter().all(|ev| ev.key != id1 as usize),
+        "stale epoll event remained after delete-process on unwrapped socket: socket was not unregistered before drop"
+    );
+    drop(keep_open1);
+
+    // --- Part 2: gnutls-boot failure unregisters plain TCP socket before drop ---
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let id2 = eval.processes_mut().create_process_with_kind(
+        "b5-tls-boot-fail".into(),
+        Value::NIL,
+        "network".into(),
+        vec![],
+        ProcessKindWithoutDevice::Network,
+        crate::emacs_core::process::ProcessCodingSystems::gnu_make_process_initial(),
+    );
+    let client2 = TcpStream::connect(addr).expect("connect loopback 2");
+    let _server2 = listener.accept().expect("accept loopback 2");
+    let keep_open2 = client2.try_clone().expect("dup client2");
+    {
+        let proc = eval.processes_mut().get_mut(id2).expect("proc2");
+        proc.live_io_mut()
+            .set_network_socket(Some(NetworkSocket::TcpStream(client2)));
+    }
+    eval.processes()
+        .register_socket_writable_fd(id2)
+        .expect("register plain tcp socket writable");
+
+    events.clear();
+    poller
+        .wait(&mut events, Some(Duration::from_millis(200)))
+        .expect("poll before failed gnutls-boot");
+    assert!(
+        events.iter().any(|ev| ev.key == id2 as usize),
+        "registered plain TCP socket must report writable before failed gnutls-boot"
+    );
+
+    eval.obarray_mut()
+        .set_symbol_value("b5-tls-p2", Value::make_process(id2));
+    assert!(
+        eval.eval_str(
+            r#"(gnutls-boot b5-tls-p2 'gnutls-x509pki '(:hostname "bad host with spaces"))"#
+        )
+        .is_err(),
+        "invalid hostname must fail gnutls-boot"
+    );
+
+    events.clear();
+    poller
+        .wait(&mut events, Some(Duration::ZERO))
+        .expect("poll after failed gnutls-boot");
+    assert!(
+        events.iter().all(|ev| ev.key != id2 as usize),
+        "stale epoll event remained after failed gnutls-boot: socket was not unregistered before drop"
+    );
+    drop(keep_open2);
+}
+
+/// Condvar-backed phase gate shared between a test thread and its loopback
+/// peer thread. Owned by [`TestServerHandle`] so panic unwinding ALWAYS wakes
+/// both phase waits and teardown waits before `join()` regardless of local
+/// variable drop order (preventing AB-BA channel-sender/join deadlocks).
+#[cfg(unix)]
+struct GateState {
+    stage: usize,
+    done: bool,
+    cancelled: bool,
+}
+
+#[cfg(unix)]
+#[derive(Clone)]
+struct ServerGate {
+    inner: std::sync::Arc<(std::sync::Mutex<GateState>, std::sync::Condvar)>,
+}
+
+#[cfg(unix)]
+impl ServerGate {
+    fn new() -> Self {
+        Self {
+            inner: std::sync::Arc::new((
+                std::sync::Mutex::new(GateState {
+                    stage: 0,
+                    done: false,
+                    cancelled: false,
+                }),
+                std::sync::Condvar::new(),
+            )),
+        }
+    }
+
+    fn advance_to(&self, stage: usize) {
+        let (lock, cvar) = &*self.inner;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if stage > state.stage {
+            state.stage = stage;
+        }
+        cvar.notify_all();
+    }
+
+    fn is_stopped(&self) -> bool {
+        let (lock, _) = &*self.inner;
+        let state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        state.done || state.cancelled
+    }
+
+    /// Block until `stage` is reached. Returns `false` if the handle finished
+    /// or cancelled before `stage` was reached.
+    fn wait_for(&self, stage: usize) -> bool {
+        let (lock, cvar) = &*self.inner;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = cvar
+            .wait_while(guard, |s| !s.cancelled && !s.done && s.stage < stage)
+            .unwrap_or_else(|e| e.into_inner());
+        !guard.cancelled && !guard.done && guard.stage >= stage
+    }
+
+    /// Block until `finish()` or panic-`Drop` signals teardown.
+    fn wait_done(&self) {
+        let (lock, cvar) = &*self.inner;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = cvar
+            .wait_while(guard, |s| !s.cancelled && !s.done)
+            .unwrap_or_else(|e| e.into_inner());
+        drop(guard);
+    }
+
+    fn signal_done(&self) {
+        let (lock, cvar) = &*self.inner;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        state.done = true;
+        cvar.notify_all();
+    }
+
+    fn cancel(&self) {
+        let (lock, cvar) = &*self.inner;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        state.cancelled = true;
+        cvar.notify_all();
+    }
+}
+
+/// Panic-safe handle for a loopback TLS test server thread.
+///
+/// - Normal path (`finish()`): signals `done`, joins the server thread, then
+///   drops `listener_guard`. Subsequent `Drop` sees `handle.is_none()` and
+///   performs zero syscalls (never pokes an already-released port).
+/// - Panic/early-return path (`Drop` while `handle.is_some()`): cancels the
+///   owned [`ServerGate`] (waking any parked `wait_for`/`wait_done` before
+///   joining), pokes our still-bound `listener_guard` on `127.0.0.1:self.port`
+///   to unblock any pending `accept()` without risking port-recycling races,
+///   joins the server thread, and only then releases `listener_guard`.
+#[cfg(unix)]
+struct TestServerHandle {
+    port: u16,
+    gate: ServerGate,
+    listener_guard: Option<TcpListener>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl TestServerHandle {
+    fn spawn<F>(listener: TcpListener, f: F) -> Self
+    where
+        F: FnOnce(TcpListener, ServerGate) + Send + 'static,
+    {
+        let port = listener.local_addr().expect("listener local addr").port();
+        let listener_guard = listener.try_clone().expect("clone listener guard");
+        let gate = ServerGate::new();
+        let gate_for_thread = gate.clone();
+        let handle = std::thread::spawn(move || f(listener, gate_for_thread));
+        Self {
+            port,
+            gate,
+            listener_guard: Some(listener_guard),
+            handle: Some(handle),
+        }
+    }
+
+    fn advance_to(&self, stage: usize) {
+        self.gate.advance_to(stage);
+    }
+
+    fn wait_for(&self, stage: usize) -> bool {
+        self.gate.wait_for(stage)
+    }
+
+    fn finish(mut self) {
+        self.gate.signal_done();
+        if let Some(handle) = self.handle.take() {
+            handle.join().expect("server thread finished cleanly");
+        }
+        drop(self.listener_guard.take());
+    }
+}
+
+#[cfg(unix)]
+impl Drop for TestServerHandle {
+    fn drop(&mut self) {
+        let Some(handle) = self.handle.take() else {
+            drop(self.listener_guard.take());
+            return;
+        };
+        // Panic/early-return path only: cancel all gate waits first, then wake
+        // any blocked `listener.accept()` while `self.listener_guard` still
+        // keeps `self.port` exclusively bound to this test.
+        self.gate.cancel();
+        let _ = std::net::TcpStream::connect(("127.0.0.1", self.port));
+        let _ = handle.join();
+        drop(self.listener_guard.take());
+    }
+}
+
+#[cfg(unix)]
+fn drive_rustls_server_handshake(
+    server: &mut rustls::ServerConnection,
+    stream: &mut std::net::TcpStream,
+) {
+    use std::io::Write;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .expect("set read timeout");
+    stream
+        .set_write_timeout(Some(Duration::from_secs(30)))
+        .expect("set write timeout");
+    while server.is_handshaking() {
+        while server.wants_write() {
+            server.write_tls(stream).expect("write server tls");
+        }
+        stream.flush().expect("flush server tls");
+        if server.wants_read() {
+            let n = server.read_tls(stream).expect("read client tls");
+            assert!(n > 0, "unexpected EOF during server handshake");
+            server.process_new_packets().expect("process tls packets");
+        }
+    }
+    while server.wants_write() {
+        server.write_tls(stream).expect("flush final server tls");
+    }
+    stream.flush().expect("flush server stream");
+}
+
+#[cfg(unix)]
+fn read_tls_line(
+    server: &mut rustls::ServerConnection,
+    stream: &mut std::net::TcpStream,
+    eof_context: &str,
+) -> Vec<u8> {
+    use std::io::Read;
+    let mut line = Vec::new();
+    let mut tmp = [0u8; 256];
+    loop {
+        // Always drain already-decrypted plaintext BEFORE calling `read_tls()`:
+        // during TLS 1.3 handshake (`drive_rustls_server_handshake`), a coalesced
+        // TCP segment can deliver the client's `Finished` and first application
+        // data record together, leaving the payload buffered in `server.reader()`.
+        loop {
+            match server.reader().read(&mut tmp) {
+                Ok(0) => break,
+                Ok(k) => line.extend_from_slice(&tmp[..k]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("tls reader error ({eof_context}): {e}"),
+            }
+        }
+        if line.ends_with(b"\n") {
+            return line;
+        }
+        let n = server
+            .read_tls(stream)
+            .unwrap_or_else(|e| panic!("read_tls failed ({eof_context}): {e}"));
+        assert!(n > 0, "{eof_context}");
+        server
+            .process_new_packets()
+            .unwrap_or_else(|e| panic!("process_new_packets failed ({eof_context}): {e}"));
+    }
+}
+
+#[cfg(unix)]
+fn build_loopback_rustls_server_config() -> std::sync::Arc<rustls::ServerConfig> {
+    use crate::emacs_core::moved_system::tls_tests_runtime_test_rs::loopback;
+    use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+    let resources = loopback::resources();
+    let cert = CertificateDer::from_pem_file(resources.join("server.pem")).expect("server.pem");
+    let key =
+        PrivateKeyDer::from_pem_file(resources.join("server-key.pem")).expect("server-key.pem");
+    let mut cfg = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .expect("server config");
+    cfg.send_tls13_tickets = 0;
+    std::sync::Arc::new(cfg)
+}
+
+/// Regression (#14597 / #14600): `gnutls-deinit` must unwrap the underlying
+/// `TcpStream` back into a live, poller-registered `PollRegistration<NetworkSocket>`
+/// so plaintext `process-send-string` and `accept-process-output` both work,
+/// a second `gnutls-deinit` returns `nil` without disturbing the socket, and
+/// `delete-process` unregisters the unwrapped socket from epoll before closing
+/// while `(gnutls-get-initstage p)` still returns `3`.
+#[cfg(unix)]
+#[test]
+fn gnutls_deinit_unwraps_and_registers_plaintext_socket_and_ignores_second_deinit() {
+    use crate::emacs_core::moved_system::tls_tests_runtime_test_rs::loopback;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    crate::test_utils::init_test_tracing();
+    let server_cfg = build_loopback_rustls_server_config();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().expect("local addr").port();
+
+    let server = TestServerHandle::spawn(listener, move |listener, gate| {
+        let (mut stream, _) = listener.accept().expect("accept client");
+        if gate.is_stopped() {
+            return;
+        }
+        let mut server = rustls::ServerConnection::new(server_cfg).expect("server conn");
+        drive_rustls_server_handshake(&mut server, &mut stream);
+
+        let ping = read_tls_line(&mut server, &mut stream, "eof waiting for encrypted PING1");
+        assert_eq!(ping, b"PING1\n");
+        server.writer().write_all(b"PONG1\n").expect("write PONG1");
+        while server.wants_write() {
+            server.write_tls(&mut stream).expect("flush PONG1");
+        }
+        stream.flush().expect("flush tcp PONG1");
+        drop(server);
+
+        let mut plain1 = Vec::new();
+        let mut tmp = [0u8; 64];
+        while !plain1.ends_with(b"\n") {
+            let n = stream.read(&mut tmp).expect("read plaintext 1");
+            assert!(n > 0, "EOF after gnutls-deinit: client closed TCP socket");
+            plain1.extend_from_slice(&tmp[..n]);
+        }
+        assert_eq!(plain1, b"PLAIN1\n");
+        stream.write_all(b"ECHO1\n").expect("write ECHO1");
+        stream.flush().expect("flush ECHO1");
+
+        let mut plain2 = Vec::new();
+        while !plain2.ends_with(b"\n") {
+            let n = stream.read(&mut tmp).expect("read plaintext 2");
+            assert!(n > 0, "EOF after second gnutls-deinit");
+            plain2.extend_from_slice(&tmp[..n]);
+        }
+        assert_eq!(plain2, b"PLAIN2\n");
+        stream.write_all(b"ECHO2\n").expect("write ECHO2");
+        stream.flush().expect("flush ECHO2");
+        gate.wait_done();
+    });
+
+    let mut eval = crate::test_utils::runtime_startup_context();
+    let poller = eval.processes().wait_backend.poller_arc().expect("poller");
+    let ca_pem = loopback::resources().join("ca.pem");
+
+    let proc_val = eval
+        .eval_str(&format!(
+            r#"(progn
+                 (setq test-tls-b (get-buffer-create " *gnutls-deinit-ab*"))
+                 (setq test-tls-p
+                       (make-network-process :name "gnutls-deinit-ab"
+                                             :host "127.0.0.1"
+                                             :service {port}
+                                             :buffer test-tls-b
+                                             :noquery t)))"#
+        ))
+        .expect("make-network-process");
+    let id = proc_val.as_process_id().expect("process id");
+    let keep_open = {
+        let proc = eval.processes().get(id).expect("proc");
+        let sock = proc.live_io().network_socket().expect("tcp socket");
+        match &**sock {
+            NetworkSocket::TcpStream(tcp) => tcp.try_clone().expect("dup client socket"),
+            _ => panic!("expected TcpStream"),
+        }
+    };
+
+    let boot_res = eval
+        .eval_str(&format!(
+            r#"(let ((b (gnutls-boot test-tls-p 'gnutls-x509pki '(:hostname "localhost" :trustfiles ("{}") :complete-negotiation t))))
+                 (process-send-string test-tls-p "PING1\n")
+                 (let ((deadline (+ (float-time) 15.0)))
+                   (while (and (< (float-time) deadline)
+                               (with-current-buffer test-tls-b
+                                 (not (string-match-p "PONG1\n" (buffer-string)))))
+                     (accept-process-output test-tls-p 0.1)))
+                 (set-buffer test-tls-b)
+                 (let ((pong (prog1 (buffer-string) (erase-buffer))))
+                   (list b (gnutls-get-initstage test-tls-p) pong)))"#,
+            ca_pem.display()
+        ))
+        .expect("boot + ping1");
+    assert_eq!(
+        crate::emacs_core::print::print_value(&boot_res),
+        "(t 9 \"PONG1\n\")"
+    );
+
+    let d1 = eval
+        .eval_str(r#"(list (gnutls-deinit test-tls-p) (gnutls-get-initstage test-tls-p) (process-status test-tls-p))"#)
+        .expect("first gnutls-deinit");
+    assert_eq!(crate::emacs_core::print::print_value(&d1), "(t 3 open)");
+
+    {
+        let proc = eval.processes().get(id).expect("proc after deinit");
+        assert!(proc.live_io().tls_stream().is_none());
+        assert!(proc.live_io().network_socket().is_some());
+    }
+
+    eval.eval_str(r#"(process-send-string test-tls-p "PLAIN1\n")"#)
+        .expect("send PLAIN1");
+    let mut events = polling::Events::new();
+    poller
+        .wait(&mut events, Some(Duration::from_secs(15)))
+        .expect("poll unwrapped plaintext socket for ECHO1");
+    assert!(
+        events.iter().any(|ev| ev.key == id as usize && ev.readable),
+        "unwrapped plaintext socket must be registered on poller after gnutls-deinit"
+    );
+
+    let r1 = eval
+        .eval_str(
+            r#"(progn
+                 (let ((deadline (+ (float-time) 15.0)))
+                   (while (and (< (float-time) deadline)
+                               (with-current-buffer test-tls-b
+                                 (not (string-match-p "ECHO1\n" (buffer-string)))))
+                     (accept-process-output test-tls-p 0.1)))
+                 (set-buffer test-tls-b)
+                 (prog1 (buffer-string) (erase-buffer)))"#,
+        )
+        .expect("read ECHO1");
+    assert_eq!(crate::emacs_core::print::print_value(&r1), "\"ECHO1\n\"");
+
+    let d2 = eval
+        .eval_str(
+            r#"(let ((res (gnutls-deinit test-tls-p)))
+                 (process-send-string test-tls-p "PLAIN2\n")
+                 (let ((deadline (+ (float-time) 15.0)))
+                   (while (and (< (float-time) deadline)
+                               (with-current-buffer test-tls-b
+                                 (not (string-match-p "ECHO2\n" (buffer-string)))))
+                     (accept-process-output test-tls-p 0.1)))
+                 (set-buffer test-tls-b)
+                 (list res (gnutls-get-initstage test-tls-p) (process-status test-tls-p)
+                       (buffer-string)))"#,
+        )
+        .expect("second gnutls-deinit + PLAIN2");
+    assert_eq!(
+        crate::emacs_core::print::print_value(&d2),
+        "(nil 3 open \"ECHO2\n\")"
+    );
+
+    eval.eval_str("(delete-process test-tls-p)")
+        .expect("delete-process");
+    let st_after_delete = eval
+        .eval_str("(gnutls-get-initstage test-tls-p)")
+        .expect("gnutls-get-initstage after delete-process");
+    assert_eq!(crate::emacs_core::print::print_value(&st_after_delete), "3");
+    events.clear();
+    poller
+        .wait(&mut events, Some(Duration::ZERO))
+        .expect("poll after delete-process");
+    assert!(
+        events.iter().all(|ev| ev.key != id as usize),
+        "stale poller event remained after delete-process on unwrapped socket"
+    );
+    drop(keep_open);
+    server.finish();
+}
+
+/// Regression (#14600 condition 3, GNU `src/gnutls.c:2083`): after
+/// `gnutls-deinit` (or directly on an already-`Ready` TLS process), calling
+/// `gnutls-boot` again allocates fresh TLS credentials on the same TCP socket
+/// and completes a new encrypted session.
+#[cfg(unix)]
+#[test]
+fn gnutls_deinit_clears_boot_state_and_allows_fresh_reboot() {
+    use crate::emacs_core::moved_system::tls_tests_runtime_test_rs::loopback;
+    use std::io::Write;
+    use std::net::TcpListener;
+
+    crate::test_utils::init_test_tracing();
+    let server_cfg = build_loopback_rustls_server_config();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().expect("local addr").port();
+
+    let server = TestServerHandle::spawn(listener, move |listener, gate| {
+        let (mut stream, _) = listener.accept().expect("accept client");
+        if gate.is_stopped() {
+            return;
+        }
+        for (expected, reply) in [
+            (b"PING1\n", b"PONG1\n"),
+            (b"PING2\n", b"PONG2\n"),
+            (b"PING3\n", b"PONG3\n"),
+        ] {
+            let mut server =
+                rustls::ServerConnection::new(std::sync::Arc::clone(&server_cfg)).expect("server");
+            drive_rustls_server_handshake(&mut server, &mut stream);
+            let got = read_tls_line(&mut server, &mut stream, "eof during tls session");
+            assert_eq!(got, expected);
+            server.writer().write_all(reply).expect("write reply");
+            while server.wants_write() {
+                server.write_tls(&mut stream).expect("flush reply");
+            }
+            stream.flush().expect("flush tcp");
+        }
+        gate.wait_done();
+    });
+
+    let ca_pem = loopback::resources().join("ca.pem");
+    let result = eval_one(&format!(
+        r#"
+(let* ((buf (generate-new-buffer " *gnutls-reboot*"))
+       (p (make-network-process :name "reb" :host "127.0.0.1" :service {port} :buffer buf :noquery t :sentinel #'ignore))
+       (wait-for (lambda (needle)
+                   (let ((deadline (+ (float-time) 15.0)))
+                     (while (and (< (float-time) deadline)
+                                 (with-current-buffer buf
+                                   (not (string-match-p needle (buffer-string)))))
+                       (accept-process-output p 0.1))))))
+  (unwind-protect
+      (let* ((b1 (gnutls-boot p 'gnutls-x509pki '(:hostname "localhost" :trustfiles ("{ca}") :complete-negotiation t)))
+             (_ (process-send-string p "PING1\n"))
+             (_ (funcall wait-for "PONG1\n"))
+             (r1 (with-current-buffer buf (prog1 (buffer-string) (erase-buffer))))
+             (d1 (gnutls-deinit p))
+             ;; Re-boot after explicit gnutls-deinit
+             (b2 (gnutls-boot p 'gnutls-x509pki '(:hostname "localhost" :trustfiles ("{ca}") :complete-negotiation t)))
+             (_ (process-send-string p "PING2\n"))
+             (_ (funcall wait-for "PONG2\n"))
+             (r2 (with-current-buffer buf (prog1 (buffer-string) (erase-buffer))))
+             ;; Direct re-boot on an already-Ready TLS process (GNU gnutls.c:2083)
+             (b3 (gnutls-boot p 'gnutls-x509pki '(:hostname "localhost" :trustfiles ("{ca}") :complete-negotiation t)))
+             (_ (process-send-string p "PING3\n"))
+             (_ (funcall wait-for "PONG3\n"))
+             (r3 (with-current-buffer buf (buffer-string))))
+        (list b1 r1 d1 b2 r2 b3 (gnutls-get-initstage p) r3))
+    (ignore-errors (delete-process p))
+    (kill-buffer buf)))
+"#,
+        port = port,
+        ca = ca_pem.display()
+    ));
+    server.finish();
+    assert_eq!(result, "OK (t \"PONG1\n\" t t \"PONG2\n\" t 9 \"PONG3\n\")");
+}
+
+/// Regression (#14696 MEDIUM-1): `gnutls-deinit` must NEVER flush queued
+/// TLS-pending writes in plaintext over the unwrapped TCP socket.
+#[cfg(unix)]
+#[test]
+fn gnutls_deinit_does_not_flush_pending_tls_write_queue_in_plaintext() {
+    use crate::emacs_core::moved_system::tls_tests_runtime_test_rs::loopback;
+    use std::io::Read;
+    use std::net::TcpListener;
+
+    crate::test_utils::init_test_tracing();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind silent peer");
+    let port = listener.local_addr().expect("local addr").port();
+
+    let server_handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept client");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .expect("read timeout");
+        let mut received = Vec::new();
+        let mut tmp = [0u8; 512];
+        loop {
+            match stream.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => received.extend_from_slice(&tmp[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("read from client: {e}"),
+            }
+        }
+        assert!(
+            !received
+                .windows(b"SECRET-NEVER-PLAINTEXT".len())
+                .any(|w| w == b"SECRET-NEVER-PLAINTEXT"),
+            "gnutls-deinit leaked queued TLS-pending data in plaintext!"
+        );
+    });
+
+    let ca_pem = loopback::resources().join("ca.pem");
+    let result = eval_one(&format!(
+        r#"
+(require 'timer)
+(let* ((p (make-network-process :name "secret-p" :host "127.0.0.1" :service {port} :noquery t :sentinel #'ignore))
+       (timer (run-with-timer 0.03 nil
+                (lambda ()
+                  (process-send-string p "SECRET-NEVER-PLAINTEXT\n")
+                  (gnutls-deinit p)))))
+  (unwind-protect
+      (condition-case nil
+          (progn
+            (gnutls-boot p 'gnutls-x509pki '(:hostname "localhost" :trustfiles ("{ca}") :complete-negotiation t))
+            'unexpected-ok)
+        (error 'aborted))
+    (cancel-timer timer)
+    (ignore-errors (delete-process p))))
+"#,
+        port = port,
+        ca = ca_pem.display()
+    ));
+    server_handle.join().expect("server thread finished");
+    assert_eq!(result, "OK aborted");
+}
+
+/// Regression (CASE C): `gnutls-deinit` during an incomplete non-blocking
+/// handshake (`stage == 8`, `TlsHandshakeOwner::NonBlockingAsync`) unwraps
+/// the TCP socket to plaintext, lowers stage 8 -> 3, and allows plaintext I/O.
+#[cfg(unix)]
+#[test]
+fn gnutls_deinit_during_incomplete_handshake_restores_plaintext_socket() {
+    use crate::emacs_core::moved_system::tls_tests_runtime_test_rs::loopback;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    crate::test_utils::init_test_tracing();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind silent peer");
+    let port = listener.local_addr().expect("local addr").port();
+
+    let server = TestServerHandle::spawn(listener, move |listener, gate| {
+        let (mut stream, _) = listener.accept().expect("accept client");
+        if gate.is_stopped() {
+            return;
+        }
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .expect("read timeout");
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 512];
+        while !buf.windows(b"PLAIN\n".len()).any(|w| w == b"PLAIN\n") {
+            let n = stream.read(&mut chunk).expect("read from client");
+            assert!(n > 0, "client closed before sending plaintext");
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        stream
+            .write_all(b"PLAIN_OK\n")
+            .expect("write plaintext reply");
+        stream.flush().expect("flush plaintext reply");
+        gate.wait_done();
+    });
+
+    let ca_pem = loopback::resources().join("ca.pem");
+    let result = eval_one(&format!(
+        r#"
+(let* ((buf (generate-new-buffer "*tls-case-c*"))
+       (p (make-network-process :name "case-c" :buffer buf :host "127.0.0.1" :service {port} :nowait t :noquery t :sentinel #'ignore)))
+  (unwind-protect
+      (progn
+        (while (eq (process-status p) 'connect)
+          (accept-process-output p 0.1))
+        (let* ((boot-ret (gnutls-boot p 'gnutls-x509pki '(:hostname "localhost" :trustfiles ("{ca}"))))
+               (stage-before (gnutls-get-initstage p))
+               (deinit-1 (gnutls-deinit p))
+               (stage-after (gnutls-get-initstage p))
+               (deinit-2 (gnutls-deinit p))
+               (status-after (process-status p)))
+          (process-send-string p "PLAIN\n")
+          (let ((deadline (+ (float-time) 15.0)))
+            (while (and (< (float-time) deadline)
+                        (with-current-buffer buf
+                          (not (string-match-p "PLAIN_OK" (buffer-string)))))
+              (accept-process-output p 0.1)))
+          (list boot-ret stage-before deinit-1 stage-after deinit-2 status-after
+                (with-current-buffer buf (buffer-string)))))
+    (ignore-errors (delete-process p))
+    (ignore-errors (kill-buffer buf))))
+"#,
+        port = port,
+        ca = ca_pem.display()
+    ));
+    server.finish();
+    assert_eq!(result, "OK (gnutls-e-again 8 t 3 nil open \"PLAIN_OK\n\")");
+}
+
+/// Regression (CASE E + MEDIUM-1): non-blocking `gnutls-boot` advances to stage
+/// 9 inside `accept-process-output` and `process-send-string`, runs the GNU
+/// `"open\n"` sentinel, and delivers encrypted application data.
+#[cfg(unix)]
+#[test]
+fn gnutls_boot_nonblocking_advances_in_accept_process_output_and_delivers_data() {
+    use crate::emacs_core::moved_system::tls_tests_runtime_test_rs::loopback;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    crate::test_utils::init_test_tracing();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind gated TLS peer");
+    let port = listener.local_addr().expect("local addr").port();
+
+    let server_cfg = build_loopback_rustls_server_config();
+    let server = TestServerHandle::spawn(listener, move |listener, gate| {
+        let mut keep_alive = Vec::new();
+        for (stage, expected, reply) in [
+            (1usize, b"PING\n".as_slice(), b"PONG\n".as_slice()),
+            (2usize, b"EARLY\n".as_slice(), b"EARLY_OK\n".as_slice()),
+        ] {
+            let (mut stream, _) = listener.accept().expect("accept client");
+            // Stay silent until client finishes initial non-blocking gnutls-boot.
+            if !gate.wait_for(stage) {
+                return;
+            }
+            let mut conn = rustls::ServerConnection::new(std::sync::Arc::clone(&server_cfg))
+                .expect("server conn");
+            drive_rustls_server_handshake(&mut conn, &mut stream);
+            let mut tls = rustls::StreamOwned::new(conn, stream);
+            let mut got = Vec::new();
+            let mut buf = [0u8; 64];
+            while !got.ends_with(b"\n") {
+                let n = tls.read(&mut buf).expect("read encrypted payload");
+                assert!(n > 0, "unexpected EOF reading encrypted payload");
+                got.extend_from_slice(&buf[..n]);
+            }
+            assert_eq!(got.as_slice(), expected);
+            tls.write_all(reply).expect("write encrypted reply");
+            tls.flush().expect("flush encrypted reply");
+            keep_alive.push(tls);
+        }
+        gate.wait_done();
+        drop(keep_alive);
+    });
+
+    let ca_pem = loopback::resources().join("ca.pem");
+    let mut ev = crate::test_utils::runtime_startup_context();
+
+    // Connection 1: initial gnutls-boot must return gnutls-e-again while peer is gated.
+    let boot1 = ev
+        .eval_str(&format!(
+            r#"
+(progn
+  (setq test-e-events1 nil
+        test-e-buf1 (generate-new-buffer "*tls-case-e1*")
+        test-e-p1 (make-network-process
+                   :name "case-e1" :buffer test-e-buf1 :host "127.0.0.1" :service {port} :nowait t :noquery t
+                   :sentinel (lambda (_proc ev) (push ev test-e-events1))))
+  (while (eq (process-status test-e-p1) 'connect)
+    (accept-process-output test-e-p1 0.1))
+  (setq test-e-events1 nil)
+  (gnutls-boot test-e-p1 'gnutls-x509pki '(:hostname "localhost" :trustfiles ("{ca}"))))
+"#,
+            port = port,
+            ca = ca_pem.display()
+        ))
+        .expect("start non-blocking boot1");
+    assert_eq!(boot1, Value::symbol("gnutls-e-again"));
+
+    server.advance_to(1);
+
+    let res1 = ev
+        .eval_str(
+            r#"
+(progn
+  (let ((deadline (+ (float-time) 15.0)))
+    (while (and (< (float-time) deadline) (< (gnutls-get-initstage test-e-p1) 9))
+      (accept-process-output test-e-p1 0.1)))
+  (process-send-string test-e-p1 "PING\n")
+  (let ((deadline (+ (float-time) 15.0)))
+    (while (and (< (float-time) deadline)
+                (with-current-buffer test-e-buf1 (not (string-match-p "PONG\n" (buffer-string)))))
+      (accept-process-output test-e-p1 0.1)))
+  (list (gnutls-get-initstage test-e-p1) (nreverse test-e-events1)
+        (with-current-buffer test-e-buf1 (buffer-string))))
+"#,
+        )
+        .expect("complete boot1 + PING/PONG");
+    assert_eq!(
+        crate::emacs_core::print::print_value(&res1),
+        "(9 (\"open\n\") \"PONG\n\")"
+    );
+
+    // Connection 2: initial gnutls-boot returns gnutls-e-again while peer is gated,
+    // then `process-send-string` waits for async TLS negotiation, fires `"open\n"`,
+    // and transmits `"EARLY\n"`.
+    let boot2 = ev
+        .eval_str(&format!(
+            r#"
+(progn
+  (setq test-e-events2 nil
+        test-e-buf2 (generate-new-buffer "*tls-case-e2*")
+        test-e-p2 (make-network-process
+                   :name "case-e2" :buffer test-e-buf2 :host "127.0.0.1" :service {port} :nowait t :noquery t
+                   :sentinel (lambda (_proc ev) (push ev test-e-events2))))
+  (while (eq (process-status test-e-p2) 'connect)
+    (accept-process-output test-e-p2 0.1))
+  (setq test-e-events2 nil)
+  (gnutls-boot test-e-p2 'gnutls-x509pki '(:hostname "localhost" :trustfiles ("{ca}"))))
+"#,
+            port = port,
+            ca = ca_pem.display()
+        ))
+        .expect("start non-blocking boot2");
+    assert_eq!(boot2, Value::symbol("gnutls-e-again"));
+
+    server.advance_to(2);
+
+    let res2 = ev
+        .eval_str(
+            r#"
+(progn
+  (process-send-string test-e-p2 "EARLY\n")
+  (let ((deadline (+ (float-time) 15.0)))
+    (while (and (< (float-time) deadline)
+                (with-current-buffer test-e-buf2 (not (string-match-p "EARLY_OK\n" (buffer-string)))))
+      (accept-process-output test-e-p2 0.1)))
+  (list (gnutls-get-initstage test-e-p2) (nreverse test-e-events2)
+        (with-current-buffer test-e-buf2 (buffer-string))))
+"#,
+        )
+        .expect("complete boot2 + EARLY/EARLY_OK");
+    assert_eq!(
+        crate::emacs_core::print::print_value(&res2),
+        "(9 (\"open\n\") \"EARLY_OK\n\")"
+    );
+
+    let _ = ev.eval_str(
+        "(progn (ignore-errors (delete-process test-e-p1))
+                (ignore-errors (delete-process test-e-p2))
+                (ignore-errors (kill-buffer test-e-buf1))
+                (ignore-errors (kill-buffer test-e-buf2)))",
+    );
+    server.finish();
+}
+
+/// Regression (CASE F): calling `gnutls-boot` directly on a process still in
+/// non-blocking stage 8 (`TlsHandshakeOwner::NonBlockingAsync`) implicitly
+/// deinits the previous session and completes a fresh handshake.
+#[cfg(unix)]
+#[test]
+fn gnutls_boot_direct_reboot_from_nonblocking_stage_8() {
+    use crate::emacs_core::moved_system::tls_tests_runtime_test_rs::loopback;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    crate::test_utils::init_test_tracing();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind reboot peer");
+    let port = listener.local_addr().expect("local addr").port();
+
+    let server = TestServerHandle::spawn(listener, move |listener, gate| {
+        let (mut stream, _) = listener.accept().expect("accept client");
+        if !gate.wait_for(1) {
+            return;
+        }
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .expect("read timeout");
+        // Drain the complete abandoned TLS ClientHello record (5-byte header +
+        // exact record payload length) before signaling the client to reboot.
+        let mut header = [0u8; 5];
+        stream
+            .read_exact(&mut header)
+            .expect("read abandoned ClientHello TLS record header");
+        let record_len = u16::from_be_bytes([header[3], header[4]]) as usize;
+        let mut discard = vec![0u8; record_len];
+        stream
+            .read_exact(&mut discard)
+            .expect("read abandoned ClientHello TLS record payload");
+        gate.advance_to(2);
+        let server_cfg = build_loopback_rustls_server_config();
+        let mut conn = rustls::ServerConnection::new(server_cfg).expect("server conn");
+        drive_rustls_server_handshake(&mut conn, &mut stream);
+        let mut tls = rustls::StreamOwned::new(conn, stream);
+        let mut got = Vec::new();
+        let mut buf = [0u8; 64];
+        while !got.ends_with(b"\n") {
+            let n = tls.read(&mut buf).expect("read reboot payload");
+            assert!(n > 0, "unexpected EOF reading reboot payload");
+            got.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(got.as_slice(), b"REBOOT\n");
+        tls.write_all(b"REBOOT_OK\n").expect("write reboot reply");
+        tls.flush().expect("flush reboot reply");
+        gate.wait_done();
+    });
+
+    let ca_pem = loopback::resources().join("ca.pem");
+    let mut ev = crate::test_utils::runtime_startup_context();
+
+    let stage1 = ev
+        .eval_str(&format!(
+            r#"
+(progn
+  (setq test-f-buf (generate-new-buffer "*tls-case-f*")
+        test-f-p (make-network-process :name "case-f" :buffer test-f-buf :host "127.0.0.1" :service {port} :nowait t :noquery t :sentinel #'ignore))
+  (while (eq (process-status test-f-p) 'connect)
+    (accept-process-output test-f-p 0.1))
+  (list (gnutls-boot test-f-p 'gnutls-x509pki '(:hostname "localhost" :trustfiles ("{ca}")))
+        (gnutls-get-initstage test-f-p)))
+"#,
+            port = port,
+            ca = ca_pem.display()
+        ))
+        .expect("initial non-blocking gnutls-boot");
+    assert_eq!(
+        crate::emacs_core::print::print_value(&stage1),
+        "(gnutls-e-again 8)"
+    );
+
+    server.advance_to(1);
+    assert!(
+        server.wait_for(2),
+        "server exited before draining ClientHello 1"
+    );
+
+    let stage2 = ev
+        .eval_str(&format!(
+            r#"
+(let* ((b2 (gnutls-boot test-f-p 'gnutls-x509pki '(:hostname "localhost" :trustfiles ("{ca}") :complete-negotiation t)))
+       (s2 (gnutls-get-initstage test-f-p)))
+  (process-send-string test-f-p "REBOOT\n")
+  (let ((deadline (+ (float-time) 15.0)))
+    (while (and (< (float-time) deadline)
+                (with-current-buffer test-f-buf (not (string-match-p "REBOOT_OK\n" (buffer-string)))))
+      (accept-process-output test-f-p 0.1)))
+  (list b2 s2 (with-current-buffer test-f-buf (buffer-string))))
+"#,
+            ca = ca_pem.display()
+        ))
+        .expect("direct reboot gnutls-boot");
+    assert_eq!(
+        crate::emacs_core::print::print_value(&stage2),
+        "(t 9 \"REBOOT_OK\n\")"
+    );
+
+    let _ = ev.eval_str(
+        "(progn (ignore-errors (delete-process test-f-p)) (ignore-errors (kill-buffer test-f-buf)))",
+    );
+    server.finish();
+}
+
+/// Regression (#14790 HIGH-1): `process-send-string` and `process-send-region`
+/// on a process whose non-blocking TLS handshake fails mid-wait MUST signal
+/// `"Process <name> not running: failed with code TLS negotiation failed\n"`,
+/// never return `nil` and silently drop user data.
+#[cfg(unix)]
+#[test]
+fn gnutls_nonblocking_send_during_failing_handshake_signals_not_drops() {
+    use crate::emacs_core::moved_system::tls_tests_runtime_test_rs::loopback;
+    use std::io::Write;
+    use std::net::TcpListener;
+
+    crate::test_utils::init_test_tracing();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind failing peer");
+    let port = listener.local_addr().expect("local addr").port();
+
+    let server = TestServerHandle::spawn(listener, move |listener, gate| {
+        let mut keep_alive = Vec::new();
+        for stage in [1usize, 2usize] {
+            let (mut stream, _) = listener.accept().expect("accept client");
+            if !gate.wait_for(stage) {
+                return;
+            }
+            let _ = stream.write_all(b"NOT_TLS_GARBAGE\r\n");
+            let _ = stream.flush();
+            keep_alive.push(stream);
+        }
+        gate.wait_done();
+        drop(keep_alive);
+    });
+
+    let ca_pem = loopback::resources().join("ca.pem");
+    let mut ev = crate::test_utils::runtime_startup_context();
+
+    let b1 = ev
+        .eval_str(&format!(
+            r#"
+(progn
+  (setq test-fs-p1 (make-network-process :name "fail-send" :host "127.0.0.1" :service {port} :nowait t :noquery t :sentinel #'ignore))
+  (while (eq (process-status test-fs-p1) 'connect) (accept-process-output test-fs-p1 0.1))
+  (gnutls-boot test-fs-p1 'gnutls-x509pki '(:hostname "localhost" :trustfiles ("{ca}"))))
+"#,
+            port = port,
+            ca = ca_pem.display()
+        ))
+        .expect("boot p1");
+    assert_eq!(b1, Value::symbol("gnutls-e-again"));
+
+    server.advance_to(1);
+
+    let r1 = ev
+        .eval_str(
+            r#"
+(let ((e1 (condition-case err
+              (progn (process-send-string test-fs-p1 "hello\n") 'unexpected-nil)
+            (error err))))
+  (list e1 (process-status test-fs-p1) (process-exit-status test-fs-p1)))
+"#,
+        )
+        .expect("send on failing p1");
+    assert_eq!(
+        crate::emacs_core::print::print_value(&r1),
+        "((error \"Process fail-send not running: failed with code TLS negotiation failed\n\") failed \"TLS negotiation failed\")"
+    );
+
+    let b2 = ev
+        .eval_str(&format!(
+            r#"
+(progn
+  (setq test-fs-p2 (make-network-process :name "fail-region" :host "127.0.0.1" :service {port} :nowait t :noquery t :sentinel #'ignore))
+  (while (eq (process-status test-fs-p2) 'connect) (accept-process-output test-fs-p2 0.1))
+  (gnutls-boot test-fs-p2 'gnutls-x509pki '(:hostname "localhost" :trustfiles ("{ca}"))))
+"#,
+            port = port,
+            ca = ca_pem.display()
+        ))
+        .expect("boot p2");
+    assert_eq!(b2, Value::symbol("gnutls-e-again"));
+
+    server.advance_to(2);
+
+    let r2 = ev
+        .eval_str(
+            r#"
+(let ((e2 (with-temp-buffer
+            (insert "hello-region\n")
+            (condition-case err
+                (progn (process-send-region test-fs-p2 (point-min) (point-max)) 'unexpected-nil)
+              (error err)))))
+  (list e2 (process-status test-fs-p2) (process-exit-status test-fs-p2)))
+"#,
+        )
+        .expect("send-region on failing p2");
+    assert_eq!(
+        crate::emacs_core::print::print_value(&r2),
+        "((error \"Process fail-region not running: failed with code TLS negotiation failed\n\") failed \"TLS negotiation failed\")"
+    );
+
+    let _ = ev.eval_str(
+        "(progn (ignore-errors (delete-process test-fs-p1)) (ignore-errors (delete-process test-fs-p2)))",
+    );
+    server.finish();
+}
+
+/// Regression (#14790 HIGH-2): async TLS handshake failure in
+/// `wait_reading_process_output` deactivates the process without deleting it
+/// from `(process-list)` / `(get-process)`, lowers initstage 8 -> 3, sets
+/// status `(failed "TLS negotiation failed")` (`process-exit-status` returns
+/// `"TLS negotiation failed"`), fires NO sentinel, and leaves a subsequent
+/// `(delete-process p)` able to transition to `closed` and fire `"deleted\n"`.
+#[cfg(unix)]
+#[test]
+fn gnutls_nonblocking_handshake_failure_deactivates_without_deleting_and_preserves_state() {
+    use crate::emacs_core::moved_system::tls_tests_runtime_test_rs::loopback;
+    use std::io::Write;
+    use std::net::TcpListener;
+
+    crate::test_utils::init_test_tracing();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind failing peer");
+    let port = listener.local_addr().expect("local addr").port();
+
+    let server = TestServerHandle::spawn(listener, move |listener, gate| {
+        let (mut stream, _) = listener.accept().expect("accept client");
+        if !gate.wait_for(1) {
+            return;
+        }
+        let _ = stream.write_all(b"NOT_TLS_GARBAGE\r\n");
+        let _ = stream.flush();
+        gate.wait_done();
+    });
+
+    let ca_pem = loopback::resources().join("ca.pem");
+    let mut ev = crate::test_utils::runtime_startup_context();
+
+    let boot = ev
+        .eval_str(&format!(
+            r#"
+(progn
+  (setq test-fh-events nil
+        test-fh-p (make-network-process
+                   :name "fail-state" :host "127.0.0.1" :service {port} :nowait t :noquery t
+                   :sentinel (lambda (_proc ev) (push ev test-fh-events))))
+  (while (eq (process-status test-fh-p) 'connect) (accept-process-output test-fh-p 0.1))
+  (setq test-fh-events nil)
+  (gnutls-boot test-fh-p 'gnutls-x509pki '(:hostname "localhost" :trustfiles ("{ca}"))))
+"#,
+            port = port,
+            ca = ca_pem.display()
+        ))
+        .expect("start non-blocking boot");
+    assert_eq!(boot, Value::symbol("gnutls-e-again"));
+
+    server.advance_to(1);
+
+    let result = ev
+        .eval_str(
+            r#"
+(progn
+  (let ((deadline (+ (float-time) 15.0)))
+    (while (and (< (float-time) deadline) (eq (process-status test-fh-p) 'open))
+      (accept-process-output test-fh-p 0.1)))
+  (let ((in-list-after-fail (not (null (memq test-fh-p (process-list)))))
+        (get-proc-after-fail (eq (get-process "fail-state") test-fh-p))
+        (stage-after-fail (gnutls-get-initstage test-fh-p))
+        (status-after-fail (process-status test-fh-p))
+        (exit-after-fail (process-exit-status test-fh-p))
+        (events-after-fail (nreverse test-fh-events)))
+    (setq test-fh-events nil)
+    (delete-process test-fh-p)
+    (list in-list-after-fail
+          get-proc-after-fail
+          stage-after-fail
+          status-after-fail
+          exit-after-fail
+          events-after-fail
+          (process-status test-fh-p)
+          (nreverse test-fh-events)
+          (not (null (memq test-fh-p (process-list)))))))
+"#,
+        )
+        .expect("observe failure and delete-process");
+    assert_eq!(
+        crate::emacs_core::print::print_value(&result),
+        "(t t 3 failed \"TLS negotiation failed\" nil closed (\"deleted\n\") nil)"
+    );
+    server.finish();
+}
+
+/// Regression (#14790 HIGH-2 Flow propagation, #15048 deterministic gating):
+/// a `throw` or `quit` (non-local `Flow`) from the `"open\n"` sentinel run on
+/// async TLS `8 -> 9` completion must propagate out of `accept-process-output`
+/// instead of being swallowed. The peer thread is strictly channel-gated so
+/// `gnutls-boot` is provably `gnutls-e-again` before the sentinel is armed and
+/// the peer remains provably open until after assertions complete.
+#[cfg(unix)]
+#[test]
+fn gnutls_nonblocking_open_sentinel_propagates_throw_and_quit() {
+    use crate::emacs_core::moved_system::tls_tests_runtime_test_rs::loopback;
+    use std::net::TcpListener;
+
+    crate::test_utils::init_test_tracing();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind gated TLS peer");
+    let port = listener.local_addr().expect("local addr").port();
+
+    let server_cfg = build_loopback_rustls_server_config();
+    let server = TestServerHandle::spawn(listener, move |listener, gate| {
+        let mut keep_alive = Vec::new();
+        for stage in [1usize, 2usize] {
+            let (mut stream, _) = listener.accept().expect("accept client");
+            // Stay completely silent until client verifies gnutls-e-again and arms sentinel.
+            if !gate.wait_for(stage) {
+                return;
+            }
+            let mut conn = rustls::ServerConnection::new(std::sync::Arc::clone(&server_cfg))
+                .expect("server conn");
+            drive_rustls_server_handshake(&mut conn, &mut stream);
+            // Keep both TLS state and TCP socket open until test signals teardown.
+            keep_alive.push((conn, stream));
+        }
+        gate.wait_done();
+        drop(keep_alive);
+    });
+
+    let ca_pem = loopback::resources().join("ca.pem");
+    let mut ev = crate::test_utils::runtime_startup_context();
+
+    // 1. Non-local `throw` from the `"open\n"` sentinel propagates out of `accept-process-output`.
+    let boot_throw = ev
+        .eval_str(&format!(
+            r#"
+(progn
+  (setq test-throw-armed nil
+        test-throw-p (make-network-process
+                      :name "throw-sentinel" :host "127.0.0.1" :service {port} :nowait t :noquery t
+                      :sentinel (lambda (proc ev)
+                                  (when test-throw-armed
+                                    (throw 'tls-open-tag
+                                           (list (process-status proc) ev (gnutls-get-initstage proc)))))))
+  (while (eq (process-status test-throw-p) 'connect) (accept-process-output test-throw-p 0.1))
+  (gnutls-boot test-throw-p 'gnutls-x509pki '(:hostname "localhost" :trustfiles ("{ca}"))))
+"#,
+            port = port,
+            ca = ca_pem.display()
+        ))
+        .expect("start non-blocking boot for throw sentinel");
+    assert_eq!(boot_throw, Value::symbol("gnutls-e-again"));
+
+    ev.eval_str("(setq test-throw-armed t)")
+        .expect("arm throw sentinel");
+    server.advance_to(1);
+
+    let caught_throw = ev
+        .eval_str(
+            r#"
+(unwind-protect
+    (catch 'tls-open-tag
+      (let ((deadline (+ (float-time) 15.0)))
+        (while (< (float-time) deadline)
+          (accept-process-output test-throw-p 0.1)))
+      'not-thrown)
+  (setq test-throw-armed nil)
+  (ignore-errors (delete-process test-throw-p)))
+"#,
+        )
+        .expect("run accept-process-output for throw sentinel");
+    assert_eq!(
+        crate::emacs_core::print::print_value(&caught_throw),
+        "(open \"open\n\" 9)"
+    );
+
+    // 2. Non-local `quit` from the `"open\n"` sentinel propagates out of `accept-process-output`.
+    let boot_quit = ev
+        .eval_str(&format!(
+            r#"
+(progn
+  (setq test-quit-armed nil
+        test-quit-event nil
+        test-quit-p (make-network-process
+                     :name "quit-sentinel" :host "127.0.0.1" :service {port} :nowait t :noquery t
+                     :sentinel (lambda (proc ev)
+                                 (when test-quit-armed
+                                   (setq test-quit-event
+                                         (list (process-status proc) ev (gnutls-get-initstage proc)))
+                                   (signal 'quit nil)))))
+  (while (eq (process-status test-quit-p) 'connect) (accept-process-output test-quit-p 0.1))
+  (gnutls-boot test-quit-p 'gnutls-x509pki '(:hostname "localhost" :trustfiles ("{ca}"))))
+"#,
+            port = port,
+            ca = ca_pem.display()
+        ))
+        .expect("start non-blocking boot for quit sentinel");
+    assert_eq!(boot_quit, Value::symbol("gnutls-e-again"));
+
+    ev.eval_str("(setq test-quit-armed t)")
+        .expect("arm quit sentinel");
+    server.advance_to(2);
+
+    let quit_res = ev.eval_str(
+        r#"
+(unwind-protect
+    (progn
+      (let ((deadline (+ (float-time) 15.0)))
+        (while (< (float-time) deadline)
+          (accept-process-output test-quit-p 0.1)))
+      'not-quitted)
+  (setq test-quit-armed nil)
+  (ignore-errors (delete-process test-quit-p)))
+"#,
+    );
+    assert!(
+        matches!(
+            quit_res,
+            Err(neovm_value::error::EvalError::Shutdown(ref req)) if req.exit_code == -1
+        ),
+        "quit from async TLS open sentinel must propagate out of accept-process-output, got {quit_res:?}"
+    );
+    let quit_event = ev
+        .eval_str("test-quit-event")
+        .expect("read test-quit-event");
+    assert_eq!(
+        crate::emacs_core::print::print_value(&quit_event),
+        "(open \"open\n\" 9)"
+    );
+
+    server.finish();
+}
+
+/// Regression (#14790 HIGH-3): a pending non-blocking TLS handshake
+/// (`StillPending`) must NEVER mark the wait pass as serviced, otherwise
+/// `wait_for_command_input` busy-spins at 100% CPU without ever sleeping in
+/// `epoll_wait`.
+#[cfg(unix)]
+#[test]
+fn gnutls_nonblocking_pending_handshake_does_not_busy_spin_command_input_wait() {
+    use crate::emacs_core::moved_system::tls_tests_runtime_test_rs::loopback;
+    use std::net::TcpListener;
+
+    crate::test_utils::init_test_tracing();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind silent peer");
+    let port = listener.local_addr().expect("local addr").port();
+
+    let server = TestServerHandle::spawn(listener, move |listener, gate| {
+        let (_stream, _) = listener.accept().expect("accept client");
+        gate.wait_done();
+    });
+
+    let ca_pem = loopback::resources().join("ca.pem");
+    let mut ev = crate::emacs_core::eval_hook_installers::new_context();
+    let boot = ev
+        .eval_str(&format!(
+            r#"
+(let ((p (make-network-process :name "idle-tls" :host "127.0.0.1" :service {port} :nowait t :noquery t)))
+  (while (eq (process-status p) 'connect)
+    (accept-process-output p 0.05))
+  (setq test-idle-tls-proc p)
+  (gnutls-boot p 'gnutls-x509pki '(:hostname "localhost" :trustfiles ("{ca}"))))
+"#,
+            port = port,
+            ca = ca_pem.display()
+        ))
+        .expect("start non-blocking gnutls-boot");
+    assert_eq!(boot, Value::symbol("gnutls-e-again"));
+
+    let id = ev
+        .eval_str("test-idle-tls-proc")
+        .expect("read test-idle-tls-proc")
+        .as_process_id()
+        .expect("process id");
+    let request = ProcessOutputServiceRequest::target_only(id);
+    let service_outcome = ev
+        .poll_process_output_for_service_request(&request)
+        .expect("poll while handshake pending");
+    assert!(
+        !service_outcome.has_any_process_activity(),
+        "StillPending non-blocking TLS handshake must not mark service outcome active"
+    );
+
+    let wait_outcome = ev
+        .wait_for_command_input(Some(Instant::now() + Duration::from_millis(60)))
+        .expect("wait_for_command_input");
+    assert_eq!(
+        wait_outcome,
+        CommandInputWaitOutcome::DeadlineElapsed,
+        "command input wait must sleep until deadline instead of spinning on StillPending TLS"
+    );
+
+    // Deterministic kernel-wait proof: unbounded `wait_for_command_input(None)`
+    // must enter `WaitWitness::InputWaitEntered` rather than exiting early via
+    // `DisplayActivity` as happens when `StillPending` calls `record_serviced()`.
+    {
+        use crate::test_utils::input_wait::{InputGateOwner, WaitWitness};
+        let input_owner = InputGateOwner::install(&mut ev);
+        let (gate, publication) = input_owner.gate(vec![
+            neovm_eval::emacs_core::eval::keyboard::InputEvent::key_press(
+                neovm_eval::emacs_core::eval::keyboard::KeyEvent::char('z'),
+            ),
+        ]);
+        gate.arm(&mut ev, WaitWitness::InputWaitEntered);
+        let unbounded_outcome = ev
+            .wait_for_command_input(None)
+            .expect("unbounded wait_for_command_input");
+        assert_eq!(
+            unbounded_outcome,
+            CommandInputWaitOutcome::InputPending,
+            "unbounded wait must block until synthetic input arrives rather than exiting early on StillPending TLS"
+        );
+        assert_eq!(
+            publication
+                .finish()
+                .expect("unbounded command-input wait must enter kernel wait instead of spinning")
+                .witness,
+            WaitWitness::InputWaitEntered
+        );
+    }
+
+    let _ = ev.eval_str("(delete-process test-idle-tls-proc)");
+    server.finish();
+}
+
+/// Regression (Task #222 r4): a pending `TlsHandshakeOwner::NonBlockingAsync`
+/// handshake serviced ONLY through non-contended `WaitProcessService::Poll`
+/// (`poll_process_output_for_service_request`) must advance to stage 9
+/// (`BecameReady`) and record serviced activity.
+#[cfg(unix)]
+#[test]
+fn task222_nonblocking_tls_handshake_advances_on_noncontended_poll() {
+    use crate::emacs_core::moved_system::tls_tests_runtime_test_rs::loopback;
+    use std::net::TcpListener;
+
+    crate::test_utils::init_test_tracing();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind gated TLS peer");
+    let port = listener.local_addr().expect("local addr").port();
+    let server_cfg = build_loopback_rustls_server_config();
+
+    let server = TestServerHandle::spawn(listener, move |listener, gate| {
+        let (mut stream, _) = listener.accept().expect("accept client");
+        if !gate.wait_for(1) {
+            return;
+        }
+        let mut conn =
+            rustls::ServerConnection::new(std::sync::Arc::clone(&server_cfg)).expect("server conn");
+        drive_rustls_server_handshake(&mut conn, &mut stream);
+        gate.wait_done();
+        drop(conn);
+        drop(stream);
+    });
+
+    let ca_pem = loopback::resources().join("ca.pem");
+    let mut ev = crate::test_utils::runtime_startup_context();
+
+    let boot = ev
+        .eval_str(&format!(
+            r#"
+(progn
+  (setq test-poll-tls-proc
+        (make-network-process :name "poll-tls" :host "127.0.0.1" :service {port}
+                              :nowait t :noquery t :sentinel #'ignore))
+  (while (eq (process-status test-poll-tls-proc) 'connect)
+    (accept-process-output test-poll-tls-proc 0.05))
+  (gnutls-boot test-poll-tls-proc 'gnutls-x509pki
+               '(:hostname "localhost" :trustfiles ("{ca}"))))
+"#,
+            port = port,
+            ca = ca_pem.display()
+        ))
+        .expect("start non-blocking gnutls-boot");
+    assert_eq!(boot, Value::symbol("gnutls-e-again"));
+    assert_eq!(
+        ev.eval_str("(gnutls-get-initstage test-poll-tls-proc)")
+            .expect("initstage before poll"),
+        Value::fixnum(8)
+    );
+
+    // Release server to complete the TLS handshake, then service ONLY through
+    // non-contended `WaitProcessService::Poll` (`service_wait_request_once_outcome`
+    // -> `poll_process_output_for_service_request`).
+    server.advance_to(1);
+    let request = crate::emacs_core::wait::WaitRequest::service_once(false);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut observed_serviced = false;
+    while Instant::now() < deadline {
+        let outcome = ev
+            .service_wait_request_once_outcome(&request)
+            .expect("non-contended WaitProcessService::Poll service_wait_request_once_outcome");
+        if outcome.ran_process_callbacks() {
+            observed_serviced = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let stage_after = ev
+        .eval_str("(gnutls-get-initstage test-poll-tls-proc)")
+        .expect("initstage after poll");
+    let _ = ev.eval_str("(delete-process test-poll-tls-proc)");
+
+    assert!(
+        observed_serviced,
+        "non-contended WaitProcessService::Poll must advance NonBlockingAsync TLS handshake and record serviced activity (stage_after={stage_after:?})"
+    );
+    assert_eq!(
+        stage_after,
+        Value::fixnum(9),
+        "NonBlockingAsync TLS handshake must reach GnutlsInitStage::Ready (9) via non-contended Poll"
+    );
+    server.finish();
+}
+
+/// Regression (#14790 MEDIUM-2): initial non-blocking `gnutls-boot` against a
+/// non-TLS peer returns GNU's protocol error code `-15`
+/// (`GNUTLS_E_UNEXPECTED_PACKET`), leaves the process open at stage 8, and a
+/// subsequent `(process-send-string p ...)` without `gnutls-deinit` fails
+/// promptly with GNU's `"TLS negotiation failed"` error instead of hanging.
+#[cfg(unix)]
+#[test]
+fn gnutls_boot_nonblocking_handshake_failure_returns_protocol_error_and_send_does_not_hang() {
+    use crate::emacs_core::moved_system::tls_tests_runtime_test_rs::loopback;
+    use std::io::Write;
+    use std::net::TcpListener;
+
+    crate::test_utils::init_test_tracing();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind non-TLS peer");
+    let port = listener.local_addr().expect("local addr").port();
+
+    let server = TestServerHandle::spawn(listener, move |listener, gate| {
+        let (mut stream, _) = listener.accept().expect("accept client");
+        if gate.is_stopped() {
+            return;
+        }
+        let _ = stream.write_all(b"NOT_TLS_GARBAGE\r\n");
+        let _ = stream.flush();
+        gate.advance_to(1);
+        gate.wait_done();
+    });
+
+    let ca_pem = loopback::resources().join("ca.pem");
+    let mut ev = crate::test_utils::runtime_startup_context();
+
+    let proc_val = ev
+        .eval_str(&format!(
+            r#"
+(progn
+  (setq test-fb-p (make-network-process :name "fail-boot-send" :host "127.0.0.1" :service {port} :nowait t :noquery t :filter t :sentinel #'ignore))
+  (while (eq (process-status test-fb-p) 'connect) (accept-process-output test-fb-p 0.1))
+  test-fb-p)
+"#,
+            port = port
+        ))
+        .expect("connect non-TLS peer");
+    let id = proc_val.as_process_id().expect("process id");
+    let client_sock = {
+        let proc = ev.processes().get(id).expect("proc");
+        let sock = proc.live_io().network_socket().expect("tcp socket");
+        match &**sock {
+            NetworkSocket::TcpStream(tcp) => tcp.try_clone().expect("dup client tcp socket"),
+            _ => panic!("expected TcpStream"),
+        }
+    };
+
+    // Wait until the peer has flushed `NOT_TLS_GARBAGE\r\n` AND the kernel
+    // receive buffer holds at least the 5-byte TLS record header (without
+    // consuming bytes; `:filter t` intentionally keeps poller read interest off).
+    assert!(
+        server.wait_for(1),
+        "peer exited before writing non-TLS garbage"
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut peek_buf = [0u8; 5];
+    loop {
+        match client_sock.peek(&mut peek_buf) {
+            Ok(n) if n >= 5 => break,
+            Ok(0) => panic!("unexpected EOF peeking non-TLS garbage"),
+            Ok(_) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for 5-byte non-TLS header in client receive buffer"
+                );
+                std::thread::yield_now();
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for non-TLS garbage in client receive buffer"
+                );
+                std::thread::yield_now();
+            }
+            Err(e) => panic!("peek non-TLS garbage failed: {e}"),
+        }
+    }
+    drop(client_sock);
+
+    let result = ev
+        .eval_str(&format!(
+            r#"
+(unwind-protect
+    (let* ((ret (gnutls-boot test-fb-p 'gnutls-x509pki '(:hostname "localhost" :trustfiles ("{ca}"))))
+           (errp (gnutls-errorp ret))
+           (fatalp (gnutls-error-fatalp ret))
+           (errstr (gnutls-error-string ret))
+           (stage-after-boot (gnutls-get-initstage test-fb-p))
+           (status-after-boot (process-status test-fb-p))
+           (send-err (condition-case err
+                         (progn (process-send-string test-fb-p "hello\n") 'unexpected-ok)
+                       (error err))))
+      (list ret errp fatalp errstr stage-after-boot status-after-boot
+            send-err (process-status test-fb-p) (process-exit-status test-fb-p) (gnutls-get-initstage test-fb-p)))
+  (ignore-errors (delete-process test-fb-p)))
+"#,
+            ca = ca_pem.display()
+        ))
+        .expect("run failing gnutls-boot + send");
+    server.finish();
+    assert_eq!(
+        crate::emacs_core::print::print_value(&result),
+        "(-15 t t \"An unexpected TLS packet was received.\" 8 open (error \"Process fail-boot-send not running: failed with code TLS negotiation failed\n\") failed \"TLS negotiation failed\" 3)"
+    );
+}
+
+/// Regression (#15178): proves `TestServerHandle` unwinds promptly on a
+/// deliberate assertion panic while the server thread is parked in `accept()`,
+/// in `gate.wait_for(1)` after accepting a client, or in `gate.wait_done()`,
+/// AND proves `Drop` performs zero port pokes after a normal `finish()`.
+#[cfg(unix)]
+#[test]
+fn gnutls_test_server_handle_unwinds_cleanly_on_panic_and_never_pokes_after_finish() {
+    use std::net::{TcpListener, TcpStream};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // 1. Panic while server is parked in `listener.accept()`.
+    let exited_accept = Arc::new(AtomicBool::new(false));
+    let exited_accept_bg = Arc::clone(&exited_accept);
+    let r1 = catch_unwind(AssertUnwindSafe(move || {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind accept-panic listener");
+        let _server = TestServerHandle::spawn(listener, move |listener, gate| {
+            let _ = listener.accept();
+            if gate.is_stopped() {
+                exited_accept_bg.store(true, Ordering::SeqCst);
+            }
+        });
+        panic!("deliberate assertion failure before client connect");
+    }));
+    assert!(r1.is_err(), "deliberate panic must unwind");
+    assert!(
+        exited_accept.load(Ordering::SeqCst),
+        "server parked in accept() must observe cancel and exit cleanly on panic"
+    );
+
+    // 2. Panic while server accepted a live client AND is parked in `gate.wait_for(1)`
+    // (the exact AB-BA deadlock scenario when phase senders lived outside the handle).
+    let exited_gate = Arc::new(AtomicBool::new(false));
+    let exited_gate_bg = Arc::clone(&exited_gate);
+    let r2 = catch_unwind(AssertUnwindSafe(move || {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind gate-panic listener");
+        let port = listener.local_addr().expect("local addr").port();
+        let server = TestServerHandle::spawn(listener, move |listener, gate| {
+            let (_stream, _) = listener.accept().expect("accept client");
+            gate.advance_to(1);
+            // Park on stage 2, which the panicking client will never release.
+            let reached = gate.wait_for(2);
+            assert!(!reached, "cancelled gate wait must return false");
+            exited_gate_bg.store(true, Ordering::SeqCst);
+        });
+        let _client = TcpStream::connect(("127.0.0.1", port)).expect("connect client");
+        assert!(
+            server.wait_for(1),
+            "server must have accepted client and entered stage-2 wait"
+        );
+        panic!("deliberate assertion failure while server is parked on gate.wait_for(2)");
+    }));
+    assert!(r2.is_err(), "deliberate panic must unwind");
+    assert!(
+        exited_gate.load(Ordering::SeqCst),
+        "server parked on gate.wait_for must exit cleanly on panic without AB-BA deadlock"
+    );
+
+    // 3. Normal `finish()` path: Drop must NOT poke the released port.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind normal-finish listener");
+    let port = listener.local_addr().expect("local addr").port();
+    let server = TestServerHandle::spawn(listener, move |listener, gate| {
+        let (_stream, _) = listener.accept().expect("accept client");
+        gate.wait_done();
+    });
+    let client = TcpStream::connect(("127.0.0.1", port)).expect("connect client");
+    server.finish();
+    drop(client);
+    // Re-bind the exact same port (if not taken by another process) and verify
+    // zero stray/phantom connections were queued by `TestServerHandle::drop`.
+    if let Ok(rebound) = TcpListener::bind(("127.0.0.1", port)) {
+        rebound.set_nonblocking(true).expect("set nonblocking");
+        match rebound.accept() {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Ok(_) => panic!("phantom connection arrived on recycled port after finish()"),
+            Err(e) => panic!("unexpected accept error on rebound port: {e}"),
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn plain_pty_child_matches_gnu_signal_dispositions() {
+    crate::test_utils::init_test_tracing();
+
+    struct SigActionGuard(Vec<(libc::c_int, libc::sigaction)>);
+    impl Drop for SigActionGuard {
+        fn drop(&mut self) {
+            for (sig, old) in self.0.drain(..).rev() {
+                // SAFETY: restoring previously queried `sigaction` for `sig`.
+                unsafe {
+                    libc::sigaction(sig, &old, std::ptr::null_mut());
+                }
+            }
+        }
+    }
+
+    let reset_signals = [libc::SIGINT, libc::SIGQUIT, libc::SIGPROF];
+    let preserved_signals = [libc::SIGHUP, libc::SIGTERM, libc::SIGALRM];
+    let all_signals = [
+        libc::SIGHUP,
+        libc::SIGINT,
+        libc::SIGQUIT,
+        libc::SIGPROF,
+        libc::SIGTERM,
+        libc::SIGALRM,
+    ];
+
+    let _guard = {
+        let mut saved = Vec::with_capacity(all_signals.len());
+        // SAFETY: `libc::sigaction` is a C POD struct; zero-init clears `sa_flags`.
+        let mut ign: libc::sigaction = unsafe { std::mem::zeroed() };
+        ign.sa_sigaction = libc::SIG_IGN;
+        // SAFETY: `ign.sa_mask` is a valid writable `sigset_t`.
+        assert_eq!(unsafe { libc::sigemptyset(&mut ign.sa_mask) }, 0);
+        for sig in all_signals {
+            // SAFETY: `old` is an out-pointer initialized by `sigaction`.
+            let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
+            // SAFETY: `sig` is a valid catchable signal.
+            assert_eq!(unsafe { libc::sigaction(sig, &ign, &mut old) }, 0);
+            saved.push((sig, old));
+        }
+        SigActionGuard(saved)
+    };
+
+    let sleep_bin = find_bin("sleep");
+
+    // 1. GNU resets SIGINT, SIGQUIT, SIGPROF to SIG_DFL in plain PTY children.
+    for sig in reset_signals {
+        let result = eval_one(&format!(
+            r#"(let ((proc (make-process
+                            :name "pty-sig-reset"
+                            :buffer nil
+                            :command '("{sleep_bin}" "60")
+                            :connection-type 'pty
+                            :noquery t)))
+                 (unwind-protect
+                     (progn
+                       (signal-process proc {sig})
+                       (let ((i 0))
+                         (while (and (eq (process-status proc) 'run) (< i 40))
+                           (accept-process-output proc 0.05)
+                           (setq i (1+ i))))
+                       (list (process-status proc) (process-exit-status proc)))
+                   (if (process-live-p proc) (delete-process proc))))"#
+        ));
+        assert_eq!(
+            result,
+            format!("OK (signal {sig})"),
+            "plain PTY child must reset ignored signal {sig} to SIG_DFL (GNU src/callproc.c:1632-1642)"
+        );
+    }
+
+    // 2. GNU preserves non-default ignored signals (SIGHUP, SIGTERM, SIGALRM).
+    for sig in preserved_signals {
+        let result = eval_one(&format!(
+            r#"(let ((proc (make-process
+                            :name "pty-sig-preserve"
+                            :buffer nil
+                            :command '("{sleep_bin}" "60")
+                            :connection-type 'pty
+                            :noquery t)))
+                 (unwind-protect
+                     (progn
+                       (signal-process proc {sig})
+                       (let ((i 0))
+                         (while (and (eq (process-status proc) 'run) (< i 6))
+                           (accept-process-output proc 0.05)
+                           (setq i (1+ i))))
+                       (process-status proc))
+                   (if (process-live-p proc) (delete-process proc))))"#
+        ));
+        assert_eq!(
+            result, "OK run",
+            "plain PTY child must preserve ignored signal {sig} instead of resetting it to SIG_DFL"
+        );
+    }
+
+    // 3. Parent's own dispositions remain untouched.
+    for sig in all_signals {
+        // SAFETY: querying current disposition into zeroed C POD struct.
+        let mut cur: libc::sigaction = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::sigaction(sig, std::ptr::null(), &mut cur) },
+            0
+        );
+        assert_eq!(
+            cur.sa_sigaction,
+            libc::SIG_IGN,
+            "spawning plain PTY child mutated parent disposition for signal {sig}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn plain_pty_child_unblocks_blocked_signals_without_mutating_parent() {
+    crate::test_utils::init_test_tracing();
+
+    struct SigMaskGuard(libc::sigset_t);
+    impl Drop for SigMaskGuard {
+        fn drop(&mut self) {
+            // SAFETY: restoring previously queried thread signal mask.
+            unsafe {
+                libc::pthread_sigmask(libc::SIG_SETMASK, &self.0, std::ptr::null_mut());
+            }
+        }
+    }
+
+    let blocked = [libc::SIGINT, libc::SIGQUIT];
+    let _guard = {
+        let mut set = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+        let mut old = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+        // SAFETY: `set` and `old` are valid stack `sigset_t` buffers; `pthread_sigmask`
+        // is well-defined in multithreaded processes.
+        unsafe {
+            assert_eq!(libc::sigemptyset(set.as_mut_ptr()), 0);
+            for sig in blocked {
+                assert_eq!(libc::sigaddset(set.as_mut_ptr(), sig), 0);
+            }
+            assert_eq!(
+                libc::pthread_sigmask(libc::SIG_BLOCK, set.as_ptr(), old.as_mut_ptr()),
+                0
+            );
+            SigMaskGuard(old.assume_init())
+        }
+    };
+
+    let sleep_bin = find_bin("sleep");
+    let result = eval_one(&format!(
+        r#"(let ((proc (make-process
+                        :name "pty-sig-unblock"
+                        :buffer nil
+                        :command '("{sleep_bin}" "60")
+                        :connection-type 'pty
+                        :noquery t)))
+             (unwind-protect
+                 (progn
+                   (quit-process proc)
+                   (let ((i 0))
+                     (while (and (eq (process-status proc) 'run) (< i 40))
+                       (accept-process-output proc 0.05)
+                       (setq i (1+ i))))
+                   (list (process-status proc) (process-exit-status proc)))
+               (if (process-live-p proc) (delete-process proc))))"#
+    ));
+    assert_eq!(
+        result,
+        format!("OK (signal {})", libc::SIGQUIT),
+        "plain PTY child must clear blocked signal mask"
+    );
+
+    let mut cur = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+    // SAFETY: querying current thread signal mask into valid `sigset_t`.
+    let cur = unsafe {
+        assert_eq!(
+            libc::pthread_sigmask(libc::SIG_SETMASK, std::ptr::null(), cur.as_mut_ptr()),
+            0
+        );
+        cur.assume_init()
+    };
+    for sig in blocked {
+        // SAFETY: `cur` was initialized by `pthread_sigmask`.
+        assert_eq!(
+            unsafe { libc::sigismember(&cur, sig) },
+            1,
+            "spawning plain PTY child altered parent signal mask for signal {sig}"
+        );
+    }
 }

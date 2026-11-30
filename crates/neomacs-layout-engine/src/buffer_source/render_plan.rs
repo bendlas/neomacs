@@ -27,11 +27,15 @@ use crate::display_row::face_state::{
 use crate::display_row::geometry::{DisplayRowLimit, DisplayRowVisibilityLimit};
 use crate::display_row::metrics::DisplayRowFallbackMetrics;
 use crate::display_row::overlay_string::BufferOverlayStringTextRowRenderContext;
-use crate::display_row::walk_state::{FaceScanCheckpoint, LineNumberFieldLayout};
+use crate::display_row::walk_state::{
+    FaceScanCheckpoint, LineNumberFieldLayout, TallPointRowScrollContext,
+};
 use crate::display_status_line::{
     ChromeRowRenderServices, WindowChromeRowsRenderOutcome, WindowChromeRowsRenderRequest,
 };
-use crate::display_text_window_row_lifecycle::{TextWindowBeginRequest, TextWindowFinishState};
+use crate::display_text_window_row_lifecycle::{
+    TallPointRowScrollMode, TextWindowBeginRequest, TextWindowFinishState,
+};
 use crate::font::metrics::FontMetricsService;
 use crate::frame_face_arena::FrameFaceAttempt;
 use crate::incremental_layout::{
@@ -86,15 +90,28 @@ impl<'chrome> WindowChromeRowSource<'chrome> {
     }
 }
 
-/// The one way chrome preparation fails: Lisp run by a display source changed
-/// the window's projection. The containing attempt reports it as
-/// [`BufferSourceRenderAttemptOutcome::LogicalInputsChanged`] through `From`.
+/// Pre-chrome body-certificate failure (`freshness_before_window_chrome`).
+/// Converts into [`BufferSourceRenderAttemptOutcome::LogicalInputsChanged`] so
+/// non-chrome retries retain the shared frame-layout budget.
 #[derive(Debug)]
 struct LogicalInputsChanged;
 
 impl From<LogicalInputsChanged> for BufferSourceRenderAttemptOutcome {
     fn from(_: LogicalInputsChanged) -> Self {
         Self::LogicalInputsChanged
+    }
+}
+
+/// Window chrome evaluation invalidated the window's live source projection
+/// (`WindowChromeRowsRenderOutcome::SourceInvalidated`). Converts into
+/// [`BufferSourceRenderAttemptOutcome::ChromeSourceInvalidated`] so the frame
+/// coordinator classifies it distinctly from pre-chrome body invalidations.
+#[derive(Debug)]
+struct ChromeSourceInvalidated;
+
+impl From<ChromeSourceInvalidated> for BufferSourceRenderAttemptOutcome {
+    fn from(_: ChromeSourceInvalidated) -> Self {
+        Self::ChromeSourceInvalidated
     }
 }
 
@@ -107,12 +124,14 @@ fn render_or_retain_window_chrome(
     request: WindowChromeRowsRenderRequest<'_, '_>,
     render_services: ChromeRowRenderServices<'_, '_>,
     source: WindowChromeRowSource<'_>,
+    eval_mode: crate::display_status_line::WindowChromeEvalMode<'_>,
+    pass_records: &mut crate::pass_records::PassRecords,
 ) -> Result<
     (
         WindowChromeMetrics,
         crate::attempt_freshness::LayoutLispAdmission,
     ),
-    LogicalInputsChanged,
+    ChromeSourceInvalidated,
 > {
     let _cursor_source_pause = crate::cursor_source_dependencies::pause();
     let memo = match source {
@@ -142,12 +161,14 @@ fn render_or_retain_window_chrome(
         request,
         render_services,
         memo,
+        eval_mode,
+        pass_records,
     ) {
         WindowChromeRowsRenderOutcome::Rendered {
             metrics,
             lisp_admission,
         } => Ok((metrics, lisp_admission)),
-        WindowChromeRowsRenderOutcome::SourceInvalidated => Err(LogicalInputsChanged),
+        WindowChromeRowsRenderOutcome::SourceInvalidated => Err(ChromeSourceInvalidated),
     }
 }
 
@@ -155,13 +176,15 @@ fn freshness_before_window_chrome(
     evaluator: &neovm_core::emacs_core::Context,
     frame_id: FrameId,
     params: &WindowParams,
-) -> Result<neovm_core::window::WindowLayoutAttemptFreshness, LogicalInputsChanged> {
+    completion: &mut crate::buffer_source::render_attempt::BodyCompletionRequest<'_>,
+) -> Result<crate::buffer_source::render_attempt::CompletedBodyCertificate, LogicalInputsChanged> {
     evaluator
         .window_layout_attempt_freshness(
             frame_id,
             WindowId(params.window_id as u64),
             BufferId(params.buffer_id),
         )
+        .and_then(|attempt| completion.complete(attempt))
         .ok_or(LogicalInputsChanged)
 }
 
@@ -705,8 +728,17 @@ impl BufferSourceOutputSetup {
         state: BufferSourceRenderAttemptContext<'_, '_, FS>,
         request: WindowChromeRowsRenderRequest<'_, '_>,
         params: &WindowParams,
+        pass_records: &mut crate::pass_records::PassRecords,
     ) -> BufferSourceRenderAttemptOutcome {
-        let (mut output, font_metrics, face_resolver, mut face_ids, _) = state.into_parts();
+        let (
+            mut output,
+            font_metrics,
+            face_resolver,
+            mut face_ids,
+            _,
+            mut body_completion,
+            chrome_eval_mode,
+        ) = state.into_parts();
         if !self.remeasure_chrome
             || !self.position_publication.remeasures_chrome()
             || neovm_core::emacs_core::xdisp::mode_line_display_active(output.evaluator())
@@ -717,12 +749,14 @@ impl BufferSourceOutputSetup {
             output.evaluator(),
             self.begin_request.frame_id(),
             params,
+            &mut body_completion,
         ) {
             Ok(freshness) => freshness,
             Err(changed) => return changed.into(),
         };
+        let window_id = self.begin_request.window_id();
         let mut emitter = output.begin_text_window_output(self.begin_request);
-        let (output, evaluator) = output.into_parts();
+        let (mut output, evaluator) = output.into_parts();
         let services = ChromeRowRenderServices::new(
             font_metrics,
             face_resolver.resolver(),
@@ -731,14 +765,23 @@ impl BufferSourceOutputSetup {
                 evaluator.owned_root_retainer(),
             ),
         );
-        match render_or_retain_window_chrome(
-            output,
+        let measured = render_or_retain_window_chrome(
+            output.reborrow(),
             &mut emitter,
             evaluator,
             request,
             services,
             WindowChromeRowSource::Recompute,
-        ) {
+            chrome_eval_mode,
+            pass_records,
+        );
+        // This query needs chrome metrics, never a chrome-only presentation.
+        // Discard its scratch grid on success and source invalidation alike;
+        // closing it would publish rows without a finished window snapshot.
+        output
+            .builder()
+            .discard_unpublished_window_grid(window_id.0);
+        match measured {
             Ok((measured, chrome_lisp_admission)) => {
                 BufferSourceRenderAttemptOutcome::EmptyBodyChromeMeasured {
                     measured,
@@ -763,12 +806,7 @@ impl BufferSourceDefaultFacePlan {
         let metrics = if measurement_mode.uses_concrete_font_geometry()
             && let Some(service) = font_metrics
         {
-            let metrics = service.font_metrics(
-                &face.font_family,
-                face.font_weight,
-                face.italic,
-                face.font_size,
-            );
+            let metrics = service.font_metrics_for_selection(face.font_selection());
             DisplayRowFallbackMetrics::from_font_metrics(metrics)
         } else {
             fallback_metrics
@@ -864,8 +902,10 @@ impl BufferSourceOutputSetup {
         walk_setup: &mut BufferSourceWalkSetup,
         state: BufferSourceRenderAttemptContext<'_, '_, FS>,
         chrome_request: WindowChromeRowsRenderRequest<'_, '_>,
+        pass_records: &mut crate::pass_records::PassRecords,
         remaining_visibility_retries: usize,
         forward_viewport_measurement: Option<ForwardViewportMeasurement>,
+        tall_point_row_scroll_mode: TallPointRowScrollMode,
         local_display_policy: BufferWindowLocalDisplayPolicy,
         line_number_field: LineNumberFieldLayout,
         geometry: &BufferWindowGeometry,
@@ -888,8 +928,15 @@ impl BufferSourceOutputSetup {
     where
         B: LayoutBufferView,
     {
-        let (mut output, font_metrics, face_resolver, mut face_ids, window_snapshot) =
-            state.into_parts();
+        let (
+            mut output,
+            font_metrics,
+            face_resolver,
+            mut face_ids,
+            window_snapshot,
+            mut body_completion,
+            chrome_eval_mode,
+        ) = state.into_parts();
         let retry_checkpoint = output.capture_retry_checkpoint();
         let effective_default_face =
             default_face.reserve_effective_face(face_resolver.resolver(), &mut face_ids);
@@ -941,6 +988,7 @@ impl BufferSourceOutputSetup {
             self.body_install_context.display_text_row_base(),
             self.row_visibility_limit.max_rows,
         )
+        .with_row_visibility_limit(self.row_visibility_limit)
         .with_continuation_row_prelude(row_prelude_context, params);
         let loop_context = BufferSourceLoopRequestContext::new(
             buffer_id,
@@ -977,7 +1025,6 @@ impl BufferSourceOutputSetup {
             source.window_start(),
             source.accessible_start(),
             source.accessible_end(),
-            source.text_start_byte(),
             self.body_install_context.display_text_row_base(),
             walk_setup.text_area_left,
             walk_setup.window_top,
@@ -988,6 +1035,7 @@ impl BufferSourceOutputSetup {
             self.row_limit,
             self.retry_bounds,
             forward_viewport_measurement,
+            tall_point_row_scroll_mode,
             self.body_install_context,
             reserve_right_special_col,
             reserve_right_border_col,
@@ -1131,36 +1179,24 @@ impl BufferSourceOutputSetup {
 
             // Seed the emitter's point-independent body half, then publish the
             // (unchanged) redisplay positions for the mode-line chrome.
+            output_emitter.note_window_line_number_cols(i64::from(line_number_field.columns()));
             output_emitter.seed_cursor_only_body(
                 replay.body_row_snapshots,
                 replay.points,
                 replay.point_rows,
             );
-            let mut redisplay_positions = TextWindowRedisplayPositions::from_output_rows(
+            output_emitter.reuse_display_strings(replay.display_strings);
+            let char_to_byte = |pos: neovm_core::buffer::CharPos0| {
+                neovm_core::buffer::EmacsBytePos::new(
+                    buf_access.charpos_to_bytepos(pos.get() as i64) as usize,
+                )
+            };
+            let redisplay_positions = TextWindowRedisplayPositions::from_output_rows(
                 &output_emitter,
                 tail_context.window_start,
                 source.accessible_end(),
-                source.text_start_byte(),
-                0,
+                char_to_byte,
             );
-            // Cursor-only does not walk (byte_idx = 0 above), so from_output_rows
-            // leaves window_end_byte at text_start_byte. Re-derive it from the
-            // (correct) window_end char so the published byte companion matches a
-            // full rebuild instead of defaulting to the buffer top.
-            {
-                let end_char0 = redisplay_positions
-                    .window_end_lisp()
-                    .to_one_based_usize()
-                    .saturating_sub(1) as i64;
-                redisplay_positions.replace_window_end_anchor(
-                    neovm_core::buffer::TextPositionAnchor::new(
-                        neovm_core::buffer::CharPos0::new(end_char0 as usize),
-                        neovm_core::buffer::EmacsBytePos::new(
-                            buf_access.charpos_to_bytepos(end_char0) as usize,
-                        ),
-                    ),
-                );
-            }
             record_text_window_display_range(
                 output.reborrow(),
                 redisplay_positions.display_range(output_window_id),
@@ -1247,18 +1283,38 @@ impl BufferSourceOutputSetup {
                 );
             }
 
+            // Check overlay view usability as the body walk seals, before
+            // chrome Lisp: a range view may have underflowed/exhausted, or a
+            // live view may have gone stale before/during the body walk.
+            // Late chrome mutations do not rewind completed body rows (GNU
+            // `xdisp.c:21419-21483`), and chrome never reads `buffer.layout_overlays()`.
+            let window_end_char = redisplay_positions
+                .window_end_position()
+                .anchor()
+                .char_pos();
+            if let Some(reason) = buffer.layout_overlay_view_unusable(window_end_char) {
+                crate::window_output::restore_text_window_retry_checkpoint(
+                    output.reborrow(),
+                    retry_checkpoint,
+                );
+                return BufferSourceRenderAttemptOutcome::OverlayViewUnusable(reason);
+            }
+
             // Chrome is re-walked unless the replay carries a retained chrome
             // plan — GNU's one-line optimization never reaches
             // `display_mode_lines` (xdisp.c:17572-17726). The permission is
             // decided in `RetainedWindowMatrix::chrome_reusable_after_cursor_move`,
             // where the dirty flags and the point-stayed-on-this-line
             // precondition live.
-            let freshness_before_chrome =
-                match freshness_before_window_chrome(evaluator, publish_request.frame_id(), params)
-                {
-                    Ok(freshness) => freshness,
-                    Err(changed) => return changed.into(),
-                };
+            let freshness_before_chrome = match freshness_before_window_chrome(
+                evaluator,
+                publish_request.frame_id(),
+                params,
+                &mut body_completion,
+            ) {
+                Ok(freshness) => freshness,
+                Err(changed) => return changed.into(),
+            };
             let (measured_chrome_heights, chrome_lisp_admission) =
                 match render_or_retain_window_chrome(
                     output.reborrow(),
@@ -1270,30 +1326,12 @@ impl BufferSourceOutputSetup {
                         retained_chrome.as_ref(),
                         chrome_memo.as_ref(),
                     ),
+                    chrome_eval_mode,
+                    pass_records,
                 ) {
                     Ok(metrics) => metrics,
                     Err(changed) => return changed.into(),
                 };
-            // The walk may have read before the window-range overlay view's
-            // start, or consumed at/past its end. Either answer comes from a
-            // subset. Nothing is installed yet; restore the checkpoint and
-            // retry the leaf once with the whole-buffer view.
-            if buffer.layout_overlay_view_start_underflow()
-                || buffer.layout_overlay_view_end_char().is_some_and(|end| {
-                    redisplay_positions
-                        .window_end_position()
-                        .anchor()
-                        .char_pos()
-                        .get()
-                        >= end.get()
-                })
-            {
-                crate::window_output::restore_text_window_retry_checkpoint(
-                    output.reborrow(),
-                    retry_checkpoint,
-                );
-                return BufferSourceRenderAttemptOutcome::OverlayViewExhausted;
-            }
             tail_context.finish_and_install(
                 TextWindowFinishState::new(output, output_emitter, evaluator),
                 measured_chrome_heights,
@@ -1542,13 +1580,17 @@ impl BufferSourceOutputSetup {
             //  - BELOW-REUSE (bound_walk): reused rows sit BELOW the exposed
             //    (edited) line, so the last visible row is the last reused-below
             //    row — compute AFTER they are spliced into the emitter.
+            let char_to_byte = |pos: neovm_core::buffer::CharPos0| {
+                neovm_core::buffer::EmacsBytePos::new(
+                    buf_access.charpos_to_bytepos(pos.get() as i64) as usize,
+                )
+            };
             let scroll_positions = (!below_reused).then(|| {
                 TextWindowRedisplayPositions::from_output_rows(
                     &output_emitter,
                     scroll.new_window_start,
                     source.accessible_end(),
-                    source.text_start_byte(),
-                    walk_setup.byte_idx,
+                    char_to_byte,
                 )
             });
 
@@ -1598,10 +1640,21 @@ impl BufferSourceOutputSetup {
                 use crate::display_text_window_row_lifecycle::TextWindowCursorPublishStatus;
                 let point = scroll.new_point.max(0) as usize;
                 let point_row_on_screen = match cursor_status {
-                    // The cursor snapshot is text-area relative.
+                    // The cursor snapshot is text-area relative. A settled
+                    // tall row at window-absolute vpos 0 (no header-line above
+                    // it) cannot be scrolled any higher (GNU xdisp.c:19333), so
+                    // edit replay accepts it without forcing ReplayMispredicted.
                     TextWindowCursorPublishStatus::Published => {
                         output_emitter.phys_cursor().is_some_and(|cursor| {
                             (cursor.y + cursor.height) as f32 <= geometry.text_height + 0.5
+                                || (cursor.row == 0
+                                    && cursor.y >= 0
+                                    && (cursor.y as f32) < geometry.text_height
+                                    && output_emitter
+                                        .rows()
+                                        .iter()
+                                        .find(|r| r.row == 0)
+                                        .is_some_and(|r| (r.height as f32) >= geometry.text_height))
                         })
                     }
                     TextWindowCursorPublishStatus::NoWindowCursor => output
@@ -1632,6 +1685,35 @@ impl BufferSourceOutputSetup {
                         rows.sort_by_key(|row| row.row);
                         let text_top = (layout_box.body().y - params.bounds.y).round() as i64;
                         let text_bottom = visible_bottom.round() as i64;
+                        let point_row_prefix_height = rows
+                            .iter()
+                            .find_map(|row| {
+                                let start = row
+                                    .start_buffer_pos
+                                    .map(crate::coords::lisp_char_pos_to_layout_i64)
+                                    .unwrap_or(i64::MAX);
+                                let end = row
+                                    .end_buffer_pos
+                                    .map(crate::coords::lisp_char_pos_to_layout_i64)
+                                    .unwrap_or(i64::MIN);
+                                (start <= scroll.new_point && scroll.new_point <= end)
+                                    .then_some(row.row)
+                            })
+                            .and_then(|row| {
+                                output_emitter.max_glyph_height_on_row_before_pos(
+                                    row,
+                                    crate::coords::layout_i64_char_pos_to_lisp_char_pos(
+                                        scroll.new_point,
+                                    ),
+                                )
+                            });
+                        let point_row_ends_at_eob_without_newline =
+                            crate::display_row::walk_state::point_row_ends_at_eob_without_newline(
+                                &rows,
+                                scroll.new_point,
+                                source.accessible_end(),
+                                buf_access,
+                            );
                         let retry =
                             crate::display_text_window_row_lifecycle::TextWindowVisibilityRetryRequest::new(
                                 &rows,
@@ -1648,6 +1730,22 @@ impl BufferSourceOutputSetup {
                                 None,
                                 buf_access,
                             )
+                            .with_tall_point_row_context(TallPointRowScrollContext {
+                                default_line_height: geometry.char_height.round().max(1.0) as i64,
+                                scroll_step: params.scroll_step,
+                                make_cursor_line_fully_visible: params
+                                    .make_cursor_line_fully_visible,
+                                is_minibuffer: params.is_minibuffer(),
+                                has_vscroll: params.vscroll != 0,
+                                force_start: params.force_start,
+                                temp_scroll_step: false,
+                                already_scrolled_this_redisplay: tall_point_row_scroll_mode
+                                    .already_scrolled,
+                                initial_extra_scroll_margin_lines: tall_point_row_scroll_mode
+                                    .initial_extra_scroll_margin_lines,
+                                point_row_prefix_height,
+                                point_row_ends_at_eob_without_newline,
+                            })
                             .decide();
                         let retry_plan = BufferSourceRetryPlan::from_post_loop(
                             params.window_id,
@@ -1672,6 +1770,12 @@ impl BufferSourceOutputSetup {
                                 retry_plan.should_retry(remaining_visibility_retries).map(
                                     |window_start| BufferSourceRenderAttemptOutcome::Retry {
                                         window_start,
+                                        tall_point_row_settled: retry_plan
+                                            .is_tall_point_row_settled(
+                                            crate::scroll_policy::ScrollPolicy::from_window_params(
+                                                params,
+                                            ),
+                                        ),
                                     },
                                 )
                             })
@@ -1685,40 +1789,23 @@ impl BufferSourceOutputSetup {
                     return outcome.unwrap_or(BufferSourceRenderAttemptOutcome::ReplayMispredicted);
                 }
             }
+            output_emitter.note_window_line_number_cols(i64::from(line_number_field.columns()));
             output_emitter.push_reused_body(
                 scroll.reused_row_snapshots,
                 scroll.reused_points,
                 scroll.reused_point_rows,
             );
+            output_emitter.push_reused_display_strings(scroll.reused_display_strings);
             output_emitter.normalize_body_start_cols();
 
-            let mut redisplay_positions = scroll_positions.unwrap_or_else(|| {
+            let redisplay_positions = scroll_positions.unwrap_or_else(|| {
                 TextWindowRedisplayPositions::from_output_rows(
                     &output_emitter,
                     scroll.new_window_start,
                     source.accessible_end(),
-                    source.text_start_byte(),
-                    walk_setup.byte_idx,
+                    char_to_byte,
                 )
             });
-            if below_reused {
-                // The bounded walk's `byte_idx` stops at the edited line, so the
-                // from_output_rows window_end_byte points there, not at the last
-                // reused-below row. Re-derive it from the (correct) window_end
-                // char so the published byte companion matches a full rebuild.
-                let end_char0 = redisplay_positions
-                    .window_end_lisp()
-                    .to_one_based_usize()
-                    .saturating_sub(1) as i64;
-                redisplay_positions.replace_window_end_anchor(
-                    neovm_core::buffer::TextPositionAnchor::new(
-                        neovm_core::buffer::CharPos0::new(end_char0 as usize),
-                        neovm_core::buffer::EmacsBytePos::new(
-                            buf_access.charpos_to_bytepos(end_char0) as usize,
-                        ),
-                    ),
-                );
-            }
 
             // Finalize the exposed rows (reused rows are already finalized), then
             // publish the corrected positions for the mode-line chrome.
@@ -1727,6 +1814,7 @@ impl BufferSourceOutputSetup {
                 &mut output_emitter,
                 render_services.reborrow(),
                 &tail_context,
+                char_to_byte,
             );
             // The exposed walk can wrap even when its reused prefix contains
             // only natural rows. Finalize its fringe indicators through the
@@ -1892,12 +1980,29 @@ impl BufferSourceOutputSetup {
                 }
                 (chrome, _) => chrome,
             };
-            let freshness_before_chrome =
-                match freshness_before_window_chrome(evaluator, publish_request.frame_id(), params)
-                {
-                    Ok(freshness) => freshness,
-                    Err(changed) => return changed.into(),
-                };
+            // Check overlay view usability as the body walk seals, before
+            // chrome Lisp: late chrome mutations do not rewind completed body
+            // rows, and chrome never reads `buffer.layout_overlays()`.
+            let window_end_char = redisplay_positions
+                .window_end_position()
+                .anchor()
+                .char_pos();
+            if let Some(reason) = buffer.layout_overlay_view_unusable(window_end_char) {
+                crate::window_output::restore_text_window_retry_checkpoint(
+                    output.reborrow(),
+                    retry_checkpoint,
+                );
+                return BufferSourceRenderAttemptOutcome::OverlayViewUnusable(reason);
+            }
+            let freshness_before_chrome = match freshness_before_window_chrome(
+                evaluator,
+                publish_request.frame_id(),
+                params,
+                &mut body_completion,
+            ) {
+                Ok(freshness) => freshness,
+                Err(changed) => return changed.into(),
+            };
             let (measured_chrome_heights, chrome_lisp_admission) =
                 match render_or_retain_window_chrome(
                     output.reborrow(),
@@ -1909,31 +2014,12 @@ impl BufferSourceOutputSetup {
                         retained_chrome.as_ref(),
                         chrome_memo.as_ref(),
                     ),
+                    chrome_eval_mode,
+                    pass_records,
                 ) {
                     Ok(metrics) => metrics,
                     Err(changed) => return changed.into(),
                 };
-
-            // The walk may have read before the window-range overlay view's
-            // start, or consumed at/past its end. Either answer comes from a
-            // subset. Nothing is installed yet; restore the checkpoint and
-            // retry the leaf once with the whole-buffer view.
-            if buffer.layout_overlay_view_start_underflow()
-                || buffer.layout_overlay_view_end_char().is_some_and(|end| {
-                    redisplay_positions
-                        .window_end_position()
-                        .anchor()
-                        .char_pos()
-                        .get()
-                        >= end.get()
-                })
-            {
-                crate::window_output::restore_text_window_retry_checkpoint(
-                    output.reborrow(),
-                    retry_checkpoint,
-                );
-                return BufferSourceRenderAttemptOutcome::OverlayViewExhausted;
-            }
             tail_context.finish_and_install(
                 TextWindowFinishState::new(output, output_emitter, evaluator),
                 measured_chrome_heights,
@@ -2067,7 +2153,12 @@ impl BufferSourceOutputSetup {
             } else {
                 retry_plan.log_retry(window_start, remaining_visibility_retries);
                 output.restore_retry_checkpoint(retry_checkpoint);
-                return BufferSourceRenderAttemptOutcome::Retry { window_start };
+                return BufferSourceRenderAttemptOutcome::Retry {
+                    window_start,
+                    tall_point_row_settled: retry_plan.is_tall_point_row_settled(
+                        crate::scroll_policy::ScrollPolicy::from_window_params(params),
+                    ),
+                };
             }
         }
 
@@ -2087,6 +2178,11 @@ impl BufferSourceOutputSetup {
             &mut output_emitter,
             render_services.reborrow(),
             &tail_context,
+            |pos| {
+                neovm_core::buffer::EmacsBytePos::new(
+                    buf_access.charpos_to_bytepos(pos.get() as i64) as usize,
+                )
+            },
         );
         // Live window publication belongs to this evaluator-side orchestrator,
         // after body installation and before chrome reads window-end (%p, etc.).
@@ -2199,11 +2295,29 @@ impl BufferSourceOutputSetup {
         } else {
             WindowChromeRowSource::Recompute
         };
-        let freshness_before_chrome =
-            match freshness_before_window_chrome(evaluator, publish_request.frame_id(), params) {
-                Ok(freshness) => freshness,
-                Err(changed) => return changed.into(),
-            };
+        // Check overlay view usability as the body walk seals, before chrome
+        // Lisp: late chrome mutations do not rewind completed body rows, and
+        // chrome never reads `buffer.layout_overlays()`.
+        let window_end_char = redisplay_positions
+            .window_end_position()
+            .anchor()
+            .char_pos();
+        if let Some(reason) = buffer.layout_overlay_view_unusable(window_end_char) {
+            crate::window_output::restore_text_window_retry_checkpoint(
+                output.reborrow(),
+                retry_checkpoint,
+            );
+            return BufferSourceRenderAttemptOutcome::OverlayViewUnusable(reason);
+        }
+        let freshness_before_chrome = match freshness_before_window_chrome(
+            evaluator,
+            publish_request.frame_id(),
+            params,
+            &mut body_completion,
+        ) {
+            Ok(freshness) => freshness,
+            Err(changed) => return changed.into(),
+        };
         let (measured_chrome_heights, chrome_lisp_admission) = match render_or_retain_window_chrome(
             output.reborrow(),
             &mut output_emitter,
@@ -2211,6 +2325,8 @@ impl BufferSourceOutputSetup {
             chrome_request,
             render_services.reborrow(),
             chrome_source,
+            chrome_eval_mode,
+            pass_records,
         ) {
             Ok(metrics) => metrics,
             Err(changed) => return changed.into(),
@@ -2221,26 +2337,6 @@ impl BufferSourceOutputSetup {
         } else {
             crate::buffer_source::render_attempt::QueryRowCoverage::Complete
         };
-        // The walk may have read before the window-range overlay view's
-        // start, or consumed at/past its end. Either answer comes from a
-        // subset. Nothing is installed yet; restore the checkpoint and retry
-        // the leaf once with the whole-buffer view.
-        if buffer.layout_overlay_view_start_underflow()
-            || buffer.layout_overlay_view_end_char().is_some_and(|end| {
-                redisplay_positions
-                    .window_end_position()
-                    .anchor()
-                    .char_pos()
-                    .get()
-                    >= end.get()
-            })
-        {
-            crate::window_output::restore_text_window_retry_checkpoint(
-                output.reborrow(),
-                retry_checkpoint,
-            );
-            return BufferSourceRenderAttemptOutcome::OverlayViewExhausted;
-        }
         tail_context.finish_and_install(
             TextWindowFinishState::new(output, output_emitter, evaluator),
             measured_chrome_heights,
@@ -2262,3 +2358,7 @@ impl BufferSourceOutputSetup {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "render_plan/tests/empty_body_chrome_lifecycle_test.rs"]
+mod empty_body_chrome_lifecycle_tests;

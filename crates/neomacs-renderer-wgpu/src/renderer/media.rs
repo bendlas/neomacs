@@ -41,14 +41,19 @@ impl WgpuRenderer {
     #[cfg(feature = "video")]
     pub(super) fn submit_video_frame_content_pass(
         &mut self,
-        mut encoder: wgpu::CommandEncoder,
+        mut encoder: crate::video_cache::FrameCommandEncoder,
         timing: Option<crate::gpu_frame_timing::PendingGpuFrameTiming>,
         video_ids: Vec<VideoId>,
     ) {
         if let Some(timing) = &timing {
-            timing.resolve(&mut encoder);
+            timing.resolve_frame_encoder(&mut encoder);
         }
-        let submission = self.queue.submit([encoder.finish()]);
+        self.queue_submits
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let submission = self
+            .caches
+            .video
+            .submit_command_encoder(encoder, &self.queue);
         if let Some(timing) = timing {
             self.gpu_frame_timer
                 .submit(timing, submission, video_ids.clone());
@@ -103,6 +108,7 @@ impl WgpuRenderer {
         rotation: ImageRotation,
         realization: ImageRealization,
         colors: ImageColorContext,
+        color_symbols: neomacs_display_protocol::ImageColorSymbols,
         mask: ImageMaskPolicy,
         animation: ImageAnimationPolicy,
         frame: ImageFrameIndex,
@@ -117,6 +123,7 @@ impl WgpuRenderer {
             rotation,
             realization,
             colors,
+            color_symbols,
             mask,
             animation,
             frame,
@@ -150,6 +157,7 @@ impl WgpuRenderer {
         rotation: ImageRotation,
         realization: ImageRealization,
         colors: ImageColorContext,
+        color_symbols: neomacs_display_protocol::ImageColorSymbols,
         mask: ImageMaskPolicy,
         animation: ImageAnimationPolicy,
         frame: ImageFrameIndex,
@@ -165,6 +173,7 @@ impl WgpuRenderer {
             rotation,
             realization,
             colors,
+            color_symbols,
             mask,
             animation,
             frame,
@@ -657,7 +666,7 @@ impl WgpuRenderer {
                 SurfaceChannelSource::Surface(_) | SurfaceChannelSource::Image(_) => None,
             }),
             &self.device,
-            &self.queue,
+            &self.pipelines.packed_video_copy,
             &self.pipelines.bi_planar_video_copy,
             frame_params.binding(),
         );

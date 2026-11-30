@@ -94,7 +94,11 @@ use crate::emacs_core::keyboard::CommandLoopHost;
 /// stays unwidened.
 fn minimal_vm_harness_for_test() -> Context {
     let boot = crate::test_utils::new_context();
-    neovm_eval::test_support::authority::new_minimal_vm_harness(boot.hooks_installed())
+    let proof = boot.hooks_installed();
+    // The proof is a token. Drop the boot context before the harness
+    // constructor, which installs its own heap.
+    drop(boot);
+    neovm_eval::test_support::authority::new_minimal_vm_harness(proof)
 }
 use crate::emacs_core::bytecode::value_api::TaggedValueBytecodeExt;
 use crate::emacs_core::eval::SubrValueExt;
@@ -129,6 +133,10 @@ use neovm_value::symbol::CanonicalAccess;
 #[cfg(test)]
 #[path = "input_wait.rs"]
 mod input_wait;
+
+#[cfg(test)]
+#[path = "input_wait_redisplay_count.rs"]
+mod input_wait_redisplay_count;
 
 #[cfg(test)]
 #[path = "gd_b_native.rs"]
@@ -1959,10 +1967,17 @@ fn read_char_switches_active_kboard_to_keypress_source_frame_terminal() {
         ev.read_char().expect("the original key stays queued"),
         Value::fixnum('z' as i64)
     );
-    assert_eq!(
-        ev.command_loop().keyboard.input_decode_map(),
-        Value::NIL,
+    // GNU init_kboard (src/keyboard.c:13130) initializes each new terminal's
+    // input-decode-map to a fresh sparse keymap, isolated from terminal 0.
+    let secondary_idm = ev.command_loop().keyboard.input_decode_map();
+    assert_ne!(
+        secondary_idm,
+        Value::symbol("primary-map"),
         "raw key ingress should switch to the source frame terminal before key decoding state is used"
+    );
+    assert!(
+        crate::emacs_core::keymap::is_list_keymap(&secondary_idm, ev.symbol_mode()),
+        "new terminal kboard should initialize input-decode-map as a sparse keymap"
     );
 }
 
@@ -2007,10 +2022,107 @@ fn read_char_switches_active_kboard_to_tty_byte_source_frame_terminal() {
     // Nothing acted on the switch-frame, so F1 is still selected; the byte
     // is still read under its own terminal's kboard.
     assert_eq!(ev.command_loop().keyboard.active_terminal_id(), 7);
-    assert_eq!(
-        ev.command_loop().keyboard.input_decode_map(),
-        Value::NIL,
+    // GNU init_kboard (src/keyboard.c:13130) initializes each new terminal's
+    // input-decode-map to a fresh sparse keymap, isolated from terminal 0.
+    let secondary_idm = ev.command_loop().keyboard.input_decode_map();
+    assert_ne!(
+        secondary_idm,
+        Value::symbol("primary-map"),
         "a byte re-read behind its switch-frame should be read under its source terminal's kboard"
+    );
+    assert!(
+        crate::emacs_core::keymap::is_list_keymap(&secondary_idm, ev.symbol_mode()),
+        "new terminal kboard should initialize input-decode-map as a sparse keymap"
+    );
+}
+
+#[test]
+fn read_key_sequence_translates_function_keys_on_daemon_created_gui_terminal() {
+    // Issue #894 end-to-end key sequence translation across daemon initial
+    // terminal retirement and subsequent graphical terminal creation.
+    crate::test_utils::init_test_tracing();
+    let mut ev = crate::test_utils::new_context();
+    let buf = ev.edit.buffers.create_buffer("*scratch*");
+    ev.edit.buffers.set_current(buf);
+    let initial_frame = ev.frame_manager_mut().create_frame("F1", 80, 25, buf);
+    ev.frame_manager_mut()
+        .get_mut(initial_frame)
+        .unwrap()
+        .set_window_system(None);
+    crate::emacs_core::terminal::pure::ensure_terminal_runtime_owner(
+        1,
+        "initial_terminal",
+        crate::emacs_core::terminal::pure::TerminalRuntimeConfig::inactive(),
+    );
+    ev.frame_manager_mut()
+        .get_mut(initial_frame)
+        .unwrap()
+        .terminal_id = 1;
+    crate::emacs_core::terminal::pure::retire_unattached_initial_terminal(&mut ev)
+        .expect("daemon startup retires unattached terminal 0");
+
+    ev.eval_str(
+        "(progn
+           (define-key function-key-map [return] [13])
+           (define-key function-key-map [tab] [9])
+           (define-key function-key-map [backspace] [127])
+           (define-key function-key-map [M-backspace] [134217855]))",
+    )
+    .unwrap();
+
+    let identity = neomacs_display_protocol::GraphicalDisplayIdentity::anonymous_connection(
+        neomacs_display_protocol::GraphicalBackend::X11,
+    );
+    crate::emacs_core::terminal::pure::configure_terminal_runtime(
+        crate::emacs_core::terminal::pure::TerminalRuntimeConfig::window_system(identity.clone()),
+    );
+    ev.initialize_graphical_terminal(identity);
+    ev.sync_keyboard_terminal_owner();
+
+    let gui_frame = ev.frame_manager_mut().create_frame("F2", 800, 600, buf);
+    ev.set_variable("issue894-initial", Value::make_frame(initial_frame.0));
+    ev.set_variable("issue894-gui", Value::make_frame(gui_frame.0));
+
+    let translated = ev
+        .eval_str(
+            "(progn
+               (select-frame issue894-gui)
+               (let ((alt (make-sparse-keymap)))
+                 (define-key alt [return] [13])
+                 (define-key alt [tab] [9])
+                 (define-key alt [backspace] [127])
+                 (define-key alt [M-backspace] [134217855])
+                 (define-key alt [f24] [?X])
+                 (set-keymap-parent alt (keymap-parent local-function-key-map))
+                 (set-keymap-parent local-function-key-map alt))
+               (define-key input-decode-map [f23] [?Y])
+               (list
+                 (let ((unread-command-events '(return)))
+                   (read-key-sequence-vector nil))
+                 (let ((unread-command-events '(tab)))
+                   (read-key-sequence-vector nil))
+                 (let ((unread-command-events '(backspace)))
+                   (read-key-sequence-vector nil))
+                 (let ((unread-command-events '(M-backspace)))
+                   (read-key-sequence-vector nil))
+                 (let ((unread-command-events '(f24)))
+                   (read-key-sequence-vector nil))
+                 (let ((unread-command-events '(f23)))
+                   (read-key-sequence-vector nil))
+                 (progn
+                   (select-frame issue894-initial)
+                   (list
+                     (let ((unread-command-events '(f24)))
+                       (read-key-sequence-vector nil))
+                     (let ((unread-command-events '(f23)))
+                       (read-key-sequence-vector nil))
+                     (let ((unread-command-events '(return)))
+                       (read-key-sequence-vector nil))))))",
+        )
+        .unwrap();
+    assert_eq!(
+        format_eval_result(&Ok(translated)),
+        "OK ([13] [9] [127] [134217855] [88] [89] ([f24] [f23] [13]))",
     );
 }
 
@@ -2814,6 +2926,7 @@ fn read_char_does_not_redisplay_again_when_monitor_change_arrives_after_pre_bloc
                             y: 0,
                             width: 2560,
                             height: 1440,
+                            workarea: None,
                             scale: 1.25,
                             width_mm: 600,
                             height_mm: 340,
@@ -4884,6 +4997,7 @@ fn read_char_updates_monitor_snapshot_and_runs_display_monitor_hooks() {
                     y: 20,
                     width: 2560,
                     height: 1440,
+                    workarea: None,
                     scale: 1.25,
                     width_mm: 600,
                     height_mm: 340,
@@ -5161,12 +5275,15 @@ fn read_char_mouse_press_uses_clicked_window_geometry() {
             header_line_height: 0,
             tab_line_height: 0,
             chrome_strings: Default::default(),
+            display_strings: Default::default(),
             logical_cursor: None,
             phys_cursor: None,
             buffer_modiff: None,
             layout_freshness: None,
             window_end_record: None,
             eob_overlay_motion: neovm_display::window::EobOverlayMotionCoverage::NotObserved,
+            trailing_newline_ascent: None,
+            line_number_cols: 0,
             test_posn_object_extent_mode: None,
             points: vec![neovm_display::window::DisplayPointSnapshot {
                 role: neovm_display::window::DisplayPointRole::Glyph,
@@ -5300,12 +5417,15 @@ fn read_key_sequence_uses_clicked_window_local_map_for_mouse_event() {
             header_line_height: 0,
             tab_line_height: 0,
             chrome_strings: Default::default(),
+            display_strings: Default::default(),
             logical_cursor: None,
             phys_cursor: None,
             buffer_modiff: None,
             layout_freshness: None,
             window_end_record: None,
             eob_overlay_motion: neovm_display::window::EobOverlayMotionCoverage::NotObserved,
+            trailing_newline_ascent: None,
+            line_number_cols: 0,
             test_posn_object_extent_mode: None,
             points: vec![neovm_display::window::DisplayPointSnapshot {
                 role: neovm_display::window::DisplayPointRole::Glyph,
@@ -5439,12 +5559,15 @@ fn read_key_sequence_drops_unbound_down_mouse_before_bound_click() {
             header_line_height: 0,
             tab_line_height: 0,
             chrome_strings: Default::default(),
+            display_strings: Default::default(),
             logical_cursor: None,
             phys_cursor: None,
             buffer_modiff: None,
             layout_freshness: None,
             window_end_record: None,
             eob_overlay_motion: neovm_display::window::EobOverlayMotionCoverage::NotObserved,
+            trailing_newline_ascent: None,
+            line_number_cols: 0,
             test_posn_object_extent_mode: None,
             points: vec![neovm_display::window::DisplayPointSnapshot {
                 role: neovm_display::window::DisplayPointRole::Glyph,
@@ -5644,6 +5767,70 @@ fn read_key_sequence_dispatches_gui_tool_bar_click_by_item_key() {
 }
 
 #[test]
+/// A tool-bar `:filter` that returns another command is the command the click
+/// runs. GNU `lookup-key` of `[tool-bar n827]` is that symbol
+/// (`keymap.c:701-710`); the oracle prints `n827-replacement`.
+#[test]
+fn read_key_sequence_tool_bar_click_runs_filtered_binding() {
+    crate::test_utils::init_test_tracing();
+    let mut ev = crate::test_utils::new_context();
+    ev.frame_manager_mut()
+        .create_frame("F1", 960, 640, neovm_edit::buffer::BufferId(1));
+
+    let global_map = crate::emacs_core::keymap::make_sparse_list_keymap();
+    let tool_bar_map = crate::emacs_core::keymap::make_sparse_list_keymap();
+    install_global_map_for_test(&mut ev, global_map);
+    ev.obarray_mut()
+        .set_symbol_value("tool-bar-map", tool_bar_map);
+    let item_filter = ev
+        .eval_str("(lambda (_cmd) 'n827-replacement)")
+        .expect("item filter");
+    let map_filter = ev
+        .eval_str("(lambda (_) tool-bar-map)")
+        .expect("tool-bar map filter");
+    crate::emacs_core::keymap::list_keymap_define(
+        tool_bar_map,
+        Value::symbol("n827"),
+        Value::list(vec![
+            Value::symbol("menu-item"),
+            Value::string("N827"),
+            Value::symbol("ignore"),
+            Value::symbol(":filter"),
+            item_filter,
+            Value::symbol(":image"),
+            Value::string("n827.svg"),
+        ]),
+        neovm_value::tagged::SymbolMode::Bare,
+    );
+    crate::emacs_core::keymap::list_keymap_define(
+        global_map,
+        Value::symbol("tool-bar"),
+        Value::list(vec![
+            Value::symbol("menu-item"),
+            Value::string("tool bar"),
+            Value::symbol("ignore"),
+            Value::symbol(":filter"),
+            map_filter,
+        ]),
+        neovm_value::tagged::SymbolMode::Bare,
+    );
+
+    ev.command_loop_mut()
+        .keyboard
+        .pending_input_events
+        .push_back(
+            crate::emacs_core::eval::keyboard::InputEvent::ToolBarClick {
+                index: 0,
+                emacs_frame_id: 0,
+            },
+        );
+
+    let (_keys, binding) = ev
+        .read_key_sequence()
+        .expect("read filtered tool-bar click");
+    assert_eq!(binding, Value::symbol("n827-replacement"));
+}
+
 fn read_key_sequence_dispatches_gui_tool_bar_click_from_owning_frame() {
     crate::test_utils::init_test_tracing();
     let mut ev = crate::test_utils::new_context();
@@ -6077,12 +6264,15 @@ fn read_key_sequence_uses_clicked_window_buffer_local_minor_mode_maps() {
             header_line_height: 0,
             tab_line_height: 0,
             chrome_strings: Default::default(),
+            display_strings: Default::default(),
             logical_cursor: None,
             phys_cursor: None,
             buffer_modiff: None,
             layout_freshness: None,
             window_end_record: None,
             eob_overlay_motion: neovm_display::window::EobOverlayMotionCoverage::NotObserved,
+            trailing_newline_ascent: None,
+            line_number_cols: 0,
             test_posn_object_extent_mode: None,
             points: vec![neovm_display::window::DisplayPointSnapshot {
                 role: neovm_display::window::DisplayPointRole::Glyph,
@@ -6212,12 +6402,15 @@ fn read_key_sequence_prefixes_mode_line_mouse_click_for_lookup() {
             header_line_height: 0,
             tab_line_height: 0,
             chrome_strings: Default::default(),
+            display_strings: Default::default(),
             logical_cursor: None,
             phys_cursor: None,
             buffer_modiff: None,
             layout_freshness: None,
             window_end_record: None,
             eob_overlay_motion: neovm_display::window::EobOverlayMotionCoverage::NotObserved,
+            trailing_newline_ascent: None,
+            line_number_cols: 0,
             test_posn_object_extent_mode: None,
             points: Vec::new(),
             rows: Vec::new(),
@@ -8067,10 +8260,10 @@ fn recent_keys_include_cmds_reports_command_markers() {
         .as_vector_data()
         .expect("recent-keys include commands vector");
     assert_eq!(items.len(), 2);
-    assert_eq!(items[0], Value::fixnum('x' as i64));
-    assert!(items[1].is_cons());
-    assert!(items[1].cons_car().is_nil());
-    assert_eq!(items[1].cons_cdr(), Value::symbol("forward-char"));
+    assert_eq!(items.at(0), Value::fixnum('x' as i64));
+    assert!(items.at(1).is_cons());
+    assert!(items.at(1).cons_car().is_nil());
+    assert_eq!(items.at(1).cons_cdr(), Value::symbol("forward-char"));
 }
 
 #[test]
@@ -8856,6 +9049,7 @@ fn lambda_single_string_body_is_a_return_value_not_a_docstring() {
         .and_then(|body| neovm_value::value::list_to_vec(&body))
         .expect("expected lambda body");
     assert_eq!(body, vec![Value::string("ok-1")]);
+    drop(ev);
     assert_eq!(eval_one("(funcall (lambda nil \"ok-1\"))"), "OK \"ok-1\"");
 }
 
@@ -9517,6 +9711,7 @@ fn watched_variables_carry_gnu_trapped_write_on_their_symbol() {
     // Constants are `NoWrite` and stay so: their write check comes first.
     assert_eq!(flag(&ev, "nil"), SymbolTrappedWrite::NoWrite);
 
+    drop(ev);
     // The flag is consulted when an entry is popped, not when it was pushed:
     // a watcher added inside the `let` body still sees the `unlet`.
     let results = eval_all(
@@ -15668,6 +15863,7 @@ fn input_pending_p_filters_default_ignored_events_like_gnu() {
                     y: 0,
                     width: 1920,
                     height: 1080,
+                    workarea: None,
                     scale: 1.0,
                     width_mm: 500,
                     height_mm: 300,
@@ -16242,10 +16438,7 @@ fn specpdl_roots_are_traced_across_exact_gc() {
         Some(SpecBinding::GcRoot { value }) => *value,
         other => panic!("expected specpdl gc root entry, got {other:?}"),
     };
-    assert_eq!(
-        rooted.as_vector_data().unwrap().as_slice(),
-        &[Value::fixnum(29)]
-    );
+    assert_eq!(rooted.as_vector_data().unwrap(), &[Value::fixnum(29)]);
 
     ev.restore_specpdl_roots(scope);
     assert!(ev.specpdl().is_empty());
@@ -16312,10 +16505,7 @@ fn specpdl_backtrace_frame_args_survive_exact_gc() {
                 .and_then(|(_, args, _, _)| args.first().copied())
         })
         .expect("backtrace frame should remain present");
-    assert_eq!(
-        rooted.as_vector_data().unwrap().as_slice(),
-        &[Value::fixnum(17)]
-    );
+    assert_eq!(rooted.as_vector_data().unwrap(), &[Value::fixnum(17)]);
 
     ev.unbind_to(bt_count);
 }
@@ -16340,10 +16530,7 @@ fn specpdl_gc_root_survives_exact_gc() {
                 .and_then(|(_, args, _, _)| args.first().copied())
         })
         .expect("backtrace frame should remain present");
-    assert_eq!(
-        rooted.as_vector_data().unwrap().as_slice(),
-        &[Value::fixnum(13)]
-    );
+    assert_eq!(rooted.as_vector_data().unwrap(), &[Value::fixnum(13)]);
 
     ev.unbind_to(bt_count);
 }
@@ -16362,10 +16549,7 @@ fn specpdl_gc_root_entries_are_traced_across_exact_gc() {
         Some(SpecBinding::GcRoot { value }) => *value,
         other => panic!("expected specpdl gc root entry, got {other:?}"),
     };
-    assert_eq!(
-        rooted.as_vector_data().unwrap().as_slice(),
-        &[Value::fixnum(17)]
-    );
+    assert_eq!(rooted.as_vector_data().unwrap(), &[Value::fixnum(17)]);
     ev.restore_specpdl_roots(scope);
 }
 
@@ -16383,10 +16567,7 @@ fn vm_root_frames_are_traced_across_exact_gc() {
     let rooted = ev
         .vm_root_frames_last_first_root_for_test()
         .expect("vm root frame should remain present");
-    assert_eq!(
-        rooted.as_vector_data().unwrap().as_slice(),
-        &[Value::fixnum(37)]
-    );
+    assert_eq!(rooted.as_vector_data().unwrap(), &[Value::fixnum(37)]);
 
     ev.pop_vm_root_frame();
 }
@@ -16460,10 +16641,7 @@ fn extra_gc_roots_use_specpdl_when_no_runtime_frame_owns_them() {
     };
     ev.restore_specpdl_roots(scope);
 
-    assert_eq!(
-        rooted.as_vector_data().unwrap().as_slice(),
-        &[Value::fixnum(43)]
-    );
+    assert_eq!(rooted.as_vector_data().unwrap(), &[Value::fixnum(43)]);
     assert!(ev.specpdl().is_empty());
 }
 
@@ -16487,10 +16665,7 @@ fn push_specpdl_root_creates_gc_root_entry_and_restore_removes_it() {
     };
     ev.restore_specpdl_roots(scope);
 
-    assert_eq!(
-        rooted.as_vector_data().unwrap().as_slice(),
-        &[Value::fixnum(44)]
-    );
+    assert_eq!(rooted.as_vector_data().unwrap(), &[Value::fixnum(44)]);
     assert!(ev.specpdl().is_empty());
 }
 
@@ -16507,8 +16682,7 @@ fn lexical_binding_rooting_uses_specpdl() {
         ev.lexenv_lookup_cached_in(ev.lexenv_for_test(), sym)
             .expect("lexical binding should exist")
             .as_vector_data()
-            .unwrap()
-            .as_slice(),
+            .unwrap(),
         &[Value::fixnum(47)]
     );
     // bind_lexical_value_rooted uses a temporary specpdl root that is
@@ -16533,8 +16707,7 @@ fn lexical_binding_fallback_uses_specpdl_when_no_frame_is_available() {
         ev.lexenv_lookup_cached_in(ev.lexenv_for_test(), sym)
             .expect("lexical binding should exist")
             .as_vector_data()
-            .unwrap()
-            .as_slice(),
+            .unwrap(),
         &[Value::fixnum(48)]
     );
     assert!(
@@ -16633,9 +16806,9 @@ fn jit_tierup_executes_through_funcall_seam() {
             optional: Vec::new(),
             rest: None,
         });
-        f.ops = ops;
-        f.constants = consts.into();
-        f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+        f.set_ops(ops);
+        f.set_constants(consts.into());
+        f.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
         jit_mark_hot_for_test(&f);
         Value::make_bytecode(f)
     };
@@ -16679,9 +16852,9 @@ fn jit_tierup_executes_through_funcall_seam() {
         optional: Vec::new(),
         rest: None,
     });
-    addf.lexical = true;
-    addf.ops = vec![Op::StackRef(1), Op::StackRef(1), Op::Add, Op::Return];
-    addf.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+    addf.set_lexical(true);
+    addf.set_ops(vec![Op::StackRef(1), Op::StackRef(1), Op::Add, Op::Return]);
+    addf.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
     jit_mark_hot_for_test(&addf);
     let addv = Value::make_bytecode(addf);
     assert_eq!(
@@ -16721,9 +16894,9 @@ fn jit_cons_through_funcall_seam() {
         optional: Vec::new(),
         rest: None,
     });
-    f.lexical = true;
-    f.ops = vec![Op::StackRef(1), Op::StackRef(1), Op::Cons, Op::Return];
-    f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+    f.set_lexical(true);
+    f.set_ops(vec![Op::StackRef(1), Op::StackRef(1), Op::Cons, Op::Return]);
+    f.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
     jit_mark_hot_for_test(&f);
     let fv = Value::make_bytecode(f);
 
@@ -16756,10 +16929,10 @@ fn jit_call_through_funcall_seam() {
         optional: Vec::new(),
         rest: None,
     });
-    dbl.lexical = true;
-    dbl.ops = vec![Op::StackRef(0), Op::Constant(0), Op::Mul, Op::Return];
-    dbl.constants = vec![Value::make_int(2)].into();
-    dbl.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+    dbl.set_lexical(true);
+    dbl.set_ops(vec![Op::StackRef(0), Op::Constant(0), Op::Mul, Op::Return]);
+    dbl.set_constants(vec![Value::make_int(2)].into());
+    dbl.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
     let dbl_sym = Value::symbol("jit-e2e-double");
     let ValueKind::Symbol(dbl_id) = dbl_sym.kind() else {
         panic!("symbol expected");
@@ -16776,16 +16949,16 @@ fn jit_call_through_funcall_seam() {
             optional: Vec::new(),
             rest: None,
         });
-        f.lexical = true;
-        f.ops = vec![
+        f.set_lexical(true);
+        f.set_ops(vec![
             Op::Constant(0), // 'jit-e2e-double
             Op::StackRef(1), // x
             Op::Add1,        // guard before the call
             Op::Call(1),
             Op::Return,
-        ];
-        f.constants = vec![Value::symbol("jit-e2e-double")].into();
-        f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+        ]);
+        f.set_constants(vec![Value::symbol("jit-e2e-double")].into());
+        f.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
         if hot {
             jit_mark_hot_for_test(&f);
         }
@@ -16832,10 +17005,10 @@ fn jit_call_through_funcall_seam() {
         optional: Vec::new(),
         rest: None,
     });
-    callee.lexical = true;
-    callee.ops = vec![Op::StackRef(0), Op::Constant(0), Op::Mul, Op::Return];
-    callee.constants = vec![Value::make_int(3)].into();
-    callee.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+    callee.set_lexical(true);
+    callee.set_ops(vec![Op::StackRef(0), Op::Constant(0), Op::Mul, Op::Return]);
+    callee.set_constants(vec![Value::make_int(3)].into());
+    callee.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
     jit_mark_hot_for_test(&callee);
     let callee_sym = Value::symbol("jit-e2e-triple-hot");
     let ValueKind::Symbol(callee_id) = callee_sym.kind() else {
@@ -16850,15 +17023,15 @@ fn jit_call_through_funcall_seam() {
         optional: Vec::new(),
         rest: None,
     });
-    nested.lexical = true;
-    nested.ops = vec![
+    nested.set_lexical(true);
+    nested.set_ops(vec![
         Op::Constant(0), // 'jit-e2e-triple-hot
         Op::StackRef(1), // x
         Op::Call(1),
         Op::Return,
-    ];
-    nested.constants = vec![callee_sym].into();
-    nested.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+    ]);
+    nested.set_constants(vec![callee_sym].into());
+    nested.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
     jit_mark_hot_for_test(&nested);
     let nested_v = Value::make_bytecode(nested);
     assert_eq!(
@@ -16874,10 +17047,10 @@ fn jit_call_through_funcall_seam() {
         optional: Vec::new(),
         rest: None,
     });
-    sig.lexical = true;
-    sig.ops = vec![Op::Constant(0), Op::Call(0), Op::Return];
-    sig.constants = vec![Value::symbol("jit-e2e-no-such-function")].into();
-    sig.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+    sig.set_lexical(true);
+    sig.set_ops(vec![Op::Constant(0), Op::Call(0), Op::Return]);
+    sig.set_constants(vec![Value::symbol("jit-e2e-no-such-function")].into());
+    sig.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
     jit_mark_hot_for_test(&sig);
     let sig_v = Value::make_bytecode(sig);
     assert!(
@@ -16912,10 +17085,10 @@ fn jit_handlers_through_funcall_seam() {
             optional: Vec::new(),
             rest: None,
         });
-        f.lexical = true;
-        f.ops = ops;
-        f.constants = consts.into();
-        f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+        f.set_lexical(true);
+        f.set_ops(ops);
+        f.set_constants(consts.into());
+        f.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
         if hot {
             jit_mark_hot_for_test(&f);
         }
@@ -17163,8 +17336,8 @@ fn jit_switch_through_funcall_seam() {
             optional: Vec::new(),
             rest: None,
         });
-        f.lexical = true;
-        f.ops = vec![
+        f.set_lexical(true);
+        f.set_ops(vec![
             Op::StackRef(0), // 0: [x x]
             Op::Constant(0), // 1: [x x table]
             Op::Switch,      // 2: [x]
@@ -17174,15 +17347,17 @@ fn jit_switch_through_funcall_seam() {
             Op::Return,      // 6
             Op::Constant(2), // 7: 'jit-sw-b -> 2
             Op::Return,      // 8
-        ];
-        f.constants = vec![
-            table,
-            Value::make_int(1),
-            Value::make_int(2),
-            Value::make_int(0),
-        ]
-        .into();
-        f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+        ]);
+        f.set_constants(
+            vec![
+                table,
+                Value::make_int(1),
+                Value::make_int(2),
+                Value::make_int(0),
+            ]
+            .into(),
+        );
+        f.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
         if hot {
             jit_mark_hot_for_test(&f);
         }
@@ -17227,10 +17402,10 @@ fn jit_named_builtins_through_funcall_seam() {
             optional: Vec::new(),
             rest: None,
         });
-        f.lexical = true;
-        f.ops = ops;
-        f.constants = consts.into();
-        f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+        f.set_lexical(true);
+        f.set_ops(ops);
+        f.set_constants(consts.into());
+        f.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
         if hot {
             jit_mark_hot_for_test(&f);
         }
@@ -17324,10 +17499,10 @@ fn jit_save_window_excursion_through_funcall_seam() {
             optional: Vec::new(),
             rest: None,
         });
-        f.lexical = true;
-        f.ops = vec![Op::Constant(0), Op::SaveWindowExcursion, Op::Return];
-        f.constants = vec![body].into();
-        f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+        f.set_lexical(true);
+        f.set_ops(vec![Op::Constant(0), Op::SaveWindowExcursion, Op::Return]);
+        f.set_constants(vec![body].into());
+        f.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
         if hot {
             jit_mark_hot_for_test(&f);
         }
@@ -17350,10 +17525,10 @@ fn jit_save_window_excursion_through_funcall_seam() {
             optional: Vec::new(),
             rest: None,
         });
-        f.lexical = true;
-        f.ops = vec![Op::Constant(0), Op::SaveWindowExcursion, Op::Return];
-        f.constants = vec![bad_body].into();
-        f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+        f.set_lexical(true);
+        f.set_ops(vec![Op::Constant(0), Op::SaveWindowExcursion, Op::Return]);
+        f.set_constants(vec![bad_body].into());
+        f.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
         if hot {
             jit_mark_hot_for_test(&f);
         }
@@ -17393,10 +17568,10 @@ fn jit_direct_call_speculation_tracks_redefinition() {
             optional: Vec::new(),
             rest: None,
         });
-        f.lexical = true;
+        f.set_lexical(true);
         // Two blocks so the JIT inliner (single-block callees only) leaves this a
         // SPEC call — `(if x (* x k) (* x k))`, same value, two basic blocks.
-        f.ops = vec![
+        f.set_ops(vec![
             Op::StackRef(0),
             Op::GotoIfNil(6),
             Op::StackRef(0),
@@ -17407,9 +17582,9 @@ fn jit_direct_call_speculation_tracks_redefinition() {
             Op::Constant(0),
             Op::Mul,
             Op::Return,
-        ];
-        f.constants = vec![Value::make_int(k)].into();
-        f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+        ]);
+        f.set_constants(vec![Value::make_int(k)].into());
+        f.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
         Value::make_bytecode(f)
     };
     let g_sym = Value::symbol("jit-spec-g");
@@ -17427,10 +17602,15 @@ fn jit_direct_call_speculation_tracks_redefinition() {
             optional: Vec::new(),
             rest: None,
         });
-        f.lexical = true;
-        f.ops = vec![Op::Constant(0), Op::StackRef(1), Op::Call(1), Op::Return];
-        f.constants = vec![g_sym].into();
-        f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+        f.set_lexical(true);
+        f.set_ops(vec![
+            Op::Constant(0),
+            Op::StackRef(1),
+            Op::Call(1),
+            Op::Return,
+        ]);
+        f.set_constants(vec![g_sym].into());
+        f.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
         if hot {
             jit_mark_hot_for_test(&f);
         }
@@ -17515,10 +17695,10 @@ fn jit_direct_call_speculation_mid_execution_redefinition() {
         optional: Vec::new(),
         rest: None,
     });
-    h2.lexical = true;
-    h2.ops = vec![Op::Constant(0), Op::Return];
-    h2.constants = vec![Value::make_int(2)].into();
-    h2.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+    h2.set_lexical(true);
+    h2.set_ops(vec![Op::Constant(0), Op::Return]);
+    h2.set_constants(vec![Value::make_int(2)].into());
+    h2.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
     let h2_val = Value::make_bytecode(h2);
     // h1: (lambda () (fset 'jit-spec-h h2) 1) — redefines itself, returns 1.
     let mut h1 = ByteCodeFunction::new(LambdaParams {
@@ -17526,8 +17706,8 @@ fn jit_direct_call_speculation_mid_execution_redefinition() {
         optional: Vec::new(),
         rest: None,
     });
-    h1.lexical = true;
-    h1.ops = vec![
+    h1.set_lexical(true);
+    h1.set_ops(vec![
         Op::Constant(0), // 'fset
         Op::Constant(1), // 'jit-spec-h
         Op::Constant(2), // h2
@@ -17535,9 +17715,9 @@ fn jit_direct_call_speculation_mid_execution_redefinition() {
         Op::Pop,
         Op::Constant(3), // 1
         Op::Return,
-    ];
-    h1.constants = vec![Value::symbol("fset"), h_sym, h2_val, Value::make_int(1)].into();
-    h1.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+    ]);
+    h1.set_constants(vec![Value::symbol("fset"), h_sym, h2_val, Value::make_int(1)].into());
+    h1.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
     ev.obarray_mut()
         .set_symbol_function_id(h_id, Value::make_bytecode(h1));
 
@@ -17549,17 +17729,17 @@ fn jit_direct_call_speculation_mid_execution_redefinition() {
             optional: Vec::new(),
             rest: None,
         });
-        f.lexical = true;
-        f.ops = vec![
+        f.set_lexical(true);
+        f.set_ops(vec![
             Op::Constant(0),
             Op::Call(0),
             Op::Constant(0),
             Op::Call(0),
             Op::List(2),
             Op::Return,
-        ];
-        f.constants = vec![h_sym].into();
-        f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+        ]);
+        f.set_constants(vec![h_sym].into());
+        f.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
         if hot {
             jit_mark_hot_for_test(&f);
         }
@@ -17585,8 +17765,8 @@ fn jit_direct_call_speculation_mid_execution_redefinition() {
         optional: Vec::new(),
         rest: None,
     });
-    h1b.lexical = true;
-    h1b.ops = vec![
+    h1b.set_lexical(true);
+    h1b.set_ops(vec![
         Op::Constant(0),
         Op::Constant(1),
         Op::Constant(2),
@@ -17594,9 +17774,9 @@ fn jit_direct_call_speculation_mid_execution_redefinition() {
         Op::Pop,
         Op::Constant(3),
         Op::Return,
-    ];
-    h1b.constants = vec![Value::symbol("fset"), h_sym, h2_val, Value::make_int(1)].into();
-    h1b.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+    ]);
+    h1b.set_constants(vec![Value::symbol("fset"), h_sym, h2_val, Value::make_int(1)].into());
+    h1b.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
     ev.obarray_mut()
         .set_symbol_function_id(h_id, Value::make_bytecode(h1b));
     let r = ev
@@ -17621,7 +17801,7 @@ fn jit_subr_spec_caller(name: &str, nargs: usize, hot: bool) -> Value {
         optional: Vec::new(),
         rest: None,
     });
-    f.lexical = true;
+    f.set_lexical(true);
     let mut ops = vec![Op::Constant(0)];
     // After pushing the callee, every remaining arg sits `nargs` below the top.
     for _ in 0..nargs {
@@ -17629,9 +17809,9 @@ fn jit_subr_spec_caller(name: &str, nargs: usize, hot: bool) -> Value {
     }
     ops.push(Op::Call(nargs as u16));
     ops.push(Op::Return);
-    f.ops = ops;
-    f.constants = vec![Value::from_sym_id(intern(name))].into();
-    f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+    f.set_ops(ops);
+    f.set_constants(vec![Value::from_sym_id(intern(name))].into());
+    f.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
     if hot {
         jit_mark_hot_for_test(&f);
     }
@@ -18900,7 +19080,7 @@ fn jit_cbsym_spec_caller(name: &str, nargs: usize, hot: bool) -> Value {
         optional: Vec::new(),
         rest: None,
     });
-    f.lexical = true;
+    f.set_lexical(true);
     let mut ops = Vec::new();
     // Push a1..aK: each `StackRef(nargs-1)` walks the arg window as the pushes
     // shift it (no callee constant — CallBuiltinSym carries the SymId).
@@ -18909,9 +19089,9 @@ fn jit_cbsym_spec_caller(name: &str, nargs: usize, hot: bool) -> Value {
     }
     ops.push(Op::CallBuiltinSym(intern(name), nargs as u8));
     ops.push(Op::Return);
-    f.ops = ops;
-    f.constants = Vec::new().into();
-    f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+    f.set_ops(ops);
+    f.set_constants(Vec::new().into());
+    f.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
     if hot {
         jit_mark_hot_for_test(&f);
     }
@@ -19076,8 +19256,8 @@ fn jit_cbsym_buffer_loop_tiers_with_profit_gate_on() {
             optional: Vec::new(),
             rest: None,
         });
-        f.lexical = true;
-        f.ops = vec![
+        f.set_lexical(true);
+        f.set_ops(vec![
             Op::StackRef(0),                                                      // 0  [n n]
             Op::Constant(0),                                                      // 1  [n n 0]
             Op::Gtr,           // 2  [n c]   arith
@@ -19095,9 +19275,9 @@ fn jit_cbsym_buffer_loop_tiers_with_profit_gate_on() {
             Op::Goto(0),       // 14 backedge
             Op::StackRef(0),   // 15 [n n]   exit
             Op::Return,        // 16
-        ];
-        f.constants = vec![Value::make_int(0), Value::make_int(1)].into();
-        f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+        ]);
+        f.set_constants(vec![Value::make_int(0), Value::make_int(1)].into());
+        f.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
         if hot {
             jit_mark_hot_for_test(&f);
         }
@@ -19272,8 +19452,8 @@ fn jit_cbsym_spec_adds_no_eval_depth_level() {
             optional: Vec::new(),
             rest: None,
         });
-        f.lexical = true;
-        f.ops = vec![
+        f.set_lexical(true);
+        f.set_ops(vec![
             Op::VarRef(0), // 0  [d]        (const0 = cbsym-depth)
             Op::Add1,      // 1  [d+1]
             Op::VarSet(0), // 2  []         cbsym-depth = d+1
@@ -19282,9 +19462,9 @@ fn jit_cbsym_spec_adds_no_eval_depth_level() {
             Op::Constant(1), // 5  [f]        (const1 = f symbol)
             Op::Call(0),   // 6  recurse (adds ONE eval-depth level)
             Op::Return,    // 7
-        ];
-        f.constants = vec![Value::symbol("cbsym-depth"), f_sym].into();
-        f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+        ]);
+        f.set_constants(vec![Value::symbol("cbsym-depth"), f_sym].into());
+        f.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
         if hot {
             jit_mark_hot_for_test(&f);
         }
@@ -19628,8 +19808,8 @@ fn jit_fib_and_loops_compile_under_precise_deopt() {
             optional: Vec::new(),
             rest: None,
         });
-        f.lexical = true;
-        f.ops = vec![
+        f.set_lexical(true);
+        f.set_ops(vec![
             Op::StackRef(0),  // 0  [n n]
             Op::Constant(0),  // 1  [n n 2]
             Op::Lss,          // 2  [n c]
@@ -19648,9 +19828,9 @@ fn jit_fib_and_loops_compile_under_precise_deopt() {
             Op::Call(1),      // 15 [n r1 r2]
             Op::Add,          // 16 [n r]          guard AFTER both calls
             Op::Return,       // 17
-        ];
-        f.constants = vec![Value::make_int(2), fib_sym, Value::make_int(1)].into();
-        f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+        ]);
+        f.set_constants(vec![Value::make_int(2), fib_sym, Value::make_int(1)].into());
+        f.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
         if hot {
             jit_mark_hot_for_test(&f);
         }
@@ -19688,9 +19868,9 @@ fn jit_fib_and_loops_compile_under_precise_deopt() {
         optional: Vec::new(),
         rest: None,
     });
-    ident.lexical = true;
-    ident.ops = vec![Op::StackRef(0), Op::Return];
-    ident.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+    ident.set_lexical(true);
+    ident.set_ops(vec![Op::StackRef(0), Op::Return]);
+    ident.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
     ev.obarray_mut()
         .set_symbol_function_id(id_id, Value::make_bytecode(ident));
     let mk_loop = |hot: bool| {
@@ -19700,8 +19880,8 @@ fn jit_fib_and_loops_compile_under_precise_deopt() {
             optional: Vec::new(),
             rest: None,
         });
-        f.lexical = true;
-        f.ops = vec![
+        f.set_lexical(true);
+        f.set_ops(vec![
             Op::StackRef(0),   // 0  [n n]      <- loop head (backedge target)
             Op::Constant(0),   // 1  [n n 0]
             Op::Gtr,           // 2  [n c]      guard at the loop JOIN
@@ -19714,9 +19894,9 @@ fn jit_fib_and_loops_compile_under_precise_deopt() {
             Op::Goto(0),       // 9  backedge
             Op::StackRef(0),   // 10 [n n]
             Op::Return,        // 11
-        ];
-        f.constants = vec![Value::make_int(0), id_sym].into();
-        f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+        ]);
+        f.set_constants(vec![Value::make_int(0), id_sym].into());
+        f.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
         if hot {
             jit_mark_hot_for_test(&f);
         }
@@ -19753,8 +19933,8 @@ fn jit_native_to_native_optional_callee_pure_and_marshaled() {
         optional: vec![unsafe { neovm_value::intern::SymId::from_raw(2) }],
         rest: None,
     });
-    callee.lexical = true;
-    callee.ops = vec![
+    callee.set_lexical(true);
+    callee.set_ops(vec![
         Op::StackRef(0),  // 0: b           [a b b]
         Op::GotoIfNil(6), // 1:             [a b]
         Op::StackRef(1),  // 2: a           [a b a]
@@ -19763,8 +19943,8 @@ fn jit_native_to_native_optional_callee_pure_and_marshaled() {
         Op::Return,       // 5
         Op::StackRef(1),  // 6: a           [a b a]
         Op::Return,       // 7
-    ];
-    callee.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+    ]);
+    callee.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
     let c_sym = Value::symbol("jit-n2n-opt");
     let ValueKind::Symbol(c_id) = c_sym.kind() else {
         panic!("symbol expected");
@@ -19784,16 +19964,16 @@ fn jit_native_to_native_optional_callee_pure_and_marshaled() {
             optional: Vec::new(),
             rest: None,
         });
-        f.lexical = true;
-        f.ops = vec![
+        f.set_lexical(true);
+        f.set_ops(vec![
             Op::Constant(0), // 'jit-n2n-opt
             Op::StackRef(2), // a
             Op::StackRef(2), // b
             Op::Call(2),
             Op::Return,
-        ];
-        f.constants = vec![c_sym].into();
-        f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+        ]);
+        f.set_constants(vec![c_sym].into());
+        f.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
         if hot {
             jit_mark_hot_for_test(&f);
         }
@@ -19807,10 +19987,15 @@ fn jit_native_to_native_optional_callee_pure_and_marshaled() {
             optional: Vec::new(),
             rest: None,
         });
-        f.lexical = true;
-        f.ops = vec![Op::Constant(0), Op::StackRef(1), Op::Call(1), Op::Return];
-        f.constants = vec![c_sym].into();
-        f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+        f.set_lexical(true);
+        f.set_ops(vec![
+            Op::Constant(0),
+            Op::StackRef(1),
+            Op::Call(1),
+            Op::Return,
+        ]);
+        f.set_constants(vec![c_sym].into());
+        f.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
         if hot {
             jit_mark_hot_for_test(&f);
         }
@@ -19875,10 +20060,10 @@ fn jit_v3_fast_path_engages_and_tracks_redefinition() {
             optional: Vec::new(),
             rest: None,
         });
-        f.lexical = true;
+        f.set_lexical(true);
         // Two blocks so the JIT inliner (single-block callees only) leaves this a
         // SPEC call — `(if x (* x k) (* x k))`, same value, two basic blocks.
-        f.ops = vec![
+        f.set_ops(vec![
             Op::StackRef(0),
             Op::GotoIfNil(6),
             Op::StackRef(0),
@@ -19889,9 +20074,9 @@ fn jit_v3_fast_path_engages_and_tracks_redefinition() {
             Op::Constant(0),
             Op::Mul,
             Op::Return,
-        ];
-        f.constants = vec![Value::make_int(k)].into();
-        f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+        ]);
+        f.set_constants(vec![Value::make_int(k)].into());
+        f.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
         Value::make_bytecode(f)
     };
     let g_sym = Value::symbol("jit-v3-g");
@@ -19907,10 +20092,15 @@ fn jit_v3_fast_path_engages_and_tracks_redefinition() {
             optional: Vec::new(),
             rest: None,
         });
-        f.lexical = true;
-        f.ops = vec![Op::Constant(0), Op::StackRef(1), Op::Call(1), Op::Return];
-        f.constants = vec![g_sym].into();
-        f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+        f.set_lexical(true);
+        f.set_ops(vec![
+            Op::Constant(0),
+            Op::StackRef(1),
+            Op::Call(1),
+            Op::Return,
+        ]);
+        f.set_constants(vec![g_sym].into());
+        f.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
         jit_mark_hot_for_test(&f);
         Value::make_bytecode(f)
     };
@@ -19977,10 +20167,10 @@ fn a_spec_slot_drops_its_leaf_when_the_callee_slot_is_recycled() {
             optional: Vec::new(),
             rest: None,
         });
-        f.lexical = true;
+        f.set_lexical(true);
         // Two blocks (`(if x (* x k) (* x k))`) so the caller speculates the
         // call instead of inlining the body.
-        f.ops = vec![
+        f.set_ops(vec![
             Op::StackRef(0),
             Op::GotoIfNil(6),
             Op::StackRef(0),
@@ -19991,9 +20181,9 @@ fn a_spec_slot_drops_its_leaf_when_the_callee_slot_is_recycled() {
             Op::Constant(0),
             Op::Mul,
             Op::Return,
-        ];
-        f.constants = vec![Value::make_int(k)].into();
-        f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+        ]);
+        f.set_constants(vec![Value::make_int(k)].into());
+        f.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
         Value::make_bytecode(f)
     };
     let g_sym = Value::symbol("jit-recycled-g");
@@ -20007,10 +20197,15 @@ fn a_spec_slot_drops_its_leaf_when_the_callee_slot_is_recycled() {
         optional: Vec::new(),
         rest: None,
     });
-    caller.lexical = true;
-    caller.ops = vec![Op::Constant(0), Op::StackRef(1), Op::Call(1), Op::Return];
-    caller.constants = vec![g_sym].into();
-    caller.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+    caller.set_lexical(true);
+    caller.set_ops(vec![
+        Op::Constant(0),
+        Op::StackRef(1),
+        Op::Call(1),
+        Op::Return,
+    ]);
+    caller.set_constants(vec![g_sym].into());
+    caller.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
     jit_mark_hot_for_test(&caller);
     let hot = Value::make_bytecode(caller);
     crate::emacs_core::eval::push_scratch_gc_root(hot);
@@ -20090,10 +20285,10 @@ fn spec_call_fast_path_keeps_the_reference_protocol_on_its_exits() {
             optional: Vec::new(),
             rest: None,
         });
-        f.lexical = true;
-        f.ops = ops;
-        f.constants = constants.into();
-        f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+        f.set_lexical(true);
+        f.set_ops(ops);
+        f.set_constants(constants.into());
+        f.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
         if hot {
             jit_mark_hot_for_test(&f);
         }
@@ -20389,10 +20584,10 @@ fn optional_arity_callees_take_the_spec_fast_path() {
     let mut ev = crate::test_utils::new_context();
     let make = |params: LambdaParams, hot: bool, ops: Vec<Op>, constants: Vec<Value>| -> Value {
         let mut f = ByteCodeFunction::new(params);
-        f.lexical = true;
-        f.ops = ops;
-        f.constants = constants.into();
-        f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+        f.set_lexical(true);
+        f.set_ops(ops);
+        f.set_constants(constants.into());
+        f.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
         if hot {
             jit_mark_hot_for_test(&f);
         }
@@ -20492,8 +20687,8 @@ fn jit_bench_fib_value(sym_name: &str, tier: BenchTier) -> Value {
         optional: Vec::new(),
         rest: None,
     });
-    f.lexical = true;
-    f.ops = vec![
+    f.set_lexical(true);
+    f.set_ops(vec![
         Op::StackRef(0),
         Op::Constant(0),
         Op::Lss,
@@ -20512,9 +20707,9 @@ fn jit_bench_fib_value(sym_name: &str, tier: BenchTier) -> Value {
         Op::Call(1),
         Op::Add,
         Op::Return,
-    ];
-    f.constants = vec![Value::make_int(2), fib_sym, Value::make_int(1)].into();
-    f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+    ]);
+    f.set_constants(vec![Value::make_int(2), fib_sym, Value::make_int(1)].into());
+    f.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
     tier.apply(&f);
     let v = Value::make_bytecode(f);
     // The caller holds `v` in a Rust local across evaluations that can
@@ -20539,8 +20734,8 @@ fn jit_bench_loop_value(tier: BenchTier) -> Value {
         optional: Vec::new(),
         rest: None,
     });
-    f.lexical = true;
-    f.ops = vec![
+    f.set_lexical(true);
+    f.set_ops(vec![
         Op::Constant(0),
         Op::StackRef(1),
         Op::Constant(0),
@@ -20556,9 +20751,9 @@ fn jit_bench_loop_value(tier: BenchTier) -> Value {
         Op::Goto(1),
         Op::StackRef(0),
         Op::Return,
-    ];
-    f.constants = vec![Value::make_int(0)].into();
-    f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+    ]);
+    f.set_constants(vec![Value::make_int(0)].into());
+    f.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
     tier.apply(&f);
     let v = Value::make_bytecode(f);
     // The caller holds `v` in a Rust local across evaluations that can
@@ -20591,7 +20786,7 @@ fn jit_bench_big_body_value(tier: BenchTier) -> Value {
         optional: Vec::new(),
         rest: None,
     });
-    f.lexical = true;
+    f.set_lexical(true);
 
     let mut ops = Vec::new();
     ops.push(Op::Constant(0)); // acc = 0; stack [n, acc]
@@ -20635,17 +20830,19 @@ fn jit_bench_big_body_value(tier: BenchTier) -> Value {
         ops.len()
     );
 
-    f.ops = ops;
-    f.constants = vec![
-        Value::make_int(0),
-        Value::make_int(1),
-        Value::make_int(2),
-        Value::make_int(3),
-        Value::make_int(4),
-        Value::make_int(-1),
-    ]
-    .into();
-    f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+    f.set_ops(ops);
+    f.set_constants(
+        vec![
+            Value::make_int(0),
+            Value::make_int(1),
+            Value::make_int(2),
+            Value::make_int(3),
+            Value::make_int(4),
+            Value::make_int(-1),
+        ]
+        .into(),
+    );
+    f.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
     tier.apply(&f);
     let v = Value::make_bytecode(f);
     // The caller holds `v` in a Rust local across evaluations that can
@@ -20805,10 +21002,10 @@ fn jit_bench_call_bound_caller(tier: BenchTier) -> Value {
         optional: Vec::new(),
         rest: None,
     });
-    f.lexical = true;
+    f.set_lexical(true);
     // (lambda (n) (while (> n 0) (cbleaf n)(cbleaf n)(cbleaf n)(cbleaf n)
     //                            (setq n (1- n))) n)  ; slot0 = n
-    f.ops = vec![
+    f.set_ops(vec![
         Op::StackRef(0),   // 0  n
         Op::Constant(0),   // 1  0
         Op::Gtr,           // 2  n>0
@@ -20835,9 +21032,9 @@ fn jit_bench_call_bound_caller(tier: BenchTier) -> Value {
         Op::Goto(0),       // 23 loop
         Op::StackRef(0),   // 24 exit: n (=0)
         Op::Return,        // 25
-    ];
-    f.constants = vec![Value::make_int(0), Value::symbol("jit-bench-cbleaf")].into();
-    f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+    ]);
+    f.set_constants(vec![Value::make_int(0), Value::symbol("jit-bench-cbleaf")].into());
+    f.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
     tier.apply(&f);
     let v = Value::make_bytecode(f);
     // The caller holds `v` in a Rust local across evaluations that can
@@ -20864,19 +21061,19 @@ fn jit_bench_call_bound_loop() {
         optional: Vec::new(),
         rest: None,
     });
-    leaf.lexical = true;
+    leaf.set_lexical(true);
     // (lambda (x) (if x x x)) — multi-block so the caller CANNOT inline it (which
     // would DCE the discarded calls and defeat the call-bound measurement). Returns
     // x for the non-nil fixnum args this bench passes.
-    leaf.ops = vec![
+    leaf.set_ops(vec![
         Op::StackRef(0),  // 0  x
         Op::GotoIfNil(4), // 1  (never taken for fixnum x)
         Op::StackRef(0),  // 2  x
         Op::Return,       // 3
         Op::StackRef(0),  // 4  x (else)
         Op::Return,       // 5
-    ];
-    leaf.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(8);
+    ]);
+    leaf.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(8));
     jit_mark_hot_for_test(&leaf);
     let ValueKind::Symbol(cbleaf_id) = Value::symbol("jit-bench-cbleaf").kind() else {
         panic!("symbol")
@@ -20918,10 +21115,10 @@ fn jit_bench_builtin_bound_caller(tier: BenchTier) -> Value {
         optional: Vec::new(),
         rest: None,
     });
-    f.lexical = true;
+    f.set_lexical(true);
     let abs = intern("abs");
     // (lambda (n) (while (> n 0) (abs n)(abs n)(abs n)(abs n) (setq n (1- n))) n)
-    f.ops = vec![
+    f.set_ops(vec![
         Op::StackRef(0),            // 0  n
         Op::Constant(0),            // 1  0
         Op::Gtr,                    // 2  n>0
@@ -20944,9 +21141,9 @@ fn jit_bench_builtin_bound_caller(tier: BenchTier) -> Value {
         Op::Goto(0),                // 19 loop
         Op::StackRef(0),            // 20 exit: n (=0)
         Op::Return,                 // 21
-    ];
-    f.constants = vec![Value::make_int(0)].into();
-    f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+    ]);
+    f.set_constants(vec![Value::make_int(0)].into());
+    f.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
     tier.apply(&f);
     let v = Value::make_bytecode(f);
     // The caller holds `v` in a Rust local across evaluations that can
@@ -21048,10 +21245,10 @@ fn aot_bench_compute_loop() {
         optional: Vec::new(),
         rest: None,
     });
-    aot_fn.lexical = true;
-    aot_fn.ops = ops.clone();
-    aot_fn.constants = constants.clone().into();
-    aot_fn.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+    aot_fn.set_lexical(true);
+    aot_fn.set_ops(ops.clone());
+    aot_fn.set_constants(constants.clone().into());
+    aot_fn.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
     let aot_val = Value::make_bytecode(aot_fn.clone());
 
     let cold = jit_bench_loop_value(BenchTier::Cold);
@@ -21184,7 +21381,7 @@ fn jit_bench_call_heavy_fontlock_reweight() {
     let bc = fn_val
         .get_bytecode_data()
         .expect("scan must be byte-compiled to a bytecode object");
-    let arity = bc.params.fixed_arity().expect("fixed test arity");
+    let arity = bc.params().fixed_arity().expect("fixed test arity");
 
     // Shape report: op histogram (documents that this really is call-heavy).
     let (mut n_call, mut n_cbsym, mut n_arith) = (0usize, 0usize, 0usize);
@@ -21216,7 +21413,7 @@ fn jit_bench_call_heavy_fontlock_reweight() {
     // present — so the Hot side really is native+spec, not a silent fallback.
     let has_spec = compile::has_op_call_spec_sites(
         &crate::emacs_core::bytecode::executable_ops_for_test(bc),
-        &bc.constants,
+        bc.constants(),
         arity,
         ev.obarray(),
     );
@@ -21334,11 +21531,11 @@ fn jit_bench_spec_call_dispatch_upper_bound() {
     let bc = fn_val
         .get_bytecode_data()
         .expect("microloop must be byte-compiled");
-    let arity = bc.params.fixed_arity().expect("fixed test arity");
+    let arity = bc.params().fixed_arity().expect("fixed test arity");
     assert!(
         compile::has_op_call_spec_sites(
             &crate::emacs_core::bytecode::executable_ops_for_test(bc),
-            &bc.constants,
+            bc.constants(),
             arity,
             ev.obarray(),
         ),
@@ -21492,10 +21689,10 @@ fn aot_bench_real_algorithm() {
         optional: Vec::new(),
         rest: None,
     });
-    aot_fn.lexical = true;
-    aot_fn.ops = ops.clone();
-    aot_fn.constants = constants.clone().into();
-    aot_fn.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+    aot_fn.set_lexical(true);
+    aot_fn.set_ops(ops.clone());
+    aot_fn.set_constants(constants.clone().into());
+    aot_fn.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
     let aot_val = Value::make_bytecode(aot_fn.clone());
 
     // Interp copy: force-COLD via the shared BenchTier mechanism, never tiers
@@ -21506,10 +21703,10 @@ fn aot_bench_real_algorithm() {
         optional: Vec::new(),
         rest: None,
     });
-    cold_f.lexical = true;
-    cold_f.ops = ops.clone();
-    cold_f.constants = constants.clone().into();
-    cold_f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+    cold_f.set_lexical(true);
+    cold_f.set_ops(ops.clone());
+    cold_f.set_constants(constants.clone().into());
+    cold_f.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
     BenchTier::Cold.apply(&cold_f);
     let cold_val = Value::make_bytecode(cold_f);
 
@@ -21984,8 +22181,8 @@ fn vm_bench_call_loop_caller(callee_designator: Value) -> Value {
         optional: Vec::new(),
         rest: None,
     });
-    f.lexical = true;
-    f.ops = vec![
+    f.set_lexical(true);
+    f.set_ops(vec![
         Op::Constant(0),   // acc = 0                  -> [n, acc]
         Op::StackRef(1),   // loop: push n             -> [n, acc, n]
         Op::Constant(0),   //                          -> [n, acc, n, 0]
@@ -22001,9 +22198,9 @@ fn vm_bench_call_loop_caller(callee_designator: Value) -> Value {
         Op::Goto(1),
         Op::StackRef(0), // exit:                    -> [n, acc, acc]
         Op::Return,
-    ];
-    f.constants = vec![Value::make_int(0), callee_designator].into();
-    f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+    ]);
+    f.set_constants(vec![Value::make_int(0), callee_designator].into());
+    f.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
     let v = Value::make_bytecode(f);
     // The caller holds `v` in a Rust local across evaluations that can
     // collect; the collector is precise (no stack scan), so root it here or
@@ -22071,9 +22268,9 @@ fn vm_bench_call_dispatch_closure_sym_vs_val() {
         optional: Vec::new(),
         rest: None,
     });
-    callee.lexical = true;
-    callee.ops = vec![Op::Add1, Op::Return];
-    callee.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(4);
+    callee.set_lexical(true);
+    callee.set_ops(vec![Op::Add1, Op::Return]);
+    callee.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(4));
     let callee_val = Value::make_bytecode(callee);
 
     let ValueKind::Symbol(callee_sym) = Value::symbol("vm-bench-callee").kind() else {
@@ -22118,8 +22315,8 @@ fn vm_bench_varref_loop_caller(var_sym: Value) -> Value {
         optional: Vec::new(),
         rest: None,
     });
-    f.lexical = true;
-    f.ops = vec![
+    f.set_lexical(true);
+    f.set_ops(vec![
         Op::Constant(0),   // acc = 0                  -> [n, acc]
         Op::StackRef(1),   // loop: push n             -> [n, acc, n]
         Op::Constant(0),   //                          -> [n, acc, n, 0]
@@ -22135,9 +22332,9 @@ fn vm_bench_varref_loop_caller(var_sym: Value) -> Value {
         Op::Goto(1),
         Op::StackRef(0), // exit:                    -> [n, acc, acc]
         Op::Return,
-    ];
-    f.constants = vec![Value::make_int(0), var_sym].into();
-    f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+    ]);
+    f.set_constants(vec![Value::make_int(0), var_sym].into());
+    f.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
     let v = Value::make_bytecode(f);
     // The caller holds `v` in a Rust local across evaluations that can
     // collect; the collector is precise (no stack scan), so root it here or
@@ -22208,10 +22405,10 @@ fn varref_reader_fn(sym: Value) -> Value {
         optional: Vec::new(),
         rest: None,
     });
-    f.lexical = true;
-    f.ops = vec![Op::VarRef(1), Op::Return];
-    f.constants = vec![Value::NIL, sym].into();
-    f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(4);
+    f.set_lexical(true);
+    f.set_ops(vec![Op::VarRef(1), Op::Return]);
+    f.set_constants(vec![Value::NIL, sym].into());
+    f.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(4));
     let v = Value::make_bytecode(f);
     // The caller holds `v` in a Rust local across evaluations that can
     // collect; the collector is precise (no stack scan), so root it here or
@@ -22395,8 +22592,8 @@ fn jit_bench_cbsym_value(tier: BenchTier) -> Value {
         optional: Vec::new(),
         rest: None,
     });
-    f.lexical = true;
-    f.ops = vec![
+    f.set_lexical(true);
+    f.set_ops(vec![
         Op::StackRef(0),                                              // 0  [n n]  <- head
         Op::Constant(0),                                              // 1  [n n 0]
         Op::Gtr,                                                      // 2  [n c]
@@ -22410,13 +22607,15 @@ fn jit_bench_cbsym_value(tier: BenchTier) -> Value {
         Op::Goto(0),                                                  // 10 backedge
         Op::StackRef(0),                                              // 11 [n n]
         Op::Return,                                                   // 12
-    ];
-    f.constants = vec![
-        Value::make_int(0),
-        Value::list_from_slice(&[Value::symbol("a"), Value::symbol("b"), Value::symbol("c")]),
-    ]
-    .into();
-    f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+    ]);
+    f.set_constants(
+        vec![
+            Value::make_int(0),
+            Value::list_from_slice(&[Value::symbol("a"), Value::symbol("b"), Value::symbol("c")]),
+        ]
+        .into(),
+    );
+    f.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
     tier.apply(&f);
     let v = Value::make_bytecode(f);
     // The caller holds `v` in a Rust local across evaluations that can
@@ -22465,8 +22664,8 @@ fn jit_bench_cbsym_goto_value(tier: BenchTier) -> Value {
         optional: Vec::new(),
         rest: None,
     });
-    f.lexical = true;
-    f.ops = vec![
+    f.set_lexical(true);
+    f.set_ops(vec![
         Op::StackRef(0),                                                 // 0  [n n]  <- head
         Op::Constant(0),                                                 // 1  [n n 0]
         Op::Gtr,                                                         // 2  [n c]
@@ -22480,9 +22679,9 @@ fn jit_bench_cbsym_goto_value(tier: BenchTier) -> Value {
         Op::Goto(0),     // 10 backedge
         Op::StackRef(0), // 11 [n n]
         Op::Return,      // 12
-    ];
-    f.constants = vec![Value::make_int(0), Value::make_int(1)].into();
-    f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+    ]);
+    f.set_constants(vec![Value::make_int(0), Value::make_int(1)].into());
+    f.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
     tier.apply(&f);
     let v = Value::make_bytecode(f);
     // The caller holds `v` in a Rust local across evaluations that can
@@ -22529,8 +22728,8 @@ fn jit_bench_subr_value(tier: BenchTier) -> Value {
         optional: Vec::new(),
         rest: None,
     });
-    f.lexical = true;
-    f.ops = vec![
+    f.set_lexical(true);
+    f.set_ops(vec![
         Op::StackRef(0),   // 0  [n n]      <- loop head
         Op::Constant(0),   // 1  [n n 0]
         Op::Gtr,           // 2  [n c]
@@ -22545,14 +22744,16 @@ fn jit_bench_subr_value(tier: BenchTier) -> Value {
         Op::Goto(0),       // 11 backedge
         Op::StackRef(0),   // 12 [n n]
         Op::Return,        // 13
-    ];
-    f.constants = vec![
-        Value::make_int(0),
-        Value::symbol("length"),
-        Value::list_from_slice(&[Value::symbol("a"), Value::symbol("b"), Value::symbol("c")]),
-    ]
-    .into();
-    f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+    ]);
+    f.set_constants(
+        vec![
+            Value::make_int(0),
+            Value::symbol("length"),
+            Value::list_from_slice(&[Value::symbol("a"), Value::symbol("b"), Value::symbol("c")]),
+        ]
+        .into(),
+    );
+    f.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
     tier.apply(&f);
     let v = Value::make_bytecode(f);
     // The caller holds `v` in a Rust local across evaluations that can
@@ -22602,8 +22803,8 @@ fn jit_bench_many_value(tier: BenchTier) -> Value {
         optional: Vec::new(),
         rest: None,
     });
-    f.lexical = true;
-    f.ops = vec![
+    f.set_lexical(true);
+    f.set_ops(vec![
         Op::StackRef(0),   // 0  [n n]        <- loop head
         Op::Constant(0),   // 1  [n n 0]
         Op::Gtr,           // 2  [n c]
@@ -22626,14 +22827,16 @@ fn jit_bench_many_value(tier: BenchTier) -> Value {
         Op::Goto(0),       // 19 backedge
         Op::StackRef(0),   // 20 [n n]        END
         Op::Return,        // 21
-    ];
-    f.constants = vec![
-        Value::make_int(0),
-        Value::symbol("looking-at"),
-        Value::string("(defun\\|[a-z]+"),
-    ]
-    .into();
-    f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+    ]);
+    f.set_constants(
+        vec![
+            Value::make_int(0),
+            Value::symbol("looking-at"),
+            Value::string("(defun\\|[a-z]+"),
+        ]
+        .into(),
+    );
+    f.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
     tier.apply(&f);
     let v = Value::make_bytecode(f);
     // The caller holds `v` in a Rust local across evaluations that can
@@ -22693,8 +22896,8 @@ fn jit_bench_pred_value(tier: BenchTier) -> Value {
         optional: Vec::new(),
         rest: None,
     });
-    f.lexical = true;
-    f.ops = vec![
+    f.set_lexical(true);
+    f.set_ops(vec![
         Op::StackRef(0),   // 0  [n n]      <- loop head
         Op::Constant(0),   // 1  [n n 0]
         Op::Gtr,           // 2  [n c]
@@ -22709,14 +22912,16 @@ fn jit_bench_pred_value(tier: BenchTier) -> Value {
         Op::Goto(0),       // 11 backedge
         Op::StackRef(0),   // 12 [n n]
         Op::Return,        // 13
-    ];
-    f.constants = vec![
-        Value::make_int(0),
-        Value::symbol("recordp"),
-        Value::list_from_slice(&[Value::symbol("a"), Value::symbol("b"), Value::symbol("c")]),
-    ]
-    .into();
-    f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+    ]);
+    f.set_constants(
+        vec![
+            Value::make_int(0),
+            Value::symbol("recordp"),
+            Value::list_from_slice(&[Value::symbol("a"), Value::symbol("b"), Value::symbol("c")]),
+        ]
+        .into(),
+    );
+    f.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
     tier.apply(&f);
     let v = Value::make_bytecode(f);
     // The caller holds `v` in a Rust local across evaluations that can
@@ -22763,9 +22968,9 @@ fn jit_bench_cons_value(tier: BenchTier) -> Value {
         optional: Vec::new(),
         rest: None,
     });
-    f.lexical = true;
+    f.set_lexical(true);
     // (lambda (n) (while (> n 0) (cons n n) (setq n (1- n))) n)
-    f.ops = vec![
+    f.set_ops(vec![
         Op::StackRef(0),   // 0  [n n]      <- loop head
         Op::Constant(0),   // 1  [n n 0]
         Op::Gtr,           // 2  [n c]
@@ -22780,9 +22985,9 @@ fn jit_bench_cons_value(tier: BenchTier) -> Value {
         Op::Goto(0),       // 11 backedge
         Op::StackRef(0),   // 12 [n n]
         Op::Return,        // 13
-    ];
-    f.constants = vec![Value::make_int(0)].into();
-    f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+    ]);
+    f.set_constants(vec![Value::make_int(0)].into());
+    f.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
     tier.apply(&f);
     let v = Value::make_bytecode(f);
     // The caller holds `v` in a Rust local across evaluations that can
@@ -23466,14 +23671,15 @@ fn dropping_the_evaluator_uninstalls_its_thread_local_heap() {
     );
 }
 
-/// A later evaluator's installation wins: retraction is by pointer identity,
-/// so dropping an evaluator that is no longer the installed one is a no-op.
+/// Dropping a dormant Context retracts nothing. The live installation is a
+/// different heap, and drop clears the slot only when the pointer matches.
 #[test]
 fn dropping_a_displaced_evaluator_leaves_the_live_installation() {
     crate::test_utils::init_test_tracing();
     let first = crate::test_utils::new_context();
+    let parked = first.park_for_test();
     let _second = crate::test_utils::new_context();
-    drop(first);
+    drop(parked);
     assert!(
         neovm_value::tagged::gc::tagged_heap_is_installed(),
         "the still-live evaluator's heap must stay installed"
@@ -25585,9 +25791,9 @@ fn bench_jit_vs_vm_loop() {
             optional: Vec::new(),
             rest: None,
         });
-        f.ops = ops.clone();
-        f.constants = constants.clone().into();
-        f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(64);
+        f.set_ops(ops.clone());
+        f.set_constants(constants.clone().into());
+        f.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(64));
         if hot {
             jit_mark_hot_for_test(&f);
         } else {
@@ -25616,9 +25822,9 @@ fn bench_jit_vs_vm_loop() {
             optional: Vec::new(),
             rest: None,
         });
-        probe.ops = ops.clone();
-        probe.constants = constants.clone().into();
-        probe.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(64);
+        probe.set_ops(ops.clone());
+        probe.set_constants(constants.clone().into());
+        probe.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(64));
         crate::emacs_core::jit::compile::compile_bytecode_function(&probe)
             .expect("loop body must compile to native (no unsupported op / CFG bail)");
     }
@@ -25739,9 +25945,9 @@ fn jit_bench_threshold_economics() {
             optional: Vec::new(),
             rest: None,
         });
-        f.ops = ops.clone();
-        f.constants = constants.clone().into();
-        f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(64);
+        f.set_ops(ops.clone());
+        f.set_constants(constants.clone().into());
+        f.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(64));
         Value::make_bytecode(f)
     };
 
@@ -25987,7 +26193,9 @@ fn gc_drain_kinds_profile(pdump: bool, chunks: usize) {
     if pdump && !ev.tagged_heap().dump_partition_active() {
         // Cold bootstrap cache: that first call ran the live bootstrap
         // (dump-less) and WROTE the cache; load the freshly written pdump so
-        // the measured heap really has the mapped partition.
+        // the measured heap really has the mapped partition. Drop the first
+        // evaluator before the reload so this thread does not hold two.
+        drop(ev);
         ev = runtime_startup_context();
         assert!(
             ev.tagged_heap().dump_partition_active(),
@@ -26469,7 +26677,9 @@ fn alloc_class_profile(pdump: bool) {
     if pdump && !ev.tagged_heap().dump_partition_active() {
         // Cold bootstrap cache: first call ran the live bootstrap and wrote
         // the cache; reload so the measured config really has the partition.
+        // Drop the first evaluator before the reload.
         alloc_probe::reset();
+        drop(ev);
         ev = runtime_startup_context();
         assert!(ev.tagged_heap().dump_partition_active());
     }
@@ -26701,6 +26911,52 @@ fn display_affecting_var_set_bumps_display_var_change_count() {
         eval.display_var_change_count_for_test(),
         after,
         "an ordinary variable must not bump the display-var counter"
+    );
+}
+
+/// `setq` of an overlay-arrow string or position must not wake a retained row.
+///
+/// GNU compares the marker position with `last-arrow-position`
+/// (`xdisp.c:17115-17127`) and sets the buffer redisplay bit, which
+/// `current_matrix_up_to_date_p` ignores (`xdisp.c:20557-20563`).
+/// `try_cursor_movement` reuses the matrix (`xdisp.c:20920-20931`) and
+/// `update_overlay_arrows` records the new position (`xdisp.c:17158`,
+/// `:18135`). Attested frames stay on `"=>ta"` until `force-window-update`
+/// paints `"=>mma"` (X11 move pair md5 `65014cfb2125ddea0357fe41ece8a954`,
+/// force `dc516dab82e0c7faa83affc76fa14423`).
+#[test]
+fn overlay_arrow_string_setq_does_not_bump_display_var_change_count() {
+    let mut eval = crate::test_utils::new_context();
+    let before = eval.display_var_change_count_for_test();
+    eval.eval_str("(setq overlay-arrow-string \">>>\")")
+        .expect("setq overlay-arrow-string");
+    assert_eq!(
+        eval.display_var_change_count_for_test(),
+        before,
+        "overlay-arrow-string must not bump display_var_change_count"
+    );
+    eval.eval_str("(insert \"alpha\\nbeta\\ngamma\\ndelta\\n\")")
+        .expect("insert");
+    let before = eval.display_var_change_count_for_test();
+    eval.eval_str("(setq overlay-arrow-position (copy-marker 12))")
+        .expect("setq overlay-arrow-position");
+    assert_eq!(
+        eval.display_var_change_count_for_test(),
+        before,
+        "overlay-arrow-position must not bump display_var_change_count"
+    );
+    eval.eval_str("(set-marker overlay-arrow-position 7)")
+        .expect("set-marker overlay-arrow-position");
+    assert_eq!(
+        eval.display_var_change_count_for_test(),
+        before,
+        "moving the overlay-arrow marker must not bump display_var_change_count"
+    );
+    eval.eval_str("(setq truncate-lines t)")
+        .expect("setq truncate-lines");
+    assert!(
+        eval.display_var_change_count_for_test() > before,
+        "truncate-lines stays a display-var wake"
     );
 }
 
@@ -27404,26 +27660,35 @@ fn finish_traced_call_agrees_with_unbind() {
     for nargs in 0..=3 {
         for extra_root in [false, true] {
             let mut via_finish = crate::test_utils::new_context();
-            let mut via_unbind = crate::test_utils::new_context();
-            for ev in [&mut via_finish, &mut via_unbind] {
-                ev.push_backtrace_frame(func, &args[..nargs]);
-                if extra_root {
-                    ev.push_specpdl_root(Value::T);
-                }
+            via_finish.push_backtrace_frame(func, &args[..nargs]);
+            if extra_root {
+                via_finish.push_specpdl_root(Value::T);
             }
-            let finished = via_finish.finish_traced_call(0, Ok(Value::fixnum(7)));
+            let parked_finish = via_finish.park_for_test();
+
+            let mut via_unbind = crate::test_utils::new_context();
+            via_unbind.push_backtrace_frame(func, &args[..nargs]);
+            if extra_root {
+                via_unbind.push_specpdl_root(Value::T);
+            }
             let unbound = via_unbind.unbind_to_with_result(0, Ok(Value::fixnum(7)));
+            let unbound_bits = unbound.map(|v| v.bits()).ok();
+            let unbind_empty = via_unbind.specpdl().is_empty();
+            let unbind_stack = via_unbind.backtrace_args_stack_len_for_test();
+            drop(via_unbind);
+
+            let mut via_finish = parked_finish
+                .resume_for_test()
+                .expect("resume finish context");
+            let finished = via_finish.finish_traced_call(0, Ok(Value::fixnum(7)));
             assert_eq!(
                 finished.map(|v| v.bits()).ok(),
-                unbound.map(|v| v.bits()).ok(),
+                unbound_bits,
                 "nargs={nargs} extra_root={extra_root}"
             );
             assert!(via_finish.specpdl().is_empty());
-            assert!(via_unbind.specpdl().is_empty());
-            assert_eq!(
-                via_finish.backtrace_args_stack_len_for_test(),
-                via_unbind.backtrace_args_stack_len_for_test()
-            );
+            assert!(unbind_empty);
+            assert_eq!(via_finish.backtrace_args_stack_len_for_test(), unbind_stack);
         }
     }
 }
@@ -27829,9 +28094,9 @@ fn jit_cached_leaf_fixture(ev: &mut Context, name: &str) -> Value {
         optional: Vec::new(),
         rest: None,
     });
-    f.ops = vec![Op::Constant(0), Op::Constant(1), Op::Add, Op::Return];
-    f.constants = vec![Value::make_int(40), Value::make_int(2)].into();
-    f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+    f.set_ops(vec![Op::Constant(0), Op::Constant(1), Op::Add, Op::Return]);
+    f.set_constants(vec![Value::make_int(40), Value::make_int(2)].into());
+    f.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
     jit_mark_hot_for_test(&f);
     let fv = Value::make_bytecode(f);
     crate::emacs_core::builtins::builtin_fset(ev, vec![Value::from_sym_id(intern(name)), fv])
@@ -27890,7 +28155,12 @@ fn jit_heap_swap_clears_compiled_leaves() {
     let _fv = jit_cached_leaf_fixture(&mut ev, "jit-heap-swap-probe-fn");
     assert!(crate::emacs_core::jit::cache::compiled_cache_probe().0 >= 1);
 
-    let mut other = neovm_value::tagged::gc::TaggedHeap::new();
+    let parked = ev.park_for_test();
+    assert!(
+        crate::emacs_core::jit::cache::compiled_cache_probe().0 >= 1,
+        "parking leaves compiled leaves in cache until the foreign heap is installed"
+    );
+    let mut other = Box::new(neovm_value::tagged::gc::TaggedHeap::new());
     neovm_value::tagged::gc::set_tagged_heap(&mut other);
     let mut roots = Vec::new();
     crate::emacs_core::jit::cache::collect_jit_reloc_gc_roots(&mut roots);
@@ -27903,10 +28173,8 @@ fn jit_heap_swap_clears_compiled_leaves() {
         roots.is_empty(),
         "no reloc root may be traced from a cleared cache"
     );
-    // Restore the evaluator's own heap before it is dropped.
-    // SAFETY: test-only owner-thread heap restore through the non-swappable
-    // mutable accessor contract; the view is used in place and dropped here.
-    neovm_value::tagged::gc::set_tagged_heap(&mut **unsafe { ev.tagged_heap_mut() });
+    drop(other);
+    let _ev = parked.resume_for_test().expect("resume evaluator");
 }
 /// A `make-closure` PROTOTYPE shaped like `byte-compile-make-closure`'s: the
 /// first `placeholders` constant slots hold the symbols `V0..`, patched per
@@ -27928,10 +28196,10 @@ fn jit_closure_prototype(
         optional: Vec::new(),
         rest: None,
     });
-    f.lexical = true;
-    f.ops = ops;
-    f.constants = consts.into();
-    f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+    f.set_lexical(true);
+    f.set_ops(ops);
+    f.set_constants(consts.into());
+    f.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
     let v = Value::make_bytecode(f);
     // The caller holds `v` in a Rust local across evaluations that can
     // collect; the collector is precise (no stack scan), so root it here or
@@ -28649,10 +28917,10 @@ fn a_speculated_call_caches_a_bit_op_inlining_callee_and_sees_its_redefinition()
             optional: Vec::new(),
             rest: None,
         });
-        f.lexical = true;
-        f.ops = ops;
-        f.constants = constants.into();
-        f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+        f.set_lexical(true);
+        f.set_ops(ops);
+        f.set_constants(constants.into());
+        f.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
         jit_mark_hot_for_test(&f);
         Value::make_bytecode(f)
     };
@@ -28759,11 +29027,11 @@ fn native_calls_marshal_optional_and_rest_arguments() {
             // SAFETY: test placeholder id, never resolved (peer seal N8).
             rest: rest.then_some(unsafe { SymId::from_raw(200) }),
         });
-        f.lexical = true;
-        f.ops = vec![Op::List(slots as u16), Op::Return];
-        f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(
+        f.set_lexical(true);
+        f.set_ops(vec![Op::List(slots as u16), Op::Return]);
+        f.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(
             usize::try_from(slots + 1).expect("test frame fits host"),
-        );
+        ));
         jit_mark_hot_for_test(&f);
         let v = Value::make_bytecode(f);
         crate::emacs_core::eval::push_scratch_gc_root(v);
@@ -28783,17 +29051,17 @@ fn native_calls_marshal_optional_and_rest_arguments() {
         optional: Vec::new(),
         rest: None,
     });
-    caller.lexical = true;
-    caller.ops = vec![
+    caller.set_lexical(true);
+    caller.set_ops(vec![
         Op::Constant(0),
         Op::StackRef(2),
         Op::Constant(1),
         Op::StackRef(3),
         Op::Call(3),
         Op::Return,
-    ];
-    caller.constants = vec![Value::symbol("apply"), Value::make_int(1)].into();
-    caller.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+    ]);
+    caller.set_constants(vec![Value::symbol("apply"), Value::make_int(1)].into());
+    caller.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
     jit_mark_hot_for_test(&caller);
     let caller = Value::make_bytecode(caller);
     crate::emacs_core::eval::push_scratch_gc_root(caller);
@@ -28883,9 +29151,9 @@ fn jit_apply_enters_a_compiled_callee_natively() {
             // SAFETY: test placeholder id, never resolved (peer seal N8).
             rest: rest.then_some(unsafe { SymId::from_raw(20) }),
         });
-        f.lexical = true;
-        f.ops = ops;
-        f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+        f.set_lexical(true);
+        f.set_ops(ops);
+        f.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
         jit_mark_hot_for_test(&f);
         let v = Value::make_bytecode(f);
         crate::emacs_core::eval::push_scratch_gc_root(v);
@@ -28925,17 +29193,17 @@ fn jit_apply_enters_a_compiled_callee_natively() {
         optional: Vec::new(),
         rest: None,
     });
-    caller.lexical = true;
-    caller.ops = vec![
+    caller.set_lexical(true);
+    caller.set_ops(vec![
         Op::Constant(0),
         Op::StackRef(2),
         Op::Constant(1),
         Op::StackRef(3),
         Op::Call(3),
         Op::Return,
-    ];
-    caller.constants = vec![Value::symbol("apply"), Value::make_int(1)].into();
-    caller.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+    ]);
+    caller.set_constants(vec![Value::symbol("apply"), Value::make_int(1)].into());
+    caller.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
     jit_mark_hot_for_test(&caller);
     let caller = Value::make_bytecode(caller);
     crate::emacs_core::eval::push_scratch_gc_root(caller);
@@ -29859,8 +30127,8 @@ fn jit_guarded_bcall_leaf_site_calls_through_the_function_cell() {
             optional: Vec::new(),
             rest: None,
         });
-        f.lexical = true;
-        f.ops = vec![
+        f.set_lexical(true);
+        f.set_ops(vec![
             Op::Constant(0),
             Op::Nil,
             Op::GotoIfNil(5),
@@ -29870,9 +30138,9 @@ fn jit_guarded_bcall_leaf_site_calls_through_the_function_cell() {
             Op::Constant(2),
             Op::Call(2),
             Op::Return,
-        ];
-        f.constants = vec![gethash, Value::make_int(1), table].into();
-        f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+        ]);
+        f.set_constants(vec![gethash, Value::make_int(1), table].into());
+        f.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
         neovm_eval::test_support::authority::jit_mark_hot_for_test(&f);
         Value::make_bytecode(f)
     };
@@ -30286,5 +30554,525 @@ fn ns_confirm_quit_rejected_watcher_write_keeps_host_projection() {
     assert!(
         values.borrow().is_empty(),
         "a rejected pre-store watcher must not publish the proposed value"
+    );
+}
+
+struct TempDropDir(std::path::PathBuf);
+
+impl TempDropDir {
+    fn new(tag: &str) -> Self {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "neomacs-file-drop-{tag}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp drop dir");
+        Self(dir)
+    }
+}
+
+impl Drop for TempDropDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn boot_neo_win_context_for_file_drop() -> Context {
+    let mut eval = crate::test_utils::runtime_startup_context();
+    eval.eval_str(
+        "(progn
+           ;; Flush GNU `startup.el' delayed defcustoms (e.g.
+           ;; `insert-directory-program') that run before normal command loop.
+           (dolist (var (prog1 custom-delayed-init-variables
+                          (setq custom-delayed-init-variables nil)))
+             (custom-reevaluate-setting var))
+           (provide 'neomacs)
+           (load \"term/neo-win\" nil t))",
+    )
+    .expect("load term/neo-win");
+    eval
+}
+
+#[test]
+fn file_drop_opens_regular_file_with_special_chars_via_neo_win_and_dnd() {
+    crate::test_utils::init_test_tracing();
+    let tmp = TempDropDir::new("regular");
+    let file_path = tmp.0.join("hello world %25#.txt");
+    std::fs::write(&file_path, "hello from dropped file\n").expect("write dropped file");
+    let expected_truename = std::fs::canonicalize(&file_path)
+        .expect("canonicalize dropped file")
+        .to_string_lossy()
+        .into_owned();
+
+    let mut eval = boot_neo_win_context_for_file_drop();
+    let frame_id = eval
+        .frame_manager()
+        .selected_frame()
+        .expect("selected frame")
+        .id
+        .0;
+    eval.command_loop_mut()
+        .keyboard
+        .pending_input_events
+        .push_back(crate::emacs_core::eval::keyboard::InputEvent::FileDrop {
+            paths: vec![file_path.to_string_lossy().into_owned()],
+            x: 10.0,
+            y: 10.0,
+            target_frame_id: frame_id,
+        });
+    eval.command_loop_mut()
+        .keyboard
+        .pending_input_events
+        .push_back(crate::emacs_core::eval::keyboard::InputEvent::key_press(
+            crate::emacs_core::eval::keyboard::KeyEvent::char('a'),
+        ));
+
+    let (keys, _) = eval
+        .read_key_sequence()
+        .expect("read_key_sequence should run special-event drag-n-drop then return sentinel key");
+    assert_eq!(keys, vec![Value::fixnum('a' as i64)]);
+
+    let visited = eval
+        .eval_str(
+            "(list
+               (let ((f (with-current-buffer (window-buffer (selected-window))
+                          (buffer-file-name))))
+                 (and f (file-truename f)))
+               (with-current-buffer (window-buffer (selected-window))
+                 (buffer-string))
+               (eq (current-buffer) (window-buffer (selected-window))))",
+        )
+        .expect("inspect dropped file buffer");
+    let parts = neovm_value::value::list_to_vec(&visited).expect("list");
+    assert_eq!(
+        parts[0].as_utf8_str(),
+        Some(expected_truename.as_str()),
+        "dropped file must be visited in selected window"
+    );
+    assert_eq!(parts[1].as_utf8_str(), Some("hello from dropped file\n"));
+    assert_eq!(
+        parts[2],
+        Value::T,
+        "current-buffer must track the newly opened dropped buffer"
+    );
+}
+
+#[test]
+fn file_drop_opens_directory_in_dired_mode_via_neo_win_and_dnd() {
+    crate::test_utils::init_test_tracing();
+    let tmp = TempDropDir::new("dired");
+    std::fs::write(tmp.0.join("inside.txt"), "marker\n").expect("write child file");
+    let mut expected_dir = std::fs::canonicalize(&tmp.0)
+        .expect("canonicalize dropped dir")
+        .to_string_lossy()
+        .into_owned();
+    if !expected_dir.ends_with('/') {
+        expected_dir.push('/');
+    }
+
+    let mut eval = boot_neo_win_context_for_file_drop();
+    let frame_id = eval
+        .frame_manager()
+        .selected_frame()
+        .expect("selected frame")
+        .id
+        .0;
+    eval.command_loop_mut()
+        .keyboard
+        .pending_input_events
+        .push_back(crate::emacs_core::eval::keyboard::InputEvent::FileDrop {
+            paths: vec![tmp.0.to_string_lossy().into_owned()],
+            x: 10.0,
+            y: 10.0,
+            target_frame_id: frame_id,
+        });
+    eval.command_loop_mut()
+        .keyboard
+        .pending_input_events
+        .push_back(crate::emacs_core::eval::keyboard::InputEvent::key_press(
+            crate::emacs_core::eval::keyboard::KeyEvent::char('a'),
+        ));
+
+    let (keys, _) = eval
+        .read_key_sequence()
+        .expect("read_key_sequence should process directory drop");
+    assert_eq!(keys, vec![Value::fixnum('a' as i64)]);
+
+    let info = eval
+        .eval_str(
+            "(with-current-buffer (window-buffer (selected-window))
+               (list major-mode
+                     (file-truename default-directory)
+                     (eq (current-buffer) (window-buffer (selected-window)))))",
+        )
+        .expect("inspect dropped directory buffer");
+    let parts = neovm_value::value::list_to_vec(&info).expect("list");
+    assert_eq!(
+        parts[0],
+        Value::symbol("dired-mode"),
+        "dropping a directory must open it in dired-mode like GNU"
+    );
+    assert_eq!(parts[1].as_utf8_str(), Some(expected_dir.as_str()));
+    assert_eq!(parts[2], Value::T);
+}
+
+#[test]
+fn file_drop_emits_gnu_shaped_drag_n_drop_event_when_unbound() {
+    crate::test_utils::init_test_tracing();
+    let mut eval = crate::test_utils::runtime_startup_context();
+    let frame_id = eval
+        .frame_manager()
+        .selected_frame()
+        .expect("selected frame")
+        .id
+        .0;
+    eval.command_loop_mut()
+        .keyboard
+        .pending_input_events
+        .push_back(crate::emacs_core::eval::keyboard::InputEvent::FileDrop {
+            paths: vec!["/tmp/a b%#.txt".to_string(), "/tmp/second.txt".to_string()],
+            x: 24.0,
+            y: 36.0,
+            target_frame_id: frame_id,
+        });
+
+    let (keys, _) = eval
+        .read_key_sequence()
+        .expect("unbound drag-n-drop surfaces as a GNU 3-element event");
+    assert_eq!(keys.len(), 1);
+    let event = neovm_value::value::list_to_vec(&keys[0]).expect("event must be a 3-element list");
+    assert_eq!(
+        event.len(),
+        3,
+        "GNU DRAG_N_DROP_EVENT is (HEAD POSN PAYLOAD)"
+    );
+    assert_eq!(event[0], Value::symbol("drag-n-drop"));
+
+    let posn = neovm_value::value::list_to_vec(&event[1]).expect("posn list");
+    assert!(
+        posn[0].is_window() || posn[0].is_frame(),
+        "posn-window must be a live window or frame, got {:?}",
+        posn[0]
+    );
+
+    let urls = neovm_value::value::list_to_vec(&event[2]).expect("urls list");
+    assert_eq!(urls.len(), 2);
+    assert_eq!(urls[0].as_utf8_str(), Some("file:///tmp/a%20b%25%23.txt"));
+    assert_eq!(urls[1].as_utf8_str(), Some("file:///tmp/second.txt"));
+}
+
+#[test]
+fn file_drop_targets_dropped_split_window_and_on_deleted_frame_is_ignored() {
+    crate::test_utils::init_test_tracing();
+    let tmp = TempDropDir::new("split");
+    let file_path = tmp.0.join("split-drop.txt");
+    std::fs::write(&file_path, "right-pane\n").expect("write split file");
+    let expected_truename = std::fs::canonicalize(&file_path)
+        .expect("canonicalize split file")
+        .to_string_lossy()
+        .into_owned();
+
+    let mut eval = boot_neo_win_context_for_file_drop();
+    let coords = eval
+        .eval_str(
+            "(let* ((left (selected-window))
+                    (right (split-window-right))
+                    (edges (window-pixel-edges right)))
+               (set-window-buffer left (get-buffer-create \"*left-keep*\"))
+               (set-window-buffer right (get-buffer-create \"*right-orig*\"))
+               (select-window left)
+               (list (+ (nth 0 edges) 8) (+ (nth 1 edges) 8)))",
+        )
+        .expect("split window");
+    let xy = neovm_value::value::list_to_vec(&coords).expect("xy list");
+    let rx = xy[0].as_fixnum().expect("rx") as f32;
+    let ry = xy[1].as_fixnum().expect("ry") as f32;
+
+    let frame_id = eval
+        .frame_manager()
+        .selected_frame()
+        .expect("selected frame")
+        .id
+        .0;
+
+    // 1. Drop onto the non-selected right split window.
+    eval.command_loop_mut()
+        .keyboard
+        .pending_input_events
+        .push_back(crate::emacs_core::eval::keyboard::InputEvent::FileDrop {
+            paths: vec![file_path.to_string_lossy().into_owned()],
+            x: rx,
+            y: ry,
+            target_frame_id: frame_id,
+        });
+    eval.command_loop_mut()
+        .keyboard
+        .pending_input_events
+        .push_back(crate::emacs_core::eval::keyboard::InputEvent::key_press(
+            crate::emacs_core::eval::keyboard::KeyEvent::char('a'),
+        ));
+    let (keys, _) = eval.read_key_sequence().expect("drop onto right split");
+    assert_eq!(keys, vec![Value::fixnum('a' as i64)]);
+
+    let split_state = eval
+        .eval_str(
+            "(list
+               (let ((f (with-current-buffer (window-buffer (selected-window))
+                          (buffer-file-name))))
+                 (and f (file-truename f)))
+               (buffer-name (window-buffer (previous-window))))",
+        )
+        .expect("inspect split state");
+    let parts = neovm_value::value::list_to_vec(&split_state).expect("list");
+    assert_eq!(parts[0].as_utf8_str(), Some(expected_truename.as_str()));
+    assert_eq!(parts[1].as_utf8_str(), Some("*left-keep*"));
+
+    // 2. Drop targeting a deleted frame is ignored like GNU `keyboard.c:7214`.
+    let dead_frame_id = eval.frame_manager_mut().create_frame(
+        "dead-drop-frame",
+        400,
+        300,
+        neovm_edit::buffer::BufferId(1),
+    );
+    let _ = eval.frame_manager_mut().delete_frame(dead_frame_id);
+    assert!(eval.frame_manager().get(dead_frame_id).is_none());
+    eval.command_loop_mut()
+        .keyboard
+        .pending_input_events
+        .push_back(crate::emacs_core::eval::keyboard::InputEvent::FileDrop {
+            paths: vec![tmp.0.to_string_lossy().into_owned()],
+            x: 10.0,
+            y: 10.0,
+            target_frame_id: dead_frame_id.0,
+        });
+    eval.command_loop_mut()
+        .keyboard
+        .pending_input_events
+        .push_back(crate::emacs_core::eval::keyboard::InputEvent::key_press(
+            crate::emacs_core::eval::keyboard::KeyEvent::char('b'),
+        ));
+    let (keys, _) = eval
+        .read_key_sequence()
+        .expect("deleted-frame drop ignored");
+    assert_eq!(keys, vec![Value::fixnum('b' as i64)]);
+    let still_file = eval
+        .eval_str(
+            "(let ((f (with-current-buffer (window-buffer (selected-window))
+                        (buffer-file-name))))
+               (and f (file-truename f)))",
+        )
+        .expect("still on split file");
+    assert_eq!(still_file.as_utf8_str(), Some(expected_truename.as_str()));
+}
+
+#[test]
+fn neomacs_drag_n_drop_handles_frame_posn_target_without_error() {
+    crate::test_utils::init_test_tracing();
+    let tmp = TempDropDir::new("frame-posn");
+    let file_path = tmp.0.join("frame-fallback.txt");
+    std::fs::write(&file_path, "from-frame-posn\n").expect("write file");
+    let expected_truename = std::fs::canonicalize(&file_path)
+        .expect("canonicalize")
+        .to_string_lossy()
+        .into_owned();
+    let uri = format!("file://{}", file_path.to_string_lossy());
+
+    let mut eval = boot_neo_win_context_for_file_drop();
+    let result = eval
+        .eval_str(&format!(
+            "(progn
+               (neomacs-drag-n-drop
+                 (list 'drag-n-drop
+                       (list (selected-frame) nil '(0 . 0) 0)
+                       (list {uri:?})))
+               (list
+                 (let ((f (with-current-buffer (window-buffer (selected-window))
+                            (buffer-file-name))))
+                   (and f (file-truename f)))
+                 (eq (current-buffer) (window-buffer (selected-window)))))"
+        ))
+        .expect("neomacs-drag-n-drop must tolerate a frame in posn-window");
+    let parts = neovm_value::value::list_to_vec(&result).expect("list");
+    assert_eq!(parts[0].as_utf8_str(), Some(expected_truename.as_str()));
+    assert_eq!(parts[1], Value::T);
+}
+
+#[test]
+fn file_drop_uri_encoding_covers_posix_utf8_windows_and_schemed_uris() {
+    use crate::emacs_core::eval::keyboard::dropped_path_to_dnd_uri;
+
+    assert_eq!(
+        dropped_path_to_dnd_uri("/tmp/hello world %25#?.txt"),
+        "file:///tmp/hello%20world%20%2525%23%3F.txt"
+    );
+    assert_eq!(
+        dropped_path_to_dnd_uri("/tmp/日本語.txt"),
+        "file:///tmp/%E6%97%A5%E6%9C%AC%E8%AA%9E.txt"
+    );
+    assert_eq!(
+        dropped_path_to_dnd_uri("/tmp/a:b/c.txt"),
+        "file:///tmp/a:b/c.txt"
+    );
+    assert_eq!(
+        dropped_path_to_dnd_uri(r"C:\Users\My File\doc.txt"),
+        "file:C:/Users/My%20File/doc.txt"
+    );
+    assert_eq!(
+        dropped_path_to_dnd_uri("https://example.com/a%20b"),
+        "https://example.com/a%20b"
+    );
+    assert_eq!(
+        dropped_path_to_dnd_uri("file:///tmp/already%20encoded.txt"),
+        "file:///tmp/already%20encoded.txt"
+    );
+}
+
+#[test]
+fn window_moved_runs_move_frame_functions_once_and_skips_noop_move() {
+    crate::test_utils::init_test_tracing();
+    let mut eval = boot_neo_win_context_for_file_drop();
+    let frame_id = eval
+        .frame_manager()
+        .selected_frame()
+        .expect("selected frame")
+        .id
+        .0;
+
+    // GNU `src/keyboard.c:14605-14606` binds `move-frame` to `handle-move-frame`.
+    assert_eq!(
+        eval.eval_str("(lookup-key special-event-map [move-frame])")
+            .unwrap(),
+        Value::symbol("handle-move-frame")
+    );
+
+    eval.eval_str(
+        "(progn
+           (defvar test-move-frame-log nil)
+           (setq test-move-frame-log nil)
+           (add-hook 'move-frame-functions
+                     (lambda (frame)
+                       (push (list frame (frame-position frame))
+                             test-move-frame-log))))",
+    )
+    .unwrap();
+
+    // 1. read_char path: real move runs `move-frame-functions` once with the
+    //    moved frame and updated position.
+    eval.command_loop_mut()
+        .keyboard
+        .pending_input_events
+        .push_back(crate::emacs_core::eval::keyboard::InputEvent::WindowMoved {
+            x: 250,
+            y: 190,
+            emacs_frame_id: frame_id,
+        });
+    eval.command_loop_mut()
+        .keyboard
+        .pending_input_events
+        .push_back(crate::emacs_core::eval::keyboard::InputEvent::key_press(
+            crate::emacs_core::eval::keyboard::KeyEvent::char('a'),
+        ));
+    let (keys, _) = eval
+        .read_key_sequence()
+        .expect("read_key_sequence should dispatch move-frame then return sentinel key");
+    assert_eq!(keys, vec![Value::fixnum('a' as i64)]);
+
+    // 2. No-op move (same coordinates): GNU `src/xterm.c:21678-21683` does not
+    //    queue MOVE_FRAME_EVENT when `old_left == left && old_top == top`.
+    eval.command_loop_mut()
+        .keyboard
+        .pending_input_events
+        .push_back(crate::emacs_core::eval::keyboard::InputEvent::WindowMoved {
+            x: 250,
+            y: 190,
+            emacs_frame_id: frame_id,
+        });
+    eval.command_loop_mut()
+        .keyboard
+        .pending_input_events
+        .push_back(crate::emacs_core::eval::keyboard::InputEvent::key_press(
+            crate::emacs_core::eval::keyboard::KeyEvent::char('b'),
+        ));
+    let (keys, _) = eval
+        .read_key_sequence()
+        .expect("no-op move-frame should be silently consumed");
+    assert_eq!(keys, vec![Value::fixnum('b' as i64)]);
+
+    // 3. Wait-servicing path (timers / sit-for): real move runs hook once;
+    //    subsequent no-op move does not.
+    let tx = crate::host_input::HostInputPublisher::install(&mut eval);
+    tx.send(crate::emacs_core::eval::keyboard::InputEvent::WindowMoved {
+        x: 300,
+        y: 220,
+        emacs_frame_id: frame_id,
+    })
+    .unwrap();
+    tx.send(crate::emacs_core::eval::keyboard::InputEvent::WindowMoved {
+        x: 300,
+        y: 220,
+        emacs_frame_id: frame_id,
+    })
+    .unwrap();
+    eval.service_wait_request_special_input_events().unwrap();
+
+    let recorded = eval
+        .eval_str(
+            "(list (length test-move-frame-log)
+                   (mapcar (lambda (entry)
+                             (list (eq (car entry) (selected-frame))
+                                   (cadr entry)))
+                           (nreverse test-move-frame-log)))",
+        )
+        .unwrap();
+    assert_eq!(
+        recorded,
+        Value::list(vec![
+            Value::fixnum(2),
+            Value::list(vec![
+                Value::list(vec![
+                    Value::T,
+                    Value::cons(Value::fixnum(250), Value::fixnum(190)),
+                ]),
+                Value::list(vec![
+                    Value::T,
+                    Value::cons(Value::fixnum(300), Value::fixnum(220)),
+                ]),
+            ]),
+        ])
+    );
+}
+
+#[test]
+fn window_moved_unbound_in_special_event_map_surfaces_gnu_event_shape() {
+    crate::test_utils::init_test_tracing();
+    let mut eval = boot_neo_win_context_for_file_drop();
+    let frame_id = eval
+        .frame_manager()
+        .selected_frame()
+        .expect("selected frame")
+        .id
+        .0;
+    eval.eval_str("(define-key special-event-map [move-frame] nil)")
+        .unwrap();
+
+    eval.command_loop_mut()
+        .keyboard
+        .pending_input_events
+        .push_back(crate::emacs_core::eval::keyboard::InputEvent::WindowMoved {
+            x: 410,
+            y: 260,
+            emacs_frame_id: frame_id,
+        });
+    let (keys, _) = eval
+        .read_key_sequence()
+        .expect("unbound move-frame should surface as GNU (move-frame (FRAME))");
+    assert_eq!(
+        keys,
+        vec![Value::list(vec![
+            Value::symbol("move-frame"),
+            Value::list(vec![Value::make_frame(frame_id)]),
+        ])]
     );
 }

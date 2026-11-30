@@ -34,6 +34,10 @@ impl TaggedHeap {
         unimplemented!()
     }
 
+    fn has_unfinished_concurrent_mark(&self) -> bool {
+        unimplemented!()
+    }
+
     fn record_termination_partial_words(
         &mut self,
         _: usize,
@@ -109,12 +113,27 @@ impl Chunk {
 
 struct MarkWord;
 impl MarkWord {
-    fn value(self) -> usize {
+    unsafe fn value(self) -> usize {
+        unimplemented!()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeapIdentity(usize);
+
+pub struct TraceWitness<'t>(PhantomData<&'t ()>);
+impl TraceWitness<'_> {
+    pub(crate) fn heap_identity(&self) -> HeapIdentity {
         unimplemented!()
     }
 }
 
 pub struct AllStopped<'a>(PhantomData<&'a ()>);
+impl AllStopped<'_> {
+    pub(crate) fn stopped_heap_identity(&self) -> HeapIdentity {
+        HeapIdentity(1)
+    }
+}
 pub struct ConsBlock;
 
 pub mod satb {

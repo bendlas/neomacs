@@ -299,12 +299,14 @@ mod tests {
         let fresh = Context::new(crate::test_utils::unit_runtime());
         assert_eq!(installed(&fresh), SelectionInstaller::InlineSerialMain);
 
+        drop(fresh);
         let mut local = Context::new(crate::test_utils::unit_runtime());
         local
             .activate_selection_local(&ActivationAuthority::mint_for_test())
             .unwrap();
         assert_eq!(installed(&local), SelectionInstaller::OwnedLocalMain);
 
+        drop(local);
         let mut routed = Context::new(crate::test_utils::unit_runtime());
         routed
             .activate_selection_routed(&ActivationAuthority::mint_for_test())
@@ -346,9 +348,10 @@ mod tests {
     #[test]
     fn inline_serial_clipboard_matches_the_direct_body() {
         let mut direct_ctx = Context::new(crate::test_utils::unit_runtime());
-        let mut step_ctx = Context::new(crate::test_utils::unit_runtime());
         super::super::reset_stubs_thread_locals();
         let direct = super::super::direct_neomacs_clipboard_set(&mut direct_ctx, vec![Value::NIL]);
+        let _parked_direct_ctx = direct_ctx.park_for_test();
+        let mut step_ctx = Context::new(crate::test_utils::unit_runtime());
         super::super::reset_stubs_thread_locals();
         let via = clipboard_set(
             SelectionInstaller::InlineSerialMain,
@@ -358,16 +361,24 @@ mod tests {
         .into_direct();
         assert_same_batch(direct, via);
 
+        let _parked_step_ctx = step_ctx.park_for_test();
+        let mut direct_ctx = _parked_direct_ctx.resume_for_test().expect("resume direct");
         super::super::reset_stubs_thread_locals();
         let direct = super::super::direct_neomacs_clipboard_get(&mut direct_ctx, vec![]);
+        let _parked_direct_ctx = direct_ctx.park_for_test();
+        let mut step_ctx = _parked_step_ctx.resume_for_test().expect("resume step");
         super::super::reset_stubs_thread_locals();
         let via = clipboard_get(SelectionInstaller::InlineSerialMain, &mut step_ctx, vec![])
             .into_direct();
         assert_same_batch(direct, via);
 
+        let _parked_step_ctx = step_ctx.park_for_test();
+        let mut direct_ctx = _parked_direct_ctx.resume_for_test().expect("resume direct");
         super::super::reset_stubs_thread_locals();
         let direct =
             super::super::direct_neomacs_primary_selection_set(&mut direct_ctx, vec![Value::NIL]);
+        let _parked_direct_ctx = direct_ctx.park_for_test();
+        let mut step_ctx = _parked_step_ctx.resume_for_test().expect("resume step");
         super::super::reset_stubs_thread_locals();
         let via = primary_selection_set(
             SelectionInstaller::InlineSerialMain,
@@ -377,24 +388,36 @@ mod tests {
         .into_direct();
         assert_same_batch(direct, via);
 
+        let _parked_step_ctx = step_ctx.park_for_test();
+        let mut direct_ctx = _parked_direct_ctx.resume_for_test().expect("resume direct");
         super::super::reset_stubs_thread_locals();
         let direct = super::super::direct_neomacs_primary_selection_get(&mut direct_ctx, vec![]);
+        let _parked_direct_ctx = direct_ctx.park_for_test();
+        let mut step_ctx = _parked_step_ctx.resume_for_test().expect("resume step");
         super::super::reset_stubs_thread_locals();
         let via =
             primary_selection_get(SelectionInstaller::InlineSerialMain, &mut step_ctx, vec![])
                 .into_direct();
         assert_same_batch(direct, via);
 
+        let _parked_step_ctx = step_ctx.park_for_test();
+        let mut direct_ctx = _parked_direct_ctx.resume_for_test().expect("resume direct");
         super::super::reset_stubs_thread_locals();
         let direct = super::super::direct_neomacs_primary_selection_owner(&mut direct_ctx, vec![]);
+        let _parked_direct_ctx = direct_ctx.park_for_test();
+        let mut step_ctx = _parked_step_ctx.resume_for_test().expect("resume step");
         super::super::reset_stubs_thread_locals();
         let via =
             primary_selection_owner(SelectionInstaller::InlineSerialMain, &mut step_ctx, vec![])
                 .into_direct();
         assert_same_batch(direct, via);
 
+        let _parked_step_ctx = step_ctx.park_for_test();
+        let mut direct_ctx = _parked_direct_ctx.resume_for_test().expect("resume direct");
         super::super::reset_stubs_thread_locals();
         let direct = super::super::direct_neomacs_clipboard_set(&mut direct_ctx, vec![]);
+        let _parked_direct_ctx = direct_ctx.park_for_test();
+        let mut step_ctx = _parked_step_ctx.resume_for_test().expect("resume step");
         super::super::reset_stubs_thread_locals();
         let via = clipboard_set(SelectionInstaller::InlineSerialMain, &mut step_ctx, vec![])
             .into_direct();
@@ -480,8 +503,11 @@ mod tests {
         // branch. A symbol argument stores Some(text); NIL stores None.
         let heap = neovm_value::tagged::gc::TestHeap::new();
         let clear_heap = heap.root();
+        // `TestHeap::new` installs. That pointer is not a Context, and the
+        // constructor refuses every installed heap except the armed fallback.
+        // SAFETY: standalone `TestHeap` fixture cleared before constructing `direct_ctx`.
+        unsafe { neovm_value::tagged::gc::clear_tagged_heap_if_installed(&heap) };
         let mut direct_ctx = Context::new(crate::test_utils::unit_runtime());
-        let mut step_ctx = Context::new(crate::test_utils::unit_runtime());
 
         super::super::reset_stubs_thread_locals();
         let direct_set = super::super::direct_neomacs_clipboard_set(
@@ -490,6 +516,8 @@ mod tests {
         );
         let direct_cached = super::super::cached_clipboard_text();
         let direct_get = super::super::direct_neomacs_clipboard_get(&mut direct_ctx, vec![]);
+        let _parked_direct_ctx = direct_ctx.park_for_test();
+        let mut step_ctx = Context::new(crate::test_utils::unit_runtime());
         super::super::reset_stubs_thread_locals();
         let via_set = clipboard_set(
             SelectionInstaller::InlineSerialMain,
@@ -505,6 +533,8 @@ mod tests {
         assert_same_batch(direct_set, via_set);
         assert_same_batch(direct_get, via_get);
 
+        let _parked_step_ctx = step_ctx.park_for_test();
+        let mut direct_ctx = _parked_direct_ctx.resume_for_test().expect("resume direct");
         super::super::reset_stubs_thread_locals();
         let direct_set = super::super::direct_neomacs_primary_selection_set(
             &mut direct_ctx,
@@ -515,6 +545,8 @@ mod tests {
         let direct_cached = super::super::cached_primary_selection_text();
         let direct_get =
             super::super::direct_neomacs_primary_selection_get(&mut direct_ctx, vec![]);
+        let _parked_direct_ctx = direct_ctx.park_for_test();
+        let mut step_ctx = _parked_step_ctx.resume_for_test().expect("resume step");
         super::super::reset_stubs_thread_locals();
         let via_set = primary_selection_set(
             SelectionInstaller::InlineSerialMain,
@@ -539,6 +571,8 @@ mod tests {
         assert_same_batch(direct_owner, via_owner);
         assert_same_batch(direct_get, via_get);
 
+        let _parked_step_ctx = step_ctx.park_for_test();
+        let mut direct_ctx = _parked_direct_ctx.resume_for_test().expect("resume direct");
         super::super::reset_stubs_thread_locals();
         let direct_set = super::super::direct_neomacs_primary_selection_set(
             &mut direct_ctx,
@@ -549,6 +583,8 @@ mod tests {
         let direct_owner =
             super::super::direct_neomacs_primary_selection_owner(&mut direct_ctx, vec![]);
         let direct_cached = super::super::cached_primary_selection_text();
+        let _parked_direct_ctx = direct_ctx.park_for_test();
+        let mut step_ctx = _parked_step_ctx.resume_for_test().expect("resume step");
         super::super::reset_stubs_thread_locals();
         let via_set = primary_selection_set(
             SelectionInstaller::InlineSerialMain,
@@ -576,7 +612,8 @@ mod tests {
         assert_same_batch(direct_clear, via_clear);
         assert_same_batch(direct_owner, via_owner);
 
-        neovm_value::tagged::gc::clear_tagged_heap_root_if_installed(clear_heap);
+        // SAFETY: teardown of standalone `TestHeap` fixture.
+        unsafe { neovm_value::tagged::gc::clear_tagged_heap_root_if_installed(clear_heap) };
     }
 
     /// One selection program. The installed serial arm stays the direct call.
@@ -703,10 +740,11 @@ mod tests {
 
     fn run_owned_against_serial(op: SelectionOp, args: Vec<Value>, prime: fn(&mut Context)) {
         let mut serial_ctx = Context::new(crate::test_utils::unit_runtime());
-        let mut owned_ctx = Context::new(crate::test_utils::unit_runtime());
         super::super::reset_stubs_thread_locals();
         prime(&mut serial_ctx);
         let serial = serial_lower(op, &mut serial_ctx, args.clone());
+        let _parked_serial_ctx = serial_ctx.park_for_test();
+        let mut owned_ctx = Context::new(crate::test_utils::unit_runtime());
         super::super::reset_stubs_thread_locals();
         prime(&mut owned_ctx);
         let owned = drive_owned(op, &mut owned_ctx, args);
@@ -798,27 +836,48 @@ mod tests {
 
         // The same calls on a serial Context with an identical host return the
         // same values; the direct bodies are the serial lowering.
-        let mut serial = Context::new(crate::test_utils::unit_runtime());
+        let _parked_ctx = ctx.park_for_test();
+        // `Context::new` is Green since S3, and a Green hosted world activates
+        // the owned-local arm, so the serial arm must be built explicitly or
+        // this comparison is OwnedLocalMain vs OwnedLocalMain (vacuous).
+        let mut serial = Context::new_with_threading(
+            crate::emacs_core::eval::ThreadingMode::Sim,
+            crate::test_utils::unit_runtime(),
+        );
         serial.set_display_host(Box::new(RecordingClipboardHost::default()));
+        assert_eq!(
+            serial.selection_phase(),
+            SelectionPhase::Uninstalled,
+            "the serial arm must be built Sim (Green hosted activates the owned-local arm)"
+        );
         let serial_set =
             super::super::builtin_neomacs_clipboard_set(&mut serial, vec![Value::string("wire")]);
         let serial_get = super::super::builtin_neomacs_clipboard_get(&mut serial, vec![]);
         assert_same_batch(set, serial_set);
         assert_same_batch(got, serial_get);
 
-        // Default mode must not activate. The one-authority-stays-untaken
-        // assertion lives in activation_owner::tests::
-        // default_mode_hosted_stays_uninstalled, where the eval-scoped take
-        // accessor is nameable.
-        let mut default_mode = Context::new(crate::test_utils::unit_runtime());
-        default_mode.set_display_host(Box::new(RecordingClipboardHost::default()));
-        assert_eq!(default_mode.selection_phase(), SelectionPhase::Uninstalled);
+        // The simulated world must not activate (S3 pinned the Green runtime
+        // as the default, so the non-activating arm is now explicit). The
+        // one-authority-stays-untaken assertion lives in
+        // activation_owner::tests::sim_mode_hosted_stays_uninstalled, where
+        // the eval-scoped take accessor is nameable.
+        drop(serial);
+        let mut sim_mode = Context::new_with_threading(
+            crate::emacs_core::eval::ThreadingMode::Sim,
+            crate::test_utils::unit_runtime(),
+        );
+        sim_mode.set_display_host(Box::new(RecordingClipboardHost::default()));
+        assert_eq!(sim_mode.selection_phase(), SelectionPhase::Uninstalled);
     }
 
     #[test]
     fn owned_lowering_matches_the_serial_lowering() {
         let heap = neovm_value::tagged::gc::TestHeap::new();
         let clear_heap = heap.root();
+        // Same uninstall as the populated-cache row: the fixture is only the
+        // pointer the trailing clear matches, not a live Context.
+        // SAFETY: standalone `TestHeap` fixture cleared before `run_owned_against_serial`.
+        unsafe { neovm_value::tagged::gc::clear_tagged_heap_if_installed(&heap) };
         run_owned_against_serial(
             SelectionOp::ClipboardSet,
             vec![Value::symbol("clip")],
@@ -832,7 +891,8 @@ mod tests {
         );
         run_owned_against_serial(SelectionOp::PrimaryGet, vec![], prime_primary);
         run_owned_against_serial(SelectionOp::PrimaryOwner, vec![], prime_primary);
-        neovm_value::tagged::gc::clear_tagged_heap_root_if_installed(clear_heap);
+        // SAFETY: teardown of standalone `TestHeap` fixture.
+        unsafe { neovm_value::tagged::gc::clear_tagged_heap_root_if_installed(clear_heap) };
     }
 }
 
@@ -939,11 +999,20 @@ mod cut4b {
     }
 
     fn serial_context() -> (Context, Rc<RefCell<ClipboardState>>) {
-        let mut ctx = Context::new(crate::test_utils::unit_runtime());
+        // Built Sim on purpose: `Context::new` is Green since S3, and every
+        // cut-4b equivalence row compares the routed Green arm against this
+        // one — a Green context here would compare Routed with OwnedLocalMain.
+        let mut ctx =
+            Context::new_with_threading(ThreadingMode::Sim, crate::test_utils::unit_runtime());
         let state = Rc::new(RefCell::new(ClipboardState::default()));
         ctx.set_display_host(Box::new(SharedClipboardHost {
             state: Rc::clone(&state),
         }));
+        assert_eq!(
+            ctx.selection_phase(),
+            crate::emacs_core::eval::activation::SelectionPhase::Uninstalled,
+            "the serial arm must not activate a hosted selection phase"
+        );
         (ctx, state)
     }
 
@@ -1067,12 +1136,14 @@ mod cut4b {
         let serial = Context::new(crate::test_utils::unit_runtime());
         assert_eq!(installed(&serial), SelectionInstaller::InlineSerialMain);
 
+        drop(serial);
         let mut routed = Context::new(crate::test_utils::unit_runtime());
         routed
             .activate_selection_routed(&ActivationAuthority::mint_for_test())
             .unwrap();
         assert_eq!(installed(&routed), SelectionInstaller::OwnedRoutedWorker);
 
+        drop(routed);
         let (hosted, _state) = hosted_green_context();
         assert_eq!(installed(&hosted), SelectionInstaller::OwnedLocalMain);
     }
@@ -1128,8 +1199,10 @@ mod cut4b {
     fn routed_and_serial_lowerings_agree_on_every_entry() {
         use crate::host_effect::selection::SelectionRequest;
 
-        let (mut serial, serial_state) = serial_context();
-        let (mut routed, routed_state) = hosted_green_context();
+        let (serial, serial_state) = serial_context();
+        let mut parked_serial = serial.park_for_test();
+        let (routed, routed_state) = hosted_green_context();
+        let mut parked_routed = routed.park_for_test();
 
         let mut cases: Vec<(String, Option<&str>, Option<SelectionOwner>)> = Vec::new();
         for input in ["nil", "\"ascii\"", "\"λμ\"", "'sym", "42", "'(a b)"] {
@@ -1167,8 +1240,12 @@ mod cut4b {
         }
 
         for (expr, fail, owner) in cases {
+            let mut serial = parked_serial.resume_for_test().expect("resume serial");
             let left = case_result(&mut serial, &serial_state, &expr, fail, owner, false);
+            parked_serial = serial.park_for_test();
+            let mut routed = parked_routed.resume_for_test().expect("resume routed");
             let right = case_result(&mut routed, &routed_state, &expr, fail, owner, true);
+            parked_routed = routed.park_for_test();
             assert_eq!(left, right, "serial and routed disagree on {expr}");
         }
 

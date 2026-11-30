@@ -71,7 +71,11 @@ fn current_native(
     if state.readers != 0 {
         return Err(RendezvousError::Readers);
     }
-    let image = state.image.as_ref().ok_or(RendezvousError::Publication)?;
+    let image = state
+        .image
+        .as_ref_for(registry.heap, entry.young)
+        .map_err(|_| RendezvousError::Identity)?
+        .ok_or(RendezvousError::Publication)?;
     let identity = state
         .roots
         .as_ref()
@@ -129,11 +133,50 @@ impl Mutator<'_> {
         roots: &[SharedRoot],
     ) -> Result<PublishedOwner, RendezvousError> {
         self.enter_native(roots)?;
-        let gate = self.registry.lock()?;
-        if !self.protocol.participating {
-            return Err(RendezvousError::Publication);
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(hook) = self.protocol.hooks.take_receipt() {
+            hook();
         }
-        let identity = current_native(self.registry, &gate, &self.entry, self.thread)?;
+        // The publication has committed: this owner is NativeStopped with its
+        // image and root lease installed, so a caller's retry of this whole
+        // call is refused. A contended gate or entry lock — or a concurrent
+        // world-stopped collection (`Phase::Tracing`) whose `ImageSession::take`
+        // temporarily holds `state.image` out until `ImageSession::restore` —
+        // is transient here; the receipt read retries it, as the publication's
+        // commit loop does.
+        let identity = loop {
+            let attempt = (|| {
+                let gate = self.registry.lock()?;
+                if !self.protocol.participating {
+                    return Err(RendezvousError::Publication);
+                }
+                if matches!(
+                    gate.rendezvous.phase,
+                    super::super::rendezvous::control::Phase::Tracing(_)
+                ) && gate.rendezvous.live().is_ok()
+                    && !self.registry.park.poisoned.load(Ordering::Acquire)
+                {
+                    let state = entry_state(&self.entry)?;
+                    if state.phase == EntryPhase::Published
+                        && state.rendezvous.mode == Mode::NativeStopped
+                        && !state.rendezvous.retiring
+                        && !self.entry.cancelled_start.load(Ordering::Acquire)
+                        && state.image.is_none()
+                    {
+                        return Err(RendezvousError::Busy);
+                    }
+                }
+                current_native(self.registry, &gate, &self.entry, self.thread)
+            })();
+            match attempt {
+                Err(RendezvousError::Busy) => {
+                    #[cfg(any(test, feature = "test-support"))]
+                    super::super::test_fences::note_gate_contention();
+                    std::thread::yield_now();
+                }
+                result => break result?,
+            }
+        };
         Ok(PublishedOwner {
             entry: Arc::clone(&self.entry),
             registry: RegistryAddress::of(self.registry),

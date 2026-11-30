@@ -273,6 +273,17 @@ const TLS_CLASSIFICATION: &[(&str, &str, TlsClass)] = &[
         "ACTIVE_REGION",
         TlsClass::MustReset,
     ),
+    // CarrierIntrinsic: value-free `(ctx_addr, HeapIdentity, context_id)`
+    // active-turn marker (zero Lisp Values, zero TaggedHeap pointers). Paired
+    // 1:1 by `!Send` `SerialTurn` RAII (`SerialHost::enter_turn` .. `leave_turn`
+    // on `end`, `park`, or unwind `Drop`), so the slot is `None` between turns
+    // and intentionally survives `park_carrier_tls` / `reset_carrier_tls`
+    // across a mid-turn keeper collection (L6.7c (c) F3 / Q2 + NIT-1).
+    (
+        "neovm-eval/src/emacs_core/runtime/eval/parallel_entry/serial_detach.rs",
+        "ACTIVE_SERIAL_TURN",
+        TlsClass::CarrierIntrinsic,
+    ),
     (
         "neovm-eval/src/emacs_core/runtime/jit/compile/code_placement.rs",
         "ALLOCATION_HINT",
@@ -365,11 +376,6 @@ const TLS_CLASSIFICATION: &[(&str, &str, TlsClass)] = &[
         "neovm-eval/src/emacs_core/runtime/eval/data/window_state.rs",
         "CHAR_TABLE_LAYOUT_MUTATION_EPOCH",
         TlsClass::CarrierIntrinsic,
-    ),
-    (
-        "neomacs-layout-engine/src/display_status_line.rs",
-        "CHROME_GENERATION_RECORD",
-        TlsClass::MustReset,
     ),
     (BINARY_CENSUS, "CLOSE_COUNT", TlsClass::CarrierIntrinsic),
     (
@@ -504,11 +510,6 @@ const TLS_CLASSIFICATION: &[(&str, &str, TlsClass)] = &[
     ),
     (BINARY_CENSUS, "FILTERING", TlsClass::CarrierIntrinsic),
     (
-        "neomacs-layout-engine/src/incremental_layout/chrome_memo.rs",
-        "FINGERPRINT_RECORD",
-        TlsClass::MustReset,
-    ),
-    (
         "neovm-eval/src/emacs_core/runtime/jit/compile/lowering.rs",
         "FLONUM_CENSUS",
         TlsClass::MustReset,
@@ -529,6 +530,11 @@ const TLS_CLASSIFICATION: &[(&str, &str, TlsClass)] = &[
         TlsClass::MustReset,
     ),
     (BINARY_CENSUS, "FOO", TlsClass::CarrierIntrinsic),
+    (
+        "neovm-value/src/tagged/collection_reads.rs",
+        "FORBID_OBSERVED_READS",
+        TlsClass::MustReset,
+    ),
     (
         "neovm-eval/src/emacs_core/lisp/print/error_format.rs",
         "FORMAT_OBJECT_STACK",
@@ -654,12 +660,12 @@ const TLS_CLASSIFICATION: &[(&str, &str, TlsClass)] = &[
         "PROBE_RUNNER",
         TlsClass::SourceOnly,
     ),
-    // Invariant flag: the real deferred GC boundary rejects a live mutation
-    // closure before zeroing it; never silently hide a leaked extent.
+    // Phase 0c / GEN-5 release re-entrancy backstop: tracks live `with_*_mut`
+    // extents unconditionally in debug and release builds. The deferred GC
+    // boundary rejects a live mutation closure before zeroing it; never silently
+    // hide a leaked extent.
     // MustReset: gc_thread::reset_carrier_tls calls mutate::reset_carrier_tls
-    // at deferred reuse, asserting GEN-5 before zeroing. Static, reset and call share
-    // cfg(any(test, debug_assertions, feature = "test-support")); plain optimized
-    // production without test-support contains neither the flag nor this reset.
+    // at deferred reuse, asserting GEN-5 before zeroing.
     (
         "neovm-value/src/tagged/mutate.rs",
         "IN_HEAP_MUT_CLOSURE",
@@ -742,11 +748,6 @@ const TLS_CLASSIFICATION: &[(&str, &str, TlsClass)] = &[
         "neomacs-display-protocol/src/glyph_matrix.rs",
         "MATERIALIZE_CALL_COUNT",
         TlsClass::SourceOnly,
-    ),
-    (
-        "neomacs-layout-engine/src/tty_menu_bar.rs",
-        "MENU_BAR_ITEMS_CACHE",
-        TlsClass::MustReset,
     ),
     (
         "neovm-eval/src/emacs_core/runtime/jit/stats.rs",
@@ -1005,24 +1006,12 @@ const TLS_CLASSIFICATION: &[(&str, &str, TlsClass)] = &[
         "REDEFINED_PINS",
         TlsClass::MustReset,
     ),
-    // CarrierIntrinsic, proven from the initialization side: the frame_layout
-    // display hooks are installed only on the main evaluator at startup and
-    // redisplay (neomacs/src/main.rs:4215-4240, 4932-4949); a Green worker
-    // owner is built from `bootstrap.seed()` (green/bootstrap.rs:141-174)
-    // whose `ExecutionSeed` carries no display hook (construct.rs:44-61), and
-    // `Context::assemble` leaves redisplay_fn, redisplay_prepare_fn,
-    // font_shape_fn, display_idle_maintenance_fn and frame_snapshot_fn None
-    // and window_layout_query_adapter Unavailable (construct.rs:2231-2239).
-    // Every direct frame_layout entry point is reached only from those
-    // main-thread startup/redisplay paths (main.rs:4215, 4219, 4239-4240,
-    // 4932-4949, 6155; secondary_tty.rs:70 via the main redisplay closure),
-    // so no carrier executes one and REDISPLAY_RUNTIME is never initialized
-    // on a carrier: it holds no per-job state and nothing resets it.
-    (
-        "neomacs/src/frame_layout.rs",
-        "REDISPLAY_RUNTIME",
-        TlsClass::CarrierIntrinsic,
-    ),
+    // The redisplay runtime is no longer TLS. C4b-redisplay R2 installs it
+    // once per World as the Baton-guarded display authority; frontend
+    // callbacks obtain an owned Rc clone and never a ThreadLocal. There is
+    // therefore no carrier-TLS class or reset entry for it. (A Green worker's
+    // redisplay remains refused until R4; the authority is still reached only
+    // under the Baton.)
     (
         "neovm-text/src/emacs_core/text/regex/mod.rs",
         "REGEX_CACHE_COLLECTION_EPOCH",
@@ -1093,6 +1082,31 @@ const TLS_CLASSIFICATION: &[(&str, &str, TlsClass)] = &[
         "neovm-eval/src/emacs_core/runtime/jit/compile/direct_call/self_only.rs",
         "SELF_SOURCE",
         TlsClass::MustReset,
+    ),
+    // CarrierIntrinsic: value-free lexical RAII collect-bridge hook
+    // (`{ ctx_addr, heap, context_id, inhibit_base, bridge }`, zero Lisp Values,
+    // zero TaggedHeap pointers). Installed by `SerialCollectScopeGuard::install`,
+    // taken out of TLS across `bridge(self)` / `park_carrier_tls`, restored
+    // only on `Ok(report)`, and cleared/restored on normal return or unwind
+    // by `SerialCollectScopeGuard::drop` (L6.7c (c) Q2 / F6.1 + NIT-1).
+    (
+        "neovm-eval/src/emacs_core/runtime/eval/parallel_entry/serial_park.rs",
+        "SERIAL_TURN_COLLECT_SCOPE",
+        TlsClass::CarrierIntrinsic,
+    ),
+    // CarrierIntrinsic: value-free lexical RAII park-bridge hook
+    // (`{ owner: ActiveSerialTurn { ctx_addr, heap, context_id }, key, bridge: ErasedParkBridge }`,
+    // zero Lisp Values, zero TaggedHeap pointers). Installed by
+    // `SerialParkScopeGuard::install`, taken out of TLS across
+    // `ErasedParkBridge::call` / `park_carrier_tls` (so parking and carrier
+    // replacement never observe a live park hook), restored only on `Ok` or
+    // `PreDetach`, left cleared on `PostDetach` fail-closed panic
+    // (L6.7c (c) F6.1), and cleared/restored on normal return or unwind by
+    // `SerialParkScopeGuard::drop`.
+    (
+        "neovm-eval/src/emacs_core/runtime/eval/parallel_entry/thread_control.rs",
+        "SERIAL_TURN_PARK_SCOPE",
+        TlsClass::CarrierIntrinsic,
     ),
     (
         "neomacs/src/tty_output_windows.rs",
@@ -1344,11 +1358,6 @@ const TLS_CLASSIFICATION: &[(&str, &str, TlsClass)] = &[
         TlsClass::CarrierIntrinsic,
     ),
     (
-        "neomacs-layout-engine/src/gui_chrome.rs",
-        "TOOL_BAR_ITEMS_CACHE",
-        TlsClass::MustReset,
-    ),
-    (
         "neovm-eval/src/emacs_core/runtime/jit/compile/inline_vars.rs",
         "UNBIND_SITES",
         TlsClass::MustReset,
@@ -1529,7 +1538,7 @@ const ENCLOSING_TEST_GATES: &[EnclosingTestGate] = &[
     EnclosingTestGate {
         root_file: "neovm-eval/src/lib.rs",
         file: "neovm-eval/src/emacs_core/runtime/jit/aot.rs",
-        line: 5791,
+        line: 5920,
         cfg: "#[cfg(any(test, feature = \"test-support\"))]",
         module: "emacs_core::jit::aot::test_support",
         resolved_files: &[
@@ -4064,8 +4073,8 @@ fn every_must_reset_record_is_covered_by_a_real_carrier_reset() {
     let main_rs = std::fs::read_to_string(crates.join("neomacs/src/main.rs"))
         .expect("read neomacs/src/main.rs");
 
-    let park_steps = reset_steps(&carrier_tls, "pub(crate) fn park_carrier_tls()");
-    let deferred_steps = reset_steps(&carrier_tls, "pub(crate) fn reset_carrier_tls()");
+    let park_steps = reset_steps(&carrier_tls, "pub(crate) unsafe fn park_carrier_tls()");
+    let deferred_steps = reset_steps(&carrier_tls, "pub(super) fn reset_carrier_tls()");
     let park: std::collections::BTreeSet<String> = park_steps
         .iter()
         .filter_map(|step| step.name.clone())

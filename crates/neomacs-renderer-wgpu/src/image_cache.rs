@@ -11,7 +11,9 @@ use decoder::DecodeOutputSink;
 pub use decoder::{ImageDecodeClient, ImageDecoder};
 
 use neomacs_display_protocol::image::EncodedBytes;
-use neomacs_display_protocol::image_diagnostic::{ImageDiagnostic, ImageLoadIdentity};
+use neomacs_display_protocol::image_diagnostic::{
+    ImageDecodeFailure, ImageDiagnostic, ImageLoadIdentity,
+};
 use neomacs_display_protocol::{
     ImageAnimationPolicy, ImageCacheUsage, ImageColorContext, ImageEmbeddedMetadata,
     ImageFrameIndex, ImageHeuristicMask, ImageId, ImageIntrinsicExtent, ImageLayoutExtent,
@@ -480,7 +482,7 @@ enum WorkerDecodeOutcome {
     Ready(DecodedImage),
     Failed {
         load: ImageLoadToken,
-        diagnostic: ImageDiagnostic,
+        failure: ImageDecodeFailure,
     },
 }
 
@@ -515,7 +517,7 @@ pub enum ImageCacheEvent {
     },
     Failed {
         load: ImageLoadToken,
-        error: ImageDiagnostic,
+        failure: ImageDecodeFailure,
     },
     Evicted {
         image: ImageId,
@@ -719,6 +721,7 @@ struct DecodeRequest {
     realization: ImageRealization,
     /// Resolved face colors used by face-sensitive formats and cache identity.
     colors: ImageColorContext,
+    color_symbols: neomacs_display_protocol::ImageColorSymbols,
     mask: ImageMaskPolicy,
     animation: ImageAnimationPolicy,
     frame: ImageFrameIndex,
@@ -784,6 +787,21 @@ impl DecodeFailureSource {
             },
             Self::Bytes { data } => Self::from_bytes(identity, data.as_slice()),
             Self::Raw => ImageDiagnostic::NotDrawable,
+        }
+    }
+
+    fn failed_metadata(&self, frame: ImageFrameIndex) -> ImageEmbeddedMetadata {
+        match self {
+            Self::File { path } => match std::fs::read(path) {
+                Ok(bytes) if crate::image_probe::has_tiff_signature(&bytes) => {
+                    crate::image_sequence::failed_tiff_metadata(&bytes, frame)
+                }
+                _ => ImageEmbeddedMetadata::EMPTY,
+            },
+            Self::Bytes { data } if crate::image_probe::has_tiff_signature(data.as_slice()) => {
+                crate::image_sequence::failed_tiff_metadata(data.as_slice(), frame)
+            }
+            Self::Bytes { .. } | Self::Raw => ImageEmbeddedMetadata::EMPTY,
         }
     }
 
@@ -910,6 +928,18 @@ impl ImageCache {
         self.decoder
     }
 
+    /// Move the CPU decoder out and leak the GPU cache.
+    ///
+    /// Device-loss recovery must not drop textures, the sampler, or the
+    /// bind-group layout into a wedged driver. The decoder owns CPU jobs only.
+    pub fn take_decoder_and_leak_gpu(self) -> ImageDecoder {
+        let this = std::mem::ManuallyDrop::new(self);
+        // SAFETY: `this` is not dropped. `decoder` is copied out once and
+        // becomes the returned owner. Every other field, including the wgpu
+        // resources, stays leaked.
+        unsafe { std::ptr::read(&this.decoder) }
+    }
+
     /// Advance the access clock and return a fresh stamp.
     fn next_access_stamp(&self) -> u64 {
         let stamp = self.access_clock.get() + 1;
@@ -970,6 +1000,7 @@ impl ImageCache {
                         rotation,
                         realization,
                         colors,
+                        color_symbols,
                         mask,
                         animation,
                         frame,
@@ -1020,6 +1051,7 @@ impl ImageCache {
                                 size,
                                 rotation,
                                 colors,
+                                &color_symbols,
                                 realization,
                                 mask,
                                 animation,
@@ -1037,6 +1069,7 @@ impl ImageCache {
                                 size,
                                 rotation,
                                 colors,
+                                &color_symbols,
                                 realization,
                                 mask,
                                 animation,
@@ -1075,9 +1108,15 @@ impl ImageCache {
                         }
                         Ok(Ok(None)) => WorkerDecodeOutcome::Failed {
                             load,
-                            diagnostic: failure_source.diagnostic(&identity),
+                            failure: ImageDecodeFailure::with_embedded(
+                                failure_source.diagnostic(&identity),
+                                failure_source.failed_metadata(frame),
+                            ),
                         },
-                        Ok(Err(diagnostic)) => WorkerDecodeOutcome::Failed { load, diagnostic },
+                        Ok(Err(diagnostic)) => WorkerDecodeOutcome::Failed {
+                            load,
+                            failure: ImageDecodeFailure::new(diagnostic),
+                        },
                         Err(_) => {
                             tracing::warn!(
                                 "Decoder thread {} recovered from a panic while decoding image {}",
@@ -1086,7 +1125,9 @@ impl ImageCache {
                             );
                             WorkerDecodeOutcome::Failed {
                                 load,
-                                diagnostic: failure_source.diagnostic(&identity),
+                                failure: ImageDecodeFailure::new(
+                                    failure_source.diagnostic(&identity),
+                                ),
                             }
                         }
                     };
@@ -1108,6 +1149,7 @@ impl ImageCache {
         size: ImageSizeSpec,
         rotation: ImageRotation,
         colors: ImageColorContext,
+        color_symbols: &neomacs_display_protocol::ImageColorSymbols,
         realization: ImageRealization,
         mask: ImageMaskPolicy,
         animation: ImageAnimationPolicy,
@@ -1116,6 +1158,28 @@ impl ImageCache {
         sequence: ImageSequenceId,
         sink: Option<&mut dyn FnMut(DecodedBand)>,
     ) -> Option<DecodedPixels> {
+        // A resident GIF stream already owns its source bytes (`anim_cache` in
+        // GNU `gif_load`, src/image.c:9889-9902): step it directly without
+        // re-reading a multi-megabyte file from disk on every `:index` tick.
+        if let Some(resolution) = sequence_cache.resolve_resident_gif(sequence, frame, colors) {
+            match resolution {
+                ImageSequenceResolution::Frame(frame) => {
+                    let (width, height) = frame.dimensions();
+                    let (rgba, embedded) = frame.into_parts();
+                    return NativePixels {
+                        extent: ImageNativeExtent::new(width, height),
+                        mask: classify_alpha(&rgba),
+                        rgba,
+                        embedded,
+                    }
+                    .realize_bitmap(size, rotation, realization, mask);
+                }
+                ImageSequenceResolution::MissingFrame | ImageSequenceResolution::Failed => {
+                    return None;
+                }
+                ImageSequenceResolution::NotAnimated => {}
+            }
+        }
         // The bytes the decode will read, owned here and handed to the decode
         // chain by handle: `std::fs::read` gives the buffer, `EncodedBytes`
         // moves it, and the fallbacks below still have the handle they need.
@@ -1130,6 +1194,7 @@ impl ImageCache {
                 sequence,
                 size,
                 rotation,
+                colors,
                 realization,
                 mask,
                 sink,
@@ -1180,9 +1245,11 @@ impl ImageCache {
         // foreground this decode carries — and XBM takes both face colors.
         let fg = colors.foreground().rgba8();
         let bg = colors.background_rgba8();
-        if let Some(result) =
-            crate::xpm::decode_xpm_file(Path::new(path), colors.frame_foreground().rgb8())
-        {
+        if let Some(result) = crate::xpm::decode_xpm_file_with_symbols(
+            Path::new(path),
+            colors.frame_foreground().rgb8(),
+            color_symbols,
+        ) {
             return NativePixels::from_raster_tuple(result).realize_bitmap(
                 size,
                 rotation,
@@ -1218,6 +1285,7 @@ impl ImageCache {
         size: ImageSizeSpec,
         rotation: ImageRotation,
         colors: ImageColorContext,
+        color_symbols: &neomacs_display_protocol::ImageColorSymbols,
         realization: ImageRealization,
         mask: ImageMaskPolicy,
         animation: ImageAnimationPolicy,
@@ -1234,6 +1302,7 @@ impl ImageCache {
             sequence,
             size,
             rotation,
+            colors,
             realization,
             mask,
             sink,
@@ -1284,7 +1353,11 @@ impl ImageCache {
         // file arm for why XPM takes the frame foreground.
         let fg = colors.foreground().rgba8();
         let bg = colors.background_rgba8();
-        if let Some(result) = crate::xpm::decode_xpm_data(&data, colors.frame_foreground().rgb8()) {
+        if let Some(result) = crate::xpm::decode_xpm_data_with_symbols(
+            &data,
+            colors.frame_foreground().rgb8(),
+            color_symbols,
+        ) {
             return NativePixels::from_raster_tuple(result).realize_bitmap(
                 size,
                 rotation,
@@ -1310,6 +1383,7 @@ impl ImageCache {
     /// drops both frame selection and animation metadata. Route animated
     /// formats through `AnimationDecoder` first, then use the still-image path
     /// only for frame zero.
+    #[allow(clippy::too_many_arguments)]
     fn decode_raster_data(
         data: EncodedBytes,
         frame: ImageFrameIndex,
@@ -1317,11 +1391,12 @@ impl ImageCache {
         sequence: ImageSequenceId,
         size: ImageSizeSpec,
         rotation: ImageRotation,
+        colors: ImageColorContext,
         realization: ImageRealization,
         mask_policy: ImageMaskPolicy,
         sink: Option<&mut dyn FnMut(DecodedBand)>,
     ) -> Option<DecodedPixels> {
-        match sequence_cache.resolve(sequence, &data, frame) {
+        match sequence_cache.resolve(sequence, &data, frame, colors) {
             ImageSequenceResolution::Frame(frame) => {
                 let (width, height) = frame.dimensions();
                 let (rgba, embedded) = frame.into_parts();
@@ -1333,7 +1408,7 @@ impl ImageCache {
                 }
                 .realize_bitmap(size, rotation, realization, mask_policy)
             }
-            ImageSequenceResolution::MissingFrame => None,
+            ImageSequenceResolution::MissingFrame | ImageSequenceResolution::Failed => None,
             ImageSequenceResolution::NotAnimated => {
                 Self::decode_still_image(data, size, rotation, realization, mask_policy, sink)
             }
@@ -1373,7 +1448,9 @@ impl ImageCache {
                 .map(ComputedSequenceDecode::Frame)
                 .unwrap_or(ComputedSequenceDecode::Unavailable)
             }
-            ImageSequenceResolution::MissingFrame => ComputedSequenceDecode::Unavailable,
+            ImageSequenceResolution::MissingFrame | ImageSequenceResolution::Failed => {
+                ComputedSequenceDecode::Unavailable
+            }
             ImageSequenceResolution::NotAnimated => ComputedSequenceDecode::NotAnimated,
         }
     }
@@ -1514,6 +1591,7 @@ impl ImageCache {
             ImageSizeSpec::default(),
             ImageRotation::None,
             ImageColorContext::default(),
+            &neomacs_display_protocol::ImageColorSymbols::empty(),
             ImageRealization::default(),
             ImageMaskPolicy::Preserve,
             ImageAnimationPolicy::disabled(),
@@ -1582,6 +1660,7 @@ impl ImageCache {
             size,
             rotation,
             ImageColorContext::from_pixels(fg_bg.0, fg_bg.1),
+            &neomacs_display_protocol::ImageColorSymbols::empty(),
             realization,
             ImageMaskPolicy::Preserve,
             ImageAnimationPolicy::disabled(),
@@ -1861,6 +1940,7 @@ impl ImageCache {
             rotation,
             ImageRealization::with_device_scale(1.0, raster_scale),
             colors,
+            neomacs_display_protocol::ImageColorSymbols::empty(),
             ImageMaskPolicy::default(),
             ImageAnimationPolicy::disabled(),
             ImageFrameIndex::default(),
@@ -1886,6 +1966,7 @@ impl ImageCache {
         rotation: ImageRotation,
         realization: ImageRealization,
         colors: ImageColorContext,
+        color_symbols: neomacs_display_protocol::ImageColorSymbols,
         mask: ImageMaskPolicy,
         animation: ImageAnimationPolicy,
         frame: ImageFrameIndex,
@@ -1920,6 +2001,7 @@ impl ImageCache {
             rotation,
             realization,
             colors,
+            color_symbols,
             mask,
             animation,
             frame,
@@ -1939,6 +2021,7 @@ impl ImageCache {
         rotation: ImageRotation,
         realization: ImageRealization,
         colors: ImageColorContext,
+        color_symbols: neomacs_display_protocol::ImageColorSymbols,
         mask: ImageMaskPolicy,
         animation: ImageAnimationPolicy,
         frame: ImageFrameIndex,
@@ -1971,6 +2054,7 @@ impl ImageCache {
             rotation,
             realization,
             colors,
+            color_symbols,
             mask,
             animation,
             frame,
@@ -2034,6 +2118,7 @@ impl ImageCache {
             rotation,
             realization,
             colors,
+            color_symbols: Default::default(),
             mask: ImageMaskPolicy::Preserve,
             animation: ImageAnimationPolicy::disabled(),
             frame: ImageFrameIndex::default(),
@@ -2082,6 +2167,7 @@ impl ImageCache {
             rotation,
             realization,
             colors: ImageColorContext::default(),
+            color_symbols: Default::default(),
             mask: ImageMaskPolicy::default(),
             animation: ImageAnimationPolicy::disabled(),
             frame: ImageFrameIndex::default(),
@@ -2130,6 +2216,7 @@ impl ImageCache {
             rotation,
             realization,
             colors: ImageColorContext::default(),
+            color_symbols: Default::default(),
             mask: ImageMaskPolicy::default(),
             animation: ImageAnimationPolicy::disabled(),
             frame: ImageFrameIndex::default(),
@@ -2169,6 +2256,7 @@ impl ImageCache {
             size: ImageSizeSpec::default(),
             realization: ImageRealization::default(),
             colors: ImageColorContext::default(),
+            color_symbols: Default::default(),
             mask: ImageMaskPolicy::default(),
             animation: ImageAnimationPolicy::disabled(),
             frame: ImageFrameIndex::default(),
@@ -2206,6 +2294,7 @@ impl ImageCache {
             size: ImageSizeSpec::default(),
             realization: ImageRealization::default(),
             colors: ImageColorContext::default(),
+            color_symbols: Default::default(),
             mask: ImageMaskPolicy::default(),
             animation: ImageAnimationPolicy::disabled(),
             frame: ImageFrameIndex::default(),
@@ -2317,18 +2406,17 @@ impl ImageCache {
                     });
                     self.upload_texture(device, queue, decoded);
                 }
-                WorkerDecodeOutcome::Failed { load, diagnostic } => {
+                WorkerDecodeOutcome::Failed { load, failure } => {
                     // A failed decode keeps no texture: a band may already have
                     // created one, and it holds rows of an image that will never
                     // arrive. Leaving it would draw them forever.
                     self.release(load.image());
-                    self.states
-                        .insert(load.image(), ImageState::Failed(diagnostic.message()));
+                    self.states.insert(
+                        load.image(),
+                        ImageState::Failed(failure.diagnostic.message()),
+                    );
                     self.pending_dimensions.remove(&load.image());
-                    events.push(ImageCacheEvent::Failed {
-                        load,
-                        error: diagnostic,
-                    });
+                    events.push(ImageCacheEvent::Failed { load, failure });
                 }
             }
         }

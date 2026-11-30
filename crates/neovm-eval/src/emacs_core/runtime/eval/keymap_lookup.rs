@@ -153,10 +153,10 @@ pub fn resolve_indirect_function_by_id_in_obarray(
             return None;
         }
         let sym = obarray.get_by_id(current)?;
-        if sym.function.get().is_nil() {
+        let function = sym.function();
+        if function.is_nil() {
             return None;
         }
-        let function = sym.function.get();
         if let Some(next_symbol) = keymap_symbol_id(&function, symbol_mode) {
             current = next_symbol;
             continue;
@@ -571,7 +571,7 @@ pub(crate) fn lookup_in_keymap_level_impl(
                 let idx = code as usize;
                 let items = entry_car.as_vector_data().unwrap();
                 if idx < items.len() {
-                    let val = items[idx];
+                    let val = items.at(idx);
                     resolution.retain_value(entry_cdr);
                     let val = resolution.resolve(val, resolve_keyelt, symbol_mode)?;
                     if val.is_nil() {
@@ -1214,7 +1214,7 @@ pub fn for_each_keymap_element<F>(
                 for (index, binding) in items.iter().enumerate() {
                     f(KeymapElement::Binding {
                         key: Value::fixnum(index as i64),
-                        value: normalized_binding_value(*binding, symbol_mode),
+                        value: normalized_binding_value(binding, symbol_mode),
                     });
                 }
             }
@@ -1548,8 +1548,9 @@ pub fn key_event_to_emacs_event(event: &KeyEvent) -> Value {
                     0x5E => Some(30),
                     // _ → 31
                     0x5F => Some(31),
-                    // Space/? → 0 (NUL) — Emacs convention
-                    0x20 => Some(0),
+                    // Note: Space (0x20) is NOT folded to 0 by GNU make_ctrl_char
+                    // (src/keyboard.c:2178-2213); C-SPC keeps ctrl_modifier + 0x20
+                    // so [?\C- ] and [?\C-\s- ] resolve in key-binding and GUI input.
                     _ => None,
                 };
                 if let Some(cc) = ctrl_char {

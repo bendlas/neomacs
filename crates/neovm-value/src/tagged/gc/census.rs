@@ -240,6 +240,17 @@ impl GenCensus {
         self.remset_probe
     }
 
+    /// Read `remset_probe` through a raw `*const GenCensus` without creating
+    /// a whole-struct `&TaggedHeap` (value-gc C4).
+    ///
+    /// # Safety
+    /// `ptr` must point to a live, initialized `GenCensus`.
+    #[inline]
+    pub(super) unsafe fn remset_probe_from_raw(ptr: *const Self) -> bool {
+        // SAFETY: caller upholds pointer validity for `ptr`.
+        unsafe { std::ptr::read(std::ptr::addr_of!((*ptr).remset_probe)) }
+    }
+
     /// Drop a released cons block's history (see the `cons` field).
     pub(super) fn forget_cons_block(&mut self, base: usize) {
         if !self.census_disabled {
@@ -338,7 +349,8 @@ impl TaggedHeap {
                 } {
                     return;
                 }
-                let bytes = self.collector_object_bytes(header);
+                // SAFETY: `header` is a live object visited during world-stopped termination census.
+                let bytes = unsafe { self.collector_object_bytes(header) };
                 let addr = header as usize;
                 if prev.contains(&addr) {
                     record.old_survivors.add_object(bytes);
@@ -387,7 +399,8 @@ impl TaggedHeap {
             }
             record
                 .promoted_dead
-                .add_object(self.collector_object_bytes(header));
+                // SAFETY: `header` is a live object visited during world-stopped termination census.
+                .add_object(unsafe { self.collector_object_bytes(header) });
         }
         census.prev_objects = now;
         census.young_last_objects = young_now;
@@ -426,13 +439,15 @@ impl TaggedHeap {
             let (car, cdr) = unsafe { ((*ptr).load_car(), (*ptr).load_cdr()) };
             count += usize::from(car.is_heap_object()) + usize::from(cdr.is_heap_object());
         } else if let Some(ptr) = owner.gc_veclike_ptr() {
-            Self::for_each_veclike_child(
-                self.collector_tables(),
-                ptr as *mut VecLikeHeader,
-                &mut VisitChild(|child: TaggedValue| {
-                    count += usize::from(child.is_heap_object());
-                }),
-            );
+            unsafe {
+                Self::for_each_veclike_child(
+                    self.collector_tables(),
+                    ptr as *mut VecLikeHeader,
+                    &mut VisitChild(|child: TaggedValue| {
+                        count += usize::from(child.is_heap_object());
+                    }),
+                );
+            }
         } else if let Some(ptr) = owner.gc_string_ptr() {
             // SAFETY: a live string (see the caller).
             let intervals = unsafe { (*ptr).data.intervals() };

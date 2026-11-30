@@ -4,7 +4,7 @@
 //! owned native interests, block through the single lower executor, then drive
 //! owned observations. A control wake never identifies a completed request.
 
-use super::super::super::world::Baton;
+use super::super::super::world::TurnRight;
 use super::super::scheduler::{
     Control, EndedServiceOwner, IntermediateReturn, NativePumpPurpose, NativeRelease, NativeWork,
     Peers, ReservedServiceSlice, ServiceReturn, ThreadKey, Wake,
@@ -368,7 +368,7 @@ impl MainNativePump {
         }
     }
 
-    pub(crate) fn close_admission(&mut self, baton: &Baton) {
+    pub(crate) fn close_admission(&mut self, baton: &TurnRight) {
         if self.lifecycle == PumpLifecycle::CloseRequested {
             let runtime = baton.green_runtime();
             let Some(runtime) = runtime.as_ref() else {
@@ -425,7 +425,7 @@ impl MainNativePump {
     pub(crate) fn serve(
         &mut self,
         key: HostRequestKey,
-        baton: Baton,
+        baton: TurnRight,
         control: &Control,
         receiver: &Receiver<Wake>,
         host: Option<&mut (dyn crate::emacs_core::eval::protocol::DisplayHost + 'static)>,
@@ -436,7 +436,7 @@ impl MainNativePump {
     #[doc(hidden)]
     pub fn drive(
         &mut self,
-        baton: Baton,
+        baton: TurnRight,
         control: &Control,
         receiver: &Receiver<Wake>,
         host: Option<&mut (dyn crate::emacs_core::eval::protocol::DisplayHost + 'static)>,
@@ -447,7 +447,7 @@ impl MainNativePump {
     pub(crate) fn continue_owner_step(
         &mut self,
         parent: HostRequestKey,
-        baton: Baton,
+        baton: TurnRight,
         control: &Control,
         receiver: &Receiver<Wake>,
         host: Option<&mut (dyn crate::emacs_core::eval::protocol::DisplayHost + 'static)>,
@@ -557,7 +557,7 @@ impl MainNativePump {
 
     pub(crate) fn take_ended_owner_step(
         &mut self,
-        baton: &Baton,
+        baton: &TurnRight,
         control: &Control,
     ) -> Option<(OwnerContinuation, EndedServiceOwner)> {
         let runtime = baton.green_runtime();
@@ -585,13 +585,13 @@ impl MainNativePump {
     /// physical continuation. It cannot enter the live-owner service transitions.
     pub(crate) fn advance_ended(
         &mut self,
-        baton: Baton,
+        baton: TurnRight,
         slice: ReservedServiceSlice,
         ticket: DispatchTicket,
         ended: EndedServiceOwner,
         step: NativeAdapterStep,
         control: &Control,
-    ) -> Baton {
+    ) -> TurnRight {
         match step {
             NativeAdapterStep::Complete(outcome) => {
                 complete_ended_native_turn(baton, slice, ticket, ended, outcome, control)
@@ -624,6 +624,11 @@ impl MainNativePump {
         receiver: &Receiver<Wake>,
         mut host: Option<&mut (dyn crate::emacs_core::eval::protocol::DisplayHost + 'static)>,
     ) -> ServiceReturn {
+        // Every native host-service drive on main funnels through here (`serve`,
+        // `drive`, `continue_owner_step`). Mark it for the whole drive so layout
+        // entry can refuse to run while main's own pass may be parked
+        // (C4b-redisplay R2 invariant I2).
+        let _service_turn = control.enter_host_service_turn();
         loop {
             let baton = match turn {
                 DriverTurn::Start { key, baton } => {
@@ -806,7 +811,7 @@ impl MainNativePump {
         }
     }
 
-    pub(crate) fn observe_controls(&mut self, baton: &Baton) {
+    pub(crate) fn observe_controls(&mut self, baton: &TurnRight) {
         let observations = {
             let runtime = baton.green_runtime();
             let Some(runtime) = runtime.as_ref() else {
@@ -902,13 +907,13 @@ enum PumpLifecycle {
 enum DriverTurn {
     Start {
         key: HostRequestKey,
-        baton: Baton,
+        baton: TurnRight,
     },
     Continue {
         parent: HostRequestKey,
-        baton: Baton,
+        baton: TurnRight,
     },
-    Drive(Baton),
+    Drive(TurnRight),
 }
 
 enum PendingOrigin {
@@ -918,11 +923,11 @@ enum PendingOrigin {
 
 enum PumpProgress {
     Returned(ServiceReturn),
-    Driving(Baton),
+    Driving(TurnRight),
 }
 
 enum PumpAuthority {
-    Held(Baton),
+    Held(TurnRight),
     Released(NativeRelease),
     Acquired(Wake),
     Transition,
@@ -935,17 +940,21 @@ struct PumpHandoff<'native> {
 }
 
 impl NativeWaitHandoff for PumpHandoff<'_> {
-    fn release(&mut self, permit: RealWaitPermit) {
+    fn release(
+        &mut self,
+        permit: RealWaitPermit,
+    ) -> crate::host_effect::wake::native_wait::ReleaseWaitBound {
         let PumpAuthority::Held(baton) =
             std::mem::replace(&mut self.authority, PumpAuthority::Transition)
         else {
             fatal_pump()
         };
-        self.authority =
-            PumpAuthority::Released(match self.control.release_native_pump(permit, baton) {
-                Ok(release) => release,
-                Err(_) => fatal_pump(),
-            });
+        let released = match self.control.release_native_pump(permit, baton) {
+            Ok(released) => released,
+            Err(_) => fatal_pump(),
+        };
+        self.authority = PumpAuthority::Released(released.release);
+        released.wait_bound
     }
 
     fn reacquire(&mut self) {
@@ -1052,7 +1061,7 @@ impl OwnerReceive {
     pub fn continue_owner_step(
         &mut self,
         parent: HostRequestKey,
-        baton: Baton,
+        baton: TurnRight,
         control: &Control,
         host: Option<&mut (dyn crate::emacs_core::eval::protocol::DisplayHost + 'static)>,
     ) -> ServiceReturn {
@@ -1068,7 +1077,7 @@ impl OwnerReceive {
     pub fn serve(
         &mut self,
         key: HostRequestKey,
-        baton: Baton,
+        baton: TurnRight,
         control: &Control,
         host: Option<&mut (dyn crate::emacs_core::eval::protocol::DisplayHost + 'static)>,
     ) -> ServiceReturn {
@@ -1083,7 +1092,7 @@ impl OwnerReceive {
     #[doc(hidden)]
     pub fn drive(
         &mut self,
-        baton: Baton,
+        baton: TurnRight,
         control: &Control,
         host: Option<&mut (dyn crate::emacs_core::eval::protocol::DisplayHost + 'static)>,
     ) -> ServiceReturn {
@@ -1118,3 +1127,109 @@ impl OwnerReceive {
 }
 
 static_assertions::assert_not_impl_any!(OwnerReceive: Send, Sync, Clone, Copy);
+
+/// C4b-redisplay R2 invariant I2, a supplementary source scan: every file that
+/// executes a host request on main's thread while the requester (and main's
+/// own pass) are parked names no `Context` outside comments. The guard itself
+/// is the type boundary (executors take `&mut dyn DisplayHost`) plus the
+/// runtime marker checked by every writer of the display pass's observation;
+/// this scan only catches the plain spelling and has known bypasses (aliases,
+/// macros, re-exports, a `//` inside a string literal). Owner-side files
+/// (`owner_steps.rs`, the parent `host_service.rs`) run on the requester and
+/// are deliberately not listed.
+#[cfg(test)]
+mod service_executor_has_no_context {
+    const SERVICE_EXECUTOR_FILES: &[(&str, &str)] = &[
+        ("pump.rs", include_str!("pump.rs")),
+        ("scheduling.rs", include_str!("scheduling.rs")),
+        ("selection.rs", include_str!("selection.rs")),
+        ("transport.rs", include_str!("transport.rs")),
+        ("pending.rs", include_str!("pending.rs")),
+        (
+            "registered_payload.rs",
+            include_str!("registered_payload.rs"),
+        ),
+    ];
+
+    /// `Context` as a whole identifier in non-comment code, with `file:line`.
+    fn context_uses(name: &str, source: &str) -> Vec<String> {
+        let mut uses = Vec::new();
+        for (index, line) in source.lines().enumerate() {
+            let code = line.split("//").next().unwrap_or("");
+            let bytes = code.as_bytes();
+            let mut start = 0;
+            while let Some(found) = code[start..].find("Context") {
+                let at = start + found;
+                let end = at + "Context".len();
+                let ident = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+                let before_ok = at == 0 || !ident(bytes[at - 1]);
+                let after_ok = end >= bytes.len() || !ident(bytes[end]);
+                if before_ok && after_ok {
+                    uses.push(format!("{name}:{}", index + 1));
+                }
+                start = end;
+            }
+        }
+        uses
+    }
+
+    #[test]
+    fn service_executor_files_name_no_context() {
+        let uses: Vec<String> = SERVICE_EXECUTOR_FILES
+            .iter()
+            .flat_map(|(name, source)| context_uses(name, source))
+            .collect();
+        // This module's own text mentions the identifier in its fixtures;
+        // exclude only lines inside this test module.
+        let module_start = include_str!("pump.rs")
+            .lines()
+            .position(|line| line.starts_with("mod service_executor_has_no_context"))
+            .expect("this module")
+            + 1;
+        let uses: Vec<&String> = uses
+            .iter()
+            .filter(|site| {
+                site.strip_prefix("pump.rs:")
+                    .and_then(|line| line.parse::<usize>().ok())
+                    .is_none_or(|line| line < module_start)
+            })
+            .collect();
+        assert!(
+            uses.is_empty(),
+            "a host-service executor names `Context`: {uses:?}. Layout/string \
+             reads in a service turn would nest over a pass parked on main \
+             (C4b-redisplay R2 I2); route the work to the requester instead."
+        );
+    }
+
+    /// The runtime half: the marker is set for exactly the drive, nests, and
+    /// is cleared on unwind, so a later walk is never refused spuriously.
+    #[test]
+    fn host_service_marker_nests_and_clears_on_unwind() {
+        let control = super::Control::default();
+        assert!(!control.in_host_service_turn());
+        {
+            let _outer = control.enter_host_service_turn();
+            assert!(control.in_host_service_turn());
+            {
+                let _nested = control.enter_host_service_turn();
+                assert!(control.in_host_service_turn());
+            }
+            assert!(control.in_host_service_turn(), "outer drive still open");
+        }
+        assert!(!control.in_host_service_turn());
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _drive = control.enter_host_service_turn();
+            panic!("service executor unwinding");
+        }));
+        assert!(unwound.is_err());
+        assert!(!control.in_host_service_turn(), "unwind clears the marker");
+    }
+
+    #[test]
+    fn the_scan_catches_a_planted_context_parameter() {
+        let planted = "fn serve(ctx: &mut Context) {}\nlet ok = 1; // Context\n";
+        assert_eq!(context_uses("planted.rs", planted), vec!["planted.rs:1"]);
+        assert!(context_uses("planted.rs", "struct ServiceContextual;").is_empty());
+    }
+}

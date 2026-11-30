@@ -194,6 +194,7 @@ impl WindowParams {
             default_fg: self.default_fg,
             default_bg: self.default_bg,
             frame_foreground: self.frame_foreground,
+            frame_background: self.frame_background,
         }
     }
 }
@@ -334,6 +335,10 @@ pub struct WindowParams {
     /// mini-window scrolls minimally whatever `scroll-conservatively` says
     /// (GNU passes `SCROLL_LIMIT + 1` for it, src/xdisp.c:21083).
     pub scroll_minibuffer_conservatively: bool,
+    /// `make-cursor-line-fully-visible` (GNU default t, `src/xdisp.c:19310`):
+    /// when nil, `cursor_row_fully_visible_p` returns true and redisplay does
+    /// not scroll a partially visible point row into full view.
+    pub make_cursor_line_fully_visible: bool,
     /// `scroll-margin` resolved through `maximum-scroll-margin`: the minimum
     /// number of lines of context kept between point and the top or bottom
     /// window edge on a minimal scroll (GNU `window_scroll_margin`).
@@ -352,6 +357,11 @@ pub struct WindowParams {
     /// unresolvable color key with something reads this one, as in GNU
     /// (issue #556).
     pub frame_foreground: u32,
+    /// GNU's `FRAME_BACKGROUND_PIXEL` for this window's frame: the frame's
+    /// `background-color` parameter, equal to the `default` face's background.
+    /// Used by `gif_load` for borders outside frame 0 and for transparent GIF
+    /// pixels when `:background` is omitted (src/image.c:10092-10118).
+    pub frame_background: u32,
 
     /// Character cell dimensions
     pub char_width: f32,
@@ -621,6 +631,9 @@ pub struct FrameParams {
     pub divider_first_fg: u32,
     /// Window-divider-last-pixel face foreground color (sRGB pixel)
     pub divider_last_fg: u32,
+    /// Snapshot of Lisp `face-near-same-color-threshold` for GUI
+    /// `:distant-foreground` realization (GNU `src/xfaces.c:1417-1425, 7737-7749`).
+    pub face_near_same_color_threshold: i64,
 }
 
 #[cfg(test)]

@@ -466,7 +466,7 @@ where
 /// Interned `category`, resolved once: [`resolve_effective_char_property`] runs
 /// per property lookup, and re-interning the name there costs a registry lock
 /// and a hash on the syntax scanner's run-refill path.
-fn category_sym_id() -> SymId {
+pub(crate) fn category_sym_id() -> SymId {
     static ID: std::sync::OnceLock<SymId> = std::sync::OnceLock::new();
     *ID.get_or_init(|| neovm_value::intern::intern("category"))
 }
@@ -1393,8 +1393,10 @@ pub fn verify_text_read_only_emacs_byte_range_in_state<'a, Vars: EditVariableRea
             if !alias_tail.is_cons() {
                 return None;
             }
-            let alias = alias_tail.cons_car();
-            alias_tail = alias_tail.cons_cdr();
+            // SAFETY: `alias_tail.is_cons()` just succeeded.
+            let alias = unsafe { alias_tail.cons_car_unchecked() };
+            // SAFETY: `alias_tail` is still that cons.
+            alias_tail = unsafe { alias_tail.cons_cdr_unchecked() };
             Some(alias)
         });
         let read_only = resolve_effective_char_property(
@@ -1434,10 +1436,13 @@ pub fn verify_text_read_only_emacs_byte_range_in_state<'a, Vars: EditVariableRea
 fn value_in_list(needle: Value, list: Value) -> bool {
     let mut cursor = list;
     while cursor.is_cons() {
-        if eq_value(&cursor.cons_car(), &needle) {
+        // SAFETY: `cursor.is_cons()` just succeeded.
+        let car = unsafe { cursor.cons_car_unchecked() };
+        if eq_value(&car, &needle) {
             return true;
         }
-        cursor = cursor.cons_cdr();
+        // SAFETY: `cursor` is still that cons.
+        cursor = unsafe { cursor.cons_cdr_unchecked() };
     }
     false
 }
@@ -1622,13 +1627,27 @@ fn buffer_property_range_for_args(
 /// bug#36190), so the caller's buffer is current again on every exit,
 /// including a hook, read-only or argument signal. The after-change signal
 /// runs only once the before-change signal and the mutation succeeded.
+///
+/// `rooted` keeps heap `Value`s passed into `mutate` (such as property values
+/// or plists allocated by Rust callers like `compose_region_internal`) alive
+/// across `signal_before_property_change`, which invokes Lisp
+/// (`undo-auto--undoable-change`, `before-change-functions`, modification
+/// hooks) and can trigger GC. GNU's C locals survive via conservative stack
+/// scanning (`src/composite.c:624-633`, `src/textprop.c:78-95`).
 fn with_buffer_property_change<H: EditHost>(
     host: &mut H,
     buf_id: BufferId,
     byte_range: EmacsByteRange,
+    rooted: &[Value],
     mutate: impl FnOnce(&mut BufferManager) -> EvalResult,
 ) -> EvalResult {
-    host.with_current_buffer_scope(buf_id, |host| {
+    let root_scope = host.save_specpdl_roots();
+    for &value in rooted {
+        if value.is_heap_object() {
+            host.push_specpdl_root(value);
+        }
+    }
+    let result = host.with_current_buffer_scope(buf_id, |host| {
         let change = super::editfns::text_change_for_unchanged_extent_in_manager(
             &host.edit_and_vars().0.buffers,
             buf_id,
@@ -1639,9 +1658,17 @@ fn with_buffer_property_change<H: EditHost>(
             let (edit, _vars) = host.edit_and_vars();
             mutate(&mut edit.buffers)?
         };
-        super::editfns::signal_after_property_change(&mut *host, change)?;
+        let value_root_scope = host.save_specpdl_roots();
+        if value.is_heap_object() {
+            host.push_specpdl_root(value);
+        }
+        let after = super::editfns::signal_after_property_change(&mut *host, change);
+        host.restore_specpdl_roots(value_root_scope);
+        after?;
         Ok(value)
-    })
+    });
+    host.restore_specpdl_roots(root_scope);
+    result
 }
 
 fn call_text_property_hook_lists<H: EditHost>(
@@ -1895,7 +1922,7 @@ pub fn builtin_put_text_property_5<H: EditHost>(
         // instead of re-parsing and re-validating the argument list.
         let prop = expect_property_key(&args[2])?;
         let val = args[3];
-        with_buffer_property_change(host, buf_id, byte_range, |buffers| {
+        with_buffer_property_change(host, buf_id, byte_range, &[prop, val], |buffers| {
             Ok(put_text_property_in_buffer_byte_range(
                 buffers, buf_id, byte_range, prop, val,
             ))
@@ -2500,7 +2527,7 @@ pub fn builtin_add_text_properties_4<H: EditHost>(
         }
         // Read-only text is verified once, inside `with_buffer_property_change`
         // (GNU `prepare_to_modify_buffer_1`).
-        with_buffer_property_change(host, buf_id, byte_range, |buffers| {
+        with_buffer_property_change(host, buf_id, byte_range, &args, |buffers| {
             builtin_add_text_properties_in_buffers(buffers, &args)
         })
     } else {
@@ -2650,7 +2677,14 @@ pub fn builtin_add_face_text_property<H: EditHost>(host: &mut H, args: Vec<Value
         }
         // Read-only text is verified once, inside `with_buffer_property_change`
         // (GNU `prepare_to_modify_buffer_1`).
-        with_buffer_property_change(host, buf_id, byte_range, |buffers| {
+        let rooted = [
+            args[0],
+            args[1],
+            args[2],
+            args.get(3).copied().unwrap_or(Value::NIL),
+            args.get(4).copied().unwrap_or(Value::NIL),
+        ];
+        with_buffer_property_change(host, buf_id, byte_range, &rooted, |buffers| {
             builtin_add_face_text_property_in_buffers(buffers, args)
         })
     } else {
@@ -2789,7 +2823,7 @@ pub fn builtin_remove_text_properties<H: EditHost>(host: &mut H, args: &[Value])
     };
     match change {
         Some((buf_id, byte_range)) => {
-            with_buffer_property_change(host, buf_id, byte_range, |buffers| {
+            with_buffer_property_change(host, buf_id, byte_range, args, |buffers| {
                 builtin_remove_text_properties_in_buffers(buffers, args)
             })
         }
@@ -2876,14 +2910,19 @@ pub fn builtin_set_text_properties<H: EditHost>(host: &mut H, args: Vec<Value>) 
         let (edit, _vars) = host.edit_and_vars();
         buffer_property_range_for_args(&edit.buffers, &args, 3)?.and_then(|(buf_id, byte_range)| {
             let buf = edit.buffers.get(buf_id)?;
-            (!pairs_for_probe.is_empty()
-                || buf.text_props_range_has_any_interval_in_emacs_byte_range(byte_range))
-            .then_some((buf_id, byte_range))
+            (!pairs_for_probe.is_empty() || buf.text_props_tree_present())
+                .then_some((buf_id, byte_range))
         })
     };
     match change {
         Some((buf_id, byte_range)) => {
-            with_buffer_property_change(host, buf_id, byte_range, |buffers| {
+            let rooted = [
+                args[0],
+                args[1],
+                args[2],
+                args.get(3).copied().unwrap_or(Value::NIL),
+            ];
+            with_buffer_property_change(host, buf_id, byte_range, &rooted, |buffers| {
                 builtin_set_text_properties_in_buffers(buffers, args)
             })
         }
@@ -2916,12 +2955,23 @@ pub fn builtin_set_text_properties_in_buffers(
     }
 
     let buf_id = resolve_text_property_buffer_id_in_buffers(buffers, args.get(3))?;
-    let buf = buffers
-        .get(buf_id)
-        .ok_or_else(|| signal("error", vec![Value::string("Buffer does not exist")]))?;
-
-    let Some(byte_range) = validate_buffer_property_range(buf, beg, end, args[0], args[1])? else {
-        return Ok(Value::NIL);
+    let byte_range = {
+        let buf = buffers
+            .get(buf_id)
+            .ok_or_else(|| signal("error", vec![Value::string("Buffer does not exist")]))?;
+        let Some(byte_range) = validate_buffer_property_range(buf, beg, end, args[0], args[1])?
+        else {
+            return Ok(Value::NIL);
+        };
+        // GNU `set_text_properties` returns nil without `modify_text_properties`
+        // when PROPERTIES is nil and `validate_interval_range` is null
+        // (`src/textprop.c`, emacs-31.1). Null means no interval tree, an
+        // empty range, or no accessible text. A tree anywhere, including an
+        // all-nil one, still modifies. Empty ranges already returned above.
+        if pairs.is_empty() && !buf.text_props_tree_present() {
+            return Ok(Value::NIL);
+        }
+        byte_range
     };
     let _ = buffers.set_buffer_text_properties_in_emacs_byte_range(buf_id, byte_range, pairs);
     let _ = buffers.record_buffer_text_property_modification(buf_id, byte_range);
@@ -3043,7 +3093,7 @@ pub fn builtin_remove_list_of_text_properties_4<H: EditHost>(
     };
     match change {
         Some((buf_id, byte_range)) => {
-            with_buffer_property_change(host, buf_id, byte_range, |buffers| {
+            with_buffer_property_change(host, buf_id, byte_range, &args, |buffers| {
                 builtin_remove_list_of_text_properties_in_buffers(buffers, &args)
             })
         }
@@ -4222,10 +4272,7 @@ fn find_display_property(disp: Value, spec: Value) -> Value {
         return Value::NIL;
     }
     if let Some(items) = disp.as_vector_data() {
-        return items
-            .iter()
-            .find_map(|&elem| spec_value(elem))
-            .unwrap_or(Value::NIL);
+        return items.iter().find_map(spec_value).unwrap_or(Value::NIL);
     }
     if disp.is_cons() && disp.cons_car().is_cons() {
         let mut cursor = disp;

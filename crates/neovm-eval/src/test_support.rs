@@ -34,6 +34,24 @@ fn c5_jit_epoch_total() -> u64 {
 
 /// TA2 authority fence.
 pub mod authority {
+    /// FENCE (#77u both-config rows): force the single-point production
+    /// admission switch OFF for the duration of `body`, so a re-homed test can
+    /// assert the Baton-fallback arm of the primitive whose admitted arm it
+    /// covers. Delegates only to the crate-private seam; the compiled constant
+    /// stays the sole production switch.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn with_parallel_admission_disabled_for_test<R>(body: impl FnOnce() -> R) -> R {
+        crate::emacs_core::threads::with_parallel_admission_disabled_for_test(body)
+    }
+    /// FENCE (#77u both-config rows): the ON direction of the same seam, so a
+    /// re-homed row that must exercise the admitted arm keeps meaning if the
+    /// compiled constant is ever flipped back.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn with_parallel_admission_enabled_for_test<R>(body: impl FnOnce() -> R) -> R {
+        crate::emacs_core::threads::with_parallel_admission_enabled_for_test(body)
+    }
     // PEER5726: private leaf contracts execute with core canonical factories.
     #[cfg(all(feature = "test-support", feature = "vm-profile"))]
     pub fn run_buffer_local_value_leaf_matches_the_builtin_on_every_variable_shape_for_test(
@@ -560,7 +578,9 @@ pub mod authority {
 
     /// Delegate for `WorldView<TaggedHeap>::install_tagged_heap`.
     #[allow(private_interfaces)]
-    pub fn world_view_install_tagged_heap(view: &WorldView<neovm_value::tagged::gc::TaggedHeap>) {
+    pub fn world_view_install_tagged_heap(
+        view: &mut WorldView<neovm_value::tagged::gc::TaggedHeap>,
+    ) {
         view.install_tagged_heap()
     }
 
@@ -1685,7 +1705,7 @@ pub mod authority {
             ctx: *mut u8,
             args: &[neovm_value::value::Value],
         ) -> crate::emacs_core::jit::compile::NativeRun {
-            self.leaf.call(ctx, args)
+            unsafe { self.leaf.call(ctx, args) }
         }
     }
 
@@ -1705,7 +1725,8 @@ pub mod authority {
     ) -> Option<RetainedLeafForTest> {
         use crate::emacs_core::bytecode::ByteCodeFunctionExt as _;
         use crate::emacs_core::jit::RuntimeStateTieringExt as _;
-        let resolved = crate::emacs_core::jit::cache::resolve_compiled_leaf_ptr(context, function)?;
+        let resolved =
+            unsafe { crate::emacs_core::jit::cache::resolve_compiled_leaf_ptr(context, function) }?;
         let retained = retained_current_leaf_for_test(function.jit_runtime().compiled_id()?)?;
         (std::rc::Rc::as_ptr(&retained.leaf) == resolved).then_some(retained)
     }
@@ -2187,7 +2208,7 @@ pub mod authority {
         ctx: &mut crate::emacs_core::eval::Context,
         function: &crate::emacs_core::bytecode::ByteCodeFunction,
     ) -> bool {
-        crate::emacs_core::jit::cache::resolve_compiled_leaf_ptr(ctx, function).is_some()
+        unsafe { crate::emacs_core::jit::cache::resolve_compiled_leaf_ptr(ctx, function) }.is_some()
     }
 
     /// Upper bound of the soak's fake-running probes for one finished job.
@@ -2213,11 +2234,22 @@ pub mod authority {
     /// Runtime-field write: fix a fresh Context to Green threading.
     ///
     /// Delegates to `Context::set_green_threading_mode_at_construction_for_test`.
-    /// `Context::new` is already Sim, and no named test asks for a Sim fence,
-    /// so this fence does not add one.
+    /// `Context::new` is already Green since S3, and no named test asks for a
+    /// Green fence, so this fence does not add one; it exists so re-homed tests
+    /// can name Green without the crate-private `ThreadingMode` enum.
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_threading_mode_at_construction(ctx: &mut Context) {
         ctx.set_green_threading_mode_at_construction_for_test();
+    }
+
+    /// Runtime-field write: fix a fresh Context to SIMULATED threading.
+    ///
+    /// S3 made the Green runtime the default dispatch, so a test whose
+    /// subject is the simulated engine (deferred sim thread entry, the sim
+    /// fallback, Tier-I's thread refusal) names it through this seam.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_sim_threading_mode_at_construction(ctx: &mut Context) {
+        ctx.set_sim_threading_mode_at_construction_for_test();
     }
 
     /// Thread admission. Delegates to `Context::admit_threads` and returns
@@ -3032,7 +3064,7 @@ pub mod authority {
             let function = value
                 .get_bytecode_data()
                 .expect("fixture function bytecompiled");
-            crate::emacs_core::jit::cache::prepare_entry_for_test(ctx, function);
+            unsafe { crate::emacs_core::jit::cache::prepare_entry_for_test(ctx, function) };
         }
     }
 
@@ -3441,7 +3473,7 @@ pub mod authority {
         ctx: &mut crate::emacs_core::eval::Context,
         f: &crate::emacs_core::bytecode::ByteCodeFunction,
     ) {
-        crate::emacs_core::jit::cache::prepare_entry_for_test(ctx as *mut _, f);
+        unsafe { crate::emacs_core::jit::cache::prepare_entry_for_test(ctx as *mut _, f) };
     }
 
     /// FENCE: cold-exit counter. The atomic stays pub(crate).
@@ -3482,16 +3514,18 @@ pub mod authority {
         bt_count: i64,
         out: *mut i64,
     ) -> i64 {
-        crate::emacs_core::jit::compile::direct_call::neovm_jit_direct_framed(
-            ctx,
-            callee_bits,
-            leaf_bits,
-            const_base,
-            args_ptr,
-            nargs,
-            bt_count,
-            out,
-        )
+        unsafe {
+            crate::emacs_core::jit::compile::direct_call::neovm_jit_direct_framed(
+                ctx,
+                callee_bits,
+                leaf_bits,
+                const_base,
+                args_ptr,
+                nargs,
+                bt_count,
+                out,
+            )
+        }
     }
 
     /// FENCE: `direct_consts` register-ABI flag of bytecode spec slot `index`.
@@ -3671,7 +3705,10 @@ pub mod authority {
         let eligible = leaf.direct_call_eligible();
         let slot = SpecSlot::at_epoch(0);
         let consts = [neovm_value::value::Value::NIL];
-        slot.arm_leaf(leaf, consts.as_ptr(), false, true, false);
+        // SAFETY: `leaf` and `consts` live for the duration of `slot` in this test helper.
+        unsafe {
+            slot.arm_leaf(leaf, consts.as_ptr(), false, true, false);
+        }
         let exact = named_shape_name_for_test(&slot);
         leaf.has_binds = true;
         let binds = named_shape_name_for_test(&slot);
@@ -3758,7 +3795,7 @@ pub mod authority {
         func: &crate::emacs_core::bytecode::ByteCodeFunction,
         pc: usize,
     ) {
-        crate::emacs_core::jit::cache::prepare_osr_for_test(ctx, func, pc);
+        unsafe { crate::emacs_core::jit::cache::prepare_osr_for_test(ctx, func, pc) };
     }
 
     /// FENCE: transfer into a prepared OSR entry. `try_run_osr` stays
@@ -4190,11 +4227,11 @@ pub fn mir_build_copy_for_test(
     let ops = function.executable_ops();
     let map = function.executable_gnu_byte_offset_map();
     let arity = function
-        .params
+        .params()
         .stack_shape()
         .expect("fixture stack parameters")
         .required();
-    let constants: Vec<neovm_value::value::Value> = function.constants.iter().copied().collect();
+    let constants: Vec<neovm_value::value::Value> = function.constants().iter().copied().collect();
     let verdict = |offset_map| match crate::emacs_core::jit::mir::build_mir(
         ops, &constants, offset_map, arity,
     ) {
@@ -4315,7 +4352,7 @@ pub(crate) mod jit_fixture {
             }
             let function = value.get_bytecode_data().expect("fixture bytecode");
             for constant in function
-                .constants
+                .constants()
                 .iter()
                 .copied()
                 .filter(|v| v.is_bytecode())
@@ -4325,10 +4362,12 @@ pub(crate) mod jit_fixture {
             }
             // SAFETY: the fixture owns `roots.ev` exclusively for this
             // preparation and the cache entry stays on this thread.
-            crate::emacs_core::jit::cache::prepare_entry_for_test(
-                roots.ev as *mut Context,
-                function,
-            );
+            unsafe {
+                crate::emacs_core::jit::cache::prepare_entry_for_test(
+                    roots.ev as *mut Context,
+                    function,
+                );
+            }
         }
     }
 

@@ -1,12 +1,12 @@
 //! Product polls: Continue on an admissible phase word, Resumed only after restore.
 
-use super::frames::{FrameArena, OwnerScanJoin, ReserveRefill, RootGroup};
+use super::frames::{FrameArena, OwnerScanJoin, RootGroup};
 use crate::emacs_core::eval::Context;
 use crate::emacs_core::eval::world::WorldProofEra;
 use crate::emacs_core::eval::world::poll::PollOutcome;
 use crate::emacs_core::eval::world::poll::{
-    poll_interp_back_edge, poll_interp_call_entry, poll_serial_request, poll_vm_back_edge,
-    poll_vm_call,
+    poll_interp_back_edge, poll_interp_call_entry, poll_region_refill, poll_serial_request,
+    poll_vm_back_edge, poll_vm_call,
 };
 use crate::emacs_core::eval::world::serial_gate::{
     SerialEndError, SerialTicket, end_serial_for_test, lend_serial_for_test, serial_gc_for_test,
@@ -14,8 +14,8 @@ use crate::emacs_core::eval::world::serial_gate::{
 };
 use neovm_value::tagged::gc::mutator_registration::a8_probes;
 use neovm_value::tagged::gc::{
-    AllStopped, HeapIdentity, MeasuredInterval, Mutator, MutatorPermit, OwnerEraReserve,
-    RegistrationError, Rendezvous, RendezvousError, Request,
+    AllStopped, ClosedConsReserve, HeapIdentity, MeasuredInterval, Mutator, MutatorPermit,
+    OwnerEraReserve, RegistrationError, Rendezvous, RendezvousError, Request, ReserveError,
 };
 use neovm_value::tagged::header::ConsCell;
 use neovm_value::tagged::transport::SharedRoot;
@@ -375,7 +375,8 @@ fn poll_region_refill_on_reserve_miss_then_grant() {
         let permit = era.register(OWNER, 0).expect("register");
         let heap_id = era.heap_identity();
         let rendezvous = era.rendezvous();
-        let (ptr_tx, ptr_rx) = mpsc::channel();
+        let (keeper_tx, keeper_rx) = mpsc::channel::<ClosedConsReserve>();
+        let (owner_tx, owner_rx) = mpsc::channel::<ClosedConsReserve>();
         let (carved_tx, carved_rx) = mpsc::channel();
         let (go_tx, go_rx) = mpsc::channel::<()>();
         let mut carved_bits = 0usize;
@@ -384,71 +385,85 @@ fn poll_region_refill_on_reserve_miss_then_grant() {
                 let mut owner = activate(permit, heap_id, OWNER);
                 let mut arena = FrameArena::new(1);
                 let mut reserve = OwnerEraReserve::new();
-                let reserve_ptr = &mut reserve as *mut OwnerEraReserve as usize;
-                ptr_tx.send(reserve_ptr).expect("reserve pointer");
-                let heap = heap_mut(heap_addr);
+                // Complete the failed carve and end its mutable book borrow
+                // before publication, owned handoff, and parking.
+                assert_eq!(
+                    arena.carve_granted_cons(heap_mut(heap_addr), &mut reserve),
+                    Err(ReserveError::ReserveMiss)
+                );
                 arena
-                    .carve_granted_cons(
-                        heap,
-                        &mut reserve,
-                        Some(ReserveRefill {
-                            owner: &mut owner,
-                            rendezvous,
-                        }),
-                    )
+                    .close_granted_reserve(heap_mut(heap_addr), &mut reserve)
+                    .expect("close the missed book");
+                keeper_tx
+                    .send(reserve.into_closed().expect("closed refill book"))
+                    .expect("hand the book to the keeper");
+                let outcome = poll_region_refill(&mut owner, rendezvous, || {
+                    let mut batch = Vec::new();
+                    arena.publish_scan(heap_mut(heap_addr), &mut batch)?;
+                    Ok(batch)
+                })
+                .expect("refill poll");
+                assert!(matches!(outcome, PollOutcome::Resumed { .. }));
+                // Ownership returns after the stopped grant. No active book
+                // borrow, reference, or raw book designator crossed the park.
+                let mut reserve = recv(&owner_rx).into_active();
+                arena
+                    .carve_granted_cons(heap_mut(heap_addr), &mut reserve)
                     .expect("refill carve");
                 let addr = arena.take_cons_cell().expect("carved cell");
                 let kept = cons_at(addr);
-                arena.close_granted_reserve(heap, &mut reserve);
+                arena
+                    .close_granted_reserve(heap_mut(heap_addr), &mut reserve)
+                    .expect("close the carved book");
                 arena
                     .roots_mut()
                     .push(RootGroup::Misc, kept)
                     .expect("root the new cons");
+                keeper_tx
+                    .send(reserve.into_closed().expect("closed return book"))
+                    .expect("hand the book back for return");
                 carved_tx.send(kept.bits()).expect("carved bits");
                 recv(&go_rx);
                 // Publish the new cons and park so the keeper's collection
                 // traces it before the following ownership check.
                 let outcome = poll_interp_back_edge(&mut owner, || {
                     let mut batch = Vec::new();
-                    arena.publish_scan(heap, &mut batch)?;
+                    arena.publish_scan(heap_mut(heap_addr), &mut batch)?;
                     Ok(batch)
                 })
                 .expect("publish the carved cons");
                 assert!(matches!(outcome, PollOutcome::Resumed { .. }));
                 retire(owner);
             });
-            let reserve_ptr = recv(&ptr_rx) as *mut OwnerEraReserve;
+            let book = recv(&keeper_rx);
             let stopped = retry("stop", || stop_for_test(&era));
             let mut ticket = lend(&era, stopped);
             collect(&mut ticket);
             // Mint after the sweep so the new block is not this cycle's garbage.
+            let mut reserve = book.into_active();
             {
                 let heap = heap_mut(heap_addr);
-                // SAFETY: the executor is inside `restore_wait` until `end`.
-                // It does not touch the reserve again until this grant returns
-                // and the epoch completes.
-                let reserve = unsafe { &mut *reserve_ptr };
                 heap.close_alloc_regions();
                 reserve
-                    .grant_at_stop(heap, true, MeasuredInterval::zero())
+                    .grant_at_stop(ticket.stopped_proof(), heap, true, MeasuredInterval::zero())
                     .expect("grant at the stop");
             }
+            owner_tx
+                .send(reserve.into_closed().expect("closed granted book"))
+                .expect("return book ownership to the executor");
             end_epoch(ticket);
             carved_bits = recv(&carved_rx);
+            let mut reserve = recv(&keeper_rx).into_active();
             request_stop(rendezvous);
             go_tx.send(()).expect("publish the carved cons");
             let stopped = retry("reach", || stop_for_test(&era));
             let mut ticket = lend(&era, stopped);
-            // The executor is inside `restore_wait`. Return the uncarved tail,
-            // then drop the post-image cons charge so `restore_legacy` accepts
-            // the shell. The block and the published root stay.
+            // The keeper owns the closed book while the executor is parked.
+            // Return the uncarved tail before restoring the actual image.
             {
                 let heap = heap_mut(heap_addr);
-                // SAFETY: the executor does not touch this reserve again until
-                // the epoch completes. `reserve_ptr` is the reserve it sent.
-                let reserve = unsafe { &mut *reserve_ptr };
                 reserve
-                    .return_unused_before_sweep(heap)
+                    .return_unused_before_sweep(ticket.stopped_proof(), heap)
                     .expect("return before the survival sweep");
                 heap.clear_inter_collection_cons_charge_for_test();
             }
@@ -661,4 +676,336 @@ fn poll_fast_path_continue_ns() {
             finish(era);
         },
     );
+}
+
+#[test]
+fn poll_during_draining_resumes_returns_continue_without_deadlock() {
+    // HIGH-3 regression: after `end_epoch`, the era stays in
+    // `Phase::DrainingResumes` (`TAG_DRAINING == 3`, `!admissible`) until
+    // every frozen owner finishes `apply()` on its `ResumeGcImage`. Hold Peer
+    // A paused after `begin_restore(false)` and before `apply()`, assert Peer
+    // B observes `phase_word & 0x0F == 3`, verify `owner_b.poll(...)` returns
+    // `Ok(PollOutcome::Continue)` with 0 `roots()` invocations, release Peer
+    // A, then trigger a second stop `Stopping(epoch1 + 1)` and verify Peer B
+    // still parks and resumes cleanly.
+    const PEER_OWNER: u64 = 7503;
+    Context::with_test_collection_era(
+        |_context| (),
+        |era, ()| {
+            let permit_a = era.register(OWNER, 0).expect("register A");
+            let permit_b = era.register(PEER_OWNER, 0).expect("register B");
+            let heap = era.heap_identity();
+            let rendezvous = era.rendezvous();
+            let (ready_a_tx, ready_a_rx) = mpsc::channel();
+            let (ready_b_tx, ready_b_rx) = mpsc::channel();
+            let (go_b1_tx, go_b1_rx) = mpsc::channel::<()>();
+            let (a_ended_tx, a_ended_rx) = mpsc::channel::<()>();
+            let (a_paused_tx, a_paused_rx) = mpsc::channel::<()>();
+            let (a_apply_tx, a_apply_rx) = mpsc::channel::<()>();
+            let (a_applied_tx, a_applied_rx) = mpsc::channel::<()>();
+            let (b_draining_tx, b_draining_rx) = mpsc::channel();
+            let (go_b2_tx, go_b2_rx) = mpsc::channel::<()>();
+            let (done_b2_tx, done_b2_rx) = mpsc::channel();
+            let (go_a2_tx, go_a2_rx) = mpsc::channel::<()>();
+            thread::scope(|scope| {
+                // Peer A: ACKs epoch 1, waits for `end_epoch`, calls
+                // `begin_restore(false)` and pauses BEFORE `apply()` so the
+                // era remains deterministically in `Phase::DrainingResumes`.
+                scope.spawn(move || {
+                    let mut owner = activate(permit_a, heap, OWNER);
+                    ready_a_tx.send(()).expect("A ready");
+                    let epoch1 = retry("A wait_request", || owner.wait_request());
+                    retry("A ack", || owner.acknowledge(epoch1, &[]));
+                    recv(&a_ended_rx);
+                    let start = Instant::now();
+                    let mut pending = loop {
+                        match owner.begin_restore(false) {
+                            Ok(image) => break image,
+                            Err(RendezvousError::Busy) if start.elapsed() < DEADLINE => {
+                                thread::yield_now();
+                            }
+                            Err(error) => panic!("A begin_restore: {error:?}"),
+                        }
+                    };
+                    a_paused_tx.send(()).expect("A paused in DrainingResumes");
+                    recv(&a_apply_rx);
+                    loop {
+                        match pending.apply() {
+                            Ok(()) => break,
+                            Err(failure) if failure.reason == RendezvousError::Busy => {
+                                pending = failure.into_image();
+                                thread::yield_now();
+                            }
+                            Err(failure) => panic!("A apply: {:?}", failure.reason),
+                        }
+                    }
+                    a_applied_tx.send(()).expect("A applied");
+                    recv(&go_a2_rx);
+                    let second = owner.poll(|| Ok(Vec::new())).expect("A second poll");
+                    assert!(matches!(second, PollOutcome::Resumed { epoch } if epoch.get() == epoch1.get() + 1));
+                    retire(owner);
+                });
+                // Peer B: resumes from epoch 1 via `poll()`, observes
+                // `TAG_DRAINING == 3` while Peer A holds `begin_restore`
+                // without `apply()`, calls `poll()` -> `Continue` with 0
+                // `roots()` calls, then parks cleanly on `Stopping(epoch1+1)`.
+                scope.spawn(move || {
+                    let mut owner = activate(permit_b, heap, PEER_OWNER);
+                    ready_b_tx.send(()).expect("B ready");
+                    recv(&go_b1_rx);
+                    let first = owner.poll(|| Ok(Vec::new())).expect("B first poll");
+                    let PollOutcome::Resumed { epoch: epoch1 } = first else {
+                        panic!("expected Resumed on epoch 1, got {first:?}");
+                    };
+                    recv(&a_paused_rx);
+                    let phase_tag = owner.phase_word_for_test() & 0x0F;
+                    let non_admissible = !admissible(&owner);
+                    let closure_calls = AtomicUsize::new(0);
+                    let during_drain = owner
+                        .poll(|| {
+                            closure_calls.fetch_add(1, Ordering::Relaxed);
+                            Ok(Vec::new())
+                        })
+                        .expect("B poll during DrainingResumes");
+                    b_draining_tx
+                        .send((
+                            epoch1,
+                            phase_tag,
+                            non_admissible,
+                            during_drain,
+                            closure_calls.load(Ordering::Relaxed),
+                        ))
+                        .expect("B draining report");
+                    recv(&go_b2_rx);
+                    let second_calls = AtomicUsize::new(0);
+                    let second = owner
+                        .poll(|| {
+                            second_calls.fetch_add(1, Ordering::Relaxed);
+                            Ok(Vec::new())
+                        })
+                        .expect("B second poll");
+                    done_b2_tx
+                        .send((second, second_calls.load(Ordering::Relaxed)))
+                        .expect("B second report");
+                    retire(owner);
+                });
+                recv(&ready_a_rx);
+                recv(&ready_b_rx);
+                request_stop(rendezvous);
+                go_b1_tx.send(()).expect("go B1");
+                let stopped = retry("stop 1", || stop_for_test(&era));
+                let mut ticket = lend(&era, stopped);
+                collect(&mut ticket);
+                end_epoch(ticket);
+                a_ended_tx.send(()).expect("epoch 1 ended");
+
+                let (epoch1, phase_tag, non_admissible, during_drain, calls_during_drain) =
+                    recv(&b_draining_rx);
+                assert_eq!(
+                    phase_tag, 3,
+                    "Peer B must observe TAG_DRAINING (3) while Peer A holds resume debt"
+                );
+                assert!(non_admissible);
+                assert_eq!(during_drain, PollOutcome::Continue);
+                assert_eq!(
+                    calls_during_drain, 0,
+                    "poll during DrainingResumes must not build a root batch"
+                );
+
+                // Release Peer A so the era returns to Idle, then verify a
+                // subsequent Stopping(epoch1 + 1) still parks Peer B cleanly.
+                a_apply_tx.send(()).expect("release A apply");
+                recv(&a_applied_rx);
+                request_stop(rendezvous);
+                go_a2_tx.send(()).expect("go A2");
+                go_b2_tx.send(()).expect("go B2");
+                let stopped2 = retry("stop 2", || stop_for_test(&era));
+                let mut ticket2 = lend(&era, stopped2);
+                collect(&mut ticket2);
+                end_epoch(ticket2);
+                let (second, second_calls) = recv(&done_b2_rx);
+                assert_eq!(
+                    second,
+                    PollOutcome::Resumed {
+                        epoch: std::num::NonZeroU64::new(epoch1.get() + 1).expect("epoch+1"),
+                    }
+                );
+                assert_eq!(second_calls, 1, "subsequent Stopping must park Peer B once");
+            });
+            finish(era);
+        },
+    );
+}
+
+#[test]
+fn poll_in_native_stopped_mode_refuses_busy_without_spinning() {
+    // LOW-2 regression: calling `Mutator::poll` while the owner is already in
+    // `Mode::NativeStopped` and `!admissible` must immediately refuse with
+    // `Err(RendezvousError::Busy)` and 0 `roots()` invocations rather than
+    // spinning forever in `poll_stopped`.
+    Context::with_test_collection_era(
+        |_context| (),
+        |era, ()| {
+            let permit = era.register(OWNER, 0).expect("register");
+            let heap = era.heap_identity();
+            let rendezvous = era.rendezvous();
+            let (native_tx, native_rx) = mpsc::channel::<()>();
+            let (go_tx, go_rx) = mpsc::channel::<()>();
+            let (done_tx, done_rx) = mpsc::channel();
+            let (leave_tx, leave_rx) = mpsc::channel::<()>();
+            thread::scope(|scope| {
+                scope.spawn(move || {
+                    let mut owner = activate(permit, heap, OWNER);
+                    owner.enter_native(&[]).expect("enter_native");
+                    native_tx.send(()).expect("native entered");
+                    recv(&go_rx);
+                    let calls = AtomicUsize::new(0);
+                    let result = owner.poll(|| {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        Ok(Vec::new())
+                    });
+                    done_tx
+                        .send((result, calls.load(Ordering::Relaxed)))
+                        .expect("poll result");
+                    recv(&leave_rx);
+                    owner.leave_native().expect("leave_native");
+                    retire(owner);
+                });
+                recv(&native_rx);
+                request_stop(rendezvous);
+                go_tx.send(()).expect("go poll in native");
+                let (result, calls) = recv(&done_rx);
+                assert_eq!(result, Err(RendezvousError::Busy));
+                assert_eq!(calls, 0);
+                let stopped = retry("native stop", || stop_for_test(&era));
+                let mut ticket = lend(&era, stopped);
+                collect(&mut ticket);
+                end_epoch(ticket);
+                leave_tx.send(()).expect("release leave_native");
+            });
+            finish(era);
+        },
+    );
+}
+
+enum C2InterpPollWrapper {
+    CallEntry,
+    BackEdge,
+}
+
+/// E8-P.2 (C2): Run a real `serial_gc_for_test` across an interpreter poll
+/// wrapper (`poll_interp_call_entry` or `poll_interp_back_edge`) with NO
+/// serial `SharedRoot` keeping the cons cell alive.
+///
+/// - `publish_roots = true`: owner publishes via `FrameArena::publish_scan`;
+///   the cons cell MUST remain owned after GC and retain `(31 . 37)`.
+/// - `publish_roots = false` (falsification control): owner omits the root
+///   (`Ok(Vec::new())`); real GC MUST reclaim the cell, proving positive
+///   survival relied solely on owner-published roots.
+fn run_c2_interp_poll_gc_check(wrapper: C2InterpPollWrapper, publish_roots: bool) {
+    Context::with_test_collection_era(
+        |context| {
+            context.set_gc_stress_for_test(false);
+            context.tagged_heap.set_gc_threshold(usize::MAX);
+            context.tagged_heap.close_alloc_regions();
+            let value = context
+                .tagged_heap
+                .alloc_cons(Value::fixnum(31), Value::fixnum(37));
+            (
+                value.bits(),
+                context.tagged_heap.heap_root().as_ptr() as usize,
+            )
+        },
+        |era, (bits, heap_addr)| {
+            let permit = era.register(OWNER, 0).expect("register");
+            let heap_id = era.heap_identity();
+            let rendezvous = era.rendezvous();
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let (go_tx, go_rx) = mpsc::channel::<()>();
+            let (done_tx, done_rx) = mpsc::channel();
+            thread::scope(|scope| {
+                scope.spawn(move || {
+                    let mut owner = activate(permit, heap_id, OWNER);
+                    let mut arena = FrameArena::new(1);
+                    arena
+                        .roots_mut()
+                        .push(RootGroup::Misc, value_from_bits(bits))
+                        .expect("root");
+                    ready_tx.send(()).expect("ready");
+                    recv(&go_rx);
+                    let mut build = || {
+                        if publish_roots {
+                            let mut batch = Vec::new();
+                            arena.publish_scan(heap_mut(heap_addr), &mut batch)?;
+                            Ok(batch)
+                        } else {
+                            Ok(Vec::new())
+                        }
+                    };
+                    let outcome = match wrapper {
+                        C2InterpPollWrapper::CallEntry => {
+                            poll_interp_call_entry(&mut owner, &mut build)
+                        }
+                        C2InterpPollWrapper::BackEdge => {
+                            poll_interp_back_edge(&mut owner, &mut build)
+                        }
+                    }
+                    .expect("poll");
+                    let car_cdr = if publish_roots {
+                        let v = value_from_bits(bits);
+                        Some((v.cons_car().as_fixnum(), v.cons_cdr().as_fixnum()))
+                    } else {
+                        None
+                    };
+                    done_tx.send((outcome, car_cdr)).expect("done");
+                    retire(owner);
+                });
+                recv(&ready_rx);
+                request_stop(rendezvous);
+                go_tx.send(()).expect("go");
+                let stopped = retry("stop", || stop_for_test(&era));
+                assert!(
+                    owns(&era, &stopped, bits),
+                    "unrooted cons must exist in heap before GC"
+                );
+                let mut ticket = lend(&era, stopped);
+                collect(&mut ticket);
+                end_epoch(ticket);
+                let (outcome, car_cdr) = recv(&done_rx);
+                assert!(matches!(outcome, PollOutcome::Resumed { .. }));
+                if publish_roots {
+                    assert_eq!(car_cdr, Some((Some(31), Some(37))));
+                }
+            });
+            let stopped = retry("post-gc check", || stop_for_test(&era));
+            let survived = owns(&era, &stopped, bits);
+            let mut ticket = lend(&era, stopped);
+            collect(&mut ticket);
+            end_epoch(ticket);
+            if publish_roots {
+                assert!(
+                    survived,
+                    "C2 positive leg failed: published root did not survive real GC"
+                );
+            } else {
+                assert!(
+                    !survived,
+                    "C2 falsification control failed: omitted root survived real GC"
+                );
+            }
+            finish(era);
+        },
+    );
+}
+
+#[test]
+fn e8p2_c2_poll_interp_call_entry_preserves_published_root_and_falsifies_omitted_root() {
+    run_c2_interp_poll_gc_check(C2InterpPollWrapper::CallEntry, true);
+    run_c2_interp_poll_gc_check(C2InterpPollWrapper::CallEntry, false);
+}
+
+#[test]
+fn e8p2_c2_poll_interp_back_edge_preserves_published_root_and_falsifies_omitted_root() {
+    run_c2_interp_poll_gc_check(C2InterpPollWrapper::BackEdge, true);
+    run_c2_interp_poll_gc_check(C2InterpPollWrapper::BackEdge, false);
 }

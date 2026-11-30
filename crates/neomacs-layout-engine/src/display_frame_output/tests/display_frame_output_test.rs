@@ -72,10 +72,12 @@ fn window_params() -> WindowParams {
         scroll_conservatively: 0,
         scroll_step: 0,
         scroll_minibuffer_conservatively: true,
+        make_cursor_line_fully_visible: true,
         scroll_margin: neovm_core::window::ScrollMargin::default(),
         tab_stop_list: Vec::new(),
         default_fg: 0,
         frame_foreground: 0,
+        frame_background: 0,
         default_bg: 0,
         char_width: 8.0,
         char_height: 16.0,
@@ -147,6 +149,7 @@ fn frame_params() -> FrameParams {
         divider_fg: 0x303030,
         divider_first_fg: 0x404040,
         divider_last_fg: 0x505050,
+        face_near_same_color_threshold: 30_000,
     }
 }
 

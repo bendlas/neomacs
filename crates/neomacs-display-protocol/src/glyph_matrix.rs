@@ -17,7 +17,7 @@ use super::face::{BoxVerticalEdges, FaceAttributes, UnderlineStyle};
 use super::frame_chrome::{FrameChrome, FrameChromeContent, PresentationId};
 use super::frame_glyphs::{
     ContentTransitionHint, CursorStyle, DisplaySlotId, FrameGlyph, FrameGlyphBuffer,
-    FringeBitmapData, FringeSide, GlyphRowRole, MaterializedFaceData, PhysCursor,
+    FringeBitmapData, FringeBitmapKind, FringeSide, GlyphRowRole, MaterializedFaceData, PhysCursor,
     PresentedWindowGeometry, WindowCursor, WindowInfo,
 };
 use super::image::{ImageMargins, ImageOpaqueBackground, ImageSourceRect, RetainedImageSet};
@@ -38,6 +38,8 @@ mod text_geometry;
 pub use text_geometry::{TextGeometryUnits, TextRowGeometry, TextSlotColumn, VisualTextGlyphIndex};
 
 mod clone_row;
+
+pub mod cursor_geometry;
 
 /// One terminal cell produced by GNU's `compose-gstring-for-terminal`.
 ///
@@ -108,6 +110,7 @@ pub enum GlyphType {
         source_rect: ImageSourceRect,
         margins: GlyphImageMarginsId,
         opaque_background: ImageOpaqueBackground,
+        presentation: crate::image::ImageGlyphPresentation,
     },
     /// Inline video, represented by the same row primitive that reserves its
     /// layout slot.
@@ -1438,6 +1441,7 @@ impl GlyphRow {
                         source_rect,
                         margins: margins_id,
                         opaque_background,
+                        presentation,
                     } => {
                         0x4000_0000
                             ^ (*image_id as u64)
@@ -1453,6 +1457,7 @@ impl GlyphRow {
                                 .packed()
                                 .rotate_left(7)
                             ^ u64::from(opaque_background.packed()).rotate_left(19)
+                            ^ u64::from(presentation.packed()).rotate_left(27)
                     }
                     GlyphType::Video {
                         video_id,
@@ -2087,6 +2092,10 @@ pub struct CursorItem {
     /// one row too low when this is dropped to 0.
     #[serde(default)]
     pub ascent: f32,
+    /// Optional owning window whose `text_body` clips this cursor when
+    /// `window_id` is a synthetic decorative-cursor identifier.
+    #[serde(default)]
+    pub clip_window_id: Option<DisplayWindowId>,
 }
 
 /// A scroll bar.
@@ -2195,6 +2204,10 @@ pub struct FrameDisplayState {
     pub backgrounds: Vec<BackgroundItem>,
     /// Face-backed rectangular fills for redisplay-owned blank cells.
     pub face_fills: Vec<FaceFillItem>,
+    /// Empty fringe column background rectangles (GNU `fringe` face background,
+    /// painted over the window background and below per-row fringe bitmaps).
+    #[serde(default)]
+    pub fringe_backgrounds: Vec<BackgroundItem>,
     /// Window border/divider rectangles.
     pub borders: Vec<BorderItem>,
     /// Cursor entries.
@@ -2738,6 +2751,7 @@ impl FrameDisplayState {
             transition_hints: Vec::new(),
             backgrounds: Vec::new(),
             face_fills: Vec::new(),
+            fringe_backgrounds: Vec::new(),
             borders: Vec::new(),
             cursors: Vec::new(),
             cursor_effects_by_window: HashMap::default(),
@@ -2855,6 +2869,7 @@ impl FrameDisplayState {
                     color: cursor.color,
                     cursor_fg: cursor.cursor_fg,
                     ascent: cursor.ascent,
+                    clip_window_id: cursor.clip_window_id,
                 }),
         );
 
@@ -3059,6 +3074,7 @@ impl FrameDisplayState {
                 // non-selected window's cursor one text row too low.
                 ascent: cursor.ascent,
                 active: false,
+                clip_window_id: cursor.clip_window_id,
             });
         }
         buf.cursor_effects_by_window = self.cursor_effects_by_window.clone();
@@ -3117,6 +3133,15 @@ impl FrameDisplayState {
             push(FrameGlyph::Background {
                 bounds: fill.bounds,
                 color: face_data.bg,
+            });
+        }
+        // Fringe column backgrounds sit above the full-window background and
+        // face fills, and below per-row fringe bitmaps, text, borders, and
+        // scroll bars — matching GNU `draw_window_fringes` (src/fringe.c).
+        for bg in &self.fringe_backgrounds {
+            push(FrameGlyph::Background {
+                bounds: bg.bounds,
+                color: bg.color,
             });
         }
 
@@ -3240,11 +3265,13 @@ impl FrameDisplayState {
                         bitmap_index: info.bitmap_index,
                         face_id: info.face_id,
                         side: FringeSide::Left,
+                        kind: FringeBitmapKind::RowBitmap,
                     });
                 }
                 // GNU draws the overlay arrow over the left fringe after the
                 // row's own left bitmap, never instead of it (`src/fringe.c`
-                // `draw_fringe_bitmap`).
+                // `draw_fringe_bitmap`), and as an overlay: set bits only, no
+                // background (`draw_fringe_bitmap_1` with `overlay` set).
                 if let Some(info) = glyph_row.overlay_arrow_bitmap {
                     push(FrameGlyph::FringeBitmap {
                         window_id,
@@ -3257,6 +3284,7 @@ impl FrameDisplayState {
                         bitmap_index: info.bitmap_index,
                         face_id: info.face_id,
                         side: FringeSide::Left,
+                        kind: FringeBitmapKind::Overlay,
                     });
                 }
                 if let Some(info) = glyph_row.right_fringe_bitmap {
@@ -3271,6 +3299,7 @@ impl FrameDisplayState {
                         bitmap_index: info.bitmap_index,
                         face_id: info.face_id,
                         side: FringeSide::Right,
+                        kind: FringeBitmapKind::RowBitmap,
                     });
                 }
             }
@@ -3644,6 +3673,7 @@ impl FrameDisplayState {
                         image_id,
                         source_rect,
                         margins: margins_id,
+                        presentation,
                         ..
                     } => {
                         let margins = glyph_row
@@ -3686,6 +3716,7 @@ impl FrameDisplayState {
                                 height: (layout_height - top_margin - bottom_margin).max(0.0),
                                 face_id: glyph.face_id,
                                 box_vertical_edges: glyph.box_vertical_edges,
+                                presentation: *presentation,
                             },
                             glyph,
                             glyph_row,

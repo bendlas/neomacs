@@ -59,10 +59,12 @@ fn window_params_construction() {
         scroll_conservatively: 0,
         scroll_step: 0,
         scroll_minibuffer_conservatively: true,
+        make_cursor_line_fully_visible: true,
         scroll_margin: neovm_core::window::ScrollMargin::default(),
         tab_stop_list: vec![],
         default_fg: 0x00FFFFFF,
         frame_foreground: 0x00FFFFFF,
+        frame_background: 0x00000000,
         default_bg: 0x00000000,
         char_width: 8.0,
         char_height: 16.0,
@@ -126,10 +128,14 @@ fn window_params_construction() {
     // for an unresolvable XPM color key (src/image.c:6518).
     let mut params = params;
     params.default_fg = 0x00_aa_00_00;
+    params.default_bg = 0x00_00_aa_00;
     params.frame_foreground = 0x00_12_34_56;
+    params.frame_background = 0x00_65_43_21;
     let inputs = params.space_image_inputs();
     assert_eq!(inputs.default_fg, 0x00_aa_00_00);
+    assert_eq!(inputs.default_bg, 0x00_00_aa_00);
     assert_eq!(inputs.frame_foreground, 0x00_12_34_56);
+    assert_eq!(inputs.frame_background, 0x00_65_43_21);
 }
 
 #[test]
@@ -168,10 +174,12 @@ fn window_params_minibuffer() {
         scroll_conservatively: 0,
         scroll_step: 0,
         scroll_minibuffer_conservatively: true,
+        make_cursor_line_fully_visible: true,
         scroll_margin: neovm_core::window::ScrollMargin::default(),
         tab_stop_list: vec![],
         default_fg: 0x00FFFFFF,
         frame_foreground: 0x00FFFFFF,
+        frame_background: 0x00000000,
         default_bg: 0x00000000,
         char_width: 8.0,
         char_height: 16.0,
@@ -259,10 +267,12 @@ fn window_params_clone() {
         scroll_conservatively: 0,
         scroll_step: 0,
         scroll_minibuffer_conservatively: true,
+        make_cursor_line_fully_visible: true,
         scroll_margin: neovm_core::window::ScrollMargin::default(),
         tab_stop_list: vec![],
         default_fg: 0,
         frame_foreground: 0,
+        frame_background: 0,
         default_bg: 0,
         char_width: 8.0,
         char_height: 16.0,
@@ -347,6 +357,7 @@ fn frame_params_construction() {
         divider_fg: 0x00444444,
         divider_first_fg: 0x00555555,
         divider_last_fg: 0x00333333,
+        face_near_same_color_threshold: 30_000,
     };
     assert_eq!(fp.width, 1920.0);
     assert_eq!(fp.height, 1080.0);
@@ -381,6 +392,7 @@ fn frame_params_no_dividers() {
         divider_fg: 0,
         divider_first_fg: 0,
         divider_last_fg: 0,
+        face_near_same_color_threshold: 30_000,
     };
     assert_eq!(fp.right_divider_width, 0);
     assert_eq!(fp.bottom_divider_width, 0);
@@ -409,6 +421,7 @@ fn frame_params_clone() {
         divider_fg: 0x00BBBBBB,
         divider_first_fg: 0x00CCCCCC,
         divider_last_fg: 0x00DDDDDD,
+        face_near_same_color_threshold: 30_000,
     };
     let cloned = fp.clone();
     assert_eq!(cloned.width, fp.width);
@@ -440,6 +453,7 @@ fn frame_params_debug() {
         divider_fg: 0,
         divider_first_fg: 0,
         divider_last_fg: 0,
+        face_near_same_color_threshold: 30_000,
     };
     let debug_str = format!("{:?}", fp);
     assert!(debug_str.contains("FrameParams"));

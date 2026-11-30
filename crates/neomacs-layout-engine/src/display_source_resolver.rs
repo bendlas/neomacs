@@ -159,19 +159,21 @@ impl<'a> DisplaySourceResolveParams<'a> {
     }
 }
 
+const MAX_OBSERVED_FACE_LOOKUPS: usize = 256;
+
 #[derive(Default)]
 pub(crate) struct DisplaySourceResolveState {
     face_cache: HashMap<DisplayFaceCacheKey, FaceId>,
-    last_face_lookup: Option<ObservedFaceLookup>,
+    observed_face_lookups: HashMap<(FaceId, usize), ObservedFaceLookup>,
     #[cfg(test)]
     structural_face_lookups: usize,
+    #[cfg(test)]
+    nested_face_captures: usize,
     height_face_cache: HashMap<DisplayHeightFaceKey, FaceId>,
     resolved_faces: HashMap<FaceId, ResolvedFace>,
 }
 
 struct ObservedFaceLookup {
-    base_face_id: FaceId,
-    value_bits: usize,
     face_id: FaceId,
     reads: neovm_core::tagged::collection_reads::CollectionReads,
 }
@@ -198,16 +200,33 @@ impl DisplaySourceResolveState {
     }
 
     fn cached_face(&mut self, base_face_id: FaceId, face_value: &Value) -> Option<RenderFaceRef> {
-        if let Some(last) = &self.last_face_lookup
-            && last.base_face_id == base_face_id
-            && last.value_bits == face_value.bits()
-            && last.reads.unchanged_and_observe()
-        {
-            return Some(RenderFaceRef::FaceId(last.face_id));
+        // Immediate face designators (symbols such as `font-lock-keyword-face`,
+        // `bold`, `org-level-1`, nil, fixnums) cannot be mutated in place and
+        // read zero Lisp collections during `Hash`/`PartialEq` (tag mismatch
+        // short-circuits before dereferencing any heap key). Skip nested
+        // `collection_reads::capture()` so alternating symbol-face spans never
+        // wipe the enclosing capture's recent-read cache.
+        if !face_value.is_heap_object() {
+            return self
+                .face_cache
+                .get(&DisplayFaceCacheKey {
+                    base_face_id,
+                    face_value: *face_value,
+                })
+                .copied()
+                .map(RenderFaceRef::FaceId);
+        }
+        let lookup_key = (base_face_id, face_value.bits());
+        if let Some(cached) = self.observed_face_lookups.get(&lookup_key) {
+            if cached.reads.unchanged_and_observe() {
+                return Some(RenderFaceRef::FaceId(cached.face_id));
+            }
+            self.observed_face_lookups.remove(&lookup_key);
         }
         #[cfg(test)]
         {
             self.structural_face_lookups += 1;
+            self.nested_face_captures += 1;
         }
         let (entry, reads) = neovm_core::tagged::collection_reads::capture(|| {
             self.face_cache
@@ -217,18 +236,22 @@ impl DisplaySourceResolveState {
                 })
                 .map(|(key, id)| (key.face_value.bits(), *id))
         });
-        // Consecutive characters commonly reference the exact same face list.
-        // Keep structural equality for other values and observe every nested
-        // collection on hits so enclosing layout caches retain dependencies.
-        // Only retain identities already held by the structural cache itself.
-        self.last_face_lookup = entry.zip(reads).and_then(|((bits, face_id), reads)| {
-            (bits == face_value.bits()).then_some(ObservedFaceLookup {
-                base_face_id,
-                value_bits: bits,
-                face_id,
-                reads,
-            })
-        });
+        // Alternating face spans across a rich viewport commonly revisit a
+        // bounded working set of face plists. Retain observed pointer hits
+        // (up to `MAX_OBSERVED_FACE_LOOKUPS`) so revisiting another span reuses
+        // its certificate via `unchanged_and_observe()` instead of opening a
+        // nested `capture()` (and wiping the outer recent-read cache) on every
+        // span transition. Keep structural equality for distinct equal values
+        // and only retain identities already held by `face_cache`.
+        if let Some(((bits, face_id), reads)) = entry.zip(reads)
+            && bits == face_value.bits()
+        {
+            if self.observed_face_lookups.len() >= MAX_OBSERVED_FACE_LOOKUPS {
+                self.observed_face_lookups.clear();
+            }
+            self.observed_face_lookups
+                .insert(lookup_key, ObservedFaceLookup { face_id, reads });
+        }
         entry.map(|(_, id)| RenderFaceRef::FaceId(id))
     }
 
@@ -239,14 +262,19 @@ impl DisplaySourceResolveState {
         face_id: FaceId,
         resolved: &ResolvedFace,
     ) {
-        self.last_face_lookup = None;
-        self.face_cache.insert(
-            DisplayFaceCacheKey {
-                base_face_id,
-                face_value,
-            },
-            face_id,
-        );
+        let key = DisplayFaceCacheKey {
+            base_face_id,
+            face_value,
+        };
+        if face_value.is_heap_object() {
+            if let Some((old_key, _)) = self.face_cache.get_key_value(&key) {
+                self.observed_face_lookups
+                    .remove(&(base_face_id, old_key.face_value.bits()));
+            }
+            self.observed_face_lookups
+                .remove(&(base_face_id, face_value.bits()));
+        }
+        self.face_cache.insert(key, face_id);
         self.remember_face(face_id, resolved);
     }
 
@@ -477,6 +505,7 @@ pub(crate) fn resolve_display_replacement(
     image_scale_environment: ImageScaleEnvironment,
     image_slice: Option<DisplayImageSliceSpec>,
     frame_foreground: u32,
+    frame_background: u32,
 ) -> Option<ResolvedDisplayReplacement> {
     if let Some(media) = replacement.direct_replacement() {
         return Some(resolved_media_replacement(media));
@@ -490,6 +519,7 @@ pub(crate) fn resolve_display_replacement(
         image_scale_environment,
         image_slice,
         frame_foreground,
+        frame_background,
     )
     .filter(|media| replacement.accepts_media_replacement(media))
     {
@@ -512,6 +542,7 @@ impl DisplayReplacementMediaSourceItem {
         image_scale_environment: ImageScaleEnvironment,
         image_slice: Option<DisplayImageSliceSpec>,
         frame_foreground: u32,
+        frame_background: u32,
     ) -> Option<DisplayReplacementMediaSourceResolution> {
         match resolve_display_replacement(
             display_prop,
@@ -522,6 +553,7 @@ impl DisplayReplacementMediaSourceItem {
             image_scale_environment,
             image_slice,
             frame_foreground,
+            frame_background,
         )? {
             ResolvedDisplayReplacement::Media(media) => {
                 Some(DisplayReplacementMediaSourceResolution::Media(Self::new(
@@ -614,6 +646,7 @@ impl<'a, 'source> DisplayPropertyReplacementSourceResolveRequest<'a, 'source> {
                         self.params.image_scale_environment,
                         *image_slice,
                         self.params.frame_foreground,
+                        self.params.frame_background,
                     )?;
                     let kind = match resolution {
                         DisplayReplacementMediaSourceResolution::Media(item) => {
@@ -659,6 +692,7 @@ impl<'a, 'source> DisplayPropertyReplacementSourceResolveRequest<'a, 'source> {
                     self.params.image_scale_environment,
                     display_property.image_slice(),
                     self.params.frame_foreground,
+                    self.params.frame_background,
                 )?;
                 DisplayPropertyReplacementSourceInputs::empty().with_media(media)
             }
@@ -1102,9 +1136,11 @@ impl DisplayItemFaceResolver for DisplaySourcePropertyResolver<'_> {
         let fallback = face_basis.fallback_metrics();
         let resolved_face = self.state.resolved_face_for(face, face_basis.base_face());
         // The basis's canonical face is the frame's `default` face: its
-        // foreground is what GNU reads for an unresolvable color key, while
-        // `resolved_face` is the face this image happens to be displayed under.
+        // foreground/background are GNU's FRAME_FOREGROUND_PIXEL and
+        // FRAME_BACKGROUND_PIXEL, while `resolved_face` is the face this image
+        // happens to be displayed under.
         let frame_foreground = face_basis.canonical_face().fg;
+        let frame_background = face_basis.canonical_face().bg;
         resolve_display_property_media(
             &display_prop,
             self.params.display_host(),
@@ -1113,6 +1149,7 @@ impl DisplayItemFaceResolver for DisplaySourcePropertyResolver<'_> {
             self.params.image_scale_environment(),
             image_slice,
             frame_foreground,
+            frame_background,
         )
     }
 }
@@ -1172,6 +1209,9 @@ pub(crate) struct DisplayMediaResolveParams<'a> {
     /// GNU's `FRAME_FOREGROUND_PIXEL`: the frame's `foreground-color`, equal to
     /// the `default` face's foreground (src/image.c:6518, src/xfaces.c:4394-4404).
     pub(crate) frame_foreground: u32,
+    /// GNU's `FRAME_BACKGROUND_PIXEL`: the frame's `background-color`, equal to
+    /// the `default` face's background (src/image.c:10092-10118).
+    pub(crate) frame_background: u32,
     pub(crate) fallback_metrics: DisplayRowFallbackMetrics,
     pub(crate) image_scale_environment: ImageScaleEnvironment,
     pub(crate) image_dimension_environment: DisplayImageDimensionEnvironment,
@@ -1197,6 +1237,7 @@ fn resolve_image_display_property(
         params.default_fg,
         params.default_bg,
         params.frame_foreground,
+        params.frame_background,
     )?;
     let ascent = spec.ascent;
     let margin = spec.margin;
@@ -1208,12 +1249,55 @@ fn resolve_image_display_property(
         .display_host
         .image_catalog()?
         .lookup(request, params.image_scale_environment.size_limit());
-    let placement = lookup.placement();
-    let opaque_background = lookup
-        .ready_metadata()
-        .and_then(|metadata| (!metadata.background_transparent).then_some(metadata.background));
-    let full_width = placement.width().max(1) as f32;
-    let full_height = placement.height().max(1) as f32;
+    let (
+        image_id,
+        full_width,
+        full_height,
+        effective_ascent,
+        effective_margin,
+        opaque_background,
+        presentation,
+        truncate_ascent,
+    ) = match lookup {
+        neovm_core::emacs_core::image_catalog::ImageLookup::Failed(failed) => {
+            // GNU `lookup_image` (`src/image.c:3573-3614`) uses fixnum
+            // `:width`/`:height` or 30x30, skips `:margin`/`:relief`/`:ascent`,
+            // and draws a hollow rectangle (`src/xterm.c:10283-10286`).
+            // `produce_image_glyph` (`src/xdisp.c:32444`) guards `== 0` and
+            // clamps negative widths to -1 (`src/xdisp.c:32529`); Neomacs's
+            // unsigned `ImageLayoutExtent` intentionally omits a display glyph
+            // for `<= 0` (explicit divergence for negative `:width`/`:height`).
+            let Some(extent) = failed.failed_extent().drawable_extent() else {
+                return Some(DisplayMediaReplacement::empty_image_slice());
+            };
+            (
+                failed.placement().image_id(),
+                extent.width() as f32,
+                extent.height() as f32,
+                crate::display_spec::DisplayImageAscentPolicy::default(),
+                crate::display_spec::DisplayImageMargin::default(),
+                None,
+                neomacs_display_protocol::ImageGlyphPresentation::FailedPlaceholder,
+                true,
+            )
+        }
+        other => {
+            let placement = other.placement();
+            let opaque_background = other.ready_metadata().and_then(|metadata| {
+                (!metadata.background_transparent).then_some(metadata.background)
+            });
+            (
+                placement.image_id(),
+                placement.width().max(1) as f32,
+                placement.height().max(1) as f32,
+                ascent,
+                margin,
+                opaque_background,
+                neomacs_display_protocol::ImageGlyphPresentation::Texture,
+                false,
+            )
+        }
+    };
     let (source_rect, width, height) = match params.image_slice {
         Some(slice) => {
             let Some(resolved) = slice.resolve(full_width, full_height) else {
@@ -1227,19 +1311,28 @@ fn resolve_image_display_property(
             full_height,
         ),
     };
+    let resolved_ascent = effective_ascent.resolve(
+        height,
+        params.fallback_metrics.row_height(),
+        params.fallback_metrics.ascent(),
+    );
+    // GNU `image_ascent` (`src/image.c:1921`) truncates `height * (50 / 100.0)`
+    // to `int` (e.g. 31 -> ascent 15, descent 16).
+    let resolved_ascent = if truncate_ascent {
+        resolved_ascent.trunc()
+    } else {
+        resolved_ascent
+    };
     Some(DisplayMediaReplacement::image(DisplayImageItem {
-        image_id: display_media_id(placement.image_id().get()),
+        image_id: display_media_id(image_id.get()),
         source_rect,
         width,
         height,
-        ascent: ascent.resolve(
-            height,
-            params.fallback_metrics.row_height(),
-            params.fallback_metrics.ascent(),
-        ),
-        horizontal_margin: margin.horizontal,
-        vertical_margin: margin.vertical,
+        ascent: resolved_ascent,
+        horizontal_margin: effective_margin.horizontal,
+        vertical_margin: effective_margin.vertical,
         opaque_background,
+        presentation,
     }))
 }
 
@@ -1346,6 +1439,7 @@ fn resolve_surface_channel(
             params.default_fg,
             params.default_bg,
             params.frame_foreground,
+            params.frame_background,
         )?;
         let request = spec.into_resolve_request(
             params.image_scale_environment,
@@ -1382,6 +1476,7 @@ fn display_media_id(id: u32) -> i32 {
     id.min(i32::MAX as u32) as i32
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_display_property_media(
     display_prop: &Value,
     display_host: Option<&dyn DisplayHost>,
@@ -1390,6 +1485,7 @@ pub(crate) fn resolve_display_property_media(
     image_scale_environment: ImageScaleEnvironment,
     image_slice: Option<DisplayImageSliceSpec>,
     frame_foreground: u32,
+    frame_background: u32,
 ) -> Option<DisplayMediaReplacement> {
     let face_metrics = display_media_face_metrics(resolved_face, fallback_metrics);
     let font_size = if resolved_face.font_size.is_finite() && resolved_face.font_size > 0.0 {
@@ -1404,6 +1500,7 @@ pub(crate) fn resolve_display_property_media(
             default_fg: resolved_face.fg,
             default_bg: resolved_face.bg,
             frame_foreground,
+            frame_background,
             fallback_metrics: face_metrics,
             image_scale_environment,
             image_dimension_environment: DisplayImageDimensionEnvironment::new(
@@ -1457,8 +1554,10 @@ pub(crate) fn same_resolved_face(lhs: &ResolvedFace, rhs: &ResolvedFace) -> bool
         && lhs.fg == rhs.fg
         && lhs.bg == rhs.bg
         && lhs.font_family == rhs.font_family
+        && lhs.font_foundry == rhs.font_foundry
         && lhs.font_weight == rhs.font_weight
-        && lhs.italic == rhs.italic
+        && lhs.font_slant == rhs.font_slant
+        && lhs.font_width == rhs.font_width
         && (lhs.font_size - rhs.font_size).abs() <= f32::EPSILON
         && lhs.underline_style == rhs.underline_style
         && lhs.underline_color == rhs.underline_color

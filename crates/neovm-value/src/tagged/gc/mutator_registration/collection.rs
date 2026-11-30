@@ -8,6 +8,7 @@ use super::super::*;
 use super::image::{CollectionHistory, CollectionWork, ResponsePacing};
 use super::rendezvous::entry_state;
 use super::*;
+use crate::tagged::header::HashTableObj;
 
 #[cfg(all(
     any(test, feature = "test-support"),
@@ -138,7 +139,7 @@ impl CollectionReport {
     }
 }
 
-fn supported(heap: &TaggedHeap) -> Result<(), CollectionError> {
+pub(in crate::tagged::gc) fn supported(heap: &TaggedHeap) -> Result<(), CollectionError> {
     // E3.3 policy: this optional measurement build takes the DESIGN-allowed
     // explicit serial-only telemetry route. A complete stopped aggregation is
     // the named follow-up; returning partial data is never an option. The
@@ -183,23 +184,52 @@ fn supported(heap: &TaggedHeap) -> Result<(), CollectionError> {
                     // Admission has exclusive serial authority; a stopped job
                     // installs its real AllStopped before reaching this visit.
                     // A weak table is swept by `mark_and_sweep_weak_tables`
-                    // inside the stopped major (E3 slice 1), so it needs no
-                    // test permit. The structural eligibility below still
-                    // refuses a table the stopped sweep cannot own: unhydrated
-                    // storage, an active table authority, or a permanent
-                    // image-resident shell.
-                    let (weakness, eligible) =
-                        heap.collector_tables()
-                            .inspect(ptr.cast_mut().cast(), |ht| {
-                                (
-                                    ht.weakness,
-                                    ht.data.pending_entries().is_none()
-                                        && ht.test_depth.load(Ordering::Acquire) == 0
-                                        && ht.data.authority.load(Ordering::Acquire) == 0,
-                                )
-                            });
-                    let admitted =
-                        (*header).flags.boxed() && !(*header).generation.permanent() && eligible;
+                    // inside the stopped major (E3 slice 1) and stopped minor,
+                    // mutating only the heap-owned hydrated entry index via
+                    // `CollectorTables::edit` -> `KeeperTableMut::edit_storage`
+                    // (the same in-place storage write `pdump/convert.rs`
+                    // `hydrate_parked_weak_tables` performs at load; the
+                    // stopped collector never frees, relocates, or reallocates
+                    // a permanent or mapped shell).
+                    //
+                    // Structural eligibility stays strict: unhydrated storage
+                    // (`pending_entries().is_some()`), an active user-test
+                    // (`depth != 0`), or an active authority word
+                    // (`authority != 0`) are always refused.
+                    //
+                    // Pre- vs post-partition registration proof: once a table
+                    // is permanently black (`header.generation.permanent()`, or
+                    // a mapped table after `promote_and_blacken_world_stopped` set
+                    // `partition_dump && dump_blackened`), the main mark skips
+                    // it, so `mark_and_sweep_weak_tables` reaches it on a
+                    // stopped major iff it is registered in
+                    // `always_swept_weak_tables_set`
+                    // (`mark_sweep.rs:510-523,567-596`). Before partition
+                    // (`!permanently_black`), normal `mark_all()` and
+                    // `seed_all_mapped_children()` trace it into
+                    // `weak_hash_tables`.
+                    //
+                    // Depth and the authority word are object metadata. Read
+                    // them before inspect: a stopped visit's keeper lease
+                    // CASes the word to WRITER, so an in-callback load would
+                    // see the lease's own bit.
+                    let object = ptr.cast::<HashTableObj>();
+                    let (depth, authority) = (
+                        (*object).test_depth.load(Ordering::Acquire),
+                        (*object).authority.load(Ordering::Acquire),
+                    );
+                    let (weakness, pending_clear) = heap.collector_tables().inspect(
+                        ptr.cast_mut().cast(),
+                        |ht| (ht.weakness, ht.data.pending_entries().is_none()),
+                    );
+                    let eligible = pending_clear && depth == 0 && authority == 0;
+                    let permanently_black = (*header).generation.permanent()
+                        || (!(*header).flags.boxed() && heap.partition_dump && heap.dump_blackened);
+                    let registered_if_permanent = !permanently_black
+                        || heap
+                            .always_swept_weak_tables_set
+                            .contains(&object.cast_mut());
+                    let admitted = eligible && registered_if_permanent;
                     if weakness.is_some() && !admitted {
                         #[cfg(any(test, feature = "test-support"))]
                         eprintln!("A5 unsupported weak hash payload: {:?}", weakness);
@@ -254,7 +284,7 @@ fn supported(heap: &TaggedHeap) -> Result<(), CollectionError> {
         inspect(address as *const GcHeader)?;
     }
     for item in &heap.mapped_veclike_objects {
-        inspect(item.header.cast::<GcHeader>())?;
+        inspect(item.header().cast::<GcHeader>())?;
     }
     Ok(())
 }
@@ -392,6 +422,199 @@ impl<'heap, K: EraKeeper> EraCore<'heap, K> {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn charge_serial_bytes_for_test(
+        &self,
+        stopped: &AllStopped<'_>,
+        bytes: usize,
+    ) -> Result<(), CollectionError> {
+        self.check_collection(stopped)?;
+        let mut collector = self
+            .collector
+            .try_borrow_mut()
+            .map_err(|_| RendezvousError::Busy)?;
+        let heap = collector
+            .as_mut()
+            .ok_or(RendezvousError::Publication)?
+            .registration_heap_mut();
+        let state = heap.current_mutator_gc_mut();
+        state.bytes_since_gc = state.bytes_since_gc.saturating_add(bytes);
+        Ok(())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn set_gc_threshold_for_test(
+        &self,
+        stopped: &AllStopped<'_>,
+        threshold: usize,
+    ) -> Result<(), CollectionError> {
+        self.check_collection(stopped)?;
+        let mut collector = self
+            .collector
+            .try_borrow_mut()
+            .map_err(|_| RendezvousError::Busy)?;
+        collector
+            .as_mut()
+            .ok_or(RendezvousError::Publication)?
+            .registration_heap_mut()
+            .set_gc_threshold(threshold);
+        Ok(())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn gc_threshold_for_test(
+        &self,
+        stopped: &AllStopped<'_>,
+    ) -> Result<usize, CollectionError> {
+        self.with_stopped_heap_for_test(stopped, |heap| heap.gc_threshold())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn gc_collections_for_test(
+        &self,
+        stopped: &AllStopped<'_>,
+    ) -> Result<usize, CollectionError> {
+        self.with_stopped_heap_for_test(stopped, |heap| heap.gc_collections())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn owns_heap_word_for_test(
+        &self,
+        stopped: &AllStopped<'_>,
+        proof: super::HeapWord,
+    ) -> Result<bool, CollectionError> {
+        self.with_stopped_heap_for_test(stopped, |heap| {
+            // SAFETY: a `HeapWord` is minted only in this crate from a live
+            // `TaggedValue`, so its bits are a valid value; the ownership probe
+            // compares heap ranges and never dereferences outside them.
+            heap.owns_heap_value_for_test(unsafe { TaggedValue::from_bits(proof.bits()) })
+        })
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn alloc_serial_cons_for_test(
+        &self,
+        stopped: &AllStopped<'_>,
+    ) -> Result<super::HeapWord, CollectionError> {
+        self.check_collection(stopped)?;
+        let mut collector = self
+            .collector
+            .try_borrow_mut()
+            .map_err(|_| RendezvousError::Busy)?;
+        let heap = collector
+            .as_mut()
+            .ok_or(RendezvousError::Publication)?
+            .registration_heap_mut();
+        let cons = heap.alloc_cons(TaggedValue::fixnum(1), TaggedValue::fixnum(2));
+        heap.close_alloc_regions();
+        Ok(super::HeapWord::new(cons.bits()))
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn grant_closed_owner_cons_lease_for_test(
+        &self,
+        stopped: &AllStopped<'_>,
+        key: MutatorKey,
+    ) -> Result<(), CollectionError> {
+        self.check_collection(stopped)?;
+        let legacy_entry = {
+            let gate = self.registry().lock_for_keeper()?;
+            Arc::clone(
+                gate.entries
+                    .iter()
+                    .find(|entry| entry.key.owner == 0)
+                    .ok_or(RendezvousError::Publication)?,
+            )
+        };
+        let legacy = entry_state(&legacy_entry)?
+            .image
+            .take_for(legacy_entry.key.heap, legacy_entry.young)
+            .map_err(|_| RendezvousError::Identity)?
+            .ok_or(RendezvousError::Publication)?;
+        let mut collector = self
+            .collector
+            .try_borrow_mut()
+            .map_err(|_| RendezvousError::Busy)?;
+        let heap = collector
+            .as_mut()
+            .ok_or(RendezvousError::Publication)?
+            .registration_heap_mut();
+        // SAFETY: world-stopped keeper holds `AllStopped` and exclusive
+        // `&mut TaggedHeap` on the collector thread; `legacy` belongs to this era.
+        if let Err(failure) = unsafe { legacy.restore_legacy(heap) } {
+            if let Ok(mut s) = entry_state(&legacy_entry) {
+                // SAFETY: returning the untouched legacy image just taken from `legacy_entry`.
+                if let Err(reinstall) = unsafe {
+                    s.image
+                        .install(legacy_entry.key.heap, legacy_entry.young, failure.image)
+                } {
+                    std::mem::forget(reinstall.image);
+                }
+            }
+            return Err(RegistrationError::from(failure.error).into());
+        }
+        let mut book = super::super::OwnerEraReserve::new();
+        let granted = book.grant_at_stop_for_registration(
+            stopped,
+            heap,
+            true,
+            super::super::MeasuredInterval::zero(),
+            key.registration,
+        );
+        heap.close_alloc_regions();
+        // SAFETY: world-stopped keeper holds exclusive `&mut TaggedHeap`
+        // authority with closed allocation regions on this live era's heap.
+        let refrozen =
+            unsafe { PublishedGcImage::from_legacy(heap) }.map_err(RegistrationError::from)?;
+        let mut state = entry_state(&legacy_entry)?;
+        debug_assert!(state.image.is_none());
+        // SAFETY: `refrozen` was just produced by `PublishedGcImage::from_legacy(heap)`
+        // for `legacy_entry`'s `(heap, young)` identity during this stop.
+        unsafe {
+            state
+                .image
+                .install(legacy_entry.key.heap, legacy_entry.young, refrozen)
+        }
+        .map_err(|failure| {
+            std::mem::forget(failure.image);
+            RegistrationError::from(failure.error)
+        })?;
+        drop(state);
+        granted.map_err(|_| RendezvousError::Publication)?;
+        std::mem::forget(
+            book.into_closed()
+                .map_err(|_| RendezvousError::Publication)?,
+        );
+        Ok(())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn poison_cons_allocator_for_test(
+        &self,
+        stopped: &AllStopped<'_>,
+    ) -> Result<(), CollectionError> {
+        self.check_collection(stopped)?;
+        let mut collector = self
+            .collector
+            .try_borrow_mut()
+            .map_err(|_| RendezvousError::Busy)?;
+        collector
+            .as_mut()
+            .ok_or(RendezvousError::Publication)?
+            .registration_heap_mut()
+            .cons_allocator
+            .poison_storage_for_test();
+        Ok(())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn has_owner_cons_reserves_for_test(
+        &self,
+        stopped: &AllStopped<'_>,
+    ) -> Result<bool, CollectionError> {
+        self.with_stopped_heap_for_test(stopped, |heap| heap.has_owner_cons_reserves())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn shutdown_admission_stopped_for_test(
         &self,
         stopped: &AllStopped<'_>,
@@ -406,6 +629,69 @@ impl<'heap, K: EraKeeper> EraCore<'heap, K> {
             .ok_or(RendezvousError::Publication)?
             .registration_heap_mut()
             .shutdown_admission())
+    }
+
+    /// Whether the stopped era's aggregate allocation debt has reached the
+    /// heap's GC threshold (`bytes_since_gc >= gc_threshold`).
+    ///
+    /// Reads the stopped census through `AllStopped::summaries` (F1
+    /// `lock_for_keeper`, never transient gate `Busy`), drops that gate guard
+    /// before borrowing `self.collector`, and adds the keeper heap's own
+    /// `bytes_since_gc()` so serial-turn allocation debt also triggers
+    /// collection. Does not call `stopped.trace`, so the caller can follow a
+    /// `true` result with `collect_requested` on the same `AllStopped`.
+    #[cold]
+    pub(super) fn should_collect_stopped(
+        &self,
+        stopped: &mut AllStopped<'_>,
+    ) -> Result<bool, RendezvousError> {
+        self.check_collection(stopped)?;
+        let published_bytes = {
+            let summaries = stopped.summaries()?;
+            summaries.census()?.bytes_since_gc
+        };
+        let mut collector = self
+            .collector
+            .try_borrow_mut()
+            .map_err(|_| RendezvousError::Busy)?;
+        let heap = collector
+            .as_mut()
+            .ok_or(RendezvousError::Publication)?
+            .registration_heap_mut();
+        let bytes_since_gc = published_bytes.saturating_add(heap.bytes_since_gc());
+        Ok(bytes_since_gc >= heap.gc_threshold())
+    }
+
+    /// Stop-session entry for a main-thread GC request.
+    ///
+    /// The caller is expected to collect, or to return the book, before
+    /// `resume_cons_storage` while a lease is live. This function does not
+    /// check that order. Resume reports `RegistrationError::OwnerReserveHeld`
+    /// until a collection or an explicit return. That error is not `Busy`.
+    ///
+    /// `gc_safe_point` does not call this. It collects the serial `Context`
+    /// heap through `begin_stw_collection` and has no `AllStopped`.
+    /// `grant_at_stop` is test-gated, and nothing else inserts an owner-cons
+    /// lease, so that heap's reserve count stays zero until a production
+    /// grant exists. Wiring the safe point waits for that grant.
+    ///
+    /// The body enters the stop session, which returns every leased book
+    /// before any collector entry. A direct `TaggedHeap::collect` still hits
+    /// the backstop, including while an owner run is open.
+    #[cold]
+    pub(super) fn collect_requested(
+        &self,
+        stopped: &mut AllStopped<'_>,
+        roots: impl FnOnce(
+            &K,
+            &mut AllStopped<'_>,
+            &mut Vec<TaggedValue>,
+        )
+            -> Result<Vec<*mut *mut crate::tagged::header::MarkerObj>, RendezvousError>,
+    ) -> Result<CollectionReport, CollectionError> {
+        // The lease return stays inside `collect_stopped_kind`, before the
+        // registry gate. This request does not walk the table itself.
+        self.collect_stopped(stopped, roots)
     }
 
     #[cold]
@@ -437,6 +723,9 @@ impl<'heap, K: EraKeeper> EraCore<'heap, K> {
             -> Result<Vec<*mut *mut crate::tagged::header::MarkerObj>, RendezvousError>,
     ) -> Result<CollectionReport, MinorCollectionError> {
         self.check_collection(stopped)?;
+        if stopped.is_traced() {
+            return Err(RendezvousError::Publication.into());
+        }
         {
             let mut slot = self
                 .collector
@@ -475,22 +764,43 @@ impl<'heap, K: EraKeeper> EraCore<'heap, K> {
         >,
     ) -> Result<CollectionReport, CollectionError> {
         self.check_collection(stopped)?;
+        // Refuse an already-traced stop before returning owner-cons leases,
+        // draining retired queues, finishing root readers, or running the
+        // World-root walk (lead #13986 N3).
+        if stopped.is_traced() {
+            return Err(RendezvousError::Publication);
+        }
+        // Return every leased book before root readers, World callbacks, or
+        // image transfer. A leftover count is permanent. Poison skips the
+        // return. A non-poison leftover is the mid-return unwind wedge: the
+        // lease table was taken and the count was not fully discharged, and
+        // the next stop walks an empty table, so the count never clears.
+        // Both are Publication. The retryable Busy is only the collector
+        // lock miss above.
+        {
+            let mut collector = self
+                .collector
+                .try_borrow_mut()
+                .map_err(|_| RendezvousError::Busy)?;
+            let heap = collector
+                .as_mut()
+                .ok_or(RendezvousError::Publication)?
+                .registration_heap_mut();
+            heap.return_leased_owner_cons_reserves();
+            if heap.has_owner_cons_reserves() {
+                return Err(RendezvousError::Publication);
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            self.registry().drain_retired_owner_cons_after_full_walk();
+        }
         let registry = self.registry();
         let (keys, entries) = {
-            let gate = registry.lock()?;
+            let gate = registry.lock_for_keeper()?;
             (gate.rendezvous.frozen.clone(), gate.entries.clone())
         };
         // Refuse a retained/abandoned reader BEFORE any mark or image mutation.
         // Root-table locks never overlap the control gate or the collector job.
-        for entry in &entries {
-            let state = entry_state(entry)?;
-            if let Some(roots) = &state.roots {
-                roots.validate_no_readers()?;
-            }
-            for roots in &state.retained_roots {
-                roots.validate_no_readers()?;
-            }
-        }
+        super::rendezvous::readers_finished_waiting(&entries)?;
         let mut words = Vec::new();
         for key in &keys {
             stopped.with_root_reader(*key, |reader| {
@@ -641,9 +951,21 @@ impl<'heap, 'stop, 'era> StoppedCollectorJob<'heap, 'stop, 'era> {
             })
             .collect();
         // Recover the serial owner's original young payload before any
-        // legacy collector method asks its inline registry to resolve it.
+        // legacy collector method asks its inline registry to resolve it,
+        // folding any live serial-turn GC facts accrued directly on `heap`.
         let legacy = images.images[0].1.take().expect("frozen serial image");
-        if let Err(failure) = legacy.restore_legacy(heap) {
+        let peers = &mut images.images[1..];
+        // SAFETY: world-stopped collection holds `AllStopped` and exclusive
+        // `&mut TaggedHeap` before sweep; `legacy` belongs to this live era.
+        if let Err(failure) = unsafe {
+            legacy.restore_legacy_for_collection(heap, move |moved_id| {
+                peers
+                    .iter_mut()
+                    .find(|(entry, _)| entry.young == moved_id)
+                    .and_then(|(_, image)| image.as_mut())
+                    .map(PublishedGcImage::young_mut)
+            })
+        } {
             images.images[0].1 = Some(failure.image);
             return Err(RegistrationError::from(failure.error).into());
         }
@@ -660,71 +982,89 @@ impl<'heap, 'stop, 'era> StoppedCollectorJob<'heap, 'stop, 'era> {
         }
         let bytes_before = heap.live_bytes();
         let started = std::time::Instant::now();
-        match captured {
-            YoungCapture::Major => heap.begin_stw_collection(),
-            YoungCapture::Minor(capture) => heap
-                .begin_parallel_minor_collection(capture, self._proof)
-                .map_err(minor_admission)?,
-        }
-        // SAFETY: the matching Baton produced stable frozen World slots;
-        // all buffer/owner borrows ended before the complete stopped job.
-        unsafe {
-            heap.set_marker_chain_head_slots(heads);
-        }
-        for root in roots {
-            heap.seed_root(root);
-        }
-        // Count at the seed site: this is the number of frozen owner root
-        // words the collector actually seeds, not merely the number it read.
-        let mut frozen_root_words = 0usize;
-        for word in words {
-            heap.seed_root(unsafe {
-                /* SAFETY: value-internal construction from a real Value */
-                TaggedValue::from_bits(word)
-            });
-            frozen_root_words += 1;
-        }
-        for item in &images.work {
-            trace_work(heap, item);
-        }
-        // E3.2: the stopped job must not run a native finalizer or SQLite
-        // teardown while it holds the stopped heap loan. The sweep detaches
-        // such payloads into the heap's pending-native batch; the stopped
-        // completion drains it after the loan and before owners resume (the
-        // evaluator's completed-cycle block is the serial backstop).
-        heap.begin_native_deferral();
-        match self.kind {
-            GenerationCycle::Major => {
-                // This scoped keeper job never sends/clones a live heap borrow.
-                // Existing worker MarkAll remains exclusively on its serial path.
-                let mark_started = std::time::Instant::now();
-                heap.mark_all();
-                // E3 slice 1: the same post-mark adapters the serial stop and
-                // incremental termination run. Ephemeron fixpoint, F, fixpoint,
-                // W, then the three explicit reclaims, all before the sweep.
-                // The test `WeakSweepPermit` no longer gates this call, because
-                // admission already accepted the registries this job must
-                // finish. `finish_stopped_mark_adapters` is the one production
-                // order (see the architecture guard).
-                let _ = heap.finish_stopped_mark_adapters();
-                // The weak fixpoint consumes every table it registered; the
-                // serial stop relies on the same post-condition. A leftover
-                // list would mean the sweep never reached fixpoint.
-                debug_assert!(
-                    heap.weak_hash_tables.is_empty(),
-                    "the stopped weak sweep must consume every registered weak table"
-                );
-                heap.finalize_collection(
-                    mark_started.elapsed().as_micros() as u64,
-                    bytes_before,
-                    started,
-                );
-            }
-            GenerationCycle::Minor => {
-                heap.complete_minor_collection();
-                heap.finish_incremental_sweep_now();
-            }
-        }
+        // Safe mint: the authority is the borrowed `ParallelStoppedMutatorsProof`
+        // (from `AllStopped`, held by `AllStopped::trace` across this job); the
+        // constructor checks its identity against `heap` and refuses an
+        // unfinished concurrent mark. `collect_stopped_kind` already refused a
+        // busy heap through `CollectorQuiescence::check`.
+        let frozen_root_words = super::super::StoppedWorldProof::with_all_stopped(
+            heap,
+            self._proof,
+            |heap, stopped_proof| {
+                match captured {
+                    // SAFETY: the stopped job holds the heap loan; no marker is
+                    // running (admission refused a busy heap, the mint checked).
+                    YoungCapture::Major => unsafe { heap.begin_stw_collection(stopped_proof) },
+                    YoungCapture::Minor(capture) => heap
+                        .begin_parallel_minor_collection(stopped_proof, capture, self._proof)
+                        .map_err(minor_admission)?,
+                }
+                // SAFETY: the matching Baton produced stable frozen World slots;
+                // all buffer/owner borrows ended before the complete stopped job.
+                unsafe {
+                    heap.set_marker_chain_head_slots(heads);
+                }
+                for root in roots {
+                    heap.seed_root(root);
+                }
+                // Count at the seed site: this is the number of frozen owner root
+                // words the collector actually seeds, not merely the number it read.
+                let mut frozen_root_words = 0usize;
+                for word in words {
+                    heap.seed_root(unsafe {
+                        /* SAFETY: value-internal construction from a real Value */
+                        TaggedValue::from_bits(word)
+                    });
+                    frozen_root_words += 1;
+                }
+                for item in &images.work {
+                    heap.trace_collection_work_world_stopped(stopped_proof, item);
+                }
+                // E3.2: the stopped job must not run a native finalizer or SQLite
+                // teardown while it holds the stopped heap loan. The sweep detaches
+                // such payloads into the heap's pending-native batch; the stopped
+                // completion drains it after the loan and before owners resume (the
+                // evaluator's completed-cycle block is the serial backstop).
+                heap.begin_native_deferral();
+                match self.kind {
+                    GenerationCycle::Major => {
+                        // This scoped keeper job never sends/clones a live heap borrow.
+                        // Existing worker MarkAll remains exclusively on its serial path.
+                        let mark_started = std::time::Instant::now();
+                        heap.mark_all();
+                        // E3 slice 1: the same post-mark adapters the serial stop and
+                        // incremental termination run. Ephemeron fixpoint, F, fixpoint,
+                        // W, then the three explicit reclaims, all before the sweep.
+                        // The test `WeakSweepPermit` no longer gates this call, because
+                        // admission already accepted the registries this job must
+                        // finish. `finish_stopped_mark_adapters` is the one production
+                        // order (see the architecture guard).
+                        let _ = heap.finish_stopped_mark_adapters();
+                        // The weak fixpoint consumes every table it registered; the
+                        // serial stop relies on the same post-condition. A leftover
+                        // list would mean the sweep never reached fixpoint.
+                        debug_assert!(
+                            heap.weak_hash_tables.is_empty(),
+                            "the stopped weak sweep must consume every registered weak table"
+                        );
+                        heap.finalize_collection(
+                            stopped_proof,
+                            mark_started.elapsed().as_micros() as u64,
+                            bytes_before,
+                            started,
+                        );
+                    }
+                    GenerationCycle::Minor => {
+                        // SAFETY: this stopped job owns the minor cycle it just began.
+                        unsafe {
+                            heap.complete_minor_collection(stopped_proof);
+                            heap.finish_incremental_sweep_now(stopped_proof);
+                        }
+                    }
+                }
+                Ok::<usize, RendezvousError>(frozen_root_words)
+            },
+        )?;
         facade_mark::CollectorQuiescence::check(heap).map_err(|_| RendezvousError::Publication)?;
         let allocated_count = heap.current_mutator_gc().allocated_count;
         let memory_use_counts = heap.memory_use_counts_snapshot();
@@ -736,8 +1076,10 @@ impl<'heap, 'stop, 'era> StoppedCollectorJob<'heap, 'stop, 'era> {
         } else {
             ResponsePacing::Preserve
         };
+        // SAFETY: world-stopped collection just finished on `heap` with
+        // exclusive `&mut TaggedHeap` authority and closed regions.
         images.images[0].1 =
-            Some(PublishedGcImage::from_legacy(heap).map_err(RegistrationError::from)?);
+            Some(unsafe { PublishedGcImage::from_legacy(heap) }.map_err(RegistrationError::from)?);
         for (_, image) in &mut images.images[1..] {
             image
                 .as_mut()
@@ -782,6 +1124,22 @@ struct ImageSession<'a> {
     restored: bool,
 }
 impl<'a> ImageSession<'a> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn hold_for_test(
+        registry: &'a Registry,
+        stopped: &AllStopped<'_>,
+        run: impl FnOnce(),
+    ) -> Result<(), CollectionError> {
+        let (entries, frozen) = {
+            let gate = registry.lock_blocking()?;
+            let _ = stopped.epoch();
+            (gate.entries.clone(), gate.rendezvous.frozen.clone())
+        };
+        let mut session = Self::take(registry, &entries, &frozen)?;
+        run();
+        session.restore()
+    }
+
     fn take(
         registry: &'a Registry,
         entries: &[Arc<MutatorEntry>],
@@ -796,14 +1154,23 @@ impl<'a> ImageSession<'a> {
         let mut guards = Vec::new();
         for entry in &selected {
             let state = entry_state(entry)?;
-            if state.image.is_none() {
-                return Err(RendezvousError::Publication);
+            if entry.key.heap != registry.heap {
+                return Err(RendezvousError::Identity);
+            }
+            match state.image.as_ref_for(registry.heap, entry.young) {
+                Ok(Some(_)) => {}
+                Ok(None) => return Err(RendezvousError::Publication),
+                Err(_) => return Err(RendezvousError::Identity),
             }
             guards.push(state);
         }
         let mut images = Vec::with_capacity(selected.len());
         for (entry, state) in selected.iter().zip(&mut guards) {
-            images.push((Arc::clone(entry), state.image.take()));
+            let image = state
+                .image
+                .take_for(registry.heap, entry.young)
+                .map_err(|_| RendezvousError::Identity)?;
+            images.push((Arc::clone(entry), image));
         }
         drop(guards);
         drop(gate);
@@ -832,13 +1199,29 @@ impl<'a> ImageSession<'a> {
             }
             guards.push(state);
         }
-        for (state, (_, image)) in guards.iter_mut().zip(&mut self.images) {
-            state.image = image.take();
+        for (state, (entry, image)) in guards.iter_mut().zip(&mut self.images) {
+            let taken = image.take().expect("image preflighted above");
+            // SAFETY: `ImageSession::take` extracted this image from `entry` in
+            // this same world-stopped collection epoch for `(entry.key.heap, entry.young)`.
+            if let Err(failure) = unsafe { state.image.install(entry.key.heap, entry.young, taken) }
+            {
+                *image = Some(failure.image);
+                return Err(RegistrationError::from(failure.error).into());
+            }
         }
         self.restored = true;
         Ok(())
     }
 }
+#[cfg(any(test, feature = "test-support"))]
+pub(super) fn hold_collection_images_for_test(
+    registry: &Registry,
+    stopped: &AllStopped<'_>,
+    run: impl FnOnce(),
+) -> Result<(), CollectionError> {
+    ImageSession::hold_for_test(registry, stopped, run)
+}
+
 impl Drop for ImageSession<'_> {
     fn drop(&mut self) {
         if !self.restored {
@@ -891,6 +1274,15 @@ fn capture_young(
     kind: GenerationCycle,
 ) -> Result<YoungCapture, CollectionError> {
     let ids = images.images.iter().map(|(entry, _)| entry.young).collect();
+    capture_young_with_peers(heap, ids, &mut images.images[1..], kind)
+}
+
+fn capture_young_with_peers(
+    heap: &mut TaggedHeap,
+    ids: Vec<YoungRegistrationId>,
+    peers: &mut [(Arc<MutatorEntry>, Option<PublishedGcImage>)],
+    kind: GenerationCycle,
+) -> Result<YoungCapture, CollectionError> {
     let identity = heap.heap_identity();
     let heap = &mut *heap;
     // SAFETY: AllStopped and the unique collector RefCell loan exclude every
@@ -901,7 +1293,7 @@ fn capture_young(
         heap: identity,
         ids,
         legacy,
-        peers: &mut images.images[1..],
+        peers,
     };
     if heap.generational.enabled {
         match kind {
@@ -915,7 +1307,13 @@ fn capture_young(
         }
     } else {
         for id in logs.ids.clone() {
+            if id.heap_identity() != identity {
+                return Err(RendezvousError::Identity);
+            }
             let log = logs.resolve_mut(id)?;
+            if log.id() != id || log.id().heap_identity() != identity {
+                return Err(RendezvousError::Identity);
+            }
             if !log.blocks().is_empty() || log.pending_index().is_some() {
                 return Err(RendezvousError::Publication);
             }
@@ -927,62 +1325,181 @@ fn capture_young(
     }
 }
 
-fn trace_work(heap: &mut TaggedHeap, work: &CollectionWork) {
-    for word in work
-        .roots
-        .iter()
-        .chain(&work.remembered)
-        .chain(&work.cons_writes)
-    {
-        heap.seed_root(word.value());
-    }
-    for word in &work.remembered {
-        let owner = word.value();
-        if !owner.is_cons() && !heap.owner_is_mapped(owner) {
-            if let Some(address) = TaggedHeap::value_heap_addr(owner) {
-                // SAFETY: the pending remembered owner remains retained until
-                // this stopped major consumes its claim, before any sweep.
-                unsafe { &*(address as *const GcHeader) }
-                    .remembered
-                    .store(RememberedState::Unlogged as u8, Ordering::Relaxed);
+impl TaggedHeap {
+    /// Trace one stopped collector job's queued work. Runs inside the job's
+    /// `StoppedWorldProof::with_all_stopped` closure, before its sweep.
+    fn trace_collection_work_world_stopped(
+        &mut self,
+        stopped: &super::super::StoppedWorldProof<'_>,
+        work: &CollectionWork,
+    ) {
+        for word in work
+            .roots
+            .iter()
+            .chain(&work.remembered)
+            .chain(&work.cons_writes)
+        {
+            // SAFETY: world-stopped collector holds `&mut TaggedHeap` before sweep;
+            // all queued owner words stay live for this cycle.
+            self.seed_root(unsafe { word.value() });
+        }
+        for word in &work.remembered {
+            // SAFETY: same world-stopped collector authority before sweep; the
+            // pending remembered owner remains retained until this stopped cycle
+            // consumes its claim.
+            let owner = unsafe { word.value() };
+            unsafe { self.clear_remembered_header_world_stopped(stopped, owner) };
+        }
+        for word in work.remembered.iter().chain(&work.cons_writes) {
+            // SAFETY: same world-stopped collector authority before sweep.
+            self.push_value_children_to_gray(unsafe { word.value() }, "parallel-written-owner");
+        }
+        for &bits in work.mapped.iter().chain(&work.written_owners) {
+            self.push_value_children_to_gray(
+                unsafe {
+                    /* SAFETY: value-internal construction from a real Value */
+                    TaggedValue::from_bits(bits)
+                },
+                "parallel-owner-children",
+            );
+        }
+        for &id in &work.symbols {
+            self.mark_symbol(id);
+        }
+        for &address in &work.black_headers {
+            let header = address as *mut GcHeader;
+            // SAFETY: the typed birth log retains initialized owned storage until
+            // this complete stopped mark/sweep. Never decode an address as a word.
+            let owner = unsafe {
+                match (*header).kind {
+                    HeapObjectKind::String => TaggedValue::from_string_ptr(header.cast()),
+                    HeapObjectKind::Float => TaggedValue::from_float_ptr(header.cast()),
+                    HeapObjectKind::VecLike => TaggedValue::from_veclike_ptr(header.cast()),
+                }
+            };
+            self.seed_root(owner);
+        }
+        for region in &work.black_regions {
+            for owner in region.cons_owners() {
+                self.seed_root(owner);
+            }
+            for header in region.float_headers() {
+                // SAFETY: the closed descriptor covers initialized float slots.
+                self.seed_root(unsafe { TaggedValue::from_float_ptr(header.cast()) });
             }
         }
     }
-    for word in work.remembered.iter().chain(&work.cons_writes) {
-        heap.push_value_children_to_gray(word.value(), "parallel-written-owner");
-    }
-    for &bits in work.mapped.iter().chain(&work.written_owners) {
-        heap.push_value_children_to_gray(
-            unsafe {
-                /* SAFETY: value-internal construction from a real Value */
-                TaggedValue::from_bits(bits)
-            },
-            "parallel-owner-children",
-        );
-    }
-    for &id in &work.symbols {
-        heap.mark_symbol(id);
-    }
-    for &address in &work.black_headers {
-        let header = address as *mut GcHeader;
-        // SAFETY: the typed birth log retains initialized owned storage until
-        // this complete stopped mark/sweep. Never decode an address as a word.
-        let owner = unsafe {
-            match (*header).kind {
-                HeapObjectKind::String => TaggedValue::from_string_ptr(header.cast()),
-                HeapObjectKind::Float => TaggedValue::from_float_ptr(header.cast()),
-                HeapObjectKind::VecLike => TaggedValue::from_veclike_ptr(header.cast()),
-            }
+}
+
+#[cfg(test)]
+mod post_swap_tests {
+    use super::*;
+    use crate::tagged::gc::mutator_registration::entry_image::EntryImageSlot;
+    use crate::tagged::gc::mutator_registration::image::OwnerGcState;
+    use std::num::NonZeroU64;
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+
+    fn synthetic_entry(
+        heap: HeapIdentity,
+        young: YoungRegistrationId,
+        owner: u64,
+    ) -> Arc<MutatorEntry> {
+        let key = MutatorKey {
+            heap,
+            world: heap,
+            owner,
+            registration: NonZeroU64::new(owner + 1).expect("nonzero"),
+            generation: NonZeroU64::new(owner + 1).expect("nonzero"),
         };
-        heap.seed_root(owner);
+        Arc::new(MutatorEntry {
+            key,
+            young,
+            cancelled_start: AtomicBool::new(false),
+            admission: AtomicU64::new(AdmissionWord::OUT),
+            keeper_held: AtomicBool::new(false),
+            state: Mutex::new(EntryState {
+                phase: EntryPhase::Published,
+                owner_thread: Some(std::thread::current().id()),
+                publication_generation: 1,
+                epoch: 1,
+                image: EntryImageSlot::empty(),
+                run_loan: false,
+                worker_loan: false,
+                readers: 0,
+                rendezvous: super::super::rendezvous::control::OwnerState::new(
+                    super::super::rendezvous::Mode::Stopped,
+                ),
+                roots: None,
+                retained_roots: Vec::new(),
+            }),
+        })
     }
-    for region in &work.black_regions {
-        for owner in region.cons_owners() {
-            heap.seed_root(owner);
-        }
-        for header in region.float_headers() {
-            // SAFETY: the closed descriptor covers initialized float slots.
-            heap.seed_root(unsafe { TaggedValue::from_float_ptr(header.cast()) });
-        }
+
+    #[test]
+    fn non_generational_capture_young_rejects_mismatched_young_log_id() {
+        let mut heap_a = TaggedHeap::new();
+        heap_a.generational.enabled = false;
+        assert!(
+            !heap_a.generational.enabled,
+            "test must exercise the non-generational capture_young branch"
+        );
+        let heap_b = TaggedHeap::new();
+        let id_a = heap_a.heap_identity();
+        let id_b = heap_b.heap_identity();
+        let legacy_a = heap_a
+            ._satb_layout_reserve
+            .current_young_log_mut()
+            .expect("legacy log")
+            .id();
+        let peer_young_a = YoungRegistrationId::issue_parallel(id_a).unwrap();
+        let other_young_a = YoungRegistrationId::issue_parallel(id_a).unwrap();
+        let foreign_young_b = YoungRegistrationId::issue_parallel(id_b).unwrap();
+
+        let entry_a = synthetic_entry(id_a, peer_young_a, 1);
+
+        // 1. Cross-heap image placed under `entry_a` (wrong heap & wrong log ID).
+        let mut foreign_owner = OwnerGcState::new(id_b, foreign_young_b, 0).unwrap();
+        // SAFETY: fresh empty owner in unit test.
+        let foreign_image = unsafe { foreign_owner.publish() }.unwrap();
+        let mut peers = vec![(Arc::clone(&entry_a), Some(foreign_image))];
+        let err = capture_young_with_peers(
+            &mut heap_a,
+            vec![legacy_a, peer_young_a],
+            &mut peers,
+            GenerationCycle::Major,
+        )
+        .err()
+        .expect("non-generational capture_young must reject cross-heap young log ID");
+        assert_eq!(err, RendezvousError::Identity);
+
+        // 2. Same-heap image from a different registration placed under `entry_a`.
+        let mut other_owner = OwnerGcState::new(id_a, other_young_a, 0).unwrap();
+        // SAFETY: fresh empty owner in unit test.
+        let other_image = unsafe { other_owner.publish() }.unwrap();
+        let mut peers = vec![(Arc::clone(&entry_a), Some(other_image))];
+        let err = capture_young_with_peers(
+            &mut heap_a,
+            vec![legacy_a, peer_young_a],
+            &mut peers,
+            GenerationCycle::Major,
+        )
+        .err()
+        .expect("non-generational capture_young must reject same-heap mismatched young log ID");
+        assert_eq!(err, RendezvousError::Identity);
+
+        // 3. Matching registration ID succeeds on the same non-generational heap.
+        let mut matching_owner = OwnerGcState::new(id_a, peer_young_a, 0).unwrap();
+        // SAFETY: fresh empty owner in unit test.
+        let matching_image = unsafe { matching_owner.publish() }.unwrap();
+        let mut peers = vec![(entry_a, Some(matching_image))];
+        assert!(
+            capture_young_with_peers(
+                &mut heap_a,
+                vec![legacy_a, peer_young_a],
+                &mut peers,
+                GenerationCycle::Major,
+            )
+            .is_ok()
+        );
     }
 }

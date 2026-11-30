@@ -382,6 +382,7 @@ fn both_phase_a_face_collectors_admit_deferred_candidates_without_materializing(
         reused_row_snapshots: vec![],
         reused_points: vec![],
         reused_point_rows: None,
+        reused_display_strings: Default::default(),
         walk_start: PartialBodyWalkStart::new(90),
         exposed_row_base: 4,
         exposed_row_count: 1,
@@ -516,9 +517,7 @@ fn fixture_matrix(base: i64, n_body: usize) -> RetainedWindowMatrix {
     RetainedWindowMatrix {
         matrix,
         key: fixture_key(base, 0),
-        redisplay_optimizations: Default::default(),
-        // Synthetic fixture: no GNU prevent raise and MODIFF 0.
-        buffer_modiff: 0,
+        gnu_accuracy: None,
         validity: MatrixValidity::Valid,
         display_snapshot: std::sync::Arc::new(WindowDisplaySnapshot {
             point_rows: None,

@@ -218,7 +218,13 @@ fn symbol_font_policy_tracks_the_live_char_script_table_and_invalidates_char_cac
 
     let selection = RealizedFaceFontSelection::new("monospace", 400, false, 13.0);
     let cache_key = svc.realized_face_font_cache_key(selection);
-    svc.char_cache.insert((cache_key, '▶'), 13.0);
+    svc.char_cache.insert(
+        (cache_key, '▶'),
+        OrderStamped {
+            value: 13.0,
+            fallback: None,
+        },
+    );
 
     eval.eval_str(
         "(let ((unrelated (make-char-table 'neomacs-unrelated nil)))
@@ -296,9 +302,8 @@ fn covered_symbol_uses_and_publishes_the_realized_primary_font() {
     assert_eq!(symbol.font.id, primary.font.id);
     assert_eq!(symbol.resolution, FontResolutionSource::FacePrimary);
 
-    let (_, published_fonts) = svc
-        .resolve_cluster_uncached("▶", selection)
-        .expect("resolved symbol cluster");
+    let (resolved, _) = svc.resolve_cluster_uncached("▶", selection);
+    let (_, published_fonts) = resolved.expect("resolved symbol cluster");
     let published = published_fonts
         .iter()
         .find(|font| font.id == primary.font.id)
@@ -327,7 +332,11 @@ fn realized_face_complex_run_shapes_with_the_exact_materialized_fontset_font() {
     let materialized = svc
         .materialized_font_for_realized_face_char('क', selection)
         .expect("materialized fontset font");
-    assert_eq!(materialized.font.family, "JetBrainsMono Nerd Font");
+    // `NoCandidateFontBackend` returns `None`, so cosmic-text opens a
+    // Devanagari fontdb fallback; `opened_font_family` records that opened
+    // font's real family rather than stamping the unrelated requested family.
+    assert!(!materialized.font.family.is_empty());
+    assert_ne!(materialized.font.family, "JetBrainsMono Nerd Font");
     assert_eq!(
         materialized.resolution,
         FontResolutionSource::FontsetFallback
@@ -1067,6 +1076,10 @@ struct ChangingCatalogBackend {
     catalog: crate::font::metrics::test_catalog::TestFontCatalog,
     pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
     advances: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// `0` keeps each poll as its own event. A shared non-zero value is one
+    /// process-wide publication. Services that hold the same `Arc` see a
+    /// later store as the next publication.
+    generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 struct RecordingFamilyShaper {
@@ -1177,6 +1190,10 @@ impl crate::font_backend::FontBackend for ChangingCatalogBackend {
             crate::font::catalog::FontCatalogChange::Unchanged
         }
     }
+
+    fn published_catalog_generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::Acquire)
+    }
 }
 
 #[test]
@@ -1189,6 +1206,7 @@ fn font_metrics_consumes_native_catalog_changes_once_at_a_safe_point() {
             catalog: crate::font::metrics::test_catalog::standard_catalog().clone(),
             pending: std::sync::Arc::clone(&pending),
             advances: std::sync::Arc::clone(&advances),
+            generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }));
     let initial = svc.font_catalog_generation();
 
@@ -1211,7 +1229,7 @@ fn native_catalog_and_wayland_preferences_coalesce_into_one_font_generation() {
     };
     use std::sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     };
     let pending = Arc::new(AtomicBool::new(false));
     let advances = Arc::new(AtomicUsize::new(0));
@@ -1222,6 +1240,7 @@ fn native_catalog_and_wayland_preferences_coalesce_into_one_font_generation() {
             catalog: crate::font::metrics::test_catalog::standard_catalog().clone(),
             pending: Arc::clone(&pending),
             advances: Arc::clone(&advances),
+            generation: Arc::new(AtomicU64::new(0)),
         }));
     let display = GraphicalDisplayIdentity::anonymous_connection(GraphicalBackend::Wayland);
     service.set_display_identity(display.clone());
@@ -1774,6 +1793,7 @@ fn catalog_advance_republishes_records_under_stable_ids() {
             catalog: crate::font::metrics::test_catalog::standard_catalog().clone(),
             pending: std::sync::Arc::clone(&pending),
             advances: std::sync::Arc::clone(&advances),
+            generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }));
     let identity = ResolvedFontIdentity::from_file("/fonts/replaced.ttf", 0, None);
     let replay = swash_replay_for(&identity);
@@ -4202,6 +4222,1219 @@ fn glyph_vertical_metrics_match_canonical_font_selection_across_cache_changes() 
     }
 }
 
+/// Two fixtures whose U+30EA advances differ. The family string is the
+/// fontset spec. Plemol's リ is wider than one em; Noto Sans CJK's リ is one em.
+#[cfg(target_os = "linux")]
+struct MetricsFallbackBackend {
+    only_c2: String,
+    covers_both: String,
+}
+
+#[cfg(target_os = "linux")]
+impl crate::font_backend::FontBackend for MetricsFallbackBackend {
+    fn kind(&self) -> FontBackendKind {
+        FontBackendKind::Fontconfig
+    }
+
+    fn list_families(&self) -> Vec<crate::font_backend::FontFamilyName> {
+        Vec::new()
+    }
+
+    fn resolve_family(&self, family: &str) -> String {
+        family.to_owned()
+    }
+
+    fn family_prefers_monospace(&self, _family: &str) -> bool {
+        false
+    }
+
+    fn list_candidates(
+        &self,
+        query: &crate::font_backend::FontCandidateQuery,
+    ) -> Vec<crate::font_backend::FontCandidate> {
+        let Some(ch) = query.required.single_char() else {
+            return Vec::new();
+        };
+        let Some(family) = query.scope.queried_family() else {
+            return Vec::new();
+        };
+        let (file, face_index) = match family {
+            "OnlyC2" if ch == 'リ' => (self.only_c2.as_str(), 0),
+            "CoversBoth" if matches!(ch, '検' | 'リ') => (self.covers_both.as_str(), 0),
+            _ => return Vec::new(),
+        };
+        vec![crate::font_backend::FontCandidate {
+            matched: platform_file_candidate(
+                ResolvedFontIdentity::from_file(file, face_index, None),
+                crate::font_backend::PlatformFontMetadata {
+                    foundry: None,
+                    family: family.to_owned(),
+                    weight: Some(400),
+                    slant: FontSlant::Normal,
+                    width: Some(FontWidth::Normal),
+                    spacing: None,
+                    design_metrics: None,
+                    size: crate::font_backend::PlatformFontSize::Scalable,
+                },
+            ),
+        }]
+    }
+
+    fn advance_catalog_generation(&mut self) {}
+
+    fn poll_catalog_change(&mut self) -> crate::font::catalog::FontCatalogChange {
+        crate::font::catalog::FontCatalogChange::Unchanged
+    }
+}
+
+/// Spleen is the face's bitmap primary. OnlyC2 and CoversBoth are outline
+/// fallbacks, so a later character in a simple-copy cluster can leave the
+/// bitmap while the representative stays on it.
+#[cfg(target_os = "linux")]
+struct BitmapClusterFallbackBackend {
+    spleen: String,
+    only_c2: String,
+    covers_both: String,
+}
+
+#[cfg(target_os = "linux")]
+impl crate::font_backend::FontBackend for BitmapClusterFallbackBackend {
+    fn kind(&self) -> FontBackendKind {
+        FontBackendKind::Fontconfig
+    }
+
+    fn list_families(&self) -> Vec<crate::font_backend::FontFamilyName> {
+        Vec::new()
+    }
+
+    fn resolve_family(&self, family: &str) -> String {
+        family.to_owned()
+    }
+
+    fn family_prefers_monospace(&self, _family: &str) -> bool {
+        false
+    }
+
+    fn list_candidates(
+        &self,
+        query: &crate::font_backend::FontCandidateQuery,
+    ) -> Vec<crate::font_backend::FontCandidate> {
+        let family = query.scope.queried_family();
+        let ch = query.required.single_char();
+        let (file, family, size) = match family {
+            Some("OnlyC2") => {
+                if ch != Some('リ') {
+                    return Vec::new();
+                }
+                (
+                    self.only_c2.as_str(),
+                    "OnlyC2",
+                    crate::font_backend::PlatformFontSize::Scalable,
+                )
+            }
+            Some("CoversBoth") => {
+                if !matches!(ch, Some('検' | 'リ')) {
+                    return Vec::new();
+                }
+                (
+                    self.covers_both.as_str(),
+                    "CoversBoth",
+                    crate::font_backend::PlatformFontSize::Scalable,
+                )
+            }
+            Some(other) => (
+                self.spleen.as_str(),
+                other,
+                crate::font_backend::PlatformFontSize::Unknown,
+            ),
+            None => (
+                self.spleen.as_str(),
+                "Spleen",
+                crate::font_backend::PlatformFontSize::Unknown,
+            ),
+        };
+        vec![crate::font_backend::FontCandidate {
+            matched: platform_file_candidate(
+                ResolvedFontIdentity::from_file(file, 0, None),
+                crate::font_backend::PlatformFontMetadata {
+                    foundry: None,
+                    family: family.to_owned(),
+                    weight: Some(400),
+                    slant: FontSlant::Normal,
+                    width: Some(FontWidth::Normal),
+                    spacing: None,
+                    design_metrics: None,
+                    size,
+                },
+            ),
+        }]
+    }
+
+    fn advance_catalog_generation(&mut self) {}
+
+    fn poll_catalog_change(&mut self) -> crate::font::catalog::FontCatalogChange {
+        crate::font::catalog::FontCatalogChange::Unchanged
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn materialized_seen_character_follows_a_later_fallback_move() {
+    let mut eval = neovm_core::emacs_core::eval_hook_installers::new_context();
+    eval.eval_str(
+        r#"(progn
+            (set-fontset-font t nil "OnlyC2")
+            (set-fontset-font t nil "CoversBoth" nil 'append))"#,
+    )
+    .expect("fallback specs");
+    let mut svc = make_svc();
+    svc.font_resolver
+        .replace_backend(Box::new(MetricsFallbackBackend {
+            only_c2: test_font_path(
+                neomacs_test_fonts::plemol_jp_console_nf_regular().to_path_buf(),
+            ),
+            covers_both: test_font_path(neomacs_test_fonts::noto_sans_cjk_variable().to_path_buf()),
+        }));
+    let selection = RealizedFaceFontSelection::new("DejaVu Sans", 400, false, 16.0);
+    let family = |svc: &mut FontMetricsService, ch| {
+        svc.resolved_font_for_realized_face_char(ch, selection)
+            .unwrap_or_else(|| panic!("materialized font for {ch}"))
+            .family
+    };
+    let cluster = |svc: &mut FontMetricsService, text: &str| {
+        svc.resolved_glyphs_for_realized_face_cluster(text, selection)
+            .unwrap_or_else(|| panic!("cluster {text}"))
+            .1
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| panic!("no font for {text}"))
+            .family
+    };
+    assert_eq!(family(&mut svc, 'リ'), "OnlyC2");
+    let only_c2_advance = svc.char_width_for_realized_face('リ', selection);
+    assert_eq!(cluster(&mut svc, "リ"), "OnlyC2");
+    assert_eq!(family(&mut svc, '検'), "CoversBoth");
+    assert_eq!(
+        family(&mut svc, 'リ'),
+        "CoversBoth",
+        "layout's character cache must follow the fallback that moved to the front"
+    );
+    assert_eq!(only_c2_advance, 17.0, "Plemol リ at 16px");
+    let covers_both_advance = svc.char_width_for_realized_face('リ', selection);
+    assert_eq!(
+        covers_both_advance, 16.0,
+        "Noto Sans CJK リ at 16px must replace the cached Plemol advance"
+    );
+    assert_eq!(
+        cluster(&mut svc, "リ"),
+        "CoversBoth",
+        "the cluster cache must follow the same front"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn realized_fontsets_keep_separate_cached_fallback_widths() {
+    // The context has to stay alive: dropping it restores the default fontset.
+    let mut eval = neovm_core::emacs_core::eval_hook_installers::new_context();
+    eval.eval_str(
+        r#"(progn
+            (set-fontset-font t nil "OnlyC2")
+            (set-fontset-font t nil "CoversBoth" nil 'append))"#,
+    )
+    .expect("fallback specs");
+    let mut svc = make_svc();
+    svc.font_resolver
+        .replace_backend(Box::new(MetricsFallbackBackend {
+            only_c2: test_font_path(
+                neomacs_test_fonts::plemol_jp_console_nf_regular().to_path_buf(),
+            ),
+            covers_both: test_font_path(neomacs_test_fonts::noto_sans_cjk_variable().to_path_buf()),
+        }));
+    let face = |face: u32, epoch: u64| {
+        RealizedFaceFontSelection::new("DejaVu Sans", 400, false, 16.0).with_fontset(1, face, epoch)
+    };
+    let opened = |svc: &mut FontMetricsService, selection, ch: char| {
+        svc.resolved_font_for_realized_face_char(ch, selection)
+            .unwrap_or_else(|| panic!("materialized font for {ch}"))
+            .family
+    };
+    let first = face(1, 1);
+    assert_eq!(opened(&mut svc, first, 'リ'), "OnlyC2");
+    assert_eq!(svc.char_width_for_realized_face('リ', first), 17.0);
+    let second = face(0, 1);
+    assert_eq!(opened(&mut svc, second, '検'), "CoversBoth");
+    assert_eq!(opened(&mut svc, second, 'リ'), "CoversBoth");
+    assert_eq!(svc.char_width_for_realized_face('リ', second), 16.0);
+    assert_eq!(
+        opened(&mut svc, first, 'リ'),
+        "OnlyC2",
+        "the other face's cached リ stays on the font it opened"
+    );
+    assert_eq!(
+        svc.char_width_for_realized_face('リ', first),
+        17.0,
+        "the other face's cached advance stays on Plemol"
+    );
+    let next_epoch = face(0, 2);
+    assert_eq!(
+        opened(&mut svc, next_epoch, 'リ'),
+        "OnlyC2",
+        "a new face epoch starts again in charset order"
+    );
+    drop(eval);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn bitmap_cluster_records_every_fallback_stamp() {
+    let mut eval = neovm_core::emacs_core::eval_hook_installers::new_context();
+    eval.eval_str(
+        r#"(progn
+            (set-fontset-font t nil "OnlyC2")
+            (set-fontset-font t nil "CoversBoth" nil 'append))"#,
+    )
+    .expect("fallback specs");
+    let mut svc = make_svc();
+    svc.font_resolver
+        .replace_backend(Box::new(BitmapClusterFallbackBackend {
+            spleen: test_font_path(neomacs_test_fonts::spleen_2_2_0().bdf()),
+            only_c2: test_font_path(
+                neomacs_test_fonts::plemol_jp_console_nf_regular().to_path_buf(),
+            ),
+            covers_both: test_font_path(neomacs_test_fonts::noto_sans_cjk_variable().to_path_buf()),
+        }));
+    let selection = RealizedFaceFontSelection::new("Spleen", 400, false, 16.0);
+    let later_family = |svc: &mut FontMetricsService| {
+        let (glyphs, fonts) = svc
+            .resolved_glyphs_for_realized_face_cluster("©リ", selection)
+            .expect("©リ bitmap cluster");
+        let glyph = glyphs
+            .iter()
+            .find(|glyph| glyph.cluster_start == 2)
+            .expect("リ starts at the second UTF-8 byte");
+        fonts
+            .iter()
+            .find(|font| font.id == glyph.resolved_font_id)
+            .expect("リ's font")
+            .family
+            .clone()
+    };
+    assert_eq!(later_family(&mut svc), "OnlyC2");
+    assert_eq!(
+        svc.resolved_font_for_realized_face_char('検', selection)
+            .expect("検")
+            .family,
+        "CoversBoth"
+    );
+    assert_eq!(
+        later_family(&mut svc),
+        "CoversBoth",
+        "a later character's fallback stamp must miss after that entry moves"
+    );
+    drop(eval);
+}
+
+/// The face primary has no U+00A9. BitmapFb is a BDF fallback that does, and
+/// Later is an outline font that also does, so a move has to change the
+/// cluster's font. The representative stamp is the only thing that can
+/// invalidate the bitmap cluster: the bitmap covers the representative, so
+/// the per-character loop never records it.
+#[cfg(target_os = "linux")]
+struct BitmapRepresentativeBackend {
+    symbols: String,
+    spleen: String,
+    later: String,
+}
+
+#[cfg(target_os = "linux")]
+impl crate::font_backend::FontBackend for BitmapRepresentativeBackend {
+    fn kind(&self) -> FontBackendKind {
+        FontBackendKind::Fontconfig
+    }
+
+    fn list_families(&self) -> Vec<crate::font_backend::FontFamilyName> {
+        Vec::new()
+    }
+
+    fn resolve_family(&self, family: &str) -> String {
+        family.to_owned()
+    }
+
+    fn family_prefers_monospace(&self, _family: &str) -> bool {
+        false
+    }
+
+    fn list_candidates(
+        &self,
+        query: &crate::font_backend::FontCandidateQuery,
+    ) -> Vec<crate::font_backend::FontCandidate> {
+        let family = query.scope.queried_family();
+        let ch = query.required.single_char();
+        let (file, family, size) = match family {
+            Some("BitmapFb") => {
+                if ch != Some('©') {
+                    return Vec::new();
+                }
+                (
+                    self.spleen.as_str(),
+                    "BitmapFb",
+                    crate::font_backend::PlatformFontSize::Unknown,
+                )
+            }
+            Some("Later") => {
+                if !matches!(ch, Some('©') | Some('検')) {
+                    return Vec::new();
+                }
+                (
+                    self.later.as_str(),
+                    "Later",
+                    crate::font_backend::PlatformFontSize::Scalable,
+                )
+            }
+            Some(name) => (
+                self.symbols.as_str(),
+                name,
+                crate::font_backend::PlatformFontSize::Scalable,
+            ),
+            None => return Vec::new(),
+        };
+        vec![crate::font_backend::FontCandidate {
+            matched: platform_file_candidate(
+                ResolvedFontIdentity::from_file(file, 0, None),
+                crate::font_backend::PlatformFontMetadata {
+                    foundry: None,
+                    family: family.to_owned(),
+                    weight: Some(400),
+                    slant: FontSlant::Normal,
+                    width: Some(FontWidth::Normal),
+                    spacing: None,
+                    design_metrics: None,
+                    size,
+                },
+            ),
+        }]
+    }
+
+    fn advance_catalog_generation(&mut self) {}
+
+    fn poll_catalog_change(&mut self) -> crate::font::catalog::FontCatalogChange {
+        crate::font::catalog::FontCatalogChange::Unchanged
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn bitmap_representative_follows_a_fallback_move() {
+    let mut eval = neovm_core::emacs_core::eval_hook_installers::new_context();
+    eval.eval_str(
+        r#"(progn
+            (set-fontset-font t nil "BitmapFb")
+            (set-fontset-font t nil "Later" nil 'append))"#,
+    )
+    .expect("bitmap fallback specs");
+    let mut svc = make_svc();
+    svc.font_resolver
+        .replace_backend(Box::new(BitmapRepresentativeBackend {
+            symbols: test_font_path(neomacs_test_fonts::symbols_nerd_mono_3_4_0().to_path_buf()),
+            spleen: test_font_path(neomacs_test_fonts::spleen_2_2_0().bdf()),
+            later: test_font_path(neomacs_test_fonts::noto_sans_cjk_variable().to_path_buf()),
+        }));
+    let selection = RealizedFaceFontSelection::new("Symbols Nerd Font Mono", 400, false, 16.0);
+    let cluster_family = |svc: &mut FontMetricsService| {
+        let (glyphs, fonts) = svc
+            .resolved_glyphs_for_realized_face_cluster("©", selection)
+            .expect("© bitmap cluster");
+        let glyph = glyphs.first().expect("© glyph");
+        fonts
+            .iter()
+            .find(|font| font.id == glyph.resolved_font_id)
+            .expect("© font")
+            .family
+            .clone()
+    };
+    assert_eq!(cluster_family(&mut svc), "BitmapFb");
+    assert_eq!(
+        svc.resolved_font_for_realized_face_char('検', selection)
+            .expect("検")
+            .family,
+        "Later"
+    );
+    assert_eq!(
+        cluster_family(&mut svc),
+        "Later",
+        "a bitmap representative's fallback stamp must miss after that entry moves"
+    );
+    drop(eval);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn face_epoch_prunes_stale_fontset_entries() {
+    let mut eval = neovm_core::emacs_core::eval_hook_installers::new_context();
+    eval.eval_str(
+        r#"(progn
+            (set-fontset-font t nil "OnlyC2")
+            (set-fontset-font t nil "CoversBoth" nil 'append))"#,
+    )
+    .expect("fallback specs");
+    let mut svc = make_svc();
+    svc.font_resolver
+        .replace_backend(Box::new(MetricsFallbackBackend {
+            only_c2: test_font_path(
+                neomacs_test_fonts::plemol_jp_console_nf_regular().to_path_buf(),
+            ),
+            covers_both: test_font_path(neomacs_test_fonts::noto_sans_cjk_variable().to_path_buf()),
+        }));
+    let selection = |frame: u64, epoch: u64| {
+        RealizedFaceFontSelection::new("DejaVu Sans", 400, false, 16.0)
+            .with_fontset(frame, 1, epoch)
+    };
+    svc.set_realized_fontset_context(4, 1);
+    assert_eq!(
+        svc.resolved_font_for_realized_face_char('リ', selection(4, 1))
+            .expect("リ")
+            .family,
+        "OnlyC2"
+    );
+    let one_epoch_groups = crate::font::fallback_order::fallback_order_group_count();
+    let one_epoch_caches = svc.realized_fontset_cache_len();
+    assert!(one_epoch_groups > 0);
+    assert!(one_epoch_caches > 0);
+    for epoch in 2..=8 {
+        svc.set_realized_fontset_context(4, epoch);
+        assert_eq!(
+            crate::font::fallback_order::fallback_order_groups_for_frame(4),
+            0,
+            "epoch {epoch} drops the previous face's groups"
+        );
+        assert_eq!(
+            svc.resolved_font_for_realized_face_char('リ', selection(4, epoch))
+                .expect("リ")
+                .family,
+            "OnlyC2"
+        );
+        assert!(
+            crate::font::fallback_order::fallback_order_group_count() <= one_epoch_groups,
+            "ten face changes must not keep every epoch"
+        );
+        assert!(svc.realized_fontset_cache_len() <= one_epoch_caches);
+    }
+    let frame_a = crate::font::fallback_order::fallback_order_groups_for_frame(4);
+    assert_eq!(
+        svc.resolved_font_for_realized_face_char('検', selection(5, 8))
+            .expect("検")
+            .family,
+        "CoversBoth"
+    );
+    let frame_b = crate::font::fallback_order::fallback_order_groups_for_frame(5);
+    assert!(frame_b > 0);
+    svc.set_realized_fontset_context(5, 8);
+    assert_eq!(
+        crate::font::fallback_order::fallback_order_groups_for_frame(4),
+        frame_a,
+        "a frame switch at the same epoch keeps both frames"
+    );
+    svc.prune_dead_frame_fontsets(|frame| frame != 4);
+    assert_eq!(
+        crate::font::fallback_order::fallback_order_groups_for_frame(4),
+        0
+    );
+    assert_eq!(
+        crate::font::fallback_order::fallback_order_groups_for_frame(5),
+        frame_b,
+        "deleting frame 4 leaves frame 5's group"
+    );
+    drop(eval);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn two_faces_in_one_frame_publish_different_fallback_fonts() {
+    use neomacs_display_protocol::face::Face;
+    use neomacs_display_protocol::glyph_matrix::{
+        FrameDisplayState, Glyph, GlyphArea, GlyphMatrix, WindowMatrixEntry,
+    };
+    use neomacs_display_protocol::types::Rect;
+
+    let mut eval = neovm_core::emacs_core::eval_hook_installers::new_context();
+    eval.eval_str(
+        r#"(progn
+            (set-fontset-font t nil "OnlyC2")
+            (set-fontset-font t nil "CoversBoth" nil 'append))"#,
+    )
+    .expect("fallback specs");
+    let mut svc = make_svc();
+    svc.font_resolver
+        .replace_backend(Box::new(MetricsFallbackBackend {
+            only_c2: test_font_path(
+                neomacs_test_fonts::plemol_jp_console_nf_regular().to_path_buf(),
+            ),
+            covers_both: test_font_path(neomacs_test_fonts::noto_sans_cjk_variable().to_path_buf()),
+        }));
+    svc.set_realized_fontset_context(9, 1);
+    let moved =
+        RealizedFaceFontSelection::new("DejaVu Sans", 400, false, 16.0).with_fontset(9, 1, 1);
+    assert_eq!(
+        svc.resolved_font_for_realized_face_char('検', moved)
+            .expect("検")
+            .family,
+        "CoversBoth"
+    );
+
+    let mut state = FrameDisplayState::new(20, 1, 8.0, 16.0);
+    for id in [1u32, 2] {
+        let mut face = Face::new(FaceId::new(id));
+        face.font_family = std::sync::Arc::from("DejaVu Sans");
+        face.font_size = 16.0;
+        face.font_weight = 400;
+        state.faces.insert(FaceId::new(id), face);
+    }
+    let mut matrix = GlyphMatrix::new(1, 20);
+    neomacs_display_protocol::glyph_matrix::MatrixRow::make_mut(&mut matrix.rows[0]).enabled = true;
+    for (column, face) in [1u32, 2].into_iter().enumerate() {
+        neomacs_display_protocol::glyph_matrix::MatrixRow::make_mut(&mut matrix.rows[0]).glyphs
+            [GlyphArea::Text as usize]
+            .push(Glyph::char('リ', FaceId::new(face), column));
+    }
+    state.window_matrices.push(WindowMatrixEntry {
+        window_id: neomacs_display_protocol::types::DisplayWindowId::new(1),
+        matrix,
+        pixel_bounds: Rect::new(0.0, 0.0, 160.0, 16.0),
+        text_pixel_bounds: Rect::new(0.0, 0.0, 160.0, 16.0),
+        text_clip_bounds: None,
+        selected: true,
+    });
+    let mut service = Some(svc);
+    realize_frame_fonts(&mut state, &mut service);
+    let family = |face: u32| {
+        let fonts = state
+            .char_fonts
+            .get(&FaceId::new(face))
+            .unwrap_or_else(|| panic!("face {face}"));
+        let glyph = fonts.get(&'リ').unwrap_or_else(|| panic!("face {face} リ"));
+        state.fonts[&glyph.resolved_font_id].family.clone()
+    };
+    assert_eq!(family(1), "CoversBoth");
+    assert_eq!(family(2), "OnlyC2");
+    drop(eval);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn worker_frame_switch_keeps_the_main_fallback_order() {
+    use crate::display_item::{
+        DisplayItem, DisplayItemKind, DisplayTextRun, RenderFaceRef, SourceSpan,
+    };
+    use crate::display_row::face_state::DisplayRowFace;
+    use crate::row_layout::font_measurement::{FontMeasurementSnapshot, WorkerFontMeasurements};
+
+    // The worker service is rebuilt from this catalog, so the primary receipt
+    // has to be that catalog's DejaVu Sans. A stand-in backend would fail the
+    // receipt check and never reach the order map.
+    let mut eval = neovm_core::emacs_core::eval_hook_installers::new_context();
+    let mut main = make_svc();
+    assert!(
+        main.synchronize_symbol_font_policy(true, None).changed(),
+        "the worker must absorb a symbol policy that is not the default"
+    );
+    let mut face = DisplayRowFace::from_resolved(
+        FaceId::new(1),
+        &crate::neovm_bridge::ResolvedFace::default(),
+    );
+    face.font_family = std::sync::Arc::from("DejaVu Sans");
+    face.font_weight = 400;
+    face.font_size = 16.0;
+    let faces = [face];
+    let items = [DisplayItem::new(
+        SourceSpan::synthetic(1, 0, 1),
+        RenderFaceRef::FaceId(faces[0].face_id),
+        DisplayItemKind::TextRun(DisplayTextRun::independent("検")),
+    )];
+    let mut worker = WorkerFontMeasurements::default();
+    main.set_realized_fontset_context(11, 1);
+    let frame_a = FontMeasurementSnapshot::capture(&faces, &mut main, &items).expect("frame A");
+    worker
+        .prepare(&frame_a, &faces, &|| false)
+        .expect("worker absorbs the symbol policy");
+    let moved = crate::font::fallback_order::FallbackOrderKey {
+        fontset: crate::font::fallback_order::FaceFontsetId {
+            frame: 11,
+            face: 1,
+            face_epoch: 1,
+        },
+        family: "DejaVu Sans".to_string(),
+        weight: 400,
+        slant: 0,
+        width: 100,
+        size: None,
+        fontset_generation: 1,
+    };
+    let captured = crate::font::fallback_order::fallback_order_groups_for_frame(11);
+    assert!(
+        captured >= 1,
+        "the worker's first install must not clear the group capture just recorded"
+    );
+    crate::font::fallback_order::promote_fallback(
+        &moved,
+        &neovm_core::emacs_core::fontset::FontSpecEntry::ExplicitNone,
+    );
+    let planted = crate::font::fallback_order::fallback_order_groups_for_frame(11);
+    assert!(
+        planted >= captured,
+        "the move under test is planted after the worker's first install"
+    );
+    main.set_realized_fontset_context(22, 1);
+    let frame_b = FontMeasurementSnapshot::capture(&faces, &mut main, &items).expect("frame B");
+    worker
+        .prepare(&frame_b, &faces, &|| false)
+        .expect("frame B reuses the worker service");
+    assert_eq!(
+        worker.cache_rebuilds(),
+        1,
+        "a frame switch is context, not a service rebuild"
+    );
+    assert_eq!(
+        crate::font::fallback_order::fallback_order_groups_for_frame(11),
+        planted,
+        "frame B's prepare must not clear frame A's moved front"
+    );
+    drop(eval);
+}
+
+#[test]
+fn stale_epoch_context_keeps_the_newer_fallback_group() {
+    let mut newer = make_svc();
+    newer.set_realized_fontset_context(4, 2);
+    let key = crate::font::fallback_order::FallbackOrderKey {
+        fontset: crate::font::fallback_order::FaceFontsetId {
+            frame: 4,
+            face: 1,
+            face_epoch: 2,
+        },
+        family: "Probe".to_string(),
+        weight: 400,
+        slant: 0,
+        width: 100,
+        size: None,
+        fontset_generation: 1,
+    };
+    crate::font::fallback_order::promote_fallback(
+        &key,
+        &neovm_core::emacs_core::fontset::FontSpecEntry::ExplicitNone,
+    );
+    let mut stale = make_svc();
+    stale.set_realized_fontset_context(4, 1);
+    assert_eq!(
+        crate::font::fallback_order::fallback_order_groups_for_frame(4),
+        1,
+        "a stale epoch must not drop the newer epoch's group"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn worker_epoch_churn_past_the_query_cap_keeps_the_moved_front() {
+    use crate::display_item::{
+        DisplayItem, DisplayItemKind, DisplayTextRun, RenderFaceRef, SourceSpan,
+    };
+    use crate::display_row::face_state::DisplayRowFace;
+    use crate::row_layout::font_measurement::{FontMeasurementSnapshot, WorkerFontMeasurements};
+
+    let mut eval = neovm_core::emacs_core::eval_hook_installers::new_context();
+    let mut main = make_svc();
+    assert!(main.synchronize_symbol_font_policy(true, None).changed());
+    let mut face = DisplayRowFace::from_resolved(
+        FaceId::new(1),
+        &crate::neovm_bridge::ResolvedFace::default(),
+    );
+    face.font_family = std::sync::Arc::from("DejaVu Sans");
+    face.font_weight = 400;
+    face.font_size = 16.0;
+    let faces = [face];
+    let items = [DisplayItem::new(
+        SourceSpan::synthetic(1, 0, 1),
+        RenderFaceRef::FaceId(faces[0].face_id),
+        DisplayItemKind::TextRun(DisplayTextRun::independent("検")),
+    )];
+    let mut worker = WorkerFontMeasurements::default();
+    // One new key per epoch. 513 epochs is one past the 512-query cap.
+    for epoch in 1..=513 {
+        main.set_realized_fontset_context(11, epoch);
+        if epoch == 513 {
+            crate::font::fallback_order::promote_fallback(
+                &crate::font::fallback_order::FallbackOrderKey {
+                    fontset: crate::font::fallback_order::FaceFontsetId {
+                        frame: 11,
+                        face: 1,
+                        face_epoch: 513,
+                    },
+                    family: "DejaVu Sans".to_string(),
+                    weight: 400,
+                    slant: 0,
+                    width: 100,
+                    size: None,
+                    fontset_generation: 1,
+                },
+                &neovm_core::emacs_core::fontset::FontSpecEntry::ExplicitNone,
+            );
+        }
+        let snapshot =
+            FontMeasurementSnapshot::capture(&faces, &mut main, &items).expect("epoch snapshot");
+        worker
+            .prepare(&snapshot, &faces, &|| false)
+            .expect("epoch prepare");
+    }
+    assert_eq!(
+        worker.cache_rebuilds(),
+        1,
+        "stale epochs are dropped before the fit check, so the cap does not rebuild"
+    );
+    assert!(
+        crate::font::fallback_order::fallback_order_groups_for_frame(11) >= 1,
+        "crossing the query cap must not clear the current epoch's moved front"
+    );
+    drop(eval);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn worker_epoch_advance_prunes_its_own_fontset_caches() {
+    use crate::display_item::{
+        DisplayItem, DisplayItemKind, DisplayTextRun, RenderFaceRef, SourceSpan,
+    };
+    use crate::display_row::face_state::DisplayRowFace;
+    use crate::row_layout::font_measurement::{FontMeasurementSnapshot, WorkerFontMeasurements};
+
+    // Main records the epoch before the worker exists. The worker's snapshot
+    // therefore never advances the process mark, and its own caches still
+    // have to drop the epoch it just left.
+    let mut eval = neovm_core::emacs_core::eval_hook_installers::new_context();
+    let mut main = make_svc();
+    assert!(main.synchronize_symbol_font_policy(true, None).changed());
+    let mut face = DisplayRowFace::from_resolved(
+        FaceId::new(1),
+        &crate::neovm_bridge::ResolvedFace::default(),
+    );
+    face.font_family = std::sync::Arc::from("DejaVu Sans");
+    face.font_weight = 400;
+    face.font_size = 16.0;
+    let faces = [face];
+    let items = [DisplayItem::new(
+        SourceSpan::synthetic(1, 0, 1),
+        RenderFaceRef::FaceId(faces[0].face_id),
+        DisplayItemKind::TextRun(DisplayTextRun::independent("検")),
+    )];
+    let mut worker = WorkerFontMeasurements::default();
+
+    fn measure(
+        worker: &mut WorkerFontMeasurements,
+        snapshot: &FontMeasurementSnapshot,
+        faces: &[DisplayRowFace],
+    ) {
+        let service = worker
+            .prepare(snapshot, faces, &|| false)
+            .expect("worker prepare");
+        let (frame, epoch) = service.realized_fontset_context();
+        let face = &faces[0];
+        let selection = face
+            .font_selection()
+            .with_fontset(frame, face.face_id.get(), epoch);
+        let _ = service.resolved_font_for_realized_face_char('検', selection);
+    }
+
+    main.set_realized_fontset_context(11, 1);
+    let epoch_one =
+        FontMeasurementSnapshot::capture(&faces, &mut main, &items).expect("epoch 1 snapshot");
+    measure(&mut worker, &epoch_one, &faces);
+    let filled = worker.entries_at_face_epoch(1);
+    assert!(
+        filled > 0,
+        "epoch 1 must leave a worker cache entry before the next epoch can prove a prune"
+    );
+    main.set_realized_fontset_context(11, 2);
+    let epoch_two =
+        FontMeasurementSnapshot::capture(&faces, &mut main, &items).expect("epoch 2 snapshot");
+    measure(&mut worker, &epoch_two, &faces);
+    assert_eq!(
+        worker.cache_rebuilds(),
+        1,
+        "the epoch change is context, not a service rebuild"
+    );
+    assert_eq!(
+        worker.entries_at_face_epoch(1),
+        0,
+        "the worker must drop its own epoch 1 fontset caches when main already recorded epoch 2"
+    );
+    drop(eval);
+}
+
+#[test]
+fn second_service_adopts_symbol_policy_without_clearing_orders() {
+    let mut eval = neovm_core::emacs_core::eval_hook_installers::new_context();
+    let mut main = make_svc();
+    assert!(main.synchronize_symbol_font_policy(true, None).changed());
+    crate::font::fallback_order::promote_fallback(
+        &crate::font::fallback_order::FallbackOrderKey {
+            fontset: crate::font::fallback_order::FaceFontsetId {
+                frame: 31,
+                face: 1,
+                face_epoch: 1,
+            },
+            family: "Probe".to_string(),
+            weight: 400,
+            slant: 0,
+            width: 100,
+            size: None,
+            fontset_generation: 1,
+        },
+        &neovm_core::emacs_core::fontset::FontSpecEntry::ExplicitNone,
+    );
+    assert_eq!(
+        crate::font::fallback_order::fallback_order_groups_for_frame(31),
+        1
+    );
+    // make-syntax-table is a Lisp wrapper around make-char-table. This eval
+    // context has the primitive. The write moves char_table_write_tick and
+    // leaves the symbol selection alone.
+    let tick_before = neovm_core::emacs_core::fontset::char_script_table_generation();
+    eval.eval_str("(make-char-table nil)")
+        .expect("make-char-table");
+    assert!(
+        neovm_core::emacs_core::fontset::char_script_table_generation() > tick_before,
+        "the char-table write must move the process-wide tick"
+    );
+    let mut font_at = make_svc();
+    assert!(font_at.synchronize_symbol_font_policy(true, None).changed());
+    assert_eq!(
+        crate::font::fallback_order::fallback_order_groups_for_frame(31),
+        1,
+        "a second service adopting the same symbol policy must not clear fallback orders"
+    );
+    drop(eval);
+}
+
+#[test]
+fn second_service_display_identity_keeps_the_moved_front() {
+    use neomacs_display_protocol::GraphicalBackend;
+
+    let display = GraphicalDisplayIdentity::anonymous_connection(GraphicalBackend::Wayland);
+    let mut main = make_svc();
+    main.set_display_identity(display.clone());
+    crate::font::fallback_order::promote_fallback(
+        &crate::font::fallback_order::FallbackOrderKey {
+            fontset: crate::font::fallback_order::FaceFontsetId {
+                frame: 32,
+                face: 1,
+                face_epoch: 1,
+            },
+            family: "Probe".to_string(),
+            weight: 400,
+            slant: 0,
+            width: 100,
+            size: None,
+            fontset_generation: 1,
+        },
+        &neovm_core::emacs_core::fontset::FontSpecEntry::ExplicitNone,
+    );
+    assert_eq!(
+        crate::font::fallback_order::fallback_order_groups_for_frame(32),
+        1
+    );
+    let mut font_at = make_svc();
+    font_at.set_display_identity(display);
+    assert_eq!(
+        crate::font::fallback_order::fallback_order_groups_for_frame(32),
+        1,
+        "a second service binding the same render options must not clear fallback orders"
+    );
+}
+
+#[test]
+fn second_service_catalog_sync_keeps_the_moved_front() {
+    use neomacs_display_protocol::{
+        DesktopFontHinting, DesktopFontRenderOptions, GraphicalBackend,
+    };
+
+    let display = GraphicalDisplayIdentity::anonymous_connection(GraphicalBackend::Wayland);
+    let mut main = make_svc();
+    let mut font_at = make_svc();
+    main.set_display_identity(display.clone());
+    font_at.set_display_identity(display.clone());
+    assert!(
+        display.observe_font_render_options(DesktopFontRenderOptions {
+            hinting: DesktopFontHinting::Full,
+            ..Default::default()
+        })
+    );
+    let edge = main.synchronize_font_catalog();
+    assert!(edge.rendering_changed);
+    crate::font::fallback_order::promote_fallback(
+        &crate::font::fallback_order::FallbackOrderKey {
+            fontset: crate::font::fallback_order::FaceFontsetId {
+                frame: 33,
+                face: 1,
+                face_epoch: 1,
+            },
+            family: "Probe".to_string(),
+            weight: 400,
+            slant: 0,
+            width: 100,
+            size: None,
+            fontset_generation: 1,
+        },
+        &neovm_core::emacs_core::fontset::FontSpecEntry::ExplicitNone,
+    );
+    assert_eq!(
+        crate::font::fallback_order::fallback_order_groups_for_frame(33),
+        1
+    );
+    let follow = font_at.synchronize_font_catalog();
+    assert!(follow.rendering_changed);
+    assert_eq!(
+        crate::font::fallback_order::fallback_order_groups_for_frame(33),
+        1,
+        "a second service's catalog sync of the same render edge must not clear fallback orders"
+    );
+}
+
+#[test]
+fn second_service_native_catalog_publication_keeps_the_moved_front() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize},
+    };
+    let catalog = crate::font::metrics::test_catalog::standard_catalog().clone();
+    let mut main = make_svc();
+    let mut font_at = make_svc();
+    main.font_resolver
+        .replace_backend(Box::new(ChangingCatalogBackend {
+            catalog: catalog.clone(),
+            pending: Arc::new(AtomicBool::new(true)),
+            advances: Arc::new(AtomicUsize::new(0)),
+            generation: Arc::new(AtomicU64::new(1)),
+        }));
+    font_at
+        .font_resolver
+        .replace_backend(Box::new(ChangingCatalogBackend {
+            catalog,
+            pending: Arc::new(AtomicBool::new(true)),
+            advances: Arc::new(AtomicUsize::new(0)),
+            generation: Arc::new(AtomicU64::new(1)),
+        }));
+    assert!(main.synchronize_font_catalog().catalog.changed());
+    crate::font::fallback_order::promote_fallback(
+        &crate::font::fallback_order::FallbackOrderKey {
+            fontset: crate::font::fallback_order::FaceFontsetId {
+                frame: 34,
+                face: 1,
+                face_epoch: 1,
+            },
+            family: "Probe".to_string(),
+            weight: 400,
+            slant: 0,
+            width: 100,
+            size: None,
+            fontset_generation: 1,
+        },
+        &neovm_core::emacs_core::fontset::FontSpecEntry::ExplicitNone,
+    );
+    assert_eq!(
+        crate::font::fallback_order::fallback_order_groups_for_frame(34),
+        1
+    );
+    assert!(font_at.synchronize_font_catalog().catalog.changed());
+    assert_eq!(
+        crate::font::fallback_order::fallback_order_groups_for_frame(34),
+        1,
+        "a second service observing the same catalog publication must not clear fallback orders"
+    );
+}
+
+#[test]
+fn second_service_unshared_catalog_event_clears_the_moved_front() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize},
+    };
+    let catalog = crate::font::metrics::test_catalog::standard_catalog().clone();
+    let mut main = make_svc();
+    let mut font_at = make_svc();
+    main.font_resolver
+        .replace_backend(Box::new(ChangingCatalogBackend {
+            catalog: catalog.clone(),
+            pending: Arc::new(AtomicBool::new(true)),
+            advances: Arc::new(AtomicUsize::new(0)),
+            generation: Arc::new(AtomicU64::new(0)),
+        }));
+    font_at
+        .font_resolver
+        .replace_backend(Box::new(ChangingCatalogBackend {
+            catalog,
+            pending: Arc::new(AtomicBool::new(true)),
+            advances: Arc::new(AtomicUsize::new(0)),
+            generation: Arc::new(AtomicU64::new(0)),
+        }));
+    assert!(main.synchronize_font_catalog().catalog.changed());
+    crate::font::fallback_order::promote_fallback(
+        &crate::font::fallback_order::FallbackOrderKey {
+            fontset: crate::font::fallback_order::FaceFontsetId {
+                frame: 35,
+                face: 1,
+                face_epoch: 1,
+            },
+            family: "Probe".to_string(),
+            weight: 400,
+            slant: 0,
+            width: 100,
+            size: None,
+            fontset_generation: 1,
+        },
+        &neovm_core::emacs_core::fontset::FontSpecEntry::ExplicitNone,
+    );
+    assert!(font_at.synchronize_font_catalog().catalog.changed());
+    assert_eq!(
+        crate::font::fallback_order::fallback_order_groups_for_frame(35),
+        0,
+        "generation 0 is not a shared publication, so the second Changed poll still clears orders"
+    );
+}
+
+/// The catalog pollers are the engine layout service and the font-at host.
+/// Row workers do not poll; they follow `MeasurementRevision::rebuild_key`.
+/// Publication 1 clears on the engine's poll. The font-at host's poll of
+/// that same publication does not clear again. Publication 2 clears again.
+#[test]
+fn non_zero_catalog_publication_clears_orders_and_the_next_publication_clears_again() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    };
+    let catalog = crate::font::metrics::test_catalog::standard_catalog().clone();
+    let generation = Arc::new(AtomicU64::new(1));
+    let main_pending = Arc::new(AtomicBool::new(true));
+    let mut main = make_svc();
+    let mut font_at = make_svc();
+    main.font_resolver
+        .replace_backend(Box::new(ChangingCatalogBackend {
+            catalog: catalog.clone(),
+            pending: Arc::clone(&main_pending),
+            advances: Arc::new(AtomicUsize::new(0)),
+            generation: Arc::clone(&generation),
+        }));
+    font_at
+        .font_resolver
+        .replace_backend(Box::new(ChangingCatalogBackend {
+            catalog,
+            pending: Arc::new(AtomicBool::new(true)),
+            advances: Arc::new(AtomicUsize::new(0)),
+            generation: Arc::clone(&generation),
+        }));
+    crate::font::fallback_order::promote_fallback(
+        &crate::font::fallback_order::FallbackOrderKey {
+            fontset: crate::font::fallback_order::FaceFontsetId {
+                frame: 36,
+                face: 1,
+                face_epoch: 1,
+            },
+            family: "Probe".to_string(),
+            weight: 400,
+            slant: 0,
+            width: 100,
+            size: None,
+            fontset_generation: 1,
+        },
+        &neovm_core::emacs_core::fontset::FontSpecEntry::ExplicitNone,
+    );
+    assert_eq!(
+        crate::font::fallback_order::fallback_order_groups_for_frame(36),
+        1
+    );
+    assert!(main.synchronize_font_catalog().catalog.changed());
+    assert_eq!(
+        crate::font::fallback_order::fallback_order_groups_for_frame(36),
+        0,
+        "the engine service's poll of a non-zero catalog publication clears orders"
+    );
+    crate::font::fallback_order::promote_fallback(
+        &crate::font::fallback_order::FallbackOrderKey {
+            fontset: crate::font::fallback_order::FaceFontsetId {
+                frame: 36,
+                face: 1,
+                face_epoch: 1,
+            },
+            family: "Probe".to_string(),
+            weight: 400,
+            slant: 0,
+            width: 100,
+            size: None,
+            fontset_generation: 1,
+        },
+        &neovm_core::emacs_core::fontset::FontSpecEntry::ExplicitNone,
+    );
+    assert!(font_at.synchronize_font_catalog().catalog.changed());
+    assert_eq!(
+        crate::font::fallback_order::fallback_order_groups_for_frame(36),
+        1,
+        "the font-at host's poll of the same publication does not clear orders again"
+    );
+    main_pending.store(true, Ordering::Release);
+    generation.store(2, Ordering::Release);
+    assert!(main.synchronize_font_catalog().catalog.changed());
+    assert_eq!(
+        crate::font::fallback_order::fallback_order_groups_for_frame(36),
+        0,
+        "the next publication is a new clear, not one the high-water mark suppresses"
+    );
+}
+
+#[test]
+fn worker_symbol_tick_keeps_font_caches_warm() {
+    let mut eval = neovm_core::emacs_core::eval_hook_installers::new_context();
+    let mut main = make_svc();
+    assert!(main.synchronize_symbol_font_policy(true, None).changed());
+    let before = main
+        .capture_worker_font_policy(&[("monospace", '中', 400, false, 13.0)], 4096)
+        .expect("unicode capture");
+    let mut worker = make_svc();
+    worker.install_worker_font_policy(&before);
+    worker.font_metrics("monospace", 400, false, 13.0);
+    let cached = worker.metrics_cache.len();
+    assert!(cached > 0, "the worker must fill a cache before the tick");
+
+    let tick = neovm_core::emacs_core::fontset::char_script_table_generation();
+    eval.eval_str("(make-char-table nil)")
+        .expect("make-char-table");
+    assert!(neovm_core::emacs_core::fontset::char_script_table_generation() > tick);
+    assert!(
+        !main.synchronize_symbol_font_policy(true, None).changed(),
+        "a char-table write with the same symbol ranges is not a selection change"
+    );
+    let after = main
+        .capture_worker_font_policy(&[("monospace", '中', 400, false, 13.0)], 4096)
+        .expect("capture after the tick");
+    assert_ne!(
+        before.symbols.key.char_script_table_generation,
+        after.symbols.key.char_script_table_generation,
+        "main records the new tick on an unchanged selection"
+    );
+    worker.install_worker_font_policy(&after);
+    assert_eq!(
+        worker.metrics_cache.len(),
+        cached,
+        "a char-table tick must not cold-clear the worker font caches"
+    );
+
+    let mut changed = after.clone();
+    changed.symbols.symbol_ranges.push((0x30, 0x39));
+    worker.install_worker_font_policy(&changed);
+    assert!(
+        worker.metrics_cache.is_empty(),
+        "a real symbol-range change still clears the worker caches"
+    );
+    drop(eval);
+}
+
 #[test]
 fn ascii_worker_policy_keeps_unicode_font_caches_warm() {
     let source = crate::font::metrics::test_catalog::metrics_service();
@@ -4458,4 +5691,1018 @@ fn monospace_cluster_keeps_zero_width_marks_on_their_shared_pen() {
             1
         );
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_real_fontconfig_and_freetype_probe_cached_across_repeat_font_info_open() {
+    use crate::font::resolver::FontEntityQuery;
+    use crate::font_backend::FontFamilyName;
+    use neovm_core::emacs_core::eval::FontSpecSelection;
+
+    let mut svc = FontMetricsService::new();
+    // Query a family alias that hits Fontconfig + FreeType metrics probing.
+    let query = FontEntityQuery::new(Some(
+        FontFamilyName::new("monospace").expect("monospace family"),
+    ))
+    .with_selection(FontSpecSelection::OpenBySpec);
+
+    // Warm once to make sure the host has a usable monospace font.
+    let Some(first_entity) = svc.resolve_font_entity(&query) else {
+        return;
+    };
+    let Some(first_opened) = svc.open_font_entity(&query, 16) else {
+        return;
+    };
+
+    // Reset counters after clearing so we measure a clean cold -> warm ->
+    // invalidated cycle on the real Linux Fontconfig + FreeType stack.
+    svc.clear_caches();
+    crate::font::fontconfig::reset_fc_match_queries();
+    crate::font::probe::reset_font_px_metric_probes();
+
+    for _ in 0..50 {
+        let entity = svc.resolve_font_entity(&query).expect("cached entity");
+        let opened = svc.open_font_entity(&query, 16).expect("cached open");
+        assert_eq!(entity.matched.identity, first_entity.matched.identity);
+        assert_eq!(opened.metrics, first_opened.metrics);
+    }
+    let matches_after_50 = crate::font::fontconfig::fc_match_queries();
+    let probes_after_50 = crate::font::probe::font_px_metric_probes();
+    assert!(
+        matches_after_50 <= 1,
+        "50 repeat font-info resolves entered FcFontMatch {matches_after_50} times (expected <= 1)"
+    );
+    assert_eq!(
+        probes_after_50, 1,
+        "50 repeat font-info opens probed FreeType {probes_after_50} times (expected 1)"
+    );
+
+    // Clearing caches (the clear-font-cache / catalog-edge seam) MUST
+    // invalidate so FreeType is re-probed once on the next call.
+    svc.clear_caches();
+    let reopened = svc.open_font_entity(&query, 16).expect("reopened");
+    assert_eq!(reopened.metrics, first_opened.metrics);
+    assert_eq!(
+        crate::font::probe::font_px_metric_probes(),
+        probes_after_50 + 1,
+        "clear_caches must invalidate opened_entity_cache and re-probe FreeType"
+    );
+
+    // Native-handle path (`open_platform_entity_metrics`) must also hit the
+    // bounded identity cache across repeat calls and invalidate on clear_caches.
+    svc.clear_caches();
+    crate::font::probe::reset_font_px_metric_probes();
+    let first_handle_metrics = svc
+        .open_platform_entity_metrics(&first_entity.matched, 17, Some(400))
+        .expect("handle metrics");
+    for _ in 0..50 {
+        assert_eq!(
+            svc.open_platform_entity_metrics(&first_entity.matched, 17, Some(400)),
+            Some(first_handle_metrics)
+        );
+    }
+    assert_eq!(
+        crate::font::probe::font_px_metric_probes(),
+        1,
+        "50 repeat handle opens must probe FreeType once"
+    );
+    svc.clear_caches();
+    assert_eq!(
+        svc.open_platform_entity_metrics(&first_entity.matched, 17, Some(400)),
+        Some(first_handle_metrics)
+    );
+    assert_eq!(
+        crate::font::probe::font_px_metric_probes(),
+        2,
+        "clear_caches must invalidate opened_identity_cache and re-probe FreeType"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn face_primary_consults_alternative_families_and_records_opened_family() {
+    let mut eval = neovm_core::emacs_core::eval_hook_installers::new_context();
+    eval.eval_str(
+        r#"(internal-set-alternative-font-family-alist
+            '(("Monospace Serif" "Courier 10 Pitch" "DejaVu Sans Mono")))"#,
+    )
+    .expect("alternative font family alist");
+    let hack = test_font_path(neomacs_test_fonts::hack_regular_3_003().to_path_buf());
+    let dejavu = test_font_path(
+        neomacs_test_fonts::dejavu_2_37()
+            .mono_regular()
+            .to_path_buf(),
+    );
+
+    struct AlternativeFaceBackend {
+        hack: String,
+        dejavu: String,
+    }
+
+    impl crate::font_backend::FontBackend for AlternativeFaceBackend {
+        fn kind(&self) -> FontBackendKind {
+            FontBackendKind::Fontconfig
+        }
+
+        fn list_families(&self) -> Vec<crate::font_backend::FontFamilyName> {
+            vec![
+                crate::font_backend::FontFamilyName::new("Hack").unwrap(),
+                crate::font_backend::FontFamilyName::new("DejaVu Sans Mono").unwrap(),
+            ]
+        }
+
+        fn resolve_family(&self, family: &str) -> String {
+            if family.eq_ignore_ascii_case("Monospace") {
+                "Hack".to_owned()
+            } else {
+                family.to_owned()
+            }
+        }
+
+        fn family_prefers_monospace(&self, family: &str) -> bool {
+            family.eq_ignore_ascii_case("Monospace")
+                || family.eq_ignore_ascii_case("Hack")
+                || family.eq_ignore_ascii_case("DejaVu Sans Mono")
+        }
+
+        fn list_candidates(
+            &self,
+            query: &crate::font_backend::FontCandidateQuery,
+        ) -> Vec<crate::font_backend::FontCandidate> {
+            let hack_candidate = crate::font_backend::FontCandidate {
+                matched: platform_file_candidate(
+                    ResolvedFontIdentity::from_file(&self.hack, 0, None),
+                    crate::font_backend::PlatformFontMetadata {
+                        foundry: Some("SRC".to_owned()),
+                        family: "Hack".to_owned(),
+                        weight: Some(400),
+                        slant: FontSlant::Normal,
+                        width: Some(FontWidth::Normal),
+                        spacing: Some(100),
+                        design_metrics: None,
+                        size: crate::font_backend::PlatformFontSize::Scalable,
+                    },
+                ),
+            };
+            let dejavu_candidate = crate::font_backend::FontCandidate {
+                matched: platform_file_candidate(
+                    ResolvedFontIdentity::from_file(&self.dejavu, 0, None),
+                    crate::font_backend::PlatformFontMetadata {
+                        foundry: Some("PfEd".to_owned()),
+                        family: "DejaVu Sans Mono".to_owned(),
+                        weight: Some(400),
+                        slant: FontSlant::Normal,
+                        width: Some(FontWidth::Normal),
+                        spacing: Some(100),
+                        design_metrics: None,
+                        size: crate::font_backend::PlatformFontSize::Scalable,
+                    },
+                ),
+            };
+            match query.scope.queried_family() {
+                Some(family) if family.eq_ignore_ascii_case("Hack") => vec![hack_candidate],
+                Some(family) if family.eq_ignore_ascii_case("DejaVu Sans Mono") => {
+                    vec![dejavu_candidate]
+                }
+                Some(_) => Vec::new(),
+                None => vec![dejavu_candidate, hack_candidate],
+            }
+        }
+
+        fn advance_catalog_generation(&mut self) {}
+
+        fn poll_catalog_change(&mut self) -> crate::font::catalog::FontCatalogChange {
+            crate::font::catalog::FontCatalogChange::Unchanged
+        }
+    }
+
+    let mut svc = make_svc();
+    svc.font_resolver
+        .replace_backend(Box::new(AlternativeFaceBackend {
+            hack: hack.clone(),
+            dejavu: dejavu.clone(),
+        }));
+    svc.font_system.db_mut().load_font_file(&hack).unwrap();
+    svc.font_system.db_mut().load_font_file(&dejavu).unwrap();
+
+    // `fixed-pitch-serif` requests "Monospace Serif" while inheriting `:foundry "SRC"`
+    // from `default`; GNU `font_find_for_lface` walks `face-font-family-alternatives`
+    // (relaxing foundry per family) and records the opened font's real family
+    // ("DejaVu Sans Mono").
+    let serif_mono = svc
+        .select_font_for_realized_face_char(
+            'M',
+            RealizedFaceFontSelection::new("Monospace Serif", 400, false, 14.0)
+                .with_foundry(Some("SRC")),
+        )
+        .expect("fixed-pitch-serif must resolve through alternative families");
+    assert_eq!(serif_mono.resolved.family, "DejaVu Sans Mono");
+    assert_eq!(
+        serif_mono.resolved.identity.file_path.as_deref(),
+        Some(dejavu.as_str())
+    );
+
+    // A missing family with no alternative falls back to the unconstrained
+    // catalog, preferring the face's inherited `:foundry "SRC"` ("Hack") over
+    // earlier candidates ("DejaVu Sans Mono"), without stamping the unresolved
+    // family name onto the opened font instance.
+    let missing = svc
+        .select_font_for_realized_face_char(
+            'M',
+            RealizedFaceFontSelection::new("NoSuchFamilyFor672", 400, false, 14.0)
+                .with_foundry(Some("SRC")),
+        )
+        .expect("missing family must resolve via native fallback");
+    assert_eq!(missing.resolved.family, "Hack");
+    assert_eq!(
+        missing.resolved.identity.file_path.as_deref(),
+        Some(hack.as_str())
+    );
+
+    // Layout face realization (`realize_face_font`) and `char_width_for_realized_face`
+    // must carry the face's inherited `:foundry "SRC"` and open the exact same
+    // font ("Hack") that `(face-font)` reports, never drifting to "DejaVu Sans Mono".
+    let mut protocol_face = neomacs_display_protocol::face::Face::default();
+    protocol_face.font_family = std::sync::Arc::from("NoSuchFamilyFor672");
+    protocol_face.font_foundry = Some(std::sync::Arc::from("SRC"));
+    protocol_face.font_size = 14.0;
+    let realized = realize_face_font(&mut protocol_face, &mut svc)
+        .expect("realize_face_font must resolve missing family via inherited foundry");
+    assert_eq!(realized.family, "Hack");
+    assert_eq!(realized.identity.file_path.as_deref(), Some(hack.as_str()));
+    drop(eval);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn fontdb_fallback_records_opened_font_family_without_poisoning_instance_cache() {
+    let hack = test_font_path(neomacs_test_fonts::hack_regular_3_003().to_path_buf());
+
+    struct EmptyCandidateBackend;
+
+    impl crate::font_backend::FontBackend for EmptyCandidateBackend {
+        fn kind(&self) -> FontBackendKind {
+            FontBackendKind::Fontconfig
+        }
+
+        fn list_families(&self) -> Vec<crate::font_backend::FontFamilyName> {
+            Vec::new()
+        }
+
+        fn resolve_family(&self, family: &str) -> String {
+            family.to_owned()
+        }
+
+        fn family_prefers_monospace(&self, _family: &str) -> bool {
+            false
+        }
+
+        fn list_candidates(
+            &self,
+            _query: &crate::font_backend::FontCandidateQuery,
+        ) -> Vec<crate::font_backend::FontCandidate> {
+            Vec::new()
+        }
+
+        fn advance_catalog_generation(&mut self) {}
+
+        fn poll_catalog_change(&mut self) -> crate::font::catalog::FontCatalogChange {
+            crate::font::catalog::FontCatalogChange::Unchanged
+        }
+    }
+
+    let mut svc = make_svc();
+    svc.font_resolver
+        .replace_backend(Box::new(EmptyCandidateBackend));
+    svc.font_system.db_mut().load_font_file(&hack).unwrap();
+
+    // When platform matching returns None and fontdb opens a fallback face,
+    // `materialize_platform_selection` must record that opened font's real
+    // family (never "Monospace Serif"), and must not poison `font_instances`
+    // for later faces opening the same file.
+    let first = svc
+        .select_font_for_char('M', "Monospace Serif", 400, false, 14.0)
+        .expect("fontdb fallback must open a loaded face");
+    assert!(!first.resolved.family.is_empty());
+    assert_ne!(first.resolved.family, "Monospace Serif");
+
+    let second = svc
+        .select_font_for_char('M', "NoSuchFamilyFor672", 400, false, 14.0)
+        .expect("second missing family must reuse opened face cleanly");
+    assert_eq!(second.resolved.family, first.resolved.family);
+    assert_ne!(second.resolved.family, "NoSuchFamilyFor672");
+    assert_ne!(second.resolved.family, "Monospace Serif");
+}
+
+#[test]
+fn non_ascii_fontdb_fallback_records_opened_font_family_not_requested() {
+    let mut svc = make_svc();
+    svc.font_resolver
+        .replace_backend(Box::new(NoCandidateFontBackend));
+    let selection = RealizedFaceFontSelection::new("NoSuchFamilyFor672", 400, false, 13.0);
+    let materialized = svc
+        .materialized_font_for_realized_face_char('क', selection)
+        .expect("materialized non-ASCII fontdb fallback");
+    assert!(!materialized.font.family.is_empty());
+    assert_ne!(
+        materialized.font.family, "NoSuchFamilyFor672",
+        "materialize_requested_char_font must record the opened fontdb face's real family, not the unresolved requested family"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn face_resolver_preserves_italic_and_oblique_through_display_row_and_realize_face_font() {
+    use neomacs_display_protocol::FaceId;
+
+    let hack_regular = test_font_path(neomacs_test_fonts::hack_regular_3_003().to_path_buf());
+    let hack_italic = test_font_path(neomacs_test_fonts::hack_italic_3_003().to_path_buf());
+
+    struct HackRegularItalicBackend {
+        regular: String,
+        italic: String,
+    }
+
+    impl crate::font_backend::FontBackend for HackRegularItalicBackend {
+        fn kind(&self) -> FontBackendKind {
+            FontBackendKind::Fontconfig
+        }
+
+        fn list_families(&self) -> Vec<crate::font_backend::FontFamilyName> {
+            vec![crate::font_backend::FontFamilyName::new("Hack").unwrap()]
+        }
+
+        fn resolve_family(&self, family: &str) -> String {
+            family.to_owned()
+        }
+
+        fn family_prefers_monospace(&self, _family: &str) -> bool {
+            true
+        }
+
+        fn list_candidates(
+            &self,
+            _query: &crate::font_backend::FontCandidateQuery,
+        ) -> Vec<crate::font_backend::FontCandidate> {
+            let make = |path: &str, slant: FontSlant| crate::font_backend::FontCandidate {
+                matched: platform_file_candidate(
+                    ResolvedFontIdentity::from_file(path, 0, None),
+                    crate::font_backend::PlatformFontMetadata {
+                        foundry: Some("SRC".to_owned()),
+                        family: "Hack".to_owned(),
+                        weight: Some(400),
+                        slant,
+                        width: Some(FontWidth::Normal),
+                        spacing: Some(100),
+                        design_metrics: None,
+                        size: crate::font_backend::PlatformFontSize::Scalable,
+                    },
+                ),
+            };
+            vec![
+                make(&self.regular, FontSlant::Normal),
+                make(&self.italic, FontSlant::Italic),
+            ]
+        }
+
+        fn advance_catalog_generation(&mut self) {}
+
+        fn poll_catalog_change(&mut self) -> crate::font::catalog::FontCatalogChange {
+            crate::font::catalog::FontCatalogChange::Unchanged
+        }
+    }
+
+    let mut eval = neovm_core::emacs_core::eval_hook_installers::new_context();
+    let mut svc = make_svc();
+    svc.font_resolver
+        .replace_backend(Box::new(HackRegularItalicBackend {
+            regular: hack_regular.clone(),
+            italic: hack_italic.clone(),
+        }));
+    svc.font_system
+        .db_mut()
+        .load_font_file(&hack_regular)
+        .unwrap();
+    svc.font_system
+        .db_mut()
+        .load_font_file(&hack_italic)
+        .unwrap();
+
+    let mut table = neovm_core::face::FaceTable::new();
+    let mut default_face = neovm_core::face::Face::new("default");
+    default_face.family = Some(neovm_core::emacs_core::Value::string("Hack"));
+    default_face.foundry = Some(neovm_core::emacs_core::Value::string("SRC"));
+    table.define("default", default_face);
+
+    let mut italic_face = neovm_core::face::Face::new("italic");
+    italic_face.slant = Some(FontSlant::Italic);
+    table.define("italic", italic_face);
+
+    let resolver = crate::neovm_bridge::FaceResolver::new(
+        &table,
+        0x00ff_ffff,
+        0x0000_0000,
+        14.0,
+        Some("x".to_string()),
+    );
+
+    // (a) Buffer-text named italic face via `apply_specified_face_over`.
+    let buffer_italic = resolver
+        .resolve_face_value_over(
+            resolver.default_face(),
+            &neovm_core::emacs_core::Value::symbol("italic"),
+        )
+        .expect("italic symbol must resolve over default");
+    let buffer_row = crate::display_row::face_state::DisplayRowFace::from_resolved(
+        FaceId::new(1),
+        &buffer_italic,
+    );
+    assert!(buffer_row.is_italic());
+    assert_eq!(buffer_row.font_slant, FontSlant::Italic);
+    assert!(buffer_row.font_selection().italic);
+    assert_eq!(buffer_row.font_selection().slant, FontSlant::Italic);
+    let mut buffer_protocol = buffer_row.render_face();
+    assert!(protocol_face_font_selection(&svc, buffer_protocol.id, &buffer_protocol).italic);
+    assert_eq!(
+        protocol_face_font_selection(&svc, buffer_protocol.id, &buffer_protocol).slant,
+        FontSlant::Italic
+    );
+    let realized_buffer = realize_face_font(&mut buffer_protocol, &mut svc)
+        .expect("realize_face_font must open italic Hack");
+    assert_eq!(
+        realized_buffer.identity.file_path.as_deref(),
+        Some(hack_italic.as_str()),
+        "buffer italic face must open Hack-Italic, not Hack-Regular"
+    );
+
+    // (b) Overlay oblique plist via `apply_specified_face_over`.
+    let oblique_plist = neovm_core::emacs_core::Value::list(vec![
+        neovm_core::emacs_core::Value::keyword(":slant"),
+        neovm_core::emacs_core::Value::symbol("oblique"),
+    ]);
+    let overlay_oblique = resolver
+        .resolve_face_value_over(resolver.default_face(), &oblique_plist)
+        .expect("(:slant oblique) plist must resolve over default");
+    let overlay_row = crate::display_row::face_state::DisplayRowFace::from_resolved(
+        FaceId::new(2),
+        &overlay_oblique,
+    );
+    assert!(overlay_row.is_italic());
+    assert_eq!(overlay_row.font_slant, FontSlant::Oblique);
+    assert!(overlay_row.font_selection().italic);
+    assert_eq!(overlay_row.font_selection().slant, FontSlant::Oblique);
+    let mut overlay_protocol = overlay_row.render_face();
+    assert_eq!(
+        protocol_face_font_selection(&svc, overlay_protocol.id, &overlay_protocol).slant,
+        FontSlant::Oblique
+    );
+    let realized_overlay = realize_face_font(&mut overlay_protocol, &mut svc)
+        .expect("realize_face_font must open slanted Hack for oblique overlay");
+    assert_eq!(
+        realized_overlay.identity.file_path.as_deref(),
+        Some(hack_italic.as_str()),
+        "oblique overlay face must open Hack-Italic, not Hack-Regular"
+    );
+
+    // (b2) Remapped face via `face-remapping-alist` (`default` -> `italic`).
+    let remap_buf_id = eval
+        .buffer_manager_mut()
+        .create_buffer("*italic-remap-672*");
+    let remap_buf = eval
+        .buffer_manager_mut()
+        .get_mut(remap_buf_id)
+        .expect("created remap buffer");
+    remap_buf.set_buffer_local(
+        "face-remapping-alist",
+        neovm_core::emacs_core::Value::list(vec![neovm_core::emacs_core::Value::list(vec![
+            neovm_core::emacs_core::Value::symbol("default"),
+            neovm_core::emacs_core::Value::symbol("italic"),
+            neovm_core::emacs_core::Value::symbol("default"),
+        ])]),
+    );
+    let remapping = crate::neovm_bridge::BufferFaceRemapping::capture(remap_buf);
+    let remapped = resolver.resolve_remapped_default_face(remapping);
+    let remapped_row =
+        crate::display_row::face_state::DisplayRowFace::from_resolved(FaceId::new(3), &remapped);
+    assert!(remapped_row.is_italic());
+    assert_eq!(remapped_row.font_slant, FontSlant::Italic);
+    let mut remapped_protocol = remapped_row.render_face();
+    let realized_remapped = realize_face_font(&mut remapped_protocol, &mut svc)
+        .expect("realize_face_font must open italic Hack for remapped face");
+    assert_eq!(
+        realized_remapped.identity.file_path.as_deref(),
+        Some(hack_italic.as_str()),
+        "remapped italic face must open Hack-Italic, not Hack-Regular"
+    );
+
+    // (c) Italic `default` face via `FaceResolver::new_with_font_sizing`.
+    let mut italic_default_table = neovm_core::face::FaceTable::new();
+    let mut italic_default = neovm_core::face::Face::new("default");
+    italic_default.family = Some(neovm_core::emacs_core::Value::string("Hack"));
+    italic_default.slant = Some(FontSlant::Italic);
+    italic_default_table.define("default", italic_default);
+    let italic_default_resolver = crate::neovm_bridge::FaceResolver::new(
+        &italic_default_table,
+        0x00ff_ffff,
+        0x0000_0000,
+        14.0,
+        Some("x".to_string()),
+    );
+    let default_row = crate::display_row::face_state::DisplayRowFace::from_resolved(
+        FaceId::new(0),
+        italic_default_resolver.default_face(),
+    );
+    assert!(default_row.is_italic());
+    assert_eq!(default_row.font_slant, FontSlant::Italic);
+    assert!(default_row.font_selection().italic);
+    assert_eq!(default_row.font_selection().slant, FontSlant::Italic);
+    let mut default_protocol = default_row.render_face();
+    let realized_default = realize_face_font(&mut default_protocol, &mut svc)
+        .expect("realize_face_font must open italic Hack for italic default face");
+    assert_eq!(
+        realized_default.identity.file_path.as_deref(),
+        Some(hack_italic.as_str()),
+        "italic default face must open Hack-Italic, not Hack-Regular"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn face_resolver_inherits_default_foundry_through_display_row_and_realize_face_font() {
+    use neomacs_display_protocol::FaceId;
+
+    let hack = test_font_path(neomacs_test_fonts::hack_regular_3_003().to_path_buf());
+    let dejavu = test_font_path(
+        neomacs_test_fonts::dejavu_2_37()
+            .mono_regular()
+            .to_path_buf(),
+    );
+
+    struct TwoFontFoundryBackend {
+        hack: String,
+        dejavu: String,
+    }
+
+    impl crate::font_backend::FontBackend for TwoFontFoundryBackend {
+        fn kind(&self) -> FontBackendKind {
+            FontBackendKind::Fontconfig
+        }
+
+        fn list_families(&self) -> Vec<crate::font_backend::FontFamilyName> {
+            vec![
+                crate::font_backend::FontFamilyName::new("DejaVu Sans Mono").unwrap(),
+                crate::font_backend::FontFamilyName::new("Hack").unwrap(),
+            ]
+        }
+
+        fn resolve_family(&self, family: &str) -> String {
+            family.to_owned()
+        }
+
+        fn family_prefers_monospace(&self, _family: &str) -> bool {
+            true
+        }
+
+        fn list_candidates(
+            &self,
+            query: &crate::font_backend::FontCandidateQuery,
+        ) -> Vec<crate::font_backend::FontCandidate> {
+            let make =
+                |family: &str, foundry: &str, path: &str| crate::font_backend::FontCandidate {
+                    matched: platform_file_candidate(
+                        ResolvedFontIdentity::from_file(path, 0, None),
+                        crate::font_backend::PlatformFontMetadata {
+                            foundry: Some(foundry.to_owned()),
+                            family: family.to_owned(),
+                            weight: Some(400),
+                            slant: FontSlant::Normal,
+                            width: Some(FontWidth::Normal),
+                            spacing: Some(100),
+                            design_metrics: None,
+                            size: crate::font_backend::PlatformFontSize::Scalable,
+                        },
+                    ),
+                };
+            let dejavu_candidate = make("DejaVu Sans Mono", "PfEd", &self.dejavu);
+            let hack_candidate = make("Hack", "SRC", &self.hack);
+            match query.scope.queried_family() {
+                Some(family) if family.eq_ignore_ascii_case("Hack") => vec![hack_candidate],
+                Some(family) if family.eq_ignore_ascii_case("DejaVu Sans Mono") => {
+                    vec![dejavu_candidate]
+                }
+                Some(_) => Vec::new(),
+                // DejaVu Sans Mono (PfEd) comes BEFORE Hack (SRC) so only
+                // inheriting `:foundry "SRC"` from `default` picks Hack.
+                None => vec![dejavu_candidate, hack_candidate],
+            }
+        }
+
+        fn advance_catalog_generation(&mut self) {}
+
+        fn poll_catalog_change(&mut self) -> crate::font::catalog::FontCatalogChange {
+            crate::font::catalog::FontCatalogChange::Unchanged
+        }
+    }
+
+    let _eval = neovm_core::emacs_core::eval_hook_installers::new_context();
+    let mut svc = make_svc();
+    svc.font_resolver
+        .replace_backend(Box::new(TwoFontFoundryBackend {
+            hack: hack.clone(),
+            dejavu: dejavu.clone(),
+        }));
+    svc.font_system.db_mut().load_font_file(&hack).unwrap();
+    svc.font_system.db_mut().load_font_file(&dejavu).unwrap();
+
+    let mut table = neovm_core::face::FaceTable::new();
+    let mut default_face = neovm_core::face::Face::new("default");
+    default_face.family = Some(neovm_core::emacs_core::Value::string("Hack"));
+    default_face.foundry = Some(neovm_core::emacs_core::Value::string("SRC"));
+    table.define("default", default_face);
+
+    let mut missing_face = neovm_core::face::Face::new("neo-672-missing-face");
+    missing_face.family = Some(neovm_core::emacs_core::Value::string("NoSuchFamilyFor672"));
+    table.define("neo-672-missing-face", missing_face);
+
+    let resolver = crate::neovm_bridge::FaceResolver::new(
+        &table,
+        0x00ff_ffff,
+        0x0000_0000,
+        14.0,
+        Some("x".to_string()),
+    );
+    assert_eq!(
+        resolver.default_face().font_foundry.as_deref(),
+        Some("SRC"),
+        "FaceResolver::new_with_font_sizing must preserve default face :foundry"
+    );
+
+    // Path 1: buffer text-property resolution (`apply_specified_face_over`).
+    let resolved_overlay = resolver
+        .resolve_face_value_over(
+            resolver.default_face(),
+            &neovm_core::emacs_core::Value::symbol("neo-672-missing-face"),
+        )
+        .expect("neo-672-missing-face must resolve over default");
+    assert_eq!(resolved_overlay.font_foundry.as_deref(), Some("SRC"));
+
+    let row_face = crate::display_row::face_state::DisplayRowFace::from_resolved(
+        FaceId::new(1),
+        &resolved_overlay,
+    );
+    assert_eq!(row_face.font_foundry.as_deref(), Some("SRC"));
+    assert_eq!(row_face.font_selection().foundry, Some("SRC"));
+
+    let mut protocol_face = row_face.render_face();
+    assert_eq!(protocol_face.font_foundry.as_deref(), Some("SRC"));
+    let realized = realize_face_font(&mut protocol_face, &mut svc)
+        .expect("realize_face_font must open Hack via inherited SRC foundry");
+    assert_eq!(
+        realized.family, "Hack",
+        "on-screen layout must open Hack, not DejaVu Sans Mono"
+    );
+    assert_eq!(realized.identity.file_path.as_deref(), Some(hack.as_str()));
+
+    // Path 2: explicit `:foundry "SRC"` in an anonymous plist over a foundry-less default.
+    let mut plain_table = neovm_core::face::FaceTable::new();
+    let mut plain_default = neovm_core::face::Face::new("default");
+    plain_default.family = Some(neovm_core::emacs_core::Value::string("DejaVu Sans Mono"));
+    plain_table.define("default", plain_default);
+    let plain_resolver = crate::neovm_bridge::FaceResolver::new(
+        &plain_table,
+        0x00ff_ffff,
+        0x0000_0000,
+        14.0,
+        Some("x".to_string()),
+    );
+    let explicit_foundry_plist = neovm_core::emacs_core::Value::list(vec![
+        neovm_core::emacs_core::Value::keyword(":family"),
+        neovm_core::emacs_core::Value::string("NoSuchFamilyFor672"),
+        neovm_core::emacs_core::Value::keyword(":foundry"),
+        neovm_core::emacs_core::Value::string("SRC"),
+    ]);
+    let resolved_explicit = plain_resolver
+        .resolve_face_value_over(plain_resolver.default_face(), &explicit_foundry_plist)
+        .expect("explicit :foundry plist must resolve");
+    assert_eq!(
+        resolved_explicit.font_foundry.as_deref(),
+        Some("SRC"),
+        "apply_specified_face_over must copy explicit :foundry"
+    );
+
+    // Path 3: `vertical_metrics_for_realized_face_char` ASCII fast path must include
+    // `.with_face_style(...)` so a cached `foundry: None` entry (DejaVu Sans Mono)
+    // does not shadow `foundry: Some("SRC")` (Hack).
+    let no_foundry_sel = RealizedFaceFontSelection::new("NoSuchFamilyFor672", 400, false, 14.0);
+    let no_foundry_metrics = svc
+        .vertical_metrics_for_realized_face_char('M', no_foundry_sel)
+        .expect("unconstrained fallback vertical metrics");
+    let hack_metrics = svc
+        .vertical_metrics_for_realized_face_char(
+            'M',
+            RealizedFaceFontSelection::new("Hack", 400, false, 14.0).with_foundry(Some("SRC")),
+        )
+        .expect("Hack vertical metrics");
+    let src_missing_metrics = svc
+        .vertical_metrics_for_realized_face_char('M', row_face.font_selection())
+        .expect("inherited-foundry fallback vertical metrics");
+    assert_eq!(
+        (
+            src_missing_metrics.ascent,
+            src_missing_metrics.descent,
+            src_missing_metrics.line_height,
+        ),
+        (
+            hack_metrics.ascent,
+            hack_metrics.descent,
+            hack_metrics.line_height,
+        ),
+        "vertical_metrics_for_realized_face_char must return Hack metrics, not cached foundry:None DejaVu metrics ({no_foundry_metrics:?})"
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn make_two_foundry_distinct_metrics_svc() -> FontMetricsService {
+    let ubuntu = test_font_path(
+        neomacs_test_fonts::ubuntu_0_83()
+            .mono_regular()
+            .to_path_buf(),
+    );
+    let dejavu = test_font_path(
+        neomacs_test_fonts::dejavu_2_37()
+            .mono_regular()
+            .to_path_buf(),
+    );
+
+    struct TwoFoundryDistinctMetricsBackend {
+        ubuntu: String,
+        dejavu: String,
+    }
+
+    impl crate::font_backend::FontBackend for TwoFoundryDistinctMetricsBackend {
+        fn kind(&self) -> FontBackendKind {
+            FontBackendKind::Fontconfig
+        }
+
+        fn list_families(&self) -> Vec<crate::font_backend::FontFamilyName> {
+            vec![
+                crate::font_backend::FontFamilyName::new("Ubuntu Mono").unwrap(),
+                crate::font_backend::FontFamilyName::new("DejaVu Sans Mono").unwrap(),
+            ]
+        }
+
+        fn resolve_family(&self, family: &str) -> String {
+            family.to_owned()
+        }
+
+        fn family_prefers_monospace(&self, _family: &str) -> bool {
+            true
+        }
+
+        fn list_candidates(
+            &self,
+            query: &crate::font_backend::FontCandidateQuery,
+        ) -> Vec<crate::font_backend::FontCandidate> {
+            let make =
+                |family: &str, foundry: &str, path: &str| crate::font_backend::FontCandidate {
+                    matched: platform_file_candidate(
+                        ResolvedFontIdentity::from_file(path, 0, None),
+                        crate::font_backend::PlatformFontMetadata {
+                            foundry: Some(foundry.to_owned()),
+                            family: family.to_owned(),
+                            weight: Some(400),
+                            slant: FontSlant::Normal,
+                            width: Some(FontWidth::Normal),
+                            spacing: Some(100),
+                            design_metrics: None,
+                            size: crate::font_backend::PlatformFontSize::Scalable,
+                        },
+                    ),
+                };
+            let ubuntu_candidate = make("Ubuntu Mono", "DAMA", &self.ubuntu);
+            let dejavu_candidate = make("DejaVu Sans Mono", "PfEd", &self.dejavu);
+            match query.scope.queried_family() {
+                Some(family) if family.eq_ignore_ascii_case("Ubuntu Mono") => {
+                    vec![ubuntu_candidate]
+                }
+                Some(family) if family.eq_ignore_ascii_case("DejaVu Sans Mono") => {
+                    vec![dejavu_candidate]
+                }
+                Some(_) => Vec::new(),
+                // Ubuntu Mono (DAMA, narrower/shorter) comes BEFORE DejaVu Sans Mono
+                // (PfEd, wider/taller), so only preserving `:foundry "PfEd"` selects DejaVu.
+                None => vec![ubuntu_candidate, dejavu_candidate],
+            }
+        }
+
+        fn advance_catalog_generation(&mut self) {}
+
+        fn poll_catalog_change(&mut self) -> crate::font::catalog::FontCatalogChange {
+            crate::font::catalog::FontCatalogChange::Unchanged
+        }
+    }
+
+    let mut svc = make_svc();
+    svc.font_resolver
+        .replace_backend(Box::new(TwoFoundryDistinctMetricsBackend {
+            ubuntu: ubuntu.clone(),
+            dejavu: dejavu.clone(),
+        }));
+    svc.font_system.db_mut().load_font_file(&ubuntu).unwrap();
+    svc.font_system.db_mut().load_font_file(&dejavu).unwrap();
+    svc
+}
+
+#[cfg(target_os = "linux")]
+fn two_foundry_distinct_metrics_pair() -> (FontMetrics, FontMetrics) {
+    let mut probe_svc = make_two_foundry_distinct_metrics_svc();
+    let ubuntu_metrics = probe_svc.font_metrics_for_selection(
+        RealizedFaceFontSelection::new("Ubuntu Mono", 400, false, 16.0).with_foundry(Some("DAMA")),
+    );
+    let dejavu_metrics = probe_svc.font_metrics_for_selection(
+        RealizedFaceFontSelection::new("DejaVu Sans Mono", 400, false, 16.0)
+            .with_foundry(Some("PfEd")),
+    );
+    assert_ne!(
+        ubuntu_metrics.char_width, dejavu_metrics.char_width,
+        "fixture requires distinct char_width between Ubuntu Mono and DejaVu Sans Mono"
+    );
+    assert_ne!(
+        ubuntu_metrics.line_height, dejavu_metrics.line_height,
+        "fixture requires distinct line_height between Ubuntu Mono and DejaVu Sans Mono"
+    );
+    (ubuntu_metrics, dejavu_metrics)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn engine_default_cell_geometry_preserves_face_foundry() {
+    use neovm_core::emacs_core::Value;
+    use neovm_core::window::DisplayFrameManagerExt;
+
+    let (ubuntu_metrics, dejavu_metrics) = two_foundry_distinct_metrics_pair();
+    let mut eval = neovm_core::emacs_core::eval_hook_installers::new_context();
+    let buf_id = eval.buffer_manager().current_buffer().unwrap().id();
+    eval.buffer_manager_mut()
+        .get_mut(buf_id)
+        .unwrap()
+        .insert("hello\n");
+    let frame = eval
+        .frame_manager_mut()
+        .create_frame("task81-default-cell", 640, 240, buf_id);
+    {
+        let f = eval.frame_manager_mut().get_mut(frame).unwrap();
+        f.window_system = Some(Value::symbol("neomacs"));
+        f.font_pixel_size = 16.0;
+    }
+    eval.eval_str(
+        r#"(progn
+             (internal-set-lisp-face-attribute 'default :family "NoSuchFamilyFor81" (selected-frame))
+             (internal-set-lisp-face-attribute 'default :foundry "PfEd" (selected-frame)))"#,
+    )
+    .expect("configure default face");
+    let mut engine = crate::LayoutEngine::new_without_font_metrics();
+    engine.font_metrics = Some(make_two_foundry_distinct_metrics_svc());
+    engine.layout_frame_rust(&mut eval, frame);
+    let f = eval.frame_manager().get(frame).unwrap();
+    assert_eq!(
+        (f.char_width, f.char_height),
+        (dejavu_metrics.char_width, dejavu_metrics.line_height),
+        "engine.rs default frame cell geometry must honor default :foundry \"PfEd\" (DejaVu), not drop foundry to Ubuntu Mono ({ubuntu_metrics:?})"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn line_number_gutter_width_preserves_face_foundry() {
+    use neovm_core::emacs_core::Value;
+    use neovm_core::window::DisplayFrameManagerExt;
+
+    let (ubuntu_metrics, dejavu_metrics) = two_foundry_distinct_metrics_pair();
+    let mut eval = neovm_core::emacs_core::eval_hook_installers::new_context();
+    let buf_id = eval.buffer_manager().current_buffer().unwrap().id();
+    eval.buffer_manager_mut()
+        .get_mut(buf_id)
+        .unwrap()
+        .insert("line1\nline2\n");
+    eval.buffer_manager_mut()
+        .get_mut(buf_id)
+        .unwrap()
+        .goto_emacs_byte_pos(neovm_core::buffer::EmacsBytePos::new(0));
+    let frame = eval
+        .frame_manager_mut()
+        .create_frame("task81-lnum", 640, 240, buf_id);
+    let selected_window = eval.frame_manager().get(frame).unwrap().selected_window;
+    {
+        let f = eval.frame_manager_mut().get_mut(frame).unwrap();
+        f.window_system = Some(Value::symbol("neomacs"));
+        f.font_pixel_size = 16.0;
+    }
+    eval.eval_str(
+        r#"(progn
+             (set (make-local-variable 'display-line-numbers) t)
+             (internal-set-lisp-face-attribute 'default :family "Ubuntu Mono" (selected-frame))
+             (internal-set-lisp-face-attribute 'default :foundry "DAMA" (selected-frame))
+             (internal-make-lisp-face 'line-number (selected-frame))
+             (internal-set-lisp-face-attribute 'line-number :family "NoSuchFamilyFor81" (selected-frame))
+             (internal-set-lisp-face-attribute 'line-number :foundry "PfEd" (selected-frame))
+             (internal-make-lisp-face 'line-number-current-line (selected-frame))
+             (internal-set-lisp-face-attribute 'line-number-current-line :family "NoSuchFamilyFor81" (selected-frame))
+             (internal-set-lisp-face-attribute 'line-number-current-line :foundry "PfEd" (selected-frame)))"#,
+    )
+    .expect("configure line-number faces");
+    let mut engine = crate::LayoutEngine::new_without_font_metrics();
+    engine.font_metrics = Some(make_two_foundry_distinct_metrics_svc());
+    engine.layout_frame_rust(&mut eval, frame);
+    let state = engine.last_frame_display_state.as_ref().unwrap();
+    let wm = state
+        .window_matrices
+        .iter()
+        .find(|wm| wm.window_id.get() == selected_window.0 as i64)
+        .expect("window matrix");
+    let row0 = wm
+        .matrix
+        .rows
+        .iter()
+        .find(|row| row.enabled && row.role == neomacs_display_protocol::GlyphRowRole::Text)
+        .expect("first text row");
+    // Sum pixel widths of all prefix glyphs before the first buffer-text glyph.
+    let text_area = &row0.glyphs[neomacs_display_protocol::GlyphArea::Text as usize];
+    let first_buffer_idx = text_area
+        .iter()
+        .position(|g| {
+            matches!(
+                g.provenance,
+                neomacs_display_protocol::GlyphProvenance::Buffer { .. }
+            )
+        })
+        .expect("buffer text glyph after line-number prefix");
+    let gutter_px: f32 = text_area[..first_buffer_idx]
+        .iter()
+        .map(|g| g.pixel_width)
+        .sum();
+    // Minimum gutter for 2 lines is 4 cells ("  1 "). With Ubuntu Mono (8px) it is 32px;
+    // with DejaVu Sans Mono (10px) via :foundry "PfEd" it is 40px.
+    let expected_min_gutter = 4.0 * dejavu_metrics.char_width;
+    let ubuntu_gutter = 4.0 * ubuntu_metrics.char_width;
+    assert!(
+        gutter_px >= expected_min_gutter,
+        "line-number gutter must use DejaVu cell width (>= {expected_min_gutter}), got gutter_px={gutter_px} (Ubuntu gutter would be {ubuntu_gutter})"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn row_break_newline_font_metrics_preserves_face_foundry() {
+    use neovm_core::emacs_core::Value;
+    use neovm_core::window::DisplayFrameManagerExt;
+
+    let (ubuntu_metrics, dejavu_metrics) = two_foundry_distinct_metrics_pair();
+    let mut eval = neovm_core::emacs_core::eval_hook_installers::new_context();
+    let buf_id = eval.buffer_manager().current_buffer().unwrap().id();
+    eval.buffer_manager_mut()
+        .get_mut(buf_id)
+        .unwrap()
+        .insert("a\nb\n");
+    eval.buffer_manager_mut()
+        .get_mut(buf_id)
+        .unwrap()
+        .goto_emacs_byte_pos(neovm_core::buffer::EmacsBytePos::new(0));
+    let frame = eval
+        .frame_manager_mut()
+        .create_frame("task81-rowbreak", 640, 240, buf_id);
+    let selected_window = eval.frame_manager().get(frame).unwrap().selected_window;
+    {
+        let f = eval.frame_manager_mut().get_mut(frame).unwrap();
+        f.window_system = Some(Value::symbol("neomacs"));
+        f.font_pixel_size = 16.0;
+    }
+    eval.eval_str(
+        r#"(progn
+             (internal-set-lisp-face-attribute 'default :family "Ubuntu Mono" (selected-frame))
+             (internal-set-lisp-face-attribute 'default :foundry "DAMA" (selected-frame))
+             (put-text-property 1 2 'display "\n")
+             (put-text-property 1 2 'face '(:family "NoSuchFamilyFor81" :foundry "PfEd")))"#,
+    )
+    .expect("configure intercepted display-property newline face");
+    let mut engine = crate::LayoutEngine::new_without_font_metrics();
+    engine.font_metrics = Some(make_two_foundry_distinct_metrics_svc());
+    engine.layout_frame_rust(&mut eval, frame);
+    let state = engine.last_frame_display_state.as_ref().unwrap();
+    let row0 = state
+        .window_matrices
+        .iter()
+        .find(|wm| wm.window_id.get() == selected_window.0 as i64)
+        .expect("window matrix")
+        .matrix
+        .rows
+        .iter()
+        .find(|row| row.enabled && row.role == neomacs_display_protocol::GlyphRowRole::Text)
+        .expect("first text row");
+    assert_eq!(
+        row0.height_px, dejavu_metrics.line_height,
+        "RowBreak newline_font_metrics must honor :foundry \"PfEd\" (DejaVu height {}), not drop foundry to Ubuntu Mono height {}",
+        dejavu_metrics.line_height, ubuntu_metrics.line_height
+    );
 }

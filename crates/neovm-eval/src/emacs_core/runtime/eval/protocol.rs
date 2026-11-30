@@ -295,6 +295,12 @@ pub struct FontResolveRequest {
     pub character: EmacsChar,
     /// Fully merged face attributes; family-less fontset rules inherit this family.
     pub face: Face,
+    /// Face id redisplay sealed for this buffer position. `None` when the
+    /// position has no sealed face, or the caller has no buffer position
+    /// (string `font-at`, named `face-font`).
+    pub realized_face_id: Option<u32>,
+    /// Arena epoch that keys `realized_face_id`. Absent together with the id.
+    pub realized_face_epoch: Option<u64>,
 }
 
 pub trait DisplayHost {
@@ -328,6 +334,19 @@ pub trait DisplayHost {
     #[cfg(target_os = "macos")]
     fn set_ns_resource(&mut self, _name: &str, _value: Option<&str>) {}
 
+    #[cfg(target_os = "macos")]
+    fn ns_hide_application(&mut self, _action: neomacs_display_protocol::NsApplicationHideAction) {}
+
+    #[cfg(target_os = "macos")]
+    fn ns_read_file_name(
+        &mut self,
+        _request: &neomacs_display_protocol::NsFilePanelRequest,
+    ) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn ns_show_panel(&mut self, _panel: neomacs_display_protocol::NsPanelKind) {}
     fn set_gui_resource_database(&mut self, _resources: &str) {}
 
     /// Return the identity of the graphical connection hosted by this process.
@@ -648,6 +667,9 @@ pub trait DisplayHost {
     ) -> Result<Option<FontOtfCapability>, String> {
         Ok(None)
     }
+    /// Clear host-side font resolution and opened-font metric caches for GNU
+    /// `(clear-font-cache)` (`src/font.c:4576`).
+    fn clear_font_cache(&mut self) {}
     /// GNU-compatible synchronous image query used by explicit Lisp
     /// primitives such as `image-size`. This may wait for metadata and must
     /// never be called from redisplay.
@@ -660,8 +682,8 @@ pub trait DisplayHost {
         &self,
         _request: image_catalog::ImageResolveRequest,
         _limit: ImageSizeLimit,
-    ) -> Result<Option<image_catalog::ReadyImage>, String> {
-        Ok(None)
+    ) -> image_catalog::ImageSyncResolution {
+        image_catalog::ImageSyncResolution::Unsupported
     }
     /// Nonblocking image catalog used by redisplay. Synchronous Lisp image
     /// queries use `resolve_image_sync`; redisplay must use this catalog instead.
@@ -855,6 +877,11 @@ pub trait DisplayHost {
     /// builtin: ask the display to simulate a GPU device loss so the whole
     /// recovery path can be exercised against a healthy device.
     fn debug_lose_device(&self) {}
+    /// Capture the render thread's live last-presented display/cursor debug
+    /// state as serialized JSON without forcing a fresh redisplay.
+    fn capture_display_debug_state(&self) -> Result<String, String> {
+        Err("live GUI display debug capture is unavailable on this display host".to_owned())
+    }
 }
 
 /// Typed request crossing from frame-local face state into native font

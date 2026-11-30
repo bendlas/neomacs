@@ -53,12 +53,19 @@ pub(super) static RETAINED_STATIC_BUILDS: AtomicU64 = AtomicU64::new(0);
 /// Certified off-screen body rasterizations and viewport crops of those rasters.
 pub(super) static SCROLL_RASTER_BUILDS: AtomicU64 = AtomicU64::new(0);
 pub(super) static SCROLL_RASTER_BLITS: AtomicU64 = AtomicU64::new(0);
+/// Safe undercoverage caused by absent windows in an auxiliary snapshot whose
+/// logical base no longer matches the current native frame.
+pub(super) static AUXILIARY_COVERAGE_CONSERVATIVE_REVOCATIONS: AtomicU64 = AtomicU64::new(0);
 /// Resize content crossfade quads drawn: the previous presentation's
 /// picture fading out beneath a freshly installed child-frame payload.
 pub(super) static CHILD_FRAME_CROSSFADE_QUADS: AtomicU64 = AtomicU64::new(0);
 /// Frames served by the retained-static composite fast path (blit + cursor,
 /// no glyph pipeline).
 pub(super) static COMPOSITE_ONLY_FRAMES: AtomicU64 = AtomicU64::new(0);
+/// `wgpu::Queue::submit` calls executed by the retained-static composite phase
+/// (blit + cursor + filled-box cell redraws). One per `CompositeOnly` frame
+/// when coalesced (#607 Stage 2B).
+pub(super) static RETAINED_COMPOSITE_QUEUE_SUBMITS: AtomicU64 = AtomicU64::new(0);
 /// Full-frame textures the GPU budget refused. Each one costs that frame its
 /// offscreen composition (so its transitions and pane motion) or its post
 /// shader, and the frame is still drawn. Structurally zero unless the render
@@ -130,6 +137,10 @@ fn tick_us(now: EventTime) -> u64 {
 
 pub(super) fn count(counter: &AtomicU64) {
     counter.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(super) fn add(counter: &AtomicU64, delta: u64) {
+    counter.fetch_add(delta, Ordering::Relaxed);
 }
 
 /// Per-native-window demand attribution (frame scheduling plan,
@@ -238,7 +249,9 @@ pub struct FrameSchedSnapshot {
     pub retained_static_builds: u64,
     pub scroll_raster_builds: u64,
     pub scroll_raster_blits: u64,
+    pub auxiliary_coverage_conservative_revocations: u64,
     pub composite_only_frames: u64,
+    pub retained_composite_queue_submits: u64,
     /// Latest commit-to-submission latency; historical diagnostic field name.
     pub last_commit_to_present_us: u64,
     /// Maximum commit-to-submission latency; historical diagnostic field name.
@@ -309,7 +322,10 @@ pub fn snapshot() -> FrameSchedSnapshot {
         retained_static_builds: RETAINED_STATIC_BUILDS.load(Ordering::Relaxed),
         scroll_raster_builds: SCROLL_RASTER_BUILDS.load(Ordering::Relaxed),
         scroll_raster_blits: SCROLL_RASTER_BLITS.load(Ordering::Relaxed),
+        auxiliary_coverage_conservative_revocations: AUXILIARY_COVERAGE_CONSERVATIVE_REVOCATIONS
+            .load(Ordering::Relaxed),
         composite_only_frames: COMPOSITE_ONLY_FRAMES.load(Ordering::Relaxed),
+        retained_composite_queue_submits: RETAINED_COMPOSITE_QUEUE_SUBMITS.load(Ordering::Relaxed),
         last_commit_to_present_us: LAST_COMMIT_TO_SUBMISSION_US.load(Ordering::Relaxed),
         max_commit_to_present_us: MAX_COMMIT_TO_SUBMISSION_US.load(Ordering::Relaxed),
         frame_time_buckets: std::array::from_fn(|i| FRAME_TIME_BUCKETS[i].load(Ordering::Relaxed)),
@@ -364,8 +380,11 @@ pub(super) fn maybe_log_snapshot(now: EventTime) {
         retained_static_builds = snap.retained_static_builds,
         scroll_raster_builds = snap.scroll_raster_builds,
         scroll_raster_blits = snap.scroll_raster_blits,
+        auxiliary_coverage_conservative_revocations =
+            snap.auxiliary_coverage_conservative_revocations,
         full_frame_texture_refusals = FULL_FRAME_TEXTURE_REFUSALS.load(Ordering::Relaxed),
         composite_only_frames = snap.composite_only_frames,
+        retained_composite_queue_submits = snap.retained_composite_queue_submits,
         last_commit_to_present_us = snap.last_commit_to_present_us,
         max_commit_to_present_us = snap.max_commit_to_present_us,
         demand_reasons = demand_reasons,

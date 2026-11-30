@@ -45,7 +45,7 @@ pub(in crate::tagged::gc::mutator_registration) fn check_home(
     home.check_binding(
         run.owner.entry.key,
         local.root_slot_generation,
-        local.root_scratch.len(),
+        local.root_scratch_len(),
     )
 }
 
@@ -87,15 +87,16 @@ impl super::intern::InitialObarrayMut<'_, '_, '_> {
             .local
             .as_mut()
             .ok_or(RegistrationError::StaleRegistration)?;
-        let value = local
-            .root_scratch
-            .get(usize::from(name_index))
-            .ok_or(RegistrationError::StaleRegistration)?
-            .value();
-        let dst = local
-            .root_scratch
-            .get_mut(usize::from(dst_index))
+        let word = local
+            .root_slot_word(usize::from(name_index))
             .ok_or(RegistrationError::StaleRegistration)?;
+        // SAFETY: `self.run` is an active thread-checked run on the owning
+        // mutator; this root slot stays live in its resident root bank.
+        let value = unsafe { word.value() };
+        let dst_slot = usize::from(dst_index);
+        if dst_slot >= local.root_scratch_len() {
+            return Err(RegistrationError::StaleRegistration.into());
+        }
         let authority = SymbolWriteToken {
             _word: &registry.symbols.word,
             _thread: PhantomData,
@@ -105,7 +106,6 @@ impl super::intern::InitialObarrayMut<'_, '_, '_> {
             &registry.symbols,
             registry.heap,
             value,
-            dst,
             &mut charged,
             &authority,
         );
@@ -115,11 +115,78 @@ impl super::intern::InitialObarrayMut<'_, '_, '_> {
             .hot
             .bytes_since_gc
             .saturating_add(usize::from(charged));
-        result
+        let answer = result?;
+        // SAFETY: `answer` is a bare symbol produced by `publish_initial` for
+        // this active era; `dst_slot` was validated resident above.
+        unsafe { local.set_root_slot(dst_slot, answer) }
+            .ok_or(RegistrationError::StaleRegistration)?;
+        Ok(())
     }
 }
 
 impl<'era> RunAccess<'_, 'era> {
+    /// Narrow production plain-symbol read on an already-admitted
+    /// [`SymbolHandle`] (E4-P2 Option A). Returns [`Value::UNBOUND`] when the
+    /// canonical cell is void; never panics and never fabricates a value on
+    /// authority failure.
+    pub fn plain_symbol_read(&mut self, symbol: &SymbolHandle) -> Result<Value, RegistrationError> {
+        let lease = self.symbol_ref(symbol)?;
+        let registry = lease.run.owner.registry;
+        let authority = lease.read_token();
+        // SAFETY: `lease` validated identity and holds the counted reader word
+        // (`SymbolReadToken`); World/backing is retained for `'era`.
+        unsafe {
+            registry
+                .symbols
+                .backing
+                .read_plain(lease.key.symbol, &authority)
+        }
+        .ok_or(RegistrationError::Publication)
+    }
+
+    /// Narrow production plain-symbol `boundp` on an already-admitted
+    /// [`SymbolHandle`] (E4-P2 Option A).
+    pub fn plain_symbol_bound(&mut self, symbol: &SymbolHandle) -> Result<bool, RegistrationError> {
+        self.plain_symbol_read(symbol)
+            .map(|value| !value.is_unbound())
+    }
+
+    /// Narrow production plain-symbol write on an already-admitted
+    /// [`SymbolHandle`] (E4-P2 Option A). Keeps `RunAccess::symbol_mut`,
+    /// `sym_set_into`, and `sym_makunbound_into` off the production public API
+    /// so external callers cannot obtain raw `SymbolMut` handles.
+    pub fn plain_symbol_write(
+        &mut self,
+        symbol: &SymbolHandle,
+        value: Value,
+    ) -> Result<(), RegistrationError> {
+        let lease = self.symbol_mut(symbol)?;
+        let registry = lease.run.owner.registry;
+        let local = lease
+            .run
+            .owner
+            .local
+            .as_mut()
+            .ok_or(RegistrationError::StaleRegistration)?;
+        let authority = SymbolWriteToken {
+            _word: &registry.symbols.word,
+            _thread: PhantomData,
+        };
+        // SAFETY: `lease` validated identity and holds WRITER (`SymbolWriteToken`);
+        // the active era excludes every marker and legacy World view.
+        let (result, grown) = unsafe {
+            registry
+                .symbols
+                .backing
+                .write_plain(lease.key.symbol, value, &authority)
+        };
+        local.hot.bytes_since_gc = local.hot.bytes_since_gc.saturating_add(grown);
+        if result == Err(RegistrationError::Poisoned) {
+            registry.symbols.poison();
+        }
+        result
+    }
+
     /// A void error leaves dst unchanged. The loaded value becomes a root
     /// before the counted-reader lease is released, including heap pointers.
     #[cfg_attr(feature = "test-support", visibility::make(pub))]
@@ -155,21 +222,21 @@ impl SymbolRef<'_, '_, '_> {
 
     fn copy_into(&mut self, index: usize, boundp: bool) -> Result<(), GlobalError> {
         let registry = self.run.owner.registry;
-        // Obtain the destination before loading: no fallible work or poll is
+        // Validate destination slot before loading: no fallible work or poll is
         // permitted between the load and root installation.
-        let dst = self
+        let local = self
             .run
             .owner
             .local
             .as_mut()
-            .and_then(|local| local.root_scratch.get_mut(index))
+            .filter(|local| index < local.root_scratch_len())
             .ok_or(RegistrationError::StaleRegistration)?;
         let authority = SymbolReadToken {
             _word: &registry.symbols.word,
             _thread: PhantomData,
         };
         // SAFETY: this lease validates identity and holds the real reader word;
-        // World/backing is retained, and dst belongs to this resident owner.
+        // World/backing is retained, and index belongs to this resident owner.
         let value = unsafe {
             registry
                 .symbols
@@ -184,7 +251,10 @@ impl SymbolRef<'_, '_, '_> {
         } else {
             value
         };
-        *dst = MarkWord::of(answer);
+        // SAFETY: `answer` came from this active era's retained backing under
+        // `SymbolRef` and is installed into this owner's validated root slot.
+        unsafe { local.set_root_slot(index, answer) }
+            .ok_or(RegistrationError::StaleRegistration)?;
         Ok(())
     }
 }
@@ -203,13 +273,15 @@ impl<'era> RunAccess<'_, 'era> {
     ) -> Result<(), GlobalError> {
         check_home(self, src)?;
         check_home(self, dst)?;
-        let value = self
+        let word = self
             .owner
             .local
             .as_ref()
-            .and_then(|local| local.root_scratch.get(src.index))
-            .ok_or(RegistrationError::StaleRegistration)?
-            .value();
+            .and_then(|local| local.root_slot_word(src.index))
+            .ok_or(RegistrationError::StaleRegistration)?;
+        // SAFETY: `check_home` verified this slot belongs to the active
+        // owning mutator thread's live root bank.
+        let value = unsafe { word.value() };
         if value.is_unbound() {
             // UNBOUND is internal storage state, never a Lisp set operand.
             return Err(RegistrationError::Publication.into());
@@ -239,25 +311,30 @@ impl SymbolMut<'_, '_, '_> {
         shape: super::functions::CallShape,
     ) -> Result<(), FunctionError> {
         let registry = self.run.owner.registry;
-        let dst = self
+        let dst_slot = usize::from(index);
+        let local = self
             .run
             .owner
             .local
             .as_mut()
-            .and_then(|local| local.root_scratch.get_mut(usize::from(index)))
+            .filter(|local| dst_slot < local.root_scratch_len())
             .ok_or(RegistrationError::StaleRegistration)?;
         let authority = SymbolWriteToken {
             _word: &registry.symbols.word,
             _thread: PhantomData,
         };
-        functions::write::publish(
+        let answer = functions::write::publish(
             &registry.symbols,
             self.key.symbol,
             update,
-            dst,
             &authority,
             shape,
-        )
+        )?;
+        // SAFETY: `answer` belongs to this active era's heap/symbol table and
+        // `dst_slot` was validated resident above.
+        unsafe { local.set_root_slot(dst_slot, answer) }
+            .ok_or(RegistrationError::StaleRegistration)?;
+        Ok(())
     }
 
     fn store_into(&mut self, index: usize, value: Value, answer: Value) -> Result<(), GlobalError> {
@@ -267,10 +344,7 @@ impl SymbolMut<'_, '_, '_> {
             .owner
             .local
             .as_mut()
-            .ok_or(RegistrationError::StaleRegistration)?;
-        let dst = local
-            .root_scratch
-            .get_mut(index)
+            .filter(|local| index < local.root_scratch_len())
             .ok_or(RegistrationError::StaleRegistration)?;
         let authority = SymbolWriteToken {
             _word: &registry.symbols.word,
@@ -293,7 +367,10 @@ impl SymbolMut<'_, '_, '_> {
             registry.symbols.poison();
         }
         result?;
-        *dst = MarkWord::of(answer);
+        // SAFETY: `answer` came from this owner's validated root bank or symbol
+        // ID and stays live under the active era protocol.
+        unsafe { local.set_root_slot(index, answer) }
+            .ok_or(RegistrationError::StaleRegistration)?;
         Ok(())
     }
 }

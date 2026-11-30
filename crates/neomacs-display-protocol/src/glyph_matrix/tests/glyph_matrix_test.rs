@@ -175,6 +175,7 @@ fn image_margin_tokens_hash_and_compare_by_row_local_geometry() {
             source_rect: crate::ImageSourceRect::FULL,
             margins,
             opaque_background: crate::ImageOpaqueBackground::default(),
+            presentation: crate::ImageGlyphPresentation::Texture,
         };
         row.glyphs[GlyphArea::Text.index()].push(glyph);
         row
@@ -209,6 +210,7 @@ fn display_state_reports_image_dependencies_without_materializing() {
             source_rect: crate::ImageSourceRect::FULL,
             margins,
             opaque_background: crate::ImageOpaqueBackground::default(),
+            presentation: crate::ImageGlyphPresentation::Texture,
         };
         row.glyphs[GlyphArea::Text.index()].push(glyph);
     }
@@ -780,6 +782,7 @@ fn glyph_type_kind_codes_match_gnu_glyph_type() {
             width_cols: 1,
             margins: image_margins,
             opaque_background: crate::ImageOpaqueBackground::default(),
+            presentation: crate::ImageGlyphPresentation::Texture,
         }
         .gnu_kind(),
         GlyphTypeKind::Image
@@ -1414,6 +1417,7 @@ fn materialize_includes_cursors() {
         color: Color::GREEN,
         cursor_fg: Color::WHITE,
         ascent: 12.0,
+        clip_window_id: None,
     });
     let buf = state.materialize();
     assert!(buf.glyphs.is_empty());
@@ -1447,6 +1451,7 @@ fn presented_cursor_for_window_selects_typed_caret_after_decoration() {
         color: Color::RED,
         cursor_fg: Color::WHITE,
         ascent: 12.0,
+        clip_window_id: None,
     });
     state.cursors.push(CursorItem {
         window_id,
@@ -1460,6 +1465,7 @@ fn presented_cursor_for_window_selects_typed_caret_after_decoration() {
         color: Color::BLUE,
         cursor_fg: Color::BLACK,
         ascent: 13.0,
+        clip_window_id: None,
     });
 
     let cursor = state
@@ -1492,6 +1498,7 @@ fn decorative_cursor_paint_round_trips_without_losing_inverse_foreground() {
         cursor_fg: Color::WHITE,
         ascent: 12.0,
         active: false,
+        clip_window_id: None,
     });
 
     let state = FrameDisplayState::from_frame_glyph_buffer(&input);
@@ -2583,6 +2590,7 @@ fn frame_chrome_materializes_nonzero_tab_origin_once() {
         width_cols: 2,
         margins: image_margins,
         opaque_background: crate::ImageOpaqueBackground::default(),
+        presentation: crate::ImageGlyphPresentation::Texture,
     };
     image.box_vertical_edges = crate::face::BoxVerticalEdges::Left;
     tab_row.glyphs[GlyphArea::Text.index()].push(image.with_pixel_geometry(16.0, 16.0, 14.0));
@@ -2759,6 +2767,7 @@ fn materialize_mixed_grid_and_nongrid_items() {
         color: Color::WHITE,
         cursor_fg: Color::BLACK,
         ascent: 12.0,
+        clip_window_id: None,
     });
 
     let buf = state.materialize();
@@ -2772,6 +2781,70 @@ fn materialize_mixed_grid_and_nongrid_items() {
     assert!(matches!(&buf.glyphs[1], FrameGlyph::Char { .. }));
     assert!(matches!(&buf.glyphs[2], FrameGlyph::Char { .. }));
     assert_eq!(buf.window_cursors[0].style, CursorStyle::FilledBox);
+}
+
+#[test]
+fn materialize_emits_fringe_backgrounds_after_face_fills_and_before_fringe_bitmaps() {
+    use crate::frame_glyphs::FringeBitmapData;
+    use crate::glyph_matrix::FringeBitmapInfo;
+
+    let mut state = state_with_text("A");
+    let window_bg = Color::WHITE;
+    let fringe_bg = Color::from_pixel(0x00F2F2F2);
+    let mut face = Face::new(FaceId::new(1));
+    face.background = window_bg;
+    state.faces.insert(FaceId::new(1), face);
+    state.backgrounds.push(BackgroundItem {
+        bounds: Rect::new(0.0, 0.0, 80.0, 40.0),
+        color: window_bg,
+    });
+    state.face_fills.push(FaceFillItem {
+        window_id: DisplayWindowId::new(1),
+        row_role: GlyphRowRole::Text,
+        clip_rect: Some(Rect::new(0.0, 0.0, 80.0, 40.0)),
+        bounds: Rect::new(0.0, 0.0, 80.0, 40.0),
+        face_id: FaceId::new(1),
+    });
+    state.fringe_backgrounds.push(BackgroundItem {
+        bounds: Rect::new(0.0, 0.0, 8.0, 40.0),
+        color: fringe_bg,
+    });
+    state.fringe_bitmaps.insert(
+        1,
+        FringeBitmapData {
+            bits: vec![0xFF00],
+            width: 8,
+            height: 1,
+            period: 0,
+            align: 0,
+        },
+    );
+    crate::glyph_matrix::MatrixRow::make_mut(&mut state.window_matrices[0].matrix.rows[0])
+        .left_fringe_bitmap = Some(FringeBitmapInfo {
+        bitmap_index: 1,
+        face_id: FaceId::new(1),
+    });
+
+    let buf = state.materialize();
+    assert!(matches!(
+        buf.glyphs[0],
+        FrameGlyph::Background { color, .. } if color == window_bg
+    ));
+    assert!(matches!(
+        buf.glyphs[1],
+        FrameGlyph::Background { color, .. } if color == window_bg
+    ));
+    assert!(matches!(
+        buf.glyphs[2],
+        FrameGlyph::Background { bounds, color }
+            if bounds == Rect::new(0.0, 0.0, 8.0, 40.0) && color == fringe_bg
+    ));
+    let fringe_bmp_idx = buf
+        .glyphs
+        .iter()
+        .position(|g| matches!(g, FrameGlyph::FringeBitmap { .. }))
+        .expect("fringe bitmap glyph");
+    assert!(fringe_bmp_idx > 2);
 }
 
 #[test]

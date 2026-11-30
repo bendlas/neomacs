@@ -8,7 +8,7 @@ use super::{
 };
 use neovm_core::buffer::{
     Buffer, BufferTextSnapshot, CharPos0, CharRange, EmacsByteLen, EmacsBytePos, EmacsByteRange,
-    overlay::{OverlayList, OverlaySnapshot},
+    overlay::{LiveOverlayView, OverlayRead, OverlaySnapshot},
 };
 use neovm_core::emacs_core::eval::VariableView;
 use neovm_core::emacs_core::owned_roots::{OwnedRootRetainer, OwnedRoots, OwnedTextPropertyRoots};
@@ -17,6 +17,7 @@ use neovm_core::emacs_core::symbol::Obarray;
 use neovm_core::emacs_core::{SymId, Value};
 use neovm_core::tagged::SymbolMode;
 use rustc_hash::FxHashMap;
+use std::sync::OnceLock;
 
 #[cfg(test)]
 #[path = "tests/snapshot_overlay_roots_test.rs"]
@@ -25,6 +26,42 @@ mod snapshot_overlay_roots_test;
 #[cfg(test)]
 #[path = "tests/snapshot_vars_category_roots_test.rs"]
 mod snapshot_vars_category_roots_test;
+
+#[cfg(test)]
+#[path = "tests/live_overlay_view_test.rs"]
+mod live_overlay_view_test;
+
+/// `NEOMACS_LAYOUT_OVERLAY_SOURCE`: selects how layout reads overlays.
+///
+/// | Value | Behavior |
+/// | --- | --- |
+/// | `live` (default / unset) | Read the buffer's live `OverlayIndex` under a generation stamp (`LiveOverlayView`), with zero overlay copies or root leases; falls back to whole-buffer `Captured` after a second `Stale` in one attempt. |
+/// | `captured` | Explicit fallback knob: copy overlays into a captured `OverlaySnapshot` with native root lease. |
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OverlaySourceMode {
+    Captured,
+    Live,
+}
+
+fn parse_overlay_source_mode(value: Option<&std::ffi::OsStr>) -> OverlaySourceMode {
+    match value.and_then(|v| v.to_str()) {
+        Some(raw) if raw.eq_ignore_ascii_case("captured") => OverlaySourceMode::Captured,
+        _ => OverlaySourceMode::Live,
+    }
+}
+
+pub(crate) fn overlay_source_mode() -> OverlaySourceMode {
+    static MODE: OnceLock<OverlaySourceMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        parse_overlay_source_mode(std::env::var_os("NEOMACS_LAYOUT_OVERLAY_SOURCE").as_deref())
+    })
+}
+
+#[derive(Clone)]
+enum SnapshotOverlays {
+    Captured(OverlaySnapshot),
+    Live(LiveOverlayView),
+}
 
 /// Immutable view for a walk on the evaluator thread.
 ///
@@ -46,7 +83,7 @@ pub(crate) struct LayoutBufferSnapshot {
     source_context_end: CharPos0,
     /// GNU `long_line_optimizations_p` at capture (`src/xdisp.c:20646`).
     long_line_optimizations: bool,
-    overlays: OverlaySnapshot,
+    overlays: SnapshotOverlays,
     // Clones retain this native lease independently of the buffer cache.
     // Test-only pure captures may omit it; the production constructor requires it.
     _overlay_roots: Option<OwnedRoots>,
@@ -75,6 +112,9 @@ pub(crate) struct LayoutBufferSnapshot {
     /// Non-overlapping ranges compiled from Lisp's live
     /// `composition-function-table`, in ascending buffer-character order.
     automatic_composition_spans: Vec<CharRange>,
+    /// Upper charpos bound of the bounded automatic-composition capture when
+    /// `auto-composition-mode` was active (`None` when disabled or whole-buffer).
+    automatic_composition_capture_end: Option<CharPos0>,
     /// GNU `composition_gstring_width` for the automatic composition that
     /// starts at each key (character position), resolved on the evaluator
     /// thread before the walk.  Plain pixels, so a prepared row job can
@@ -86,7 +126,7 @@ pub(crate) struct LayoutBufferSnapshot {
 impl LayoutBufferSnapshot {
     #[cfg(test)]
     pub fn from_buffer(buffer: &Buffer) -> Self {
-        Self::capture_buffer(buffer, None, None, None, None)
+        Self::capture_buffer(buffer, None, None, None, None, overlay_source_mode())
     }
 
     /// Project a query's source boundary without narrowing the live buffer.
@@ -116,32 +156,54 @@ impl LayoutBufferSnapshot {
         visible: Option<(usize, usize)>,
         overlay_span: Option<(usize, usize)>,
         root_retainer: Option<&OwnedRootRetainer>,
+        overlay_source: OverlaySourceMode,
     ) -> Self {
-        // `overlay_span` is the character span the walk consumed last time
-        // (plus margin), so the view covers what this walk can consume. A
-        // caller with no previous end keeps the whole-buffer view; the walk
-        // retries with that view if it consumes past a range view.
-        let (overlays, overlay_view_span) = match overlay_span {
-            Some((first, end)) => {
-                let total = buffer.total_char_end_pos().get();
-                let end = end.min(total);
-                let view = buffer.overlay_snapshot_in_char_span(first, end);
-                // A span that reaches the buffer end has nothing beyond it:
-                // do not arm the exhaustion retry for it.
-                let span =
-                    (end < total).then_some((CharPos0::new(first.min(end)), CharPos0::new(end)));
-                (view, span)
-            }
-            None => (buffer.overlays().snapshot(), None),
+        let use_live = overlay_source == OverlaySourceMode::Live;
+        let (overlays, overlay_view_span, overlay_roots) = if use_live {
+            // Live view reads the buffer's generation-stamped Arc core directly:
+            // whole-buffer coverage, zero copies, zero view entries, zero roots.
+            (
+                SnapshotOverlays::Live(buffer.overlays().live_view()),
+                None,
+                None,
+            )
+        } else {
+            // `overlay_span` is the character span the walk consumed last time
+            // (plus margin), so the view covers what this walk can consume. A
+            // caller with no previous end keeps the whole-buffer view; the walk
+            // retries with that view if it consumes past a range view.
+            let (captured, span) = match overlay_span {
+                Some((first, end)) => {
+                    let total = buffer.total_char_end_pos().get();
+                    let end = end.min(total);
+                    if first == 0 && end >= total {
+                        // A requested span covering the entire buffer needs no
+                        // range-view rebuild and can reuse the cached
+                        // whole-buffer snapshot directly.
+                        (buffer.overlays().snapshot(), None)
+                    } else {
+                        let view = buffer.overlay_snapshot_in_char_span(first, end);
+                        // A span that reaches the buffer end has nothing beyond
+                        // it: do not arm the exhaustion retry for it.
+                        let span = (end < total)
+                            .then_some((CharPos0::new(first.min(end)), CharPos0::new(end)));
+                        (view, span)
+                    }
+                }
+                None => (buffer.overlays().snapshot(), None),
+            };
+            // Capture runs on this buffer's evaluator with no callback or GC
+            // between copying the overlays and registering their native lease.
+            // Tracing an overlay header also traces its copied plist spine.
+            let roots = root_retainer.map(|retainer| {
+                let dumped = captured.dump_overlays();
+                neovm_core::buffer::overlay::note_overlay_roots_retained(dumped.len());
+                retainer
+                    .retain(dumped)
+                    .expect("layout capture requires its live evaluator root registry")
+            });
+            (SnapshotOverlays::Captured(captured), span, roots)
         };
-        // Capture runs on this buffer's evaluator with no callback or GC
-        // between copying the overlays and registering their native lease.
-        // Tracing an overlay header also traces its copied plist spine.
-        let overlay_roots = root_retainer.map(|retainer| {
-            retainer
-                .retain(overlays.dump_overlays())
-                .expect("layout capture requires its live evaluator root registry")
-        });
         let text_snapshot = buffer.text_snapshot();
         let text_property_roots = root_retainer.map(|retainer| {
             retainer
@@ -168,6 +230,7 @@ impl LayoutBufferSnapshot {
             overlay_view_span,
             category_symbol_plists: FxHashMap::default(),
             automatic_composition_spans: Vec::new(),
+            automatic_composition_capture_end: None,
             automatic_composition_advances: FxHashMap::default(),
             string_composition_rules: None,
         }
@@ -204,6 +267,7 @@ impl LayoutBufferSnapshot {
             target,
             SymbolMode::Bare,
             None,
+            overlay_source_mode(),
         )
     }
 
@@ -211,6 +275,7 @@ impl LayoutBufferSnapshot {
     ///
     /// `overlay_span` is the character span `(first, end)` the previous walk
     /// of this window consumed, or `None` for a whole-buffer overlay view.
+    #[cfg(test)]
     pub fn from_buffer_for_window_with_symbols(
         buffer: &Buffer,
         vars: VariableView<'_>,
@@ -228,9 +293,36 @@ impl LayoutBufferSnapshot {
             target,
             symbol_mode,
             Some(root_retainer),
+            overlay_source_mode(),
         )
     }
 
+    /// Capture for a window using an explicit [`OverlaySourceMode`] (for
+    /// bounded captured fallback after repeated live-view staleness, or tests
+    /// exercising both modes without process/thread-local state).
+    pub fn from_buffer_for_window_with_symbols_and_source(
+        buffer: &Buffer,
+        vars: VariableView<'_>,
+        visible: Option<(usize, usize)>,
+        overlay_span: Option<(usize, usize)>,
+        target: crate::display_property::DisplayPropertyTarget,
+        symbol_mode: SymbolMode,
+        root_retainer: &OwnedRootRetainer,
+        overlay_source: OverlaySourceMode,
+    ) -> Self {
+        Self::capture_window_with_symbols(
+            buffer,
+            vars,
+            visible,
+            overlay_span,
+            target,
+            symbol_mode,
+            Some(root_retainer),
+            overlay_source,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn capture_window_with_symbols(
         buffer: &Buffer,
         vars: VariableView<'_>,
@@ -239,19 +331,38 @@ impl LayoutBufferSnapshot {
         target: crate::display_property::DisplayPropertyTarget,
         symbol_mode: SymbolMode,
         root_retainer: Option<&OwnedRootRetainer>,
+        overlay_source: OverlaySourceMode,
     ) -> Self {
         let obarray = vars.obarray();
-        let mut snapshot =
-            Self::capture_buffer(buffer, Some(vars), visible, overlay_span, root_retainer);
-        snapshot.display_target = target;
-        snapshot.category_symbol_plists = capture_layout_category_symbol_plists_from_overlays(
+        let mut snapshot = Self::capture_buffer(
             buffer,
-            &snapshot.overlays,
-            obarray,
-            snapshot.overlay_view_span,
+            Some(vars),
+            visible,
+            overlay_span,
+            root_retainer,
+            overlay_source,
         );
-        snapshot.automatic_composition_spans =
+        snapshot.display_target = target;
+        snapshot.category_symbol_plists = match &snapshot.overlays {
+            SnapshotOverlays::Captured(overlays) => {
+                capture_layout_category_symbol_plists_from_overlays(
+                    buffer,
+                    &**overlays,
+                    obarray,
+                    snapshot.overlay_view_span,
+                )
+            }
+            SnapshotOverlays::Live(live) => capture_layout_category_symbol_plists_from_overlays(
+                buffer,
+                live,
+                obarray,
+                snapshot.overlay_view_span,
+            ),
+        };
+        let (spans, capture_end) =
             capture_automatic_composition_spans(buffer, vars, &snapshot.vars, visible, symbol_mode);
+        snapshot.automatic_composition_spans = spans;
+        snapshot.automatic_composition_capture_end = capture_end;
         snapshot.string_composition_rules =
             capture_string_composition_rules(buffer, vars, symbol_mode);
         // Capture helpers above do not call Lisp or collect. Register the
@@ -311,9 +422,9 @@ pub(super) fn capture_automatic_composition_spans(
     vars: &[Option<Value>; <LayoutVar as strum::EnumCount>::COUNT],
     visible: Option<(usize, usize)>,
     symbol_mode: SymbolMode,
-) -> Vec<CharRange> {
+) -> (Vec<CharRange>, Option<CharPos0>) {
     if !buffer.get_multibyte() {
-        return Vec::new();
+        return (Vec::new(), None);
     }
     let Some(table) = active_composition_table(
         vars[LayoutVar::AutoCompositionMode as usize],
@@ -322,24 +433,31 @@ pub(super) fn capture_automatic_composition_spans(
         variables,
         symbol_mode,
     ) else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
     // Both paths report ABSOLUTE char positions, so nothing is added here.
     // The bounded one is memoized only in its whole-buffer form: a memo keyed
     // on the buffer alone cannot answer a question that moves with the window.
-    let spans = match visible {
-        Some((first_char, budget)) => buffer.automatic_composition_spans_visible_with_symbols(
-            table,
-            first_char,
-            budget,
-            symbol_mode,
+    let (spans, capture_end) = match visible {
+        Some((first_char, budget)) => (
+            buffer.automatic_composition_spans_visible_with_symbols(
+                table,
+                first_char,
+                budget,
+                symbol_mode,
+            ),
+            Some(CharPos0::new(first_char.saturating_add(budget))),
         ),
-        None => buffer.automatic_composition_spans_with_symbols(table, symbol_mode),
+        None => (
+            buffer.automatic_composition_spans_with_symbols(table, symbol_mode),
+            None,
+        ),
     };
-    spans
+    let ranges = spans
         .iter()
         .map(|span| CharRange::new(CharPos0::new(span.start()), CharPos0::new(span.end())))
-        .collect()
+        .collect();
+    (ranges, capture_end)
 }
 
 /// Resolve the same automatic composer as buffer redisplay, but leave the
@@ -398,9 +516,9 @@ fn capture_layout_category_symbol_plists(
 /// Capture the category plists a layout walk can read. `overlays` is the
 /// walk's own view, so a window snapshot only visits the overlays it copied
 /// rather than every overlay in the buffer.
-fn capture_layout_category_symbol_plists_from_overlays(
+fn capture_layout_category_symbol_plists_from_overlays<O: OverlayRead + ?Sized>(
     buffer: &Buffer,
-    overlays: &OverlayList,
+    overlays: &O,
     obarray: &Obarray,
     span: Option<(CharPos0, CharPos0)>,
 ) -> FxHashMap<SymId, Value> {
@@ -531,11 +649,15 @@ mod category_capture_tests {
         .unwrap();
         let id = eval.buffer_manager().current_buffer().unwrap().id();
         let buffer = eval.buffer_manager().get(id).unwrap();
-        let snapshot = LayoutBufferSnapshot::from_buffer_for_window(
+        let snapshot = LayoutBufferSnapshot::from_buffer_for_window_with_symbols_and_source(
             buffer,
             eval.variables(),
             Some((0, 64)),
+            Some((0, 64)),
             crate::display_property::DisplayPropertyTarget::Graphical,
+            SymbolMode::Bare,
+            &eval.owned_root_retainer(),
+            OverlaySourceMode::Captured,
         );
         let view = snapshot.layout_overlays();
         assert_eq!(
@@ -561,7 +683,7 @@ mod category_capture_tests {
         .unwrap();
         let id = eval.buffer_manager().current_buffer().unwrap().id();
         let buffer = eval.buffer_manager().get(id).unwrap();
-        let snapshot = LayoutBufferSnapshot::from_buffer_for_window_with_symbols(
+        let snapshot = LayoutBufferSnapshot::from_buffer_for_window_with_symbols_and_source(
             buffer,
             eval.variables(),
             Some((0, 64)),
@@ -569,6 +691,7 @@ mod category_capture_tests {
             crate::display_property::DisplayPropertyTarget::Graphical,
             SymbolMode::Bare,
             &eval.owned_root_retainer(),
+            OverlaySourceMode::Captured,
         );
         let _ = snapshot
             .layout_overlays()
@@ -700,7 +823,7 @@ mod category_capture_tests {
         let view = buffer.overlay_snapshot_in_char_span(0, 100);
         let bounded = capture_layout_category_symbol_plists_from_overlays(
             buffer,
-            &view,
+            &*view,
             eval.obarray(),
             Some((CharPos0::ZERO, CharPos0::new(100))),
         );
@@ -927,8 +1050,11 @@ impl LayoutBufferView for LayoutBufferSnapshot {
             .previous_syntax_prop_state_run_start_at_char_pos(pos)
     }
 
-    fn layout_overlays(&self) -> &OverlayList {
-        &self.overlays
+    fn layout_overlays(&self) -> super::LayoutOverlays<'_> {
+        match &self.overlays {
+            SnapshotOverlays::Captured(overlays) => super::LayoutOverlays::Snapshot(overlays),
+            SnapshotOverlays::Live(live) => super::LayoutOverlays::Live(live),
+        }
     }
 
     fn layout_overlay_view_end_char(&self) -> Option<CharPos0> {
@@ -936,7 +1062,17 @@ impl LayoutBufferView for LayoutBufferSnapshot {
     }
 
     fn layout_overlay_view_start_underflow(&self) -> bool {
-        self.overlays.overlay_view_query_underflowed()
+        match &self.overlays {
+            SnapshotOverlays::Captured(overlays) => overlays.overlay_view_query_underflowed(),
+            SnapshotOverlays::Live(_) => false,
+        }
+    }
+
+    fn layout_overlay_view_stale(&self) -> bool {
+        match &self.overlays {
+            SnapshotOverlays::Captured(_) => false,
+            SnapshotOverlays::Live(live) => live.is_stale(),
+        }
     }
 
     fn layout_automatic_composition_starting_at(&self, pos: CharPos0) -> Option<CharRange> {
@@ -947,6 +1083,14 @@ impl LayoutBufferView for LayoutBufferSnapshot {
             .get(index)
             .copied()
             .filter(|range| range.start() == pos)
+    }
+
+    fn layout_automatic_composition_spans(&self) -> &[CharRange] {
+        &self.automatic_composition_spans
+    }
+
+    fn layout_automatic_composition_capture_end(&self) -> Option<CharPos0> {
+        self.automatic_composition_capture_end
     }
 
     fn layout_next_automatic_composition_start(
@@ -976,7 +1120,8 @@ impl LayoutBufferView for LayoutBufferSnapshot {
 /// cells, and the terminal walk keeps its own `terminal.width_cols`.
 fn gstring_pixel_advance(gstring: Value) -> Option<f32> {
     let slots = gstring.as_vector_data()?;
-    let header = slots.first()?.as_vector_data()?;
+    let header_value = slots.first()?;
+    let header = header_value.as_vector_data()?;
     if !header.first().is_some_and(|font| font.is_font_object()) {
         return None;
     }
@@ -988,8 +1133,7 @@ fn gstring_pixel_advance(gstring: Value) -> Option<f32> {
         };
         let adjustment = glyph
             .get(9)
-            .and_then(|value| value.as_vector_data())
-            .and_then(|adjustment| adjustment.get(2))
+            .and_then(|value| value.as_vector_data()?.get(2))
             .and_then(|value| value.as_int());
         total += adjustment
             .or_else(|| glyph.get(4).and_then(|value| value.as_int()))

@@ -721,7 +721,12 @@ fn parked_caller_specpdl_remains_gc_rooted_while_worker_runs() {
 #[test]
 fn failed_sim_thread_entry_discards_registered_thread() {
     crate::test_utils::init_test_tracing();
-    let mut eval = Context::new(crate::test_utils::unit_runtime());
+    // S3 made the Green runtime the default dispatch; this row exercises the
+    // deferred SIM thread entry, so the simulated world is explicit.
+    let mut eval = Context::new_with_threading(
+        crate::emacs_core::eval::ThreadingMode::Sim,
+        crate::test_utils::unit_runtime(),
+    );
     let symbol = neovm_value::intern::intern("undo-limit");
     let specpdl_depth = eval.specpdl.len();
     let outer_default = super::super::data::default_value_by_id(&eval, symbol)
@@ -1083,14 +1088,22 @@ fn thread_signal_to_main_queues_a_thread_event() {
 ///
 /// Lisp execution cannot reach this — the signalling evaluator is by
 /// construction the mutator whose heap its thread installed — so the test
-/// builds the mismatch deliberately: constructing a second Context installs
-/// its heap on this thread and makes the first one foreign.
+/// builds the mismatch deliberately: park each Context before switching,
+/// then nest the second heap while checking the first Context's transport.
 #[test]
 fn thread_event_sharing_reports_a_foreign_heap_as_a_lisp_error() {
     crate::test_utils::init_test_tracing();
     let first = Context::new(crate::test_utils::unit_runtime());
     let sender = Value::string("sender");
-    let _second = Context::new(crate::test_utils::unit_runtime());
+    let parked_first = first.park_for_test();
+    let second = Context::new(crate::test_utils::unit_runtime());
+    let second_heap = second.tagged_heap.heap_root();
+    let _parked_second = second.park_for_test();
+    let first = parked_first.resume_for_test().expect("resume first");
+    // SAFETY: `_parked_second` owns `second_heap` and `first` owns the
+    // displaced root; both outlive `_nested`.
+    let _nested =
+        unsafe { neovm_value::tagged::gc::NestedTaggedHeapInstall::install_bare(second_heap) };
     // SAFETY: `first` and `sender` outlive the call, and the identity check
     // fails before either value is touched.
     let result = unsafe { InFlightThreadEvent::share(&first, sender, Value::NIL, Value::NIL) };
@@ -2493,7 +2506,7 @@ fn p15_gc_thread_payload_fields_have_only_object_edges() {
         let thread = eval.threads.thread_handle(native).unwrap();
         let probes: [Value; 7] =
             std::array::from_fn(|index| Value::vector(vec![Value::fixnum(index as i64)]));
-        neovm_value::tagged::gc::with_tagged_heap(|heap| {
+        let update = |heap: &mut neovm_value::tagged::gc::TaggedHeap| {
             // SAFETY: the live registration roots this same-World ThreadObj.
             // The test retains exclusive World authority; this closure only
             // copies prepared words, without allocating, collecting or yielding.
@@ -2519,7 +2532,8 @@ fn p15_gc_thread_payload_fields_have_only_object_edges() {
                 })
             }
             .expect("same-World thread payload")
-        });
+        };
+        unsafe { neovm_value::tagged::gc::with_tagged_heap(update) };
         (native, thread, probes)
     });
     let check = |eval: &Context| {
@@ -2533,7 +2547,7 @@ fn p15_gc_thread_payload_fields_have_only_object_edges() {
         // Check membership for every vector before decoding any payload.
         for (index, probe) in probes.into_iter().enumerate() {
             assert_eq!(
-                probe.as_vector_data().unwrap().as_slice(),
+                probe.as_vector_data().unwrap(),
                 &[Value::fixnum(index as i64)]
             );
         }
@@ -2597,7 +2611,7 @@ fn p15_gc_old_thread_payload_remembers_young_children() {
 
     let child = eval.with_gc_inhibited(|_eval| {
         let child = Value::vector(vec![Value::fixnum(1515)]);
-        neovm_value::tagged::gc::with_tagged_heap(|heap| {
+        let update = |heap: &mut neovm_value::tagged::gc::TaggedHeap| {
             assert!(heap.owns_heap_value_for_test(child));
             assert!(!heap.value_is_old_for_test(child));
             // SAFETY: this ordinary World Context owns the installed heap,
@@ -2610,7 +2624,8 @@ fn p15_gc_old_thread_payload_remembers_young_children() {
                 })
             }
             .expect("same-World old thread payload");
-        });
+        };
+        unsafe { neovm_value::tagged::gc::with_tagged_heap(update) };
         child
     });
     let check = |eval: &Context| {
@@ -2621,10 +2636,7 @@ fn p15_gc_old_thread_payload_remembers_young_children() {
         );
         // Membership precedes both the payload projection and vector decoding.
         assert_eq!(eval.threads.thread_result(native).bits(), child.bits());
-        assert_eq!(
-            child.as_vector_data().unwrap().as_slice(),
-            &[Value::fixnum(1515)]
-        );
+        assert_eq!(child.as_vector_data().unwrap(), &[Value::fixnum(1515)]);
     };
 
     let completed = eval.gc_count;

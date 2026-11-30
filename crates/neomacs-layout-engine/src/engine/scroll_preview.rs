@@ -66,6 +66,59 @@ impl ScrollPreviewCoverage {
             .retain(|_, entry| entry.certified_at == presentation);
     }
 
+    pub(super) fn apply_auxiliary(
+        &mut self,
+        update: &neomacs_display_protocol::scroll_coverage::AuxiliaryScrollCoverage,
+    ) {
+        self.clear();
+        self.frame = Some(update.frame);
+        for surface in &update.surfaces {
+            let coverage = surface.coverage_arc();
+            self.entries.insert(
+                coverage.content.window_id,
+                CertifiedPreviewCoverage {
+                    coverage: std::sync::Arc::clone(coverage),
+                    certified_at: update.base,
+                    compositor_enabled: coverage.compositor_enabled,
+                },
+            );
+        }
+    }
+
+    pub(super) fn coverage(
+        &self,
+        frame: FrameId,
+        window: DisplayWindowId,
+    ) -> Option<&std::sync::Arc<neomacs_display_protocol::scroll_coverage::ScrollCoverage>> {
+        self.get(frame, window).map(|entry| &entry.coverage)
+    }
+
+    pub(super) fn has_any_for(&self, frame: FrameId) -> bool {
+        self.frame == Some(neomacs_display_protocol::DisplayFrameId::new(frame.0))
+            && !self.entries.is_empty()
+    }
+
+    pub(super) fn matches_auxiliary(
+        &self,
+        update: &neomacs_display_protocol::scroll_coverage::AuxiliaryScrollCoverage,
+    ) -> bool {
+        self.frame == Some(update.frame)
+            && self.entries.len() == update.surfaces.len()
+            && update.surfaces.iter().all(|surface| {
+                let coverage = surface.coverage();
+                self.entries
+                    .get(&coverage.content.window_id)
+                    .is_some_and(|entry| {
+                        entry.certified_at == update.base
+                            && entry.coverage.epoch == coverage.epoch
+                            && entry.coverage.publication == coverage.publication
+                            && entry.coverage.compositor_enabled == coverage.compositor_enabled
+                            && entry.coverage.predict_pixels == coverage.predict_pixels
+                            && entry.compositor_enabled == coverage.compositor_enabled
+                    })
+            })
+    }
+
     fn get(&self, frame: FrameId, window: DisplayWindowId) -> Option<&CertifiedPreviewCoverage> {
         if self.frame != Some(neomacs_display_protocol::DisplayFrameId::new(frame.0)) {
             return None;
@@ -126,6 +179,7 @@ impl LayoutEngine {
             window: owner,
             presentation: coverage.hit_index.presentation(),
             epoch: coverage.epoch,
+            publication: coverage.publication,
             offset,
             inputs,
         })

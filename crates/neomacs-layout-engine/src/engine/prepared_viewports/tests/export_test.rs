@@ -87,6 +87,203 @@ fn publish_without_fresh_surface_renews_the_certified_epoch() {
     assert_eq!(renewal.epoch, epoch);
 }
 
+#[derive(Clone, Copy, Debug)]
+enum EvictedCoverageAnchor {
+    Unchanged,
+    WindowStart,
+    FractionalVscroll,
+}
+
+fn check_evicted_coverage_anchor(anchor: EvictedCoverageAnchor) {
+    let mut fixture = CoverageReuseFixture::new();
+    fixture
+        .eval
+        .eval_str("(setq neomacs-compositor-scrolling t)")
+        .unwrap();
+    fixture.layout();
+    let window = fixture.window;
+    let owner = DisplayWindowId::new(window.0 as i64);
+    let held = fixture.certify(window);
+    let original_key = fixture.engine.retained_window_matrices[&owner].key.clone();
+    // Real cache pressure can evict every worker page while the renderer
+    // retains the activated immutable surface.
+    fixture.engine.prepared_viewports.entries.clear();
+    match anchor {
+        EvictedCoverageAnchor::Unchanged => {
+            fixture.eval.eval_str("(forward-char 1)").unwrap();
+        }
+        EvictedCoverageAnchor::WindowStart => {
+            let destination = COVERAGE_REUSE_LINE.len() + 1;
+            fixture
+                .eval
+                .eval_str(&format!(
+                    "(goto-char {destination}) (set-window-start nil {destination})",
+                ))
+                .unwrap();
+        }
+        EvictedCoverageAnchor::FractionalVscroll => {
+            if let neovm_core::window::Window::Leaf {
+                vscroll,
+                force_start,
+                ..
+            } = fixture
+                .eval
+                .frame_manager_mut()
+                .get_mut(fixture.frame)
+                .unwrap()
+                .find_window_mut(window)
+                .unwrap()
+            {
+                *vscroll = -4;
+                *force_start = true;
+            }
+        }
+    }
+    fixture.layout();
+    let current = &fixture.engine.retained_window_matrices[&owner].key;
+    assert!(
+        RetainedWindowKey::row_content_eligible(&original_key, current),
+        "the control must preserve the source/font/geometry lease: {anchor:?}"
+    );
+    let state = fixture.engine.last_frame_display_state.as_ref().unwrap();
+    assert!(
+        state
+            .scroll_coverage
+            .iter()
+            .all(|coverage| coverage.content.window_id != owner),
+        "eviction must make the actual exporter return no surface"
+    );
+    assert_eq!(
+        fixture
+            .engine
+            .last_layout_stats()
+            .coverage_export_calls
+            .get(&owner),
+        Some(&1),
+        "exercise the actual no-eligible-page exporter path"
+    );
+    let renewed = state
+        .scroll_coverage_renewals
+        .iter()
+        .any(|renewal| renewal.window == owner && renewal.epoch == held.coverage().epoch);
+    if matches!(anchor, EvictedCoverageAnchor::Unchanged) {
+        assert_eq!(current.window_start, original_key.window_start);
+        assert_eq!(current.vscroll, original_key.vscroll);
+        assert!(
+            renewed,
+            "an activated surface with an unchanged anchor survives page eviction"
+        );
+        // A second cursor-only publish with pages still evicted must keep
+        // renewing, and a subsequent scroll must still see the original anchor
+        // and expire instead of renewing.
+        fixture.eval.eval_str("(forward-char 1)").unwrap();
+        fixture.layout();
+        let state = fixture.engine.last_frame_display_state.as_ref().unwrap();
+        assert!(
+            state
+                .scroll_coverage_renewals
+                .iter()
+                .any(|renewal| renewal.window == owner && renewal.epoch == held.coverage().epoch),
+            "consecutive unchanged-anchor publishes after eviction keep renewing"
+        );
+        let destination = COVERAGE_REUSE_LINE.len() + 1;
+        fixture
+            .eval
+            .eval_str(&format!(
+                "(goto-char {destination}) (set-window-start nil {destination})",
+            ))
+            .unwrap();
+        fixture.layout();
+        let state = fixture.engine.last_frame_display_state.as_ref().unwrap();
+        assert!(
+            state
+                .scroll_coverage_renewals
+                .iter()
+                .all(|renewal| renewal.window != owner),
+            "a later scroll after an evicted renewal must still revoke the old-anchor surface"
+        );
+        return;
+    }
+
+    // A renewal cannot tell the renderer how to translate an old surface to
+    // this new anchor. Exhibit the stale hit from a small additional pixel
+    // projection, compared with the successor's authoritative visible rows.
+    let viewport = held.coverage().viewport;
+    let height = held
+        .coverage()
+        .content
+        .matrix
+        .rows
+        .iter()
+        .find(|row| row.enabled && row.role == GlyphRowRole::Text)
+        .unwrap()
+        .height_px;
+    let x = viewport.x + 3.0;
+    let y = viewport.y + height - 2.0;
+    let delta = 0.5;
+    let stale = held
+        .hit(coverage_point(&held, x, y), delta)
+        .unwrap()
+        .and_then(|hit| hit.text_position())
+        .unwrap()
+        .buffer_position();
+    let point = neomacs_display_protocol::InteractionProjection::settled(state.presentation_id)
+        .map(
+            neomacs_display_protocol::GeometryPoint::<
+                neomacs_display_protocol::RootSurfaceSpace,
+                neomacs_display_protocol::LogicalPixels,
+            >::from_px(x, y + delta)
+            .unwrap(),
+        )
+        .unwrap();
+    let authoritative = state
+        .presented_hit_index
+        .resolve(neomacs_display_protocol::PresentedHitQuery::new(point))
+        .unwrap()
+        .and_then(|hit| hit.text_position())
+        .unwrap()
+        .buffer_position();
+    let mut projected = state.materialize();
+    held.paint(&mut projected, delta)
+        .expect("the stale surface remains mechanically paintable");
+    assert_ne!(
+        stale, authoritative,
+        "changed-anchor control must expose a stale projected source hit: {anchor:?}"
+    );
+    assert!(
+        !renewed,
+        "cache eviction must revoke an activated surface after its anchor changes: {anchor:?}; stale hit {stale}, authoritative {authoritative}"
+    );
+
+    // Once revoked, a follow-up cursor-only frame at the new anchor must not
+    // resurrect the expired old-anchor epoch.
+    fixture.eval.eval_str("(forward-char 1)").unwrap();
+    fixture.layout();
+    let state = fixture.engine.last_frame_display_state.as_ref().unwrap();
+    assert!(
+        state
+            .scroll_coverage_renewals
+            .iter()
+            .all(|renewal| renewal.window != owner),
+        "follow-up cursor motion must not resurrect a revoked old-anchor epoch: {anchor:?}"
+    );
+}
+
+#[test]
+fn evicted_coverage_with_unchanged_anchor_renews_an_activated_surface() {
+    check_evicted_coverage_anchor(EvictedCoverageAnchor::Unchanged);
+}
+
+#[test]
+fn evicted_coverage_after_window_start_motion_does_not_renew_old_anchor() {
+    check_evicted_coverage_anchor(EvictedCoverageAnchor::WindowStart);
+}
+
+#[test]
+fn evicted_coverage_after_fractional_scroll_does_not_renew_old_anchor() {
+    check_evicted_coverage_anchor(EvictedCoverageAnchor::FractionalVscroll);
+}
+
 #[test]
 fn content_revision_re_keys_and_stops_renewing_the_old_epoch() {
     let mut eval = neovm_core::emacs_core::eval_hook_installers::new_context();
@@ -774,6 +971,11 @@ fn unactivated_coverage_repeats_full_export_before_renderer_confirmed_renewal() 
         Some(&1)
     );
     assert_eq!(repeated.coverage().epoch, epoch);
+    assert_eq!(
+        initial.coverage().publication,
+        repeated.coverage().publication,
+        "identical activation-family retries keep the held surface's coordinate authority"
+    );
     assert!(
         fixture
             .engine
@@ -802,6 +1004,126 @@ fn unactivated_coverage_repeats_full_export_before_renderer_confirmed_renewal() 
     fixture.layout();
     fixture.assert_renewed(window, epoch);
     fixture.assert_hits_match_forced_export(window, &repeated);
+}
+
+#[test]
+fn coalesced_same_input_reexport_keeps_resolved_preview_on_the_held_publication() {
+    let mut fixture = CoverageReuseFixture::new();
+    fixture
+        .eval
+        .eval_str("(setq neomacs-compositor-scrolling t)")
+        .unwrap();
+    fixture.layout();
+    let window = fixture.window;
+    let owner = DisplayWindowId::new(window.0 as i64);
+    let epoch = certified_coverage(
+        &mut fixture.eval,
+        fixture.frame,
+        &mut fixture.engine,
+        window,
+        owner,
+    );
+    // The renderer acquires I, but its activation is delayed until after R has
+    // been exported. R can be coalesced away while the evaluator mirrors it.
+    let held = fixture.surface(window);
+    fixture.eval.eval_str("(forward-char 1)").unwrap();
+    fixture.layout();
+    let repeated = fixture.surface(window);
+    assert_eq!(held.coverage().epoch, repeated.coverage().epoch);
+    assert_eq!(held.coverage().origin, repeated.coverage().origin);
+    assert_eq!(held.coverage().anchor_row, repeated.coverage().anchor_row);
+    assert_eq!(
+        held.coverage().content.text_clip_bounds,
+        repeated.coverage().content.text_clip_bounds
+    );
+    assert_surface_hits_equal(&held, &repeated);
+    fixture
+        .eval
+        .frame_manager_mut()
+        .get_mut(fixture.frame)
+        .unwrap()
+        .activate_display_presentation(neovm_core::window::geometry::PresentationId::new(
+            held.coverage().hit_index.presentation().get(),
+        ))
+        .expect("renderer acquired I; equivalent R was coalesced away");
+    fixture.eval.eval_str("(forward-char 1)").unwrap();
+    fixture.layout();
+    fixture.assert_renewed(window, epoch);
+    fixture.activate_latest();
+
+    // The renewal carries no surface. The renderer still owns I, whereas the
+    // evaluator's latest accepted coverage mirror was refreshed by R.
+    let destination = COVERAGE_REUSE_LINE.len() + 1;
+    fixture
+        .eval
+        .eval_str(&format!(
+            "(goto-char {destination}) (set-window-start nil {destination} t)",
+        ))
+        .unwrap();
+    let stream = neomacs_display_protocol::input_progress::InputStream::default();
+    let delivery = stream.issue().unwrap();
+    let intent = fixture
+        .engine
+        .resolved_scroll_preview(
+            &fixture.eval,
+            fixture.frame,
+            window,
+            vec![delivery.receipt()],
+        )
+        .expect("the renewed rows must resolve a real committed scroll destination");
+    assert_eq!(intent.epoch, held.coverage().epoch);
+    assert!(
+        intent.offset > 0.0,
+        "exercise a real scroll destination, not an idle zero offset"
+    );
+    assert_eq!(
+        intent.publication,
+        held.coverage().publication,
+        "same-input re-export must keep preview authority usable after earlier activation and renewal"
+    );
+}
+
+#[test]
+fn unactivated_reexport_with_a_changed_origin_gets_new_coordinate_authority() {
+    let mut fixture = CoverageReuseFixture::new();
+    let window = fixture.window;
+    let owner = DisplayWindowId::new(window.0 as i64);
+    certified_coverage(
+        &mut fixture.eval,
+        fixture.frame,
+        &mut fixture.engine,
+        window,
+        owner,
+    );
+    let initial = fixture.surface(window);
+    if let neovm_core::window::Window::Leaf {
+        vscroll,
+        force_start,
+        ..
+    } = fixture
+        .eval
+        .frame_manager_mut()
+        .get_mut(fixture.frame)
+        .unwrap()
+        .find_window_mut(window)
+        .unwrap()
+    {
+        *vscroll = -4;
+        *force_start = true;
+    }
+    fixture.layout();
+    let replacement = fixture.surface(window);
+    assert_eq!(initial.coverage().epoch, replacement.coverage().epoch);
+    assert_ne!(
+        initial.coverage().origin,
+        replacement.coverage().origin,
+        "the control must actually change the offset coordinate system"
+    );
+    assert_ne!(
+        initial.coverage().publication,
+        replacement.coverage().publication,
+        "same lease cannot reuse offset authority after an origin change"
+    );
 }
 
 #[test]

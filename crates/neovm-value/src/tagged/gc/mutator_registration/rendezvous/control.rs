@@ -56,14 +56,48 @@ pub(in crate::tagged::gc) enum RingPhase {
     Granted,
 }
 
-/// One committed serial request. The owner has already published its image and
-/// root lease before enqueueing (L6 condition b); `generation` names that
-/// publication and is re-validated by the keeper before a grant (via `ready`).
+/// Who a ring entry serves (L6.7b, lead #14000). The Baton group, main and
+/// every Baton thread, is ONE client however many Baton threads it has. The
+/// keeper reads the head's client to route its turn (b3).
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RingClient {
+    /// A parallel owner. It published its image and root lease before
+    /// enqueueing (L6 condition b); `generation` names that publication, and
+    /// the keeper re-validates it before the grant (via `ready`).
+    Owner {
+        key: MutatorKey,
+        generation: NonZeroU64,
+    },
+    /// The Baton group. It has no owner image, so nothing beyond the stop is
+    /// checked before its grant.
+    BatonGroup,
+}
+
+impl RingClient {
+    /// The client without the owner's publication.
+    pub(in crate::tagged::gc) const fn serial_client(self) -> SerialClient {
+        match self {
+            RingClient::Owner { key, .. } => SerialClient::Owner(key),
+            RingClient::BatonGroup => SerialClient::BatonGroup,
+        }
+    }
+}
+
+/// A ring client without its publication: whom a grant serves, or whose
+/// queued entry a cancel removes (L6.7b b3).
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SerialClient {
+    Owner(MutatorKey),
+    BatonGroup,
+}
+
+/// One committed serial request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::tagged::gc) struct RingEntry {
     id: RequestId,
-    owner: MutatorKey,
-    generation: NonZeroU64,
+    client: RingClient,
     phase: RingPhase,
 }
 
@@ -72,16 +106,16 @@ impl RingEntry {
         self.id
     }
 
-    pub(in crate::tagged::gc) const fn owner(self) -> MutatorKey {
-        self.owner
-    }
-
-    pub(in crate::tagged::gc) const fn generation(self) -> NonZeroU64 {
-        self.generation
+    pub(in crate::tagged::gc) const fn client(self) -> RingClient {
+        self.client
     }
 
     pub(in crate::tagged::gc) const fn phase(self) -> RingPhase {
         self.phase
+    }
+
+    fn is_owner(self, owner: MutatorKey) -> bool {
+        matches!(self.client, RingClient::Owner { key, .. } if key == owner)
     }
 }
 
@@ -170,9 +204,10 @@ impl State {
         self.activate(membership).map(Request::Active)
     }
 
-    /// Start a stop epoch. A granted serial turn does not block activation:
-    /// that owner is a frozen stop participant and must ACK/park at its next
-    /// poll; once the phase leaves Idle no new serial grant is issued.
+    /// Start a stop epoch. Every grant is issued only inside the keeper's own
+    /// traced stop (`grant_head_in_stop`) and retired before that stop
+    /// completes (`complete` refuses while one is out, lead #13911 M1), so no
+    /// grant is out when a stop starts.
     pub(in crate::tagged::gc) fn activate(
         &mut self,
         membership: Membership<'_>,
@@ -213,66 +248,143 @@ impl State {
         generation: NonZeroU64,
     ) -> Result<RequestId, RendezvousError> {
         self.live()?;
-        // One entry per client: the Baton group is one ring client (L6 c), and
-        // a leftover entry would let one owner hold two serial positions.
-        if self.serial_ring.iter().any(|entry| entry.owner() == owner) {
+        // One entry per client: a leftover entry would let one owner hold two
+        // serial positions.
+        if self.serial_ring.iter().any(|entry| entry.is_owner(owner)) {
             return Err(RendezvousError::Identity);
+        }
+        self.push(RingClient::Owner {
+            key: owner,
+            generation,
+        })
+    }
+
+    /// Commit the Baton group's request at the tail (L6.7b). The group is one
+    /// client, so a second entry while one is queued or granted is a typed
+    /// refusal; the group's waking threads share the one entry.
+    pub(in crate::tagged::gc) fn enqueue_baton_group(
+        &mut self,
+    ) -> Result<RequestId, RendezvousError> {
+        self.live()?;
+        if self
+            .serial_ring
+            .iter()
+            .any(|entry| entry.client() == RingClient::BatonGroup)
+        {
+            return Err(RendezvousError::Identity);
+        }
+        self.push(RingClient::BatonGroup)
+    }
+
+    /// Put the Baton group's request back at the HEAD (L6.7b b5). A Baton
+    /// thread asked for a collection inside the group's interval: the keeper
+    /// collects first in its next stop, and the calling thread is the next
+    /// World user after it, with no other client's turn in between, as GNU's
+    /// `garbage-collect` runs synchronously under the global lock
+    /// (alloc.c:5994, :5779). One entry per client, and never ahead of a turn
+    /// that is out.
+    pub(in crate::tagged::gc) fn requeue_baton_group_at_head(
+        &mut self,
+    ) -> Result<RequestId, RendezvousError> {
+        self.live()?;
+        if self
+            .serial_ring
+            .iter()
+            .any(|entry| entry.client() == RingClient::BatonGroup)
+        {
+            return Err(RendezvousError::Identity);
+        }
+        self.push_at_head(RingClient::BatonGroup)
+    }
+
+    /// Commit an owner's request at the HEAD (L6.7c (c)). The owner's turn
+    /// came back asking for a collection, and this is its next request,
+    /// under the publication it made after that turn: the keeper collects
+    /// first in the stop that grants it, and the owner resumes next, as the
+    /// Baton group does after its own collection. One entry per client, and
+    /// never ahead of a turn that is out.
+    pub(in crate::tagged::gc) fn requeue_serial_at_head(
+        &mut self,
+        owner: MutatorKey,
+        generation: NonZeroU64,
+    ) -> Result<RequestId, RendezvousError> {
+        self.live()?;
+        if self.serial_ring.iter().any(|entry| entry.is_owner(owner)) {
+            return Err(RendezvousError::Identity);
+        }
+        self.push_at_head(RingClient::Owner {
+            key: owner,
+            generation,
+        })
+    }
+
+    /// Put CLIENT at the ring's HEAD, never ahead of a granted head.
+    fn push_at_head(&mut self, client: RingClient) -> Result<RequestId, RendezvousError> {
+        if self.ring_head_granted.is_some() {
+            return Err(RendezvousError::Publication);
         }
         self.serial_ring
             .try_reserve(1)
             .map_err(|_| RendezvousError::Capacity)?;
+        let id = self.next_id()?;
+        self.serial_ring.push_front(RingEntry {
+            id,
+            client,
+            phase: RingPhase::Queued,
+        });
+        Ok(id)
+    }
+
+    /// The next request identity; a wrap is a typed refusal (L6 e).
+    fn next_id(&mut self) -> Result<RequestId, RendezvousError> {
         let next = self
             .next_request
             .checked_add(1)
             .ok_or(RendezvousError::Generation)?;
         let id = RequestId(NonZeroU64::new(next).ok_or(RendezvousError::Generation)?);
-        self.serial_ring.push_back(RingEntry {
-            id,
-            owner,
-            generation,
-            phase: RingPhase::Queued,
-        });
         self.next_request = next;
         Ok(id)
     }
 
-    /// Grant the head exactly once. A stop (Stopping/Tracing) defers the grant
-    /// without touching the ring; DrainingResumes may grant when no resume debt
-    /// or Resuming member remains. `ready` is the keeper's publication check;
-    /// an unready head is never skipped.
-    pub(in crate::tagged::gc) fn try_grant_head(
+    fn push(&mut self, client: RingClient) -> Result<RequestId, RendezvousError> {
+        self.serial_ring
+            .try_reserve(1)
+            .map_err(|_| RendezvousError::Capacity)?;
+        let id = self.next_id()?;
+        self.serial_ring.push_back(RingEntry {
+            id,
+            client,
+            phase: RingPhase::Queued,
+        });
+        Ok(id)
+    }
+
+    /// Grant the head inside the caller's own stop (L6.7 K3). A serial turn
+    /// runs inside a stop, so its grant is issued there: only `Tracing` for
+    /// the caller's epoch grants, which leaves no window where a granted head
+    /// exists without a stop. One ticket is out at a time. `ready` sees the
+    /// head entry: for an owner the keeper checks the publication it queued
+    /// under; the Baton group has none. An unready head is never skipped.
+    pub(in crate::tagged::gc) fn grant_head_in_stop(
         &mut self,
-        membership: Membership<'_>,
+        epoch: NonZeroU64,
         ready: impl FnOnce(&RingEntry) -> bool,
     ) -> Result<Option<RequestId>, RendezvousError> {
         self.live()?;
-        // A pending stop wins: `request()` sets `queued` while a stop waits for
-        // resume debt to drain, and no serial grant may be issued ahead of it.
-        if self.queued {
-            return Ok(None);
+        if self.phase != Phase::Tracing(epoch) {
+            return Err(RendezvousError::Publication);
         }
         if self.ring_head_granted.is_some() {
             return Ok(None);
         }
-        match self.phase {
-            Phase::Idle | Phase::DrainingResumes => {}
-            Phase::Stopping(_) | Phase::Tracing(_) => return Ok(None),
-            Phase::Poisoned => return Err(RendezvousError::Poisoned),
-        }
-        if !self.debt.is_empty() || membership.iter().any(|(_, mode)| *mode == Mode::Resuming) {
-            return Ok(None);
-        }
-        let Some(head) = self.serial_ring.front() else {
+        let Some(head) = self.serial_ring.front_mut() else {
             return Ok(None);
         };
         if head.phase != RingPhase::Queued || !ready(head) {
             return Ok(None);
         }
+        head.phase = RingPhase::Granted;
         let id = head.id();
-        self.serial_ring
-            .front_mut()
-            .expect("front observed above")
-            .phase = RingPhase::Granted;
         self.ring_head_granted = Some(id);
         Ok(Some(id))
     }
@@ -292,6 +404,29 @@ impl State {
             self.ring_head_granted = None;
         }
         Ok(())
+    }
+
+    /// Cancel `client`'s queued entry: an owner's exit or a stale publication
+    /// the keeper sent back, or the Baton group leaving the era. A granted
+    /// entry is not cancelled here: its turn is out and only the grant's
+    /// retire ends it.
+    pub(in crate::tagged::gc) fn cancel_queued(
+        &mut self,
+        client: SerialClient,
+    ) -> Result<(), RendezvousError> {
+        let Some(index) = self.serial_ring.iter().position(|entry| {
+            entry.client().serial_client() == client && entry.phase() == RingPhase::Queued
+        }) else {
+            return Err(RendezvousError::Identity);
+        };
+        self.serial_ring.remove(index);
+        Ok(())
+    }
+
+    /// The head entry: its client (an owner with the publication generation
+    /// it queued under, or the Baton group) and whether it is granted.
+    pub(in crate::tagged::gc) fn ring_head_entry(&self) -> Option<RingEntry> {
+        self.serial_ring.front().copied()
     }
 
     pub(in crate::tagged::gc) fn ring_head(&self) -> Option<RequestId> {
@@ -348,6 +483,11 @@ impl State {
             Phase::Tracing(current) if current == epoch => {}
             Phase::Tracing(_) => return Err(RendezvousError::Publication),
             _ => return Err(RendezvousError::Busy),
+        }
+        // A grant issued under this stop must be retired before it ends, so
+        // no grant outlives its stop (L6.7 K3, lead #13911 M1).
+        if self.ring_head_granted.is_some() {
+            return Err(RendezvousError::Publication);
         }
         if self.active_readers != 0 {
             return Err(RendezvousError::Readers);

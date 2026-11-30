@@ -34,11 +34,11 @@ fn cached_cell(context: &Context, name: &str, local: bool) -> Value {
     // Obarray::blv is the public reader of this symbol's BLV record. The
     // fixture loaded this buffer's actual cache; nothing here writes it.
     let blv = context.obarray().blv(id).expect("localized");
-    assert_eq!(blv.found, local);
+    assert_eq!(blv.found.get(), local);
     if !local {
-        assert_eq!(blv.valcell.get(), blv.defcell.get());
+        assert_eq!(blv.valcell(), blv.defcell());
     }
-    blv.valcell.get()
+    blv.valcell()
 }
 
 fn raw_cdr(owner: Value) -> Value {
@@ -91,7 +91,7 @@ fn fixture(local: bool) -> (Context, &'static str, Value, Value, Value, Value) {
     assert!((new_anchor.bits() & !TAG_MASK) < (upper.bits() & !TAG_MASK));
     for owner in [lower, target, new_anchor, upper] {
         context.push_specpdl_root(owner);
-        assert!(!is_observed(owner.bits()));
+        assert!(!unsafe { is_observed(owner.bits()) });
     }
     let (_, reads) = capture(|| {
         lower.cons_cdr();
@@ -136,7 +136,7 @@ fn check_setter(local: bool) {
         LispCollectionRevision::current().steps_since_for_test(revision),
         0
     );
-    assert!(!is_observed(target.bits()));
+    assert!(!unsafe { is_observed(target.bits()) });
     let reads = reads.expect("a setter returning its supplied value is coherent");
     let shims = super::super::shims::VARSET_SHIM_CALLS.with(|count| count.get());
     assert_eq!(
@@ -251,7 +251,7 @@ fn check_binding(local: bool) {
         0
     );
     assert!(
-        !is_observed(target.bits()),
+        !unsafe { is_observed(target.bits()) },
         "saving the old binding is implementation bookkeeping"
     );
     let reads = reads.expect("only the body anchor was observed");

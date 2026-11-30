@@ -51,8 +51,8 @@ fn pairs(table: TaggedValue) -> BTreeSet<(i64, i64)> {
         .collect()
 }
 
-fn fresh() -> TaggedHeap {
-    let mut heap = TaggedHeap::new();
+fn fresh() -> Box<TaggedHeap> {
+    let mut heap = Box::new(TaggedHeap::new());
     set_tagged_heap(&mut heap);
     heap
 }
@@ -74,7 +74,7 @@ fn sweep_one(weakness: HashTableWeakness) -> BTreeSet<(i64, i64)> {
     insert(table, strong_key, dead_value);
     insert(table, dead_key, strong_value);
     insert(table, neither_key, neither_value);
-    heap.collect_exact([table, both_key, both_value, strong_key, strong_value].into_iter());
+    heap.collect_rooted([table, both_key, both_value, strong_key, strong_value].into_iter());
     pairs(table)
 }
 
@@ -114,7 +114,7 @@ fn serial_weak_sweep_keeps_a_value_reachable_from_a_later_key_weak_table() {
     insert(table_a, x, y);
     insert(table_b, z, y);
 
-    heap.begin_stw_collection();
+    heap.begin_stw_collection_for_test();
     heap.seed_root(table_b);
     heap.seed_root(table_a);
     heap.seed_root(z);
@@ -132,7 +132,7 @@ fn serial_weak_sweep_keeps_a_value_reachable_from_a_later_key_weak_table() {
         ],
         "the value-weak table is recorded before the key-weak table"
     );
-    heap.complete_collection();
+    heap.complete_collection_for_test();
 
     assert_eq!(pairs(table_a), BTreeSet::from([(11, 12)]));
     assert_eq!(pairs(table_b), BTreeSet::from([(13, 12)]));

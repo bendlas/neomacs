@@ -208,6 +208,13 @@ impl FrameOutputOwner {
         self.builder.publish_output_face(face);
     }
 
+    pub(crate) fn install_frame_chrome_face(
+        &mut self,
+        face: &crate::frame_face_arena::RealizedFrameFace,
+    ) {
+        self.builder.publish_output_face(face);
+    }
+
     pub(crate) fn render_frame_tab_bar_row(
         &mut self,
         request: FrameTabBarDisplayRowRequest<'_>,
@@ -255,6 +262,10 @@ impl FrameOutputOwner {
 
     pub(crate) fn render_window_info(&mut self, request: WindowFrameInfoRenderRequest<'_>) {
         request.render_and_apply(self.frame_output_target());
+    }
+
+    pub(crate) fn add_fringe_background(&mut self, bounds: Rect, color: Color) {
+        self.builder.add_output_fringe_background(bounds, color);
     }
 
     pub(crate) fn publish_window_geometry(

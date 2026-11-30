@@ -291,7 +291,10 @@ pub fn builtin_sleep_for(
 
     let total_secs = secs + millis / 1000.0;
     if total_secs > 0.0 {
-        if eval.threads().current_thread_id() != 0 && !eval.green_threads_running() {
+        if eval.threads().current_thread_id() != 0
+            && !eval.green_threads_running()
+            && !eval.in_active_serial_turn()
+        {
             // The worker is already running because its caller released the
             // global lock (`thread_select`, src/thread.c:613-643). Parking
             // returns that OS thread for the deadline. `thread-signal` does
@@ -807,7 +810,7 @@ fn eval_error_to_flow(e: super::error::EvalError) -> Flow {
 #[doc(hidden)]
 pub fn builtin_garbage_collect(eval: &mut super::eval::Context, args: Vec<Value>) -> EvalResult {
     expect_args("garbage-collect", &args, 0)?;
-    if eval.gc_inhibit_depth > 0 && neovm_value::hashtab::hash_test_parity_enabled() {
+    if eval.is_explicit_gc_inhibited() {
         return Ok(Value::NIL);
     }
     eval.tagged_heap.request_gc_object_counts();

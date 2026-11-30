@@ -156,64 +156,6 @@ pub use neovm_eval::emacs_core::floatfns;
 pub use neovm_eval::emacs_core::fns;
 pub use neovm_eval::emacs_core::misc;
 pub(crate) use neovm_eval::emacs_core::subr;
-#[cfg(doctest)]
-/// Compile-time contracts for native subroutine declarations.
-///
-/// This facade exists only while rustdoc compiles the examples below. Normal
-/// builds keep the declaration machinery crate-private.
-///
-/// A two-slot constructor cannot accept a one-slot Rust entrypoint:
-///
-/// ```compile_fail,E0308
-/// use neovm_core::{Context, Value};
-/// use neovm_core::emacs_core::subr_compile_contract::{FixedMin2, SubrSpec};
-/// use neovm_core::emacs_core::error::EvalResult;
-///
-/// fn one(_ctx: &mut Context, value: Value) -> EvalResult {
-///     Ok(value)
-/// }
-///
-/// const BAD: SubrSpec = SubrSpec::fixed2("bad", one, FixedMin2::One);
-/// ```
-///
-/// A minimum for a different fixed-slot width is a different Rust type:
-///
-/// ```compile_fail,E0308
-/// use neovm_core::{Context, Value};
-/// use neovm_core::emacs_core::subr_compile_contract::{
-///     FixedMin2, FixedMin3, SubrSpec,
-/// };
-/// use neovm_core::emacs_core::error::EvalResult;
-///
-/// fn two(_ctx: &mut Context, left: Value, _right: Value) -> EvalResult {
-///     Ok(left)
-/// }
-///
-/// const BAD: SubrSpec = SubrSpec::fixed2("bad", two, FixedMin3::Two);
-/// ```
-///
-/// A localized declaration batch cannot be declared outside `subrs.rs`:
-///
-/// ```compile_fail,E0080
-/// use neovm_core::{Context, Value};
-/// use neovm_core::emacs_core::subr_compile_contract::{SubrBatch, SubrSpec};
-/// use neovm_core::emacs_core::error::EvalResult;
-///
-/// fn zero(_ctx: &mut Context) -> EvalResult {
-///     Ok(Value::NIL)
-/// }
-///
-/// const BAD: SubrBatch = SubrBatch::new(
-///     module_path!(),
-///     &[SubrSpec::fixed0("bad", zero)],
-/// );
-/// ```
-#[doc(hidden)]
-pub mod subr_compile_contract {
-    pub use super::subr::{
-        FixedMin1, FixedMin2, FixedMin3, FixedMin4, FixedMin5, FixedMin6, SubrBatch, SubrSpec,
-    };
-}
 pub use neovm_eval::emacs_core::subr_info;
 
 // Generated Lisp-facing documentation tables.
@@ -491,12 +433,20 @@ mod architecture_oracle_form_empty_binding_guard_test;
 mod architecture_value_ref_guard_test;
 
 #[cfg(test)]
+#[path = "tests/architecture/heap_capability_guard_test.rs"]
+mod architecture_heap_capability_guard_test;
+
+#[cfg(test)]
 #[path = "tests/architecture/inline_boundary_test.rs"]
 mod architecture_inline_boundary_test;
 
 #[cfg(test)]
 #[path = "tests/architecture/carrier_tls_class_test.rs"]
 mod architecture_carrier_tls_class_test;
+
+#[cfg(test)]
+#[path = "tests/architecture/carrier_reset_funnel_guard_test.rs"]
+mod architecture_carrier_reset_funnel_guard_test;
 
 #[cfg(all(test, feature = "jit"))]
 #[path = "tests/architecture/native_depth_reset_guard_test.rs"]
@@ -519,6 +469,10 @@ mod architecture_host_effect_guard_test;
 mod architecture_unsafe_shim_guard_test;
 
 #[cfg(test)]
+#[path = "tests/architecture/dead_string_tag_guard_test.rs"]
+mod architecture_dead_string_tag_guard_test;
+
+#[cfg(test)]
 #[path = "tests/architecture/debug_assert_side_effect_guard_test.rs"]
 mod architecture_debug_assert_side_effect_guard_test;
 
@@ -537,6 +491,10 @@ mod architecture_leaf_slot_writer_guard_test;
 #[cfg(test)]
 #[path = "tests/architecture/obarray_writer_raw_symbol_guard_test.rs"]
 mod architecture_obarray_writer_raw_symbol_guard_test;
+
+#[cfg(test)]
+#[path = "tests/architecture/buffer_manager_view_ratchet_test.rs"]
+mod architecture_buffer_manager_view_ratchet_test;
 
 #[cfg(test)]
 #[path = "tests/architecture/value_display_hook_guard_test.rs"]
@@ -609,3 +567,11 @@ mod architecture_bg_startup_defaults_test;
 #[cfg(test)]
 #[path = "tests/architecture/orphan_test_guard_test.rs"]
 mod architecture_orphan_test_guard_test;
+
+#[cfg(test)]
+#[path = "tests/architecture/legacy_jit_withdrawal_guard_test.rs"]
+mod architecture_legacy_jit_withdrawal_guard_test;
+
+#[cfg(test)]
+#[path = "tests/architecture/parallel_poll_seam_guard_test.rs"]
+mod architecture_parallel_poll_seam_guard_test;

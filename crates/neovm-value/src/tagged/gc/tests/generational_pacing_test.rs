@@ -322,7 +322,12 @@ fn generational_pacing_first_partition_baseline_refresh_does_not_reset_again() {
     heap.finish_generation_pacing();
     heap.current_mutator_gc_mut().pacing = counters(17, 0, 0);
     heap.generational.old_bytes = size_of::<ConsCell>();
-    heap.refresh_generation_major_baseline_world_stopped();
+    // SAFETY: serial fixture; sole owner, no marker, no callback.
+    unsafe {
+        StoppedWorldProof::with_stopped_world(&mut heap, |heap, stopped| {
+            heap.refresh_generation_major_baseline_world_stopped(stopped)
+        })
+    };
     assert_eq!(
         heap.generational.old_bytes_after_major,
         size_of::<ConsCell>()
@@ -340,7 +345,12 @@ fn generational_pacing_off_does_not_select_or_touch_new_accounting() {
     heap.record_generation_promoted_bytes(8);
     heap.note_generation_stress_cycle_started();
     heap.finish_generation_pacing();
-    heap.refresh_generation_major_baseline_world_stopped();
+    // SAFETY: serial fixture; sole owner, no marker, no callback.
+    unsafe {
+        StoppedWorldProof::with_stopped_world(&mut heap, |heap, stopped| {
+            heap.refresh_generation_major_baseline_world_stopped(stopped)
+        })
+    };
     assert_eq!(heap.current_mutator_gc().pacing, counters(2, 3, 4));
     assert_eq!(heap.generational.old_bytes_after_major, 5);
 }
@@ -358,7 +368,7 @@ fn generational_pacing_real_minor_credits_promotion_and_major_resets_after_recla
     let roots = Roots(save_scratch_gc_roots());
     let owner = heap.alloc_cons(TaggedValue::NIL, TaggedValue::NIL);
     push_scratch_gc_root(owner);
-    heap.collect_exact([owner].into_iter());
+    heap.collect_rooted([owner].into_iter());
     assert_eq!(
         heap.generational.old_bytes_after_major,
         size_of::<ConsCell>()
@@ -366,23 +376,24 @@ fn generational_pacing_real_minor_credits_promotion_and_major_resets_after_recla
     let child = heap.alloc_string(LispString::from_utf8("minor promotion credit"));
     push_scratch_gc_root(child);
     let child_addr = TaggedHeap::value_heap_addr(child).unwrap();
-    let child_bytes = TaggedHeap::object_bytes_from_header(child_addr as *const GcHeader);
+    let child_bytes =
+        unsafe { TaggedHeap::object_bytes_from_header(child_addr as *const GcHeader) };
     assert!(crate::tagged::mutate::set_cons_car(owner, child));
-    heap.begin_minor_collection().unwrap();
+    heap.begin_minor_collection_for_test().unwrap();
     heap.seed_root(owner);
-    heap.complete_minor_collection();
+    heap.complete_minor_collection_for_test();
     assert_eq!(heap.current_mutator_gc().pacing.minors_since_major, 0);
     assert_eq!(
         heap.current_mutator_gc().pacing.promoted_since_major,
         child_bytes
     );
-    heap.finish_incremental_sweep_now();
+    heap.finish_incremental_sweep_now_for_test();
     assert_eq!(heap.current_mutator_gc().pacing.minors_since_major, 1);
     assert_eq!(
         heap.generational.old_bytes_after_major,
         size_of::<ConsCell>()
     );
-    heap.collect_exact([owner].into_iter());
+    heap.collect_rooted([owner].into_iter());
     assert!(heap.owns_heap_value_for_test(child));
     assert_eq!(
         heap.generational.old_bytes_after_major,
@@ -393,7 +404,7 @@ fn generational_pacing_real_minor_credits_promotion_and_major_resets_after_recla
         GenerationPacingCounters::default()
     );
     drop(roots);
-    heap.collect_exact(std::iter::empty());
+    heap.collect_rooted(std::iter::empty());
     assert!(!heap.owns_heap_value_for_test(owner));
     assert!(!heap.owns_heap_value_for_test(child));
     assert_eq!(heap.generational.old_bytes_after_major, 0);

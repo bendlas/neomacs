@@ -38,12 +38,12 @@ fn counts(heap: &TaggedHeap) -> (u64, usize, usize, usize) {
 }
 
 fn minor(heap: &mut TaggedHeap, roots: &[TaggedValue]) {
-    heap.begin_minor_collection().unwrap();
+    heap.begin_minor_collection_for_test().unwrap();
     for &root in roots {
         heap.seed_root(root);
     }
-    heap.complete_minor_collection();
-    heap.finish_incremental_sweep_now();
+    heap.complete_minor_collection_for_test();
+    heap.finish_incremental_sweep_now_for_test();
     heap.gc_threshold = usize::MAX / 4;
 }
 
@@ -86,7 +86,7 @@ fn exhaust_tail(heap: &mut TaggedHeap) -> Vec<TaggedValue> {
     let cells: Vec<_> = (0..CONS_REGION_MAX_CELLS)
         .map(|index| heap.alloc_cons(TaggedValue::fixnum(index as i64), TaggedValue::NIL))
         .collect();
-    assert_eq!(heap.jit.cons_cur.get(), heap.jit.cons_lim.get());
+    assert_eq!(heap.jit.cons_cur(), heap.jit.cons_lim());
     assert!(
         heap.region_book
             .no_old_cons_block_contains(address(cells[0]))
@@ -178,7 +178,7 @@ fn recording_cache_same_block_tail_grants_keep_canonical_capture_complete() {
 }
 
 fn assert_loan_refusal_refunds_cached_grant(heap: &mut TaggedHeap, prior: &[TaggedValue]) {
-    assert_eq!(heap.jit.cons_cur.get(), heap.jit.cons_lim.get());
+    assert_eq!(heap.jit.cons_cur(), heap.jit.cons_lim());
     let block = base(prior[0]);
     assert!(RegionBook::recorded_cons_age(heap.region_book.cons_block_and_color, block).is_some());
     let before = counts(heap);
@@ -186,7 +186,7 @@ fn assert_loan_refusal_refunds_cached_grant(heap: &mut TaggedHeap, prior: &[Tagg
     let used_before: usize = heap
         .cons_blocks
         .iter()
-        .map(|block| block.next_index as usize)
+        .map(|block| block.next_index())
         .sum();
     let loan = {
         // SAFETY: this fixture is the exclusive parked owner; no collector or
@@ -203,7 +203,7 @@ fn assert_loan_refusal_refunds_cached_grant(heap: &mut TaggedHeap, prior: &[Tagg
     let used_after: usize = heap
         .cons_blocks
         .iter()
-        .map(|block| block.next_index as usize)
+        .map(|block| block.next_index())
         .sum();
     // Return the actual loan before assertions can unwind the fixture.
     {
@@ -334,8 +334,8 @@ fn recording_cache_black_grants_log_only_handed_prefixes_and_refund_marks() {
         RegionBook::recorded_cons_age(heap.region_book.cons_block_and_color, block),
         Some(ConsCarveAge::NoOldOwners)
     );
-    let cur = heap.jit.cons_cur.get();
-    let lim = heap.jit.cons_lim.get();
+    let cur = heap.jit.cons_cur();
+    let lim = heap.jit.cons_lim();
     assert!(cur < lim);
     let marked = |heap: &TaggedHeap, addr: usize| {
         let index = heap.cons_block_index_by_base[&block];
@@ -377,8 +377,8 @@ fn recording_cache_black_grants_log_only_handed_prefixes_and_refund_marks() {
     );
     // SAFETY: serial test heap; no concurrent marker has been launched and none can run during the call.
     unsafe { heap.set_concurrent_active_for_test(false) };
-    heap.complete_collection();
-    heap.finish_incremental_sweep_now();
+    heap.complete_collection_for_test();
+    heap.finish_incremental_sweep_now_for_test();
     assert!(
         cells
             .iter()
@@ -433,6 +433,7 @@ fn recording_cache_faults_cannot_be_hidden_by_prior_recording() {
     // skipped second grant must not publish a reusable recording certificate.
     assert_eq!(logged(&mut heap).len(), 1);
     minor(&mut heap, &prior);
+    drop(heap);
 
     let mut corrupt = new_heap();
     let _prior = exhaust_tail(&mut corrupt);
@@ -440,7 +441,9 @@ fn recording_cache_faults_cannot_be_hidden_by_prior_recording() {
         let _fault = ConsAllocatorFaultGuard::inject(ConsAllocatorFault::CorruptAvailable);
         corrupt.alloc_cons(TaggedValue::fixnum(7069), TaggedValue::NIL);
     }
-    let rejected = catch_unwind(AssertUnwindSafe(|| corrupt.begin_minor_collection()));
+    let rejected = catch_unwind(AssertUnwindSafe(|| {
+        corrupt.begin_minor_collection_for_test()
+    }));
     assert!(
         rejected.is_err(),
         "the repeated grant must still reach the real canonical fault site"

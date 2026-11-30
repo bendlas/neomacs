@@ -43,8 +43,8 @@ fn recorded_pipe_before_read(
         vec![],
         ProcessCodingSystems::gnu_make_process_initial(),
     );
-    let (processes, buffers) = eval.processes_and_buffers_mut();
-    processes.sync_process_mark(buffers, id).expect("mark");
+    let (processes, mut buffers) = eval.processes_and_buffer_view_mut();
+    processes.sync_process_mark(&mut buffers, id).expect("mark");
     let (reader, mut writer) = os_pipe::pipe().expect("owned pipe");
     writer
         .write_all(b"caf\xc3\xa9\r\n")
@@ -58,12 +58,13 @@ fn recorded_pipe_before_read(
     };
     let calls = Arc::new(AtomicUsize::new(0));
     let proc = eval.processes_mut().get_mut(id).expect("record");
-    proc.live_io.child = ChildOwnership::Reaped;
-    proc.live_io.child_stdout = Some(ChildOutputReader::Injected(PipeReader::new(
+    let io = proc.live_io_mut();
+    io.set_child(ChildOwnership::Reaped);
+    io.set_child_stdout(Some(ChildOutputReader::Injected(PipeReader::new(
         Box::new(reader),
         steps,
         Arc::clone(&calls),
-    )));
+    ))));
     proc.coding_decode = Value::symbol("utf-8-dos");
     eval.obarray_mut()
         .set_symbol_value("pipe-exit-child", Value::make_process(id));

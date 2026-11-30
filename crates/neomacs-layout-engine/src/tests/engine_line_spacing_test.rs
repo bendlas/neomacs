@@ -654,25 +654,12 @@ fn replacement_logical_cursor_tracks_the_selected_visual_slot() {
                 .redisplay_snapshot(window)
                 .unwrap();
             let logical = snapshot.logical_cursor.as_ref().unwrap();
-            // This fixture's line-number marks occupy display slots, not
-            // buffer-text output columns. Keep this oracle independent of the resolver.
-            let expected_output_col: u16 = glyphs[..selected]
-                .iter()
-                .filter(|glyph| {
-                    !glyph.padding
-                        && !matches!(
-                            glyph.provenance,
-                            neomacs_display_protocol::glyph_matrix::GlyphProvenance::Mark
-                        )
-                })
-                .map(|glyph| glyph.materialized_slot_span())
-                .sum();
-            if line_numbers {
-                assert!(expected_col > expected_output_col);
-            }
+            // GNU `maybe_produce_line_number` (`src/xdisp.c:25717-25730`) puts
+            // line numbers in `TEXT_AREA` and increments `it.hpos`, so
+            // `logical.col` and `DisplayPointSnapshot::col` include them.
             assert_eq!(
                 logical.col,
-                i64::from(expected_output_col),
+                i64::from(expected_col),
                 "{replacement}, visible={visible}, line_numbers={line_numbers}"
             );
             assert_eq!(
@@ -973,7 +960,7 @@ fn hidden_explicit_cursor_reselects_after_string_property_mutation() {
 }
 
 /// A later leaf may mutate an earlier leaf's string without changing its
-/// buffer or overlay ticks. Acceptance must revalidate the whole frame.
+/// buffer or overlay ticks. Keep its completed cursor, then refuse source replay.
 #[test]
 fn hidden_cursor_sources_are_revalidated_after_later_window_callbacks() {
     let (mut eval, frame, _, window) = incr_editing_frame("a\n", 800, 240);
@@ -1001,6 +988,13 @@ fn hidden_cursor_sources_are_revalidated_after_later_window_callbacks() {
     let mut engine = crate::font::metrics::test_catalog::layout_engine();
     crate::font::metrics::test_catalog::enable_metrics(&mut engine);
     engine.layout_frame_rust(&mut eval, frame);
+    let before = eval
+        .frame_manager()
+        .get(frame)
+        .unwrap()
+        .redisplay_snapshot(window)
+        .unwrap()
+        .clone();
     let hook = eval.eval_str("(list (lambda (_pos) (if neo-frame-mutated nil (progn (setq neo-frame-mutated t) (put-text-property 0 1 'cursor nil neo-frame-string) (put-text-property 1 2 'cursor 1 neo-frame-string)))))").unwrap();
     eval.buffer_manager_mut()
         .get_mut(side)
@@ -1018,6 +1012,41 @@ fn hidden_cursor_sources_are_revalidated_after_later_window_callbacks() {
         .redisplay_snapshot(window)
         .unwrap()
         .clone();
+    let position = |s: &neovm_core::window::WindowDisplaySnapshot| {
+        s.logical_cursor.as_ref().map(|c| (c.x, c.y, c.row, c.col))
+    };
+    assert!(actual.phys_cursor.is_none());
+    // GNU keeps the earlier completed cursor after a later leaf mutates its
+    // string; the next full frame uses the new source. Hidden presentation
+    // changes physical drawing only, not that logical source selection.
+    assert_eq!(position(&actual), position(&before));
+    assert_eq!(
+        actual.logical_cursor_dimensions,
+        before.logical_cursor_dimensions
+    );
+    assert!(
+        !engine
+            .frame_visual_histories
+            .get(frame)
+            .unwrap()
+            .cursor_sources_for(DisplayWindowId::new(window.0 as i64))
+            .unwrap()
+            .unchanged(),
+        "the original source certificate must become stale, never rebased"
+    );
+    engine.layout_frame_rust(&mut eval, frame);
+    let next = eval
+        .frame_manager()
+        .get(frame)
+        .unwrap()
+        .redisplay_snapshot(window)
+        .unwrap()
+        .clone();
+    assert_ne!(
+        position(&actual),
+        position(&next),
+        "future replay must refuse the changed string"
+    );
     let mut fresh = crate::font::metrics::test_catalog::layout_engine();
     crate::font::metrics::test_catalog::enable_metrics(&mut fresh);
     fresh.layout_frame_rust(&mut eval, frame);
@@ -1027,13 +1056,10 @@ fn hidden_cursor_sources_are_revalidated_after_later_window_callbacks() {
         .unwrap()
         .redisplay_snapshot(window)
         .unwrap();
-    let position = |s: &neovm_core::window::WindowDisplaySnapshot| {
-        s.logical_cursor.as_ref().map(|c| (c.x, c.y, c.row, c.col))
-    };
-    assert!(actual.phys_cursor.is_none());
-    assert_eq!(position(&actual), position(expected));
+    assert!(next.phys_cursor.is_none());
+    assert_eq!(position(&next), position(expected));
     assert_eq!(
-        actual.logical_cursor_dimensions,
+        next.logical_cursor_dimensions,
         expected.logical_cursor_dimensions
     );
 }
@@ -1212,7 +1238,8 @@ fn deleted_frame_source_roots_retire_during_idle_without_a_presentation() {
     for _ in 0..3 {
         eval.gc_collect_exact();
     }
-    let count = || neovm_core::tagged::gc::with_tagged_heap(|heap| heap.allocated_count());
+    let count =
+        || unsafe { neovm_core::tagged::gc::with_tagged_heap(|heap| heap.allocated_count()) };
     let baseline = count();
     let source = Value::string("deleted-frame-unique-source");
     let capture = Capture::begin(&eval);
@@ -1827,6 +1854,15 @@ fn stretch_cursor_only_replay_matches_fresh_width_policy() {
         {
             let (mut eval, frame, _, window) = incr_editing_frame("אxב\n", 800, 240);
             realize_test_gui_frame(&mut eval, frame);
+            // This row is about the width policy of the selected window's
+            // cursor, so the frame holds focus. An unfocused frame draws the
+            // non-selected cursor (GNU xdisp.c:34670), a bar one pixel
+            // narrower.
+            eval.frame_manager_mut()
+                .get_mut(frame)
+                .unwrap()
+                .display_focus =
+                neovm_eval::emacs_core::eval::data::window_state::FrameDisplayFocus::Focused;
             let cursor_type = match style {
                 "box" => Value::T,
                 "bar" => Value::cons(Value::symbol("bar"), Value::fixnum(2)),
@@ -1874,8 +1910,10 @@ fn stretch_cursor_only_replay_matches_fresh_width_policy() {
                 })
                 .unwrap()
                 .pixel_width;
+            // GNU `x_draw_bar_cursor` clamps a bar to its glyph:
+            // `min (cursor_glyph->pixel_width, width)` (src/xterm.c, #882).
             let expected_width = if style == "bar" {
-                2.0
+                2.0_f32.min(glyph_width.max(1.0))
             } else if stretch {
                 glyph_width.max(1.0)
             } else {

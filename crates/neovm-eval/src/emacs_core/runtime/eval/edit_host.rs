@@ -320,6 +320,14 @@ impl EditHost for Context {
         Context::expect_lisp_string(self, value)
     }
 
+    fn heap_ref(&self) -> neovm_value::tagged::gc::HeapRef<'_> {
+        Context::heap_ref(self)
+    }
+
+    fn heap_mut(&mut self) -> neovm_value::tagged::gc::HeapMut<'_> {
+        Context::heap_mut(self)
+    }
+
     /// GNU eval.c:2285-2287 routes native error templates through doprnt;
     /// doprnt.c:493-499 translates quotes according to text-quoting-style.
     /// Body moved verbatim from text/coding's inherent `impl Context`
@@ -426,6 +434,13 @@ impl EditHost for Context {
         // pair could never coexist.
         (
             &mut self.edit,
+            VariableView::new(&self.obarray, &self.owner),
+        )
+    }
+
+    fn edit_view_and_vars(&mut self) -> (neovm_edit::buffer::EditRuntimeMut<'_>, Self::Vars<'_>) {
+        (
+            neovm_edit::buffer::EditRuntimeMut::new(&mut self.edit),
             VariableView::new(&self.obarray, &self.owner),
         )
     }

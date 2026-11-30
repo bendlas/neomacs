@@ -14,9 +14,9 @@
 #          independently retains body scanning even when its hint is exempt
 #
 # Derived 2026-10-06 from the DWARF inline tree and call targets of the reference fat-LTO build
-# tmp/v10x/b37cand-bin/neomacs (main 3a3ffdfb1c, build-wt.sh: profiling profile, CARGO_INCREMENTAL=0).
+# (main 3a3ffdfb1c, profiling profile, CARGO_INCREMENTAL=0).
 # Not listed: compiler-generated code (derives, closures, drop glue, std/thread-local internals);
-# the binary guard tmp/v10x/protected-codegen-check.sh pins those through the inline tree.
+# the out-of-tree binary codegen census pins those through the inline tree.
 # When the guard's table is re-pinned for an intended change, re-derive this list from the same build.
 
 never	buffer/buffer.rs	<SavedLabeledRestrictions as Drop>::drop	run_loop
@@ -70,7 +70,10 @@ never	emacs_core/runtime/bytecode/vm.rs	Vm::op_point	run_loop
 never	emacs_core/runtime/bytecode/vm.rs	Vm::op_point_max	run_loop
 never	emacs_core/runtime/bytecode/vm.rs	Vm::op_point_min	run_loop
 never	emacs_core/runtime/bytecode/vm.rs	Vm::osr_transfer	run_loop
+never	emacs_core/runtime/bytecode/vm.rs	Vm::pad_bytecode_frame_base	run_loop	# #[cold] #[inline(never)]: an invalid-bytecode rejoin pads a truncated frame and must stay out of the driver
+never	emacs_core/runtime/bytecode/vm.rs	Vm::drop_underflowed_frame_handlers	run_loop	# #[cold] #[inline(never)]: an underflow backstop drops this frame's handlers before the error propagates
 never	emacs_core/runtime/bytecode/vm.rs	Vm::reject_bytecode_frame_for_budget	run_loop	# #[cold] #[inline(never)]: the bytecode-stack-overflow reject is a cold exit, never inlined into run_loop
+never	emacs_core/runtime/bytecode/vm.rs	Vm::run_checked_interpreter	run_loop	# checked monomorph only; #[inline(never)] #[cold] so it does not share run_loop's registers. Verified run_interpreter_driver stays #[inline(always)] inside run_loop
 never	emacs_core/runtime/bytecode/vm.rs	Vm::resolve_stack_call_target	run_loop
 never	emacs_core/runtime/bytecode/vm.rs	Vm::resume_flow_out_of_line	run_loop
 never	emacs_core/runtime/bytecode/vm.rs	invalid_bytecode_flow	run_loop
@@ -156,9 +159,9 @@ always	emacs_core/runtime/bytecode/vm.rs	Vm::uses_interpreter_only_tier	run_loop
 always	emacs_core/runtime/bytecode/vm.rs	Vm::with_dynamic_vm_roots	run_loop,inline
 always	emacs_core/runtime/bytecode/vm.rs	bytecode_frame_bytes	run_loop,inline
 always	emacs_core/runtime/bytecode/vm.rs	charge_bytecode_frame	run_loop,inline
-exempt	emacs_core/runtime/bytecode/vm.rs	charge_bytecode_frame_bytes	run_loop,inline	# split from charge_bytecode_frame; retain #[inline(always)]; no out-of-line symbol and no protected-function callee in the b0cc99fb92 fat build (tmp/v10x/splitperf-eieio-pcc.log)
+exempt	emacs_core/runtime/bytecode/vm.rs	charge_bytecode_frame_bytes	run_loop,inline	# split from charge_bytecode_frame; retain #[inline(always)]; no out-of-line symbol and no protected-function callee in the b0cc99fb92 fat build
 always	emacs_core/runtime/bytecode/vm.rs	charge_frame_position	run_loop,inline
-exempt	emacs_core/runtime/bytecode/vm.rs	charge_frame_of_bytes	run_loop,inline	# split from charge_frame_position; retain #[inline(always)]; no out-of-line symbol and no protected-function callee in the b0cc99fb92 fat build (tmp/v10x/splitperf-eieio-pcc.log)
+exempt	emacs_core/runtime/bytecode/vm.rs	charge_frame_of_bytes	run_loop,inline	# split from charge_frame_position; retain #[inline(always)]; no out-of-line symbol and no protected-function callee in the b0cc99fb92 fat build
 always	emacs_core/runtime/bytecode/vm.rs	fixnum_ge	run_loop,inline
 always	emacs_core/runtime/bytecode/vm.rs	fixnum_gt	run_loop,inline
 always	emacs_core/runtime/bytecode/vm.rs	fixnum_le	run_loop,inline
@@ -231,6 +234,7 @@ always	tagged/value.rs	TaggedValue::is_veclike	run_loop,apply1,builtin_mapcar_2,
 always	tagged/value.rs	TaggedValue::kind	run_loop,funcall_general_untraced,mapcar1_with_callee,inline
 always	tagged/value.rs	TaggedValue::veclike_type	run_loop,apply1,funcall_general_untraced,builtin_mapcar_2,builtin_mapc_2,inline
 always	tagged/value.rs	TaggedValue::xcons_ptr	run_loop,funcall_general_untraced,mapcar1_with_callee,inline
+never	tagged/value.rs	TaggedValue::cons_accessor_requires_a_cons	run_loop,funcall_general_untraced,mapcar1_with_callee # #[cold] #[inline(never)] #[track_caller]: the cons-tag failure, so an unfolded site keeps a compare and one call
 always	tagged/value.rs	TaggedValue::xfixnum	run_loop,inline
 exempt	buffer/buffer.rs	BufferManager::current_buffer	run_loop,inline	# outside the verified protected-neutral subset; retain no inline attribute; extending the subset needs all protected pre-LTO bodies, inline trees and level-3 contracts to pass
 exempt	buffer/buffer.rs	LiveBuffers::get	run_loop,inline	# outside the verified protected-neutral subset; retain #[inline]; extending the subset needs all protected pre-LTO bodies, inline trees and level-3 contracts to pass
@@ -409,7 +413,7 @@ never	emacs_core/runtime/jit/cache.rs	run_resolved_leaf_native_outlined	run_arme
 never	emacs_core/runtime/jit/stats.rs	record_native_entry_enabled	run_armed_leaf
 always	emacs_core/runtime/bytecode/chunk.rs	<ByteCodeFunction as ByteCodeFunctionExt>::jit_constant_base	run_armed_leaf,inline
 always	emacs_core/runtime/jit/cache.rs	run_resolved_leaf_native	run_armed_leaf,inline
-exempt	emacs_core/runtime/jit/cache.rs	cached_frame_bytes	run_armed_leaf,inline	# stamp lookup split from run_resolved_leaf_native; retain #[inline(always)]; no out-of-line symbol and no protected-function callee in the b0cc99fb92 fat build (tmp/v10x/splitperf-eieio-pcc.log)
+exempt	emacs_core/runtime/jit/cache.rs	cached_frame_bytes	run_armed_leaf,inline	# stamp lookup split from run_resolved_leaf_native; retain #[inline(always)]; no out-of-line symbol and no protected-function callee in the b0cc99fb92 fat build
 always	emacs_core/runtime/jit/cache.rs	run_with_bytecode_stack_probe	run_armed_leaf,inline
 never	emacs_core/runtime/jit/cache.rs	run_with_bytecode_stack_probe_sampled	run_armed_leaf	# the outlined sampled half (stacker query + adaptive reserve); #[inline(never)], called from run_with_bytecode_stack_probe so the leaf entry keeps only the depth test
 always	emacs_core/runtime/jit/compile/leaf.rs	CompiledLeaf::entry_call_raw_memory	run_armed_leaf,inline

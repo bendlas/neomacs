@@ -29,6 +29,88 @@ fn parse_tool_bar_item_preserves_raw_unibyte_label_and_help() {
 }
 
 #[test]
+/// GNU `parse_tool_bar_item` stores the `:filter` result as the binding and
+/// drops the item when that binding is a keymap (`keyboard.c:9988-9990`).
+#[test]
+fn parse_tool_bar_item_omits_item_when_filter_returns_keymap() {
+    let mut eval = neovm_core::emacs_core::eval_hook_installers::new_context();
+    eval.setup_thread_locals();
+    eval.eval_str("(fset 'n827-keymap-filter (lambda (_cmd) (make-sparse-keymap)))")
+        .expect("keymap filter");
+    let def = Value::list(vec![
+        Value::symbol("menu-item"),
+        Value::string("Submap"),
+        Value::symbol("ignore"),
+        Value::symbol(":filter"),
+        Value::symbol("n827-keymap-filter"),
+    ]);
+
+    assert!(
+        parse_tool_bar_item(&mut eval, "submap", &def, 0).is_none(),
+        "a keymap binding is not a tool-bar button"
+    );
+}
+
+/// GNU appends `where-is` of the filtered binding to the tooltip
+/// (`keyboard.c:10001-10015`). A missing `:help` uses the caption.
+#[test]
+fn parse_tool_bar_item_appends_where_is_of_the_filtered_binding_to_help() {
+    let mut eval = neovm_core::emacs_core::eval_hook_installers::new_context();
+    eval.setup_thread_locals();
+    eval.eval_str(
+        r#"(progn
+            (fset 'n827-help-cmd #'ignore)
+            (fset 'n827-help-other #'ignore)
+            (fset 'n827-help-filter (lambda (_cmd) 'n827-help-cmd))
+            (use-global-map (make-sparse-keymap))
+            (define-key (current-global-map) [3 120] 'n827-help-cmd))"#,
+    )
+    .expect("bind the filtered command");
+    let desc = eval
+        .eval_str("(key-description (where-is-internal 'n827-help-cmd nil t))")
+        .expect("describe the binding")
+        .as_runtime_string_owned()
+        .expect("key description");
+    assert!(!desc.is_empty(), "the filtered command has a key");
+    assert!(
+        eval.eval_str("(where-is-internal 'n827-help-other nil t)")
+            .expect("where-is of the original binding")
+            .is_nil(),
+        "the unfiltered command has no key"
+    );
+
+    let filtered = Value::list(vec![
+        Value::symbol("menu-item"),
+        Value::string("Save"),
+        Value::symbol("n827-help-other"),
+        Value::symbol(":filter"),
+        Value::symbol("n827-help-filter"),
+        Value::symbol(":help"),
+        Value::string("Write the file"),
+    ]);
+    let item = parse_tool_bar_item(&mut eval, "save", &filtered, 0).expect("filtered item");
+    assert_eq!(item.help, format!("Write the file  ({desc})"));
+
+    let caption = Value::list(vec![
+        Value::symbol("menu-item"),
+        Value::string("Caption"),
+        Value::symbol("n827-help-cmd"),
+    ]);
+    let item = parse_tool_bar_item(&mut eval, "caption", &caption, 0).expect("caption item");
+    assert_eq!(item.help, format!("Caption  ({desc})"));
+
+    let unbound = Value::list(vec![
+        Value::symbol("menu-item"),
+        Value::string("Plain"),
+        Value::symbol("n827-help-other"),
+        Value::symbol(":help"),
+        Value::string("No keys"),
+    ]);
+    let item = parse_tool_bar_item(&mut eval, "plain", &unbound, 0).expect("unbound item");
+    assert_eq!(item.help, "No keys");
+}
+
+#[test]
 fn parse_tool_bar_item_keeps_wrap_separate_from_button_type() {
     let mut eval = neovm_core::emacs_core::eval_hook_installers::new_context();
     eval.setup_thread_locals();
@@ -238,7 +320,7 @@ fn collect_gui_tool_bar_items_for_frame_uses_that_frames_selected_buffer() {
         .expect("secondary buffer")
         .set_buffer_local("tool-bar-map", secondary_map);
 
-    let items = collect_gui_tool_bar_items_for_frame(&mut eval, secondary_frame);
+    let items = BarItemCaches::default().gui_tool_bar_items_for_frame(&mut eval, secondary_frame);
     assert_eq!(
         items
             .iter()
@@ -569,7 +651,10 @@ fn collect_gui_tool_bar_items_for_frame_retains_items_until_gnu_rebuild_predicat
     // `w->update_mode_line`; acknowledge it the way a redisplay pass does.
     eval.note_chrome_generated(selected_window);
 
-    let first = collect_gui_tool_bar_items_for_frame(&mut eval, frame);
+    // The World-scoped store the presentation engine owns: shared across
+    // every collection below, so "retained" means retained by the same store.
+    let mut cache = ToolBarItemsCacheStore::default();
+    let first = collect_gui_tool_bar_items_for_frame_cached(&mut eval, frame, &mut cache);
     assert_eq!(
         first
             .iter()
@@ -580,16 +665,16 @@ fn collect_gui_tool_bar_items_for_frame_retains_items_until_gnu_rebuild_predicat
     assert_eq!(enable_evals(&eval), Value::fixnum(1));
 
     // Nothing crossed the predicate: the retained items come back unevaluated.
-    let second = collect_gui_tool_bar_items_for_frame(&mut eval, frame);
+    let second = collect_gui_tool_bar_items_for_frame_cached(&mut eval, frame, &mut cache);
     assert_eq!(second, first);
     assert_eq!(enable_evals(&eval), Value::fixnum(1));
 
     // `window_buffer_changed (w)`: the selected window's buffer gained its
     // modified star.
     eval.eval_str("(insert \"x\")").expect("modify the buffer");
-    collect_gui_tool_bar_items_for_frame(&mut eval, frame);
+    collect_gui_tool_bar_items_for_frame_cached(&mut eval, frame, &mut cache);
     assert_eq!(enable_evals(&eval), Value::fixnum(2));
-    collect_gui_tool_bar_items_for_frame(&mut eval, frame);
+    collect_gui_tool_bar_items_for_frame_cached(&mut eval, frame, &mut cache);
     assert_eq!(enable_evals(&eval), Value::fixnum(2));
 
     // `update_mode_lines`: `force-mode-line-update` on a displayed buffer.
@@ -597,22 +682,51 @@ fn collect_gui_tool_bar_items_for_frame_retains_items_until_gnu_rebuild_predicat
     // the tool bar keeps rebuilding until the window's chrome is acknowledged.
     eval.eval_str("(force-mode-line-update)")
         .expect("force-mode-line-update");
-    collect_gui_tool_bar_items_for_frame(&mut eval, frame);
+    collect_gui_tool_bar_items_for_frame_cached(&mut eval, frame, &mut cache);
     assert_eq!(enable_evals(&eval), Value::fixnum(3));
     eval.note_chrome_generated(selected_window);
-    collect_gui_tool_bar_items_for_frame(&mut eval, frame);
+    collect_gui_tool_bar_items_for_frame_cached(&mut eval, frame, &mut cache);
     assert_eq!(enable_evals(&eval), Value::fixnum(3));
 
     // `w->update_mode_line`: set on the selected window, it keeps the tool
     // bar rebuilding until redisplay acknowledges the window's chrome.
     eval.mark_chrome_dirty_window(selected_window);
-    collect_gui_tool_bar_items_for_frame(&mut eval, frame);
+    collect_gui_tool_bar_items_for_frame_cached(&mut eval, frame, &mut cache);
     assert_eq!(enable_evals(&eval), Value::fixnum(4));
-    collect_gui_tool_bar_items_for_frame(&mut eval, frame);
+    collect_gui_tool_bar_items_for_frame_cached(&mut eval, frame, &mut cache);
     assert_eq!(enable_evals(&eval), Value::fixnum(5));
     eval.note_chrome_generated(selected_window);
-    collect_gui_tool_bar_items_for_frame(&mut eval, frame);
+    collect_gui_tool_bar_items_for_frame_cached(&mut eval, frame, &mut cache);
     assert_eq!(enable_evals(&eval), Value::fixnum(5));
+}
+
+/// The bar caches are World-scoped, not per-Context: the key is the World's
+/// heap identity, so every owner of one World shares the retained items while
+/// a second World cannot read the first's entry. This pins the key's source;
+/// the cross-OWNER retention row (a real worker pass over the same store)
+/// lands with R4, which admits the worker.
+#[test]
+fn bar_item_cache_key_is_the_world_identity_not_a_context_id() {
+    let mut eval = neovm_core::emacs_core::eval_hook_installers::new_context();
+    eval.setup_thread_locals();
+    let buffer = eval.buffer_manager_mut().create_buffer("bar-world-key");
+    let frame = eval
+        .frame_manager_mut()
+        .create_frame("bar-world-key", 800, 600, buffer);
+    let key = MenuBarCacheKey::capture(&eval, frame);
+    assert_eq!(key.context.get(), eval.world_identity());
+
+    // A second Context is a second World (its own heap), so its key differs
+    // and a shared store cannot answer it from the first World's entry. Park
+    // the first owner so both heaps may exist and only one Context is active.
+    let parked = eval.park_for_test();
+    let mut other = neovm_core::emacs_core::eval_hook_installers::new_context();
+    other.setup_thread_locals();
+    let other_key = MenuBarCacheKey::capture(&other, frame);
+    assert_ne!(key.context, other_key.context);
+    drop(other);
+    let mut eval = parked.resume_for_test().expect("the first World resumes");
+    eval.setup_thread_locals();
 }
 
 #[test]

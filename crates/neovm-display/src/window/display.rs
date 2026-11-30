@@ -13,6 +13,7 @@ use neovm_edit::buffer::{BufferId, BufferManager, LispCharPos1};
 use neovm_eval::emacs_core::eval::data::window_layout_query::{
     LayoutQueryInstallError, WindowLayoutQueryAdapter,
 };
+use neovm_eval::emacs_core::eval::data::window_state::GnuWindowAccuracy;
 use neovm_value::intern::WellKnown;
 use neovm_value::value::Value;
 
@@ -96,7 +97,7 @@ impl WindowScrollUpdate {
                 vec![Value::string("Scroll window changed during measurement")],
             )
         };
-        let (frames, buffers) = eval.frame_manager_and_buffers_mut();
+        let (frames, mut buffers) = eval.frame_manager_and_buffer_view_mut();
         let window = frames
             .get_mut(self.frame)
             .and_then(|frame| frame.find_window_mut(self.window))
@@ -117,10 +118,14 @@ impl WindowScrollUpdate {
         let adjust_old_point =
             matches!(window, Window::Leaf { point, old_point, .. } if point == old_point);
         buffers.goto_buffer_emacs_byte_pos(self.buffer, position);
-        super::window_markers::set_window_point_with_marker(buffers, window, self.point);
-        super::window_markers::set_window_start_with_marker(buffers, window, self.start);
+        super::window_markers::set_window_point_with_marker(&mut buffers, window, self.point);
+        super::window_markers::set_window_start_with_marker(&mut buffers, window, self.start);
         if adjust_old_point {
-            super::window_markers::set_window_old_point_with_marker(buffers, window, self.point);
+            super::window_markers::set_window_old_point_with_marker(
+                &mut buffers,
+                window,
+                self.point,
+            );
         }
         window.invalidate_window_end();
         let mut vscroll_grew = false;
@@ -372,6 +377,20 @@ pub trait WindowDisplayContextExt {
         window_id: WindowId,
         buffer_id: BufferId,
     ) -> Option<&WindowDisplaySnapshot>;
+
+    fn gnu_window_accuracy(
+        &self,
+        frame_id: FrameId,
+        window_id: WindowId,
+        buffer_id: BufferId,
+    ) -> Option<GnuWindowAccuracy>;
+
+    fn gnu_current_matrix_snapshot(
+        &self,
+        frame_id: FrameId,
+        window_id: WindowId,
+        buffer_id: BufferId,
+    ) -> Option<&WindowDisplaySnapshot>;
 }
 
 impl WindowDisplayContextExt for neovm_eval::emacs_core::eval::Context {
@@ -384,28 +403,28 @@ impl WindowDisplayContextExt for neovm_eval::emacs_core::eval::Context {
         window_id: WindowId,
         point_lisp: LispCharPos1,
     ) {
-        let (frames, buffers) = self.frame_manager_and_buffers_mut();
+        let (frames, mut buffers) = self.frame_manager_and_buffer_view_mut();
         if let Some(window) = frames
             .get_mut(frame_id)
             .and_then(|frame| frame.find_window_mut(window_id))
         {
-            super::window_markers::set_window_point_with_marker(buffers, window, point_lisp);
+            super::window_markers::set_window_point_with_marker(&mut buffers, window, point_lisp);
         }
     }
 
     fn create_window_markers_for_root(&mut self, frame_id: FrameId, buffer_id: BufferId) {
-        let (frames, buffers) = self.frame_manager_and_buffers_mut();
+        let (frames, mut buffers) = self.frame_manager_and_buffer_view_mut();
         let root = frames.get_mut(frame_id).unwrap().root_window_mut();
         debug_assert_eq!(root.buffer_id(), Some(buffer_id));
-        super::window_markers::attach_window_position_markers(buffers, root);
+        super::window_markers::attach_window_position_markers(&mut buffers, root);
     }
 
     fn create_window_markers_for_minibuffer(&mut self, frame_id: FrameId, buffer_id: BufferId) {
-        let (frames, buffers) = self.frame_manager_and_buffers_mut();
+        let (frames, mut buffers) = self.frame_manager_and_buffer_view_mut();
         let mini = frames.get_mut(frame_id).unwrap().minibuffer_leaf.as_mut();
         if let Some(mini) = mini {
             debug_assert_eq!(mini.buffer_id(), Some(buffer_id));
-            super::window_markers::attach_window_position_markers(buffers, mini);
+            super::window_markers::attach_window_position_markers(&mut buffers, mini);
         }
     }
 
@@ -627,9 +646,11 @@ impl WindowDisplayContextExt for neovm_eval::emacs_core::eval::Context {
             .selected_frame()
             .is_some_and(|frame| frame.id == frame_id)
         {
-            let (frames, buffers) = self.frame_manager_and_buffers_mut();
+            let (frames, mut buffers) = self.frame_manager_and_buffer_view_mut();
             crate::emacs_core::window_cmds::remember_selected_window_point_in_state(
-                frames, buffers, frame_id,
+                frames,
+                &mut buffers,
+                frame_id,
             );
         }
         let mut take = self.take_window_layout_query();
@@ -683,7 +704,7 @@ impl WindowDisplayContextExt for neovm_eval::emacs_core::eval::Context {
         window_id: WindowId,
         window_start_lisp: LispCharPos1,
     ) -> crate::window::WindowStartCommit {
-        let (frames, buffers) = self.frame_manager_and_buffers_mut();
+        let (frames, mut buffers) = self.frame_manager_and_buffer_view_mut();
         let Some(frame) = frames.get_mut(frame_id) else {
             return crate::window::WindowStartCommit::Inherited;
         };
@@ -706,7 +727,7 @@ impl WindowDisplayContextExt for neovm_eval::emacs_core::eval::Context {
             let moved = window.window_start() != Some(window_start_lisp);
             commit = crate::window::WindowStartCommit::of(forced, moved);
             crate::window::window_markers::set_window_start_with_marker(
-                buffers,
+                &mut buffers,
                 window,
                 window_start_lisp,
             );
@@ -941,6 +962,62 @@ impl WindowDisplayContextExt for neovm_eval::emacs_core::eval::Context {
         })
     }
 
+    /// Capture scalar GNU accuracy at the whole-frame acceptance boundary.
+    /// It contains no source-reuse or current-position geometry certificate.
+    fn gnu_window_accuracy(
+        &self,
+        frame_id: FrameId,
+        window_id: WindowId,
+        buffer_id: BufferId,
+    ) -> Option<GnuWindowAccuracy> {
+        let window = self.frame_manager().get(frame_id)?.find_window(window_id)?;
+        if window.buffer_id() != Some(buffer_id) {
+            return None;
+        }
+        let buffer = self.edit.buffers.get(buffer_id)?;
+        Some(GnuWindowAccuracy {
+            buffer_id,
+            modified_tick: buffer.modified_tick(),
+            overlay_modified_tick: buffer.overlay_modified_tick(),
+            accessible_chars: neovm_edit::buffer::CharRange::new(
+                buffer.point_min_char_pos(),
+                buffer.point_max_char_pos(),
+            ),
+            redisplay_optimizations: self.prevent_redisplay_optimizations_revision(buffer_id),
+        })
+    }
+
+    /// GNU's current-matrix gate uses post-callback accuracy, not the stricter
+    /// inputs from which the rows were produced. Fresh-position queries must
+    /// continue using `fresh_window_display_snapshot` instead.
+    fn gnu_current_matrix_snapshot(
+        &self,
+        frame_id: FrameId,
+        window_id: WindowId,
+        buffer_id: BufferId,
+    ) -> Option<&WindowDisplaySnapshot> {
+        let frame = self.frame_manager().get(frame_id)?;
+        let window = frame.find_window(window_id)?;
+        let snapshot = frame.redisplay_snapshot(window_id)?;
+        let accuracy = window
+            .display()
+            .and_then(|display| display.redisplay_output())
+            .and_then(|output| output.gnu_accuracy);
+        let Some(accuracy) = accuracy else {
+            // Existing synthetic fixtures carry no acceptance stamp. Keep their
+            // established strict/legacy freshness admission, never upgrade it.
+            return self.fresh_window_display_snapshot(frame_id, window_id, buffer_id);
+        };
+        if !window.window_end_valid().unwrap_or(false)
+            || self.gnu_current_matrix_change_pending()
+            || self.edit.buffers.get(buffer_id)?.mode_line_clip_changed()
+            || !accuracy.is_current_for(self.gnu_window_accuracy(frame_id, window_id, buffer_id)?)
+        {
+            return None;
+        }
+        Some(snapshot)
+    }
+
     /// Return retained rows only while every layout input still matches.
     ///
     /// Older snapshots without a full token retain the legacy `buffer_modiff`
@@ -1002,6 +1079,10 @@ mod attempt_freshness_reuse_tests;
 #[cfg(test)]
 #[path = "tests/buffer_layout_projection_test.rs"]
 mod buffer_layout_projection_tests;
+
+#[cfg(test)]
+#[path = "tests/gnu_window_accuracy_test.rs"]
+mod gnu_window_accuracy_tests;
 
 pub(crate) use neovm_eval::emacs_core::eval::data::window_state::{
     current_char_table_layout_revision, effective_horizontal_scroll_bar_enabled,

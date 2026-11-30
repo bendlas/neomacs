@@ -1222,6 +1222,7 @@ impl<'metrics> DisplayRowRenderer<'metrics> {
                     // The frame's un-remapped `default` face, as in the media
                     // resolution beside it (issue #556).
                     frame_foreground: context.face_resolver.default_face().fg,
+                    frame_background: context.face_resolver.default_face().bg,
                 });
         let mut row_layout = geometry.to_layout(
             role,
@@ -1316,12 +1317,7 @@ impl<'metrics> DisplayRowRenderer<'metrics> {
                 && let Some(face) = row_faces.iter().find(|face| face.face_id == item_face_id)
                 && let Some(service) = face_realizer.font_metrics_service_mut()
             {
-                let metrics = service.font_metrics(
-                    &face.font_family,
-                    face.font_weight,
-                    face.italic,
-                    face.font_size,
-                );
+                let metrics = service.font_metrics_for_selection(face.font_selection());
                 Some(metrics::DisplayRowMeasuredFaceMetrics::new(
                     metrics.char_width,
                     metrics.line_height,

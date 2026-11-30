@@ -605,6 +605,8 @@ fn equal_score_entities_keep_their_own_discovery_order() {
             queried_family: Some("Fixture"),
             size: selection_size(),
         },
+        EqualScoreTie::Discovery,
+        &[],
     )
     .expect("equal-score entity");
 
@@ -1024,7 +1026,7 @@ fn captured_character_policy_selects_on_a_thread_without_evaluator_state() {
         );
         let resolver = FontResolver::new(Box::new(CandidateBackend { candidates }));
         resolver
-            .resolve_from_policy(&policy, true)
+            .resolve_from_policy(&policy, true, CatalogPass::All)
             .expect("captured selection")
     })
     .join()
@@ -1502,4 +1504,1153 @@ fn native_open_by_spec_rejects_an_unavailable_family() {
     let known = FontEntityQuery::new(FontFamilyName::new("DejaVu Sans Mono"))
         .with_selection(FontSpecSelection::OpenBySpec);
     assert!(service.resolve_font_entity(&known).is_some());
+}
+
+/// Two equal-score fallbacks whose discovery order flips with the character.
+/// GNU `fontset_find_font` reuses an opened font that covers the next character
+/// (`src/fontset.c`) before it lists candidates again.
+struct TieOrderBackend {
+    listings: Arc<AtomicUsize>,
+    first: FontCandidate,
+    second: FontCandidate,
+    first_misses: Vec<char>,
+    /// Answer only the unconstrained fallback scope, so the tie is
+    /// `EqualScoreTie::Fallback` rather than the named-family discovery tie.
+    fallback_only: bool,
+}
+
+impl TieOrderBackend {
+    fn covers(&self, identity: &ResolvedFontIdentity, ch: char) -> bool {
+        if identity == &self.first.matched.identity {
+            !self.first_misses.contains(&ch)
+        } else if identity == &self.second.matched.identity {
+            true
+        } else {
+            false
+        }
+    }
+
+    fn covering(&self, ch: char) -> Vec<FontCandidate> {
+        // `検` is the reuse-on-tie row. `ア` is the skip row's first character.
+        // Every other character lists the second face first, so a fresh search
+        // would not pick the face the skip row expects to reuse.
+        let lead_with_first = ch == '検' || ch == 'ア';
+        let ordered: [&FontCandidate; 2] = if lead_with_first {
+            [&self.first, &self.second]
+        } else {
+            [&self.second, &self.first]
+        };
+        ordered
+            .into_iter()
+            .filter(|candidate| self.covers(&candidate.matched.identity, ch))
+            .cloned()
+            .collect()
+    }
+}
+
+impl FontBackend for TieOrderBackend {
+    fn kind(&self) -> FontBackendKind {
+        FontBackendKind::Fontconfig
+    }
+
+    fn list_families(&self) -> Vec<FontFamilyName> {
+        Vec::new()
+    }
+
+    fn resolve_family(&self, family: &str) -> String {
+        family.to_owned()
+    }
+
+    fn family_prefers_monospace(&self, _family: &str) -> bool {
+        false
+    }
+
+    fn list_candidates(&self, query: &FontCandidateQuery) -> Vec<FontCandidate> {
+        if self.fallback_only && !matches!(query.scope, FontCandidateScope::NativeFallback { .. }) {
+            return Vec::new();
+        }
+        self.listings.fetch_add(1, Ordering::Relaxed);
+        query
+            .required
+            .single_char()
+            .map(|ch| self.covering(ch))
+            .unwrap_or_default()
+    }
+
+    fn list_candidates_for_identity(
+        &self,
+        query: &FontCandidateQuery,
+        identity: &ResolvedFontIdentity,
+    ) -> Vec<FontCandidate> {
+        let Some(ch) = query.required.single_char() else {
+            return Vec::new();
+        };
+        if !self.covers(identity, ch) {
+            return Vec::new();
+        }
+        self.covering(ch)
+            .into_iter()
+            .filter(|candidate| candidate.matched.identity == *identity)
+            .collect()
+    }
+
+    fn advance_catalog_generation(&mut self) {}
+
+    fn poll_catalog_change(&mut self) -> crate::font::catalog::FontCatalogChange {
+        crate::font::catalog::FontCatalogChange::Unchanged
+    }
+}
+
+fn resolve_tie(resolver: &FontResolver, ch: char) -> PlatformFontMatch {
+    resolver
+        .resolve_for_char(
+            "IBM Plex Mono",
+            ch,
+            400,
+            FontSlant::Normal,
+            FontWidth::Normal,
+            selection_size(),
+        )
+        .unwrap_or_else(|| panic!("fallback for {ch}"))
+}
+
+#[test]
+fn opened_fallback_is_reused_when_a_later_character_ties() {
+    let listings = Arc::new(AtomicUsize::new(0));
+    let resolver = FontResolver::new(Box::new(TieOrderBackend {
+        listings: Arc::clone(&listings),
+        first: candidate("Noto Sans Mono CJK JP", 400, FontSlant::Normal, 0),
+        second: candidate("Cica", 400, FontSlant::Normal, 0),
+        first_misses: Vec::new(),
+        fallback_only: true,
+    }));
+
+    let kanji = resolve_tie(&resolver, '検');
+    let kana = resolve_tie(&resolver, 'リ');
+
+    assert_eq!(
+        kanji.family(),
+        "Noto Sans Mono CJK JP",
+        "the unconstrained fallback keeps list order; Noto is listed first for this character"
+    );
+    assert_eq!(
+        kana.family(),
+        kanji.family(),
+        "an opened fallback that covers the next character is reused"
+    );
+    assert_eq!(
+        listings.load(Ordering::Relaxed),
+        1,
+        "the second character must not list candidates again"
+    );
+}
+
+#[test]
+fn opened_fallback_skips_a_font_that_does_not_cover_the_character() {
+    let listings = Arc::new(AtomicUsize::new(0));
+    let resolver = FontResolver::new(Box::new(TieOrderBackend {
+        listings: Arc::clone(&listings),
+        first: candidate("Cica", 400, FontSlant::Normal, 0),
+        second: candidate("Noto Sans Mono CJK JP", 400, FontSlant::Normal, 0),
+        first_misses: vec!['リ'],
+        // The face family must miss. Otherwise the named-family pass selects
+        // before reuse, and this row never reaches the opened-font list.
+        fallback_only: true,
+    }));
+
+    // No fontset is installed. Every character shares the generic fallback
+    // group. ア lists Cica first; a fresh search for ピ would list Noto first.
+    let kana = resolve_tie(&resolver, 'ア');
+    let missing = resolve_tie(&resolver, 'リ');
+    let later = resolve_tie(&resolver, 'ピ');
+
+    assert_eq!(kana.family(), "Cica");
+    assert_eq!(missing.family(), "Noto Sans Mono CJK JP");
+    assert_eq!(
+        later.family(),
+        kana.family(),
+        "a later character uses the first opened font that covers it"
+    );
+    assert_eq!(listings.load(Ordering::Relaxed), 2);
+}
+
+/// The second fallback spec's font covers `検` and `リ`. The first covers
+/// only `リ`. GNU moves the found fallback to the front of that group
+/// (`src/fontset.c`, the `found:` label), so `リ` must use the second font.
+struct FallbackGroupBackend;
+
+impl FontBackend for FallbackGroupBackend {
+    fn kind(&self) -> FontBackendKind {
+        FontBackendKind::Fontconfig
+    }
+
+    fn list_families(&self) -> Vec<FontFamilyName> {
+        Vec::new()
+    }
+
+    fn resolve_family(&self, family: &str) -> String {
+        family.to_owned()
+    }
+
+    fn family_prefers_monospace(&self, _family: &str) -> bool {
+        false
+    }
+
+    fn list_candidates(&self, query: &FontCandidateQuery) -> Vec<FontCandidate> {
+        let Some(ch) = query.required.single_char() else {
+            return Vec::new();
+        };
+        let Some(family) = query.scope.queried_family() else {
+            return Vec::new();
+        };
+        let covers = match family {
+            "OnlyC2" => ch == 'リ',
+            "CoversBoth" => matches!(ch, '検' | 'リ' | 'ア' | 'ピ'),
+            "SpecA" | "SpecB" => matches!(ch, 'ア' | 'イ'),
+            "SpecC" => ch == 'ウ',
+            "CoversSecondOnly" => ch == 'ピ',
+            // 検 is listed and then `finalize_match` refuses it. リ opens,
+            // so a later character can show whether the failed entry moved.
+            "FailsFinalize" => matches!(ch, '検' | 'リ'),
+            "AfterFail" => ch == '検',
+            "Between" => ch == 'リ',
+            // Epoch collision: P and Q both cover リ, and only one of them
+            // covers the character that promotes it.
+            "EpochP" => matches!(ch, 'ピ' | 'リ'),
+            "EpochQ" => matches!(ch, 'リ' | '検'),
+            "EpochR" => ch == 'ウ',
+            _ => false,
+        };
+        if !covers {
+            return Vec::new();
+        }
+        // The failed spec opens for リ under a different family so the
+        // assertion can see that it stayed behind Between.
+        let opened = if family == "FailsFinalize" && ch == 'リ' {
+            "FailsThenOpens"
+        } else {
+            family
+        };
+        vec![candidate(opened, 400, FontSlant::Normal, 0)]
+    }
+
+    fn list_candidates_for_identity(
+        &self,
+        query: &FontCandidateQuery,
+        identity: &ResolvedFontIdentity,
+    ) -> Vec<FontCandidate> {
+        self.list_candidates(query)
+            .into_iter()
+            .filter(|candidate| candidate.matched.identity == *identity)
+            .collect()
+    }
+
+    fn advance_catalog_generation(&mut self) {}
+
+    fn poll_catalog_change(&mut self) -> crate::font::catalog::FontCatalogChange {
+        crate::font::catalog::FontCatalogChange::Unchanged
+    }
+
+    fn finalize_match(&self, matched: PlatformFontCandidate) -> Option<PlatformFontMatch> {
+        if matched.metadata.family == "FailsFinalize" {
+            return None;
+        }
+        matched.into_file_match()
+    }
+}
+
+fn hold_fontset(script: &str) -> neovm_core::Context {
+    let mut eval = neovm_core::emacs_core::eval_hook_installers::new_context();
+    eval.eval_str(script).expect("fontset script");
+    eval
+}
+
+fn fallback_family(resolver: &FontResolver, ch: char, weight: u16) -> String {
+    resolver
+        .resolve_for_char(
+            "DejaVu Sans",
+            ch,
+            weight,
+            FontSlant::Normal,
+            FontWidth::Normal,
+            selection_size(),
+        )
+        .unwrap_or_else(|| panic!("no fallback for {ch}"))
+        .family()
+        .to_string()
+}
+
+#[test]
+fn fallback_group_tries_the_last_found_font_first() {
+    let mut eval = neovm_core::emacs_core::eval_hook_installers::new_context();
+    eval.eval_str(
+        r#"(progn
+            (set-fontset-font t nil "OnlyC2")
+            (set-fontset-font t nil "CoversBoth" nil 'append))"#,
+    )
+    .expect("two fallback specs");
+    let resolver = FontResolver::new(Box::new(FallbackGroupBackend));
+    let resolve = |ch| {
+        resolver
+            .resolve_for_char(
+                "DejaVu Sans",
+                ch,
+                400,
+                FontSlant::Normal,
+                FontWidth::Normal,
+                selection_size(),
+            )
+            .unwrap_or_else(|| panic!("fallback for {ch}"))
+    };
+
+    let han = resolve('検');
+    assert_eq!(
+        han.family(),
+        "CoversBoth",
+        "検 is covered only by the second spec"
+    );
+    let kana = resolve('リ');
+    assert_eq!(
+        kana.family(),
+        "CoversBoth",
+        "the fallback found for 検 moves to the front, so リ uses it, got {}",
+        kana.family()
+    );
+    drop(eval);
+}
+
+#[test]
+fn fallback_order_is_per_face() {
+    let _eval = hold_fontset(
+        r#"(progn
+            (set-fontset-font t nil "OnlyC2")
+            (set-fontset-font t nil "CoversBoth" nil 'append))"#,
+    );
+    let resolver = FontResolver::new(Box::new(FallbackGroupBackend));
+    assert_eq!(fallback_family(&resolver, '検', 400), "CoversBoth");
+    assert_eq!(
+        fallback_family(&resolver, 'リ', 700),
+        "OnlyC2",
+        "a heavier face keeps charset order; weight 400's promotion is not its order"
+    );
+}
+
+#[test]
+fn set_fontset_font_resets_the_fallback_order() {
+    let mut eval = hold_fontset(
+        r#"(progn
+            (set-fontset-font t nil "OnlyC2")
+            (set-fontset-font t nil "CoversBoth" nil 'append))"#,
+    );
+    let resolver = FontResolver::new(Box::new(FallbackGroupBackend));
+    assert_eq!(fallback_family(&resolver, '検', 400), "CoversBoth");
+    eval.eval_str(r#"(set-fontset-font t nil "Unused" nil 'append)"#)
+        .expect("generation bump");
+    assert_eq!(
+        fallback_family(&resolver, 'リ', 400),
+        "OnlyC2",
+        "set-fontset-font frees the realized order and the new generation starts at charset order"
+    );
+}
+
+#[test]
+fn seen_character_follows_a_later_fallback_move() {
+    let _eval = hold_fontset(
+        r#"(progn
+            (set-fontset-font t nil "OnlyC2")
+            (set-fontset-font t nil "CoversBoth" nil 'append))"#,
+    );
+    let resolver = FontResolver::new(Box::new(FallbackGroupBackend));
+    assert_eq!(fallback_family(&resolver, 'リ', 400), "OnlyC2");
+    assert_eq!(fallback_family(&resolver, '検', 400), "CoversBoth");
+    assert_eq!(
+        fallback_family(&resolver, 'リ', 400),
+        "CoversBoth",
+        "a character resolved before the move follows the new front"
+    );
+}
+
+fn fontset_family(
+    resolver: &FontResolver,
+    fontset: crate::font::fallback_order::FaceFontsetId,
+    ch: char,
+) -> String {
+    resolver
+        .resolve_character(
+            "DejaVu Sans",
+            ch,
+            400,
+            FontSlant::Normal,
+            FontWidth::Normal,
+            selection_size(),
+            fontset,
+        )
+        .font
+        .unwrap_or_else(|| panic!("no fallback for {ch}"))
+        .family()
+        .to_string()
+}
+
+#[test]
+fn fallback_order_is_per_realized_fontset() {
+    let _eval = hold_fontset(
+        r#"(progn
+            (set-fontset-font t nil "OnlyC2")
+            (set-fontset-font t nil "CoversBoth" nil 'append))"#,
+    );
+    let resolver = FontResolver::new(Box::new(FallbackGroupBackend));
+    let face = crate::font::fallback_order::FaceFontsetId {
+        frame: 1,
+        face: 1,
+        face_epoch: 1,
+    };
+    assert_eq!(fontset_family(&resolver, face, '検'), "CoversBoth");
+    assert_eq!(
+        fontset_family(&resolver, face, 'リ'),
+        "CoversBoth",
+        "検 moves CoversBoth to the front of this realized fontset"
+    );
+    for other in [
+        crate::font::fallback_order::FaceFontsetId {
+            frame: 1,
+            face: 2,
+            face_epoch: 1,
+        },
+        crate::font::fallback_order::FaceFontsetId {
+            frame: 2,
+            face: 1,
+            face_epoch: 1,
+        },
+        crate::font::fallback_order::FaceFontsetId {
+            frame: 1,
+            face: 1,
+            face_epoch: 2,
+        },
+    ] {
+        assert_eq!(
+            fontset_family(&resolver, other, 'リ'),
+            "OnlyC2",
+            "another face, frame, or face epoch keeps charset order"
+        );
+    }
+}
+
+#[test]
+fn one_fontset_move_does_not_lock_another_fontsets_cached_fallback() {
+    let _eval = hold_fontset(
+        r#"(progn
+            (set-fontset-font t nil "OnlyC2")
+            (set-fontset-font t nil "CoversBoth" nil 'append))"#,
+    );
+    let resolver = FontResolver::new(Box::new(FallbackGroupBackend));
+    let face_a = crate::font::fallback_order::FaceFontsetId {
+        frame: 1,
+        face: 1,
+        face_epoch: 1,
+    };
+    let face_b = crate::font::fallback_order::FaceFontsetId {
+        frame: 1,
+        face: 2,
+        face_epoch: 1,
+    };
+    assert_eq!(fontset_family(&resolver, face_a, 'リ'), "OnlyC2");
+    assert_eq!(fontset_family(&resolver, face_a, 'リ'), "OnlyC2");
+    let warm = crate::font::fallback_order::fallback_order_lock_count();
+    assert_eq!(fontset_family(&resolver, face_b, '検'), "CoversBoth");
+    let moved = crate::font::fallback_order::fallback_order_lock_count();
+    assert!(
+        moved > warm,
+        "the other fontset's first walk takes the order lock"
+    );
+    assert_eq!(fontset_family(&resolver, face_a, 'リ'), "OnlyC2");
+    assert_eq!(
+        crate::font::fallback_order::fallback_order_lock_count(),
+        moved,
+        "a warm fontset keeps its fast path when another fontset moves"
+    );
+}
+
+#[test]
+fn fallback_move_to_front_keeps_the_unmoved_prefix() {
+    let _eval = hold_fontset(
+        r#"(progn
+            (set-fontset-font t nil "SpecA")
+            (set-fontset-font t nil "SpecB" nil 'append)
+            (set-fontset-font t nil "SpecC" nil 'append))"#,
+    );
+    let resolver = FontResolver::new(Box::new(FallbackGroupBackend));
+    assert_eq!(fallback_family(&resolver, 'ウ', 400), "SpecC");
+    assert_eq!(
+        fallback_family(&resolver, 'ア', 400),
+        "SpecA",
+        "moving SpecC to the front keeps SpecA ahead of SpecB (memmove, not a swap)"
+    );
+}
+
+#[test]
+fn specific_group_keeps_charset_order_after_a_later_entry_matches() {
+    let _eval = hold_fontset(
+        r#"(progn
+            (set-fontset-font t '(#x30A2 . #x30D4) "CoversSecondOnly")
+            (set-fontset-font t '(#x30A2 . #x30D4) "CoversBoth" nil 'append))"#,
+    );
+    let resolver = FontResolver::new(Box::new(FallbackGroupBackend));
+    assert_eq!(fallback_family(&resolver, 'ア', 400), "CoversBoth");
+    assert_eq!(
+        fallback_family(&resolver, 'ピ', 400),
+        "CoversSecondOnly",
+        "the character-specific group stays in charset order"
+    );
+}
+
+#[test]
+fn failed_open_does_not_move_the_fallback_and_tries_the_next() {
+    let _eval = hold_fontset(
+        r#"(progn
+            (set-fontset-font t nil "Between")
+            (set-fontset-font t nil "FailsFinalize" nil 'append)
+            (set-fontset-font t nil "AfterFail" nil 'append))"#,
+    );
+    let resolver = FontResolver::new(Box::new(FallbackGroupBackend));
+    assert_eq!(
+        fallback_family(&resolver, '検', 400),
+        "AfterFail",
+        "a failed open is skipped and the next entry is tried"
+    );
+    assert_eq!(
+        fallback_family(&resolver, 'リ', 400),
+        "Between",
+        "the failed entry stays behind Between; only AfterFail moved to the front"
+    );
+}
+
+#[test]
+fn specific_group_tries_the_next_entry_after_a_failed_finalize() {
+    let _eval = hold_fontset(
+        r#"(progn
+            (set-fontset-font t ?検 "FailsFinalize")
+            (set-fontset-font t ?検 "AfterFail" nil 'append))"#,
+    );
+    let resolver = FontResolver::new(Box::new(FallbackGroupBackend));
+    assert_eq!(
+        fallback_family(&resolver, '検', 400),
+        "AfterFail",
+        "a failed open in the specific group continues to the next entry"
+    );
+}
+
+#[test]
+fn cached_fallback_misses_when_a_cleared_order_reuses_its_epoch() {
+    let _eval = hold_fontset(
+        r#"(progn
+            (set-fontset-font t nil "EpochP")
+            (set-fontset-font t nil "EpochQ" nil 'append)
+            (set-fontset-font t nil "EpochR" nil 'append))"#,
+    );
+    let resolver = FontResolver::new(Box::new(FallbackGroupBackend));
+    assert_eq!(fallback_family(&resolver, 'ウ', 400), "EpochR");
+    assert_eq!(fallback_family(&resolver, '検', 400), "EpochQ");
+    assert_eq!(fallback_family(&resolver, 'リ', 400), "EpochQ");
+    crate::font::fallback_order::clear_fallback_orders();
+    assert_eq!(fallback_family(&resolver, '検', 400), "EpochQ");
+    assert_eq!(fallback_family(&resolver, 'ピ', 400), "EpochP");
+    assert_eq!(
+        fallback_family(&resolver, 'リ', 400),
+        "EpochP",
+        "a new history that reaches the same epoch with a different front must not reuse the cached font"
+    );
+}
+
+#[test]
+fn worker_and_main_pick_the_same_fallback_after_different_first_characters() {
+    let _eval = hold_fontset(
+        r#"(progn
+            (set-fontset-font t nil "OnlyC2")
+            (set-fontset-font t nil "CoversBoth" nil 'append))"#,
+    );
+    let policies = FrozenCharacterPolicies::capture(
+        &[
+            ("DejaVu Sans", '検', 400, false, selection_size()),
+            ("DejaVu Sans", 'リ', 400, false, selection_size()),
+        ],
+        64 * 1024,
+    )
+    .expect("frozen fontset");
+    let main = FontResolver::new(Box::new(FallbackGroupBackend));
+    let mut worker = FontResolver::new(Box::new(FallbackGroupBackend));
+    worker.install_worker_policy(Arc::new(policies));
+
+    assert_eq!(fallback_family(&main, 'リ', 400), "OnlyC2");
+    assert_eq!(fallback_family(&worker, '検', 400), "CoversBoth");
+    assert_eq!(
+        fallback_family(&worker, 'リ', 400),
+        "CoversBoth",
+        "the worker applies the same move-to-front as the live walk"
+    );
+    assert_eq!(
+        fallback_family(&main, 'リ', 400),
+        "CoversBoth",
+        "the worker's promotion is the order the next main resolution uses"
+    );
+}
+
+#[test]
+fn empty_sort_ranks_keep_list_order() {
+    let request = equal_score_request();
+    let chosen = select_best_candidate(
+        vec![
+            candidate("Noto Sans CJK JP", 400, FontSlant::Normal, 0),
+            candidate("Cica", 400, FontSlant::Normal, 0),
+        ],
+        &request,
+        EqualScoreTie::Fallback,
+        &[],
+    )
+    .expect("list-order tie");
+    assert_eq!(
+        chosen.family(),
+        "Noto Sans CJK JP",
+        "with no sort ranks the driver's list order wins, not the family name"
+    );
+}
+
+#[test]
+fn han_without_a_fontset_language_does_not_invent_japanese() {
+    assert_eq!(tie_break_language('検'), None);
+    assert_eq!(tie_break_language('リ'), Some("ja"));
+    assert_eq!(tie_break_language('피'), Some("ko"));
+}
+
+fn equal_score_request() -> SelectionRequest<'static> {
+    SelectionRequest {
+        weight: 400,
+        slant: FontSlant::Normal,
+        width: Some(FontWidth::Normal),
+        spacing: None,
+        prefer_monospace: false,
+        queried_family: Some("IBM Plex Mono"),
+        size: selection_size(),
+    }
+}
+
+#[test]
+fn equal_score_tie_breaks_by_sort_rank_then_family_name() {
+    let request = equal_score_request();
+    let by_name = select_best_candidate(
+        vec![
+            candidate("Noto Sans CJK JP", 400, FontSlant::Normal, 0),
+            candidate("Cica", 400, FontSlant::Normal, 0),
+        ],
+        &request,
+        EqualScoreTie::Fallback,
+        &[],
+    )
+    .expect("family-name tie break");
+    assert_eq!(
+        by_name.family(),
+        "Noto Sans CJK JP",
+        "with no FcFontSort rank the driver's list order wins"
+    );
+
+    let by_rank = select_best_candidate(
+        vec![
+            candidate("Cica", 400, FontSlant::Normal, 0),
+            candidate("Noto Sans CJK JP", 400, FontSlant::Normal, 0),
+        ],
+        &request,
+        EqualScoreTie::Fallback,
+        &[Some(1), Some(0)],
+    )
+    .expect("FcFontSort tie break");
+    assert_eq!(
+        by_rank.family(),
+        "Noto Sans CJK JP",
+        "an earlier FcFontSort rank wins over family name and discovery order"
+    );
+
+    let mut later_path = candidate("Cica", 400, FontSlant::Normal, 0);
+    let mut earlier_path = candidate("Cica", 400, FontSlant::Normal, 0);
+    replace_file_identity(
+        &mut later_path,
+        ResolvedFontIdentity::from_file("/fixture/z.ttf", 0, None),
+    );
+    replace_file_identity(
+        &mut earlier_path,
+        ResolvedFontIdentity::from_file("/fixture/a.ttf", 0, None),
+    );
+    let by_path = select_best_candidate(
+        vec![later_path, earlier_path],
+        &request,
+        EqualScoreTie::Fallback,
+        &[Some(0), Some(0)],
+    )
+    .expect("path tie break");
+    assert_eq!(
+        by_path.file_path(),
+        Some("/fixture/a.ttf"),
+        "equal FcFontSort ranks break by file path"
+    );
+}
+
+struct EntityCachingBackend {
+    version: Arc<AtomicUsize>,
+    list_calls: Arc<AtomicUsize>,
+    match_calls: Arc<AtomicUsize>,
+    metric_probes: Arc<AtomicUsize>,
+    missing_family: String,
+    include_missing_from_version: usize,
+}
+
+impl EntityCachingBackend {
+    fn make_candidate(&self, family: &str, ascent: u16) -> FontCandidate {
+        let mut c = candidate(family, 400, FontSlant::Normal, 0);
+        c.matched.metadata.design_metrics = None;
+        replace_file_identity(
+            &mut c,
+            ResolvedFontIdentity::from_file(&format!("/fixture/{family}-v{ascent}.ttf"), 0, None),
+        );
+        c
+    }
+}
+
+impl FontBackend for EntityCachingBackend {
+    fn kind(&self) -> FontBackendKind {
+        FontBackendKind::Fontconfig
+    }
+
+    fn list_families(&self) -> Vec<FontFamilyName> {
+        Vec::new()
+    }
+
+    fn resolve_family(&self, family: &str) -> String {
+        family.to_owned()
+    }
+
+    fn family_prefers_monospace(&self, _family: &str) -> bool {
+        true
+    }
+
+    fn list_candidates(&self, _query: &FontCandidateQuery) -> Vec<FontCandidate> {
+        self.list_calls.fetch_add(1, Ordering::Relaxed);
+        // Empty list forces `OpenBySpec` to fall back to `match_font_spec`,
+        // exercising the `FcFontMatch` driver-match seam directly.
+        Vec::new()
+    }
+
+    fn match_font_spec(&self, query: &FontCandidateQuery) -> crate::font_backend::FontDriverMatch {
+        self.match_calls.fetch_add(1, Ordering::Relaxed);
+        let version = self.version.load(Ordering::Acquire);
+        let family = match &query.scope {
+            FontCandidateScope::Family(name) => name.as_str(),
+            _ => "Default",
+        };
+        if family == self.missing_family && version < self.include_missing_from_version {
+            return crate::font_backend::FontDriverMatch::Native(None);
+        }
+        let ascent = 800 + (version as u16) * 50;
+        crate::font_backend::FontDriverMatch::Native(Some(self.make_candidate(family, ascent)))
+    }
+
+    fn design_metrics(&self, _matched: &PlatformFontMatch) -> Option<PlatformFontDesignMetrics> {
+        self.metric_probes.fetch_add(1, Ordering::Relaxed);
+        let version = self.version.load(Ordering::Acquire) as i32;
+        Some(PlatformFontDesignMetrics {
+            units_per_em: 1_000,
+            ascent: 800 + version * 50,
+            descent: 200,
+            line_gap: 0,
+            max_advance: 700,
+            space_advance: 500,
+            average_advance: 600,
+        })
+    }
+
+    fn advance_catalog_generation(&mut self) {}
+
+    fn poll_catalog_change(&mut self) -> crate::font::catalog::FontCatalogChange {
+        crate::font::catalog::FontCatalogChange::Unchanged
+    }
+}
+
+#[test]
+fn resolve_and_open_entity_caches_repeat_queries_and_invalidates_on_catalog_edge() {
+    let version = Arc::new(AtomicUsize::new(0));
+    let list_calls = Arc::new(AtomicUsize::new(0));
+    let match_calls = Arc::new(AtomicUsize::new(0));
+    let metric_probes = Arc::new(AtomicUsize::new(0));
+    let mut resolver = FontResolver::new(Box::new(EntityCachingBackend {
+        version: Arc::clone(&version),
+        list_calls: Arc::clone(&list_calls),
+        match_calls: Arc::clone(&match_calls),
+        metric_probes: Arc::clone(&metric_probes),
+        missing_family: "MissingFont".to_owned(),
+        include_missing_from_version: 1,
+    }));
+
+    let query = FontEntityQuery::new(Some(FontFamilyName::new("TelegaSans").expect("family")))
+        .with_selection(FontSpecSelection::OpenBySpec);
+
+    // Repeat the full font-info sequence (resolve_entity + open_entity) 5 times
+    // for the same (query, pixel_size): driver match and metric probe must run
+    // only ONCE.
+    let first_entity = resolver.resolve_entity(&query).expect("first entity");
+    let first_opened = resolver.open_entity(&query, 16).expect("first open");
+    for _ in 0..4 {
+        assert_eq!(resolver.resolve_entity(&query), Some(first_entity.clone()));
+        assert_eq!(resolver.open_entity(&query, 16), Some(first_opened.clone()));
+    }
+    assert_eq!(
+        match_calls.load(Ordering::Relaxed),
+        1,
+        "repeat (query, size) must not re-enter match_font_spec (FcFontMatch)"
+    );
+    assert_eq!(
+        list_calls.load(Ordering::Relaxed),
+        1,
+        "repeat (query, size) must not re-enter list_candidates"
+    );
+    assert_eq!(
+        metric_probes.load(Ordering::Relaxed),
+        1,
+        "repeat (query, size) must not re-probe metrics"
+    );
+
+    // A second frame with a different pixel_size must NOT receive the 16px metrics.
+    let larger = resolver.open_entity(&query, 24).expect("larger open");
+    assert_ne!(
+        larger.metrics.height, first_opened.metrics.height,
+        "different frame pixel size must produce distinct metrics"
+    );
+    assert_eq!(
+        match_calls.load(Ordering::Relaxed),
+        1,
+        "different size for the same entity reuses cached entity resolution"
+    );
+
+    // A catalog-generation edge (clear_service_caches) MUST invalidate both
+    // caches so match_font_spec and metric probing re-run and see the new font.
+    version.store(1, Ordering::Release);
+    resolver.clear_service_caches();
+    let refreshed = resolver.open_entity(&query, 16).expect("refreshed open");
+    assert_eq!(
+        match_calls.load(Ordering::Relaxed),
+        2,
+        "catalog invalidation must re-enter match_font_spec"
+    );
+    assert_ne!(
+        refreshed.metrics.ascent, first_opened.metrics.ascent,
+        "catalog invalidation must observe updated font metrics"
+    );
+}
+
+#[test]
+fn resolve_entity_nonexistent_font_stays_none_until_catalog_adds_it() {
+    let version = Arc::new(AtomicUsize::new(0));
+    let list_calls = Arc::new(AtomicUsize::new(0));
+    let match_calls = Arc::new(AtomicUsize::new(0));
+    let metric_probes = Arc::new(AtomicUsize::new(0));
+    let mut resolver = FontResolver::new(Box::new(EntityCachingBackend {
+        version: Arc::clone(&version),
+        list_calls: Arc::clone(&list_calls),
+        match_calls: Arc::clone(&match_calls),
+        metric_probes: Arc::clone(&metric_probes),
+        missing_family: "MissingFont".to_owned(),
+        include_missing_from_version: 1,
+    }));
+
+    // Warm the cache with a real font first to prove missing fonts never pick
+    // up another font's cached answer.
+    let present = FontEntityQuery::new(Some(FontFamilyName::new("PresentFont").unwrap()))
+        .with_selection(FontSpecSelection::OpenBySpec);
+    assert!(resolver.open_entity(&present, 16).is_some());
+
+    let missing = FontEntityQuery::new(Some(FontFamilyName::new("MissingFont").unwrap()))
+        .with_selection(FontSpecSelection::OpenBySpec);
+    assert!(resolver.resolve_entity(&missing).is_none());
+    assert!(resolver.open_entity(&missing, 16).is_none());
+    assert!(resolver.resolve_entity(&missing).is_none());
+    assert_eq!(
+        match_calls.load(Ordering::Relaxed),
+        2,
+        "negative lookup must stay cached within the same catalog generation"
+    );
+
+    // Once the font is installed and catalog invalidates, lookup succeeds.
+    version.store(1, Ordering::Release);
+    resolver.clear_service_caches();
+    let found = resolver
+        .open_entity(&missing, 16)
+        .expect("newly installed font resolves after catalog invalidation");
+    assert_eq!(found.entity.matched.family(), "MissingFont");
+    assert_eq!(match_calls.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn bounded_lru_cache_edge_cases_and_eviction_order() {
+    // cap == 0: no-op inserts, always misses, never panics.
+    let mut zero = BoundedLruCache::<u32, u32>::new(0);
+    zero.insert(1, 10);
+    assert_eq!(zero.get(&1), None);
+
+    // cap == 1: single slot, evicts immediately on distinct key, supports in-place overwrite & clear.
+    let mut one = BoundedLruCache::<u32, u32>::new(1);
+    one.insert(1, 10);
+    assert_eq!(one.get(&1), Some(&10));
+    one.insert(1, 11);
+    assert_eq!(one.get(&1), Some(&11));
+    one.insert(2, 20);
+    assert_eq!(one.get(&1), None);
+    assert_eq!(one.get(&2), Some(&20));
+    one.clear();
+    assert_eq!(one.get(&2), None);
+    one.insert(3, 30);
+    assert_eq!(one.get(&3), Some(&30));
+
+    // Exact boundary cap == 3: 3 inserts = 0 evictions; 4th evicts LRU (not MRU or untouched middle).
+    let mut three = BoundedLruCache::<u32, u32>::new(3);
+    three.insert(0, 100);
+    three.insert(1, 101);
+    three.insert(2, 102);
+    // Order MRU->LRU: [2, 1, 0]. Touch 0 -> [0, 2, 1].
+    assert_eq!(three.get(&0), Some(&100));
+    // Insert 3 -> evicts 1 (LRU), retains 0 (touched) AND 2 (untouched survivor).
+    three.insert(3, 103);
+    assert_eq!(three.get(&1), None, "LRU key 1 must be evicted on cap+1");
+    assert_eq!(three.get(&0), Some(&100), "touched key 0 must survive");
+    assert_eq!(
+        three.get(&2),
+        Some(&102),
+        "untouched survivor key 2 must survive (rules out clear-all)"
+    );
+    assert_eq!(three.get(&3), Some(&103));
+    // After the three gets above, MRU->LRU order is [3, 2, 0]. Overwriting
+    // existing key 0 updates its value and promotes it to MRU -> [0, 3, 2],
+    // making key 2 the LRU entry.
+    three.insert(0, 200);
+    // Inserting key 4 evicts LRU key 2, retaining 4, 0, and 3.
+    three.insert(4, 104);
+    assert_eq!(
+        three.get(&2),
+        None,
+        "LRU key 2 must be evicted after overwriting key 0 promoted 0 to MRU"
+    );
+    assert_eq!(three.get(&3), Some(&103), "key 3 must survive");
+    assert_eq!(
+        three.get(&0),
+        Some(&200),
+        "overwritten key 0 must survive with updated value"
+    );
+    assert_eq!(three.get(&4), Some(&104));
+    three.clear();
+    assert_eq!(three.get(&0), None);
+    three.insert(9, 900);
+    assert_eq!(three.get(&9), Some(&900));
+}
+
+#[test]
+fn entity_and_opened_entity_caches_are_bounded_lru_without_hot_thrash() {
+    let make_resolver = || {
+        let version = Arc::new(AtomicUsize::new(0));
+        let list_calls = Arc::new(AtomicUsize::new(0));
+        let match_calls = Arc::new(AtomicUsize::new(0));
+        let metric_probes = Arc::new(AtomicUsize::new(0));
+        let resolver = FontResolver::new(Box::new(EntityCachingBackend {
+            version: Arc::clone(&version),
+            list_calls: Arc::clone(&list_calls),
+            match_calls: Arc::clone(&match_calls),
+            metric_probes: Arc::clone(&metric_probes),
+            missing_family: "Never".to_owned(),
+            include_missing_from_version: 0,
+        }));
+        (resolver, match_calls, metric_probes)
+    };
+
+    let query_for = |i: usize| {
+        FontEntityQuery::new(Some(
+            FontFamilyName::new(&format!("Family{i}")).expect("family"),
+        ))
+        .with_selection(FontSpecSelection::OpenBySpec)
+    };
+
+    // 1. `entity_cache` (`resolve_entity`): 580 unique families (> 512 cap),
+    // touching `hot` (Family0) at i = 400 (NOT at 512). A clear-all-at-512
+    // cache would wipe both `hot` AND untouched survivor `Family100`.
+    {
+        let (resolver, match_calls, _) = make_resolver();
+        let hot = query_for(0);
+        let cold = query_for(1);
+        let untouched_survivor = query_for(100);
+        for i in 0..580 {
+            let q = query_for(i);
+            assert!(resolver.resolve_entity(&q).is_some());
+            if i == 400 {
+                assert!(resolver.resolve_entity(&hot).is_some());
+            }
+        }
+        assert_eq!(
+            match_calls.load(Ordering::Relaxed),
+            580,
+            "entity_cache: exact 580 misses across 580 unique families + 1 hot hit"
+        );
+        assert!(resolver.resolve_entity(&hot).is_some());
+        assert_eq!(
+            match_calls.load(Ordering::Relaxed),
+            580,
+            "entity_cache: hot entry refreshed at i=400 must survive 512-entry overflow"
+        );
+        assert!(resolver.resolve_entity(&untouched_survivor).is_some());
+        assert_eq!(
+            match_calls.load(Ordering::Relaxed),
+            580,
+            "entity_cache: untouched survivor Family100 must remain cached (rules out clear-all)"
+        );
+        assert!(resolver.resolve_entity(&cold).is_some());
+        assert_eq!(
+            match_calls.load(Ordering::Relaxed),
+            581,
+            "entity_cache: oldest cold entry Family1 must be evicted and miss"
+        );
+    }
+
+    // 2. `opened_entity_cache` (`open_entity`): same strict discriminating proof.
+    {
+        let (resolver, match_calls, metric_probes) = make_resolver();
+        let hot = query_for(0);
+        let cold = query_for(1);
+        let untouched_survivor = query_for(100);
+        for i in 0..580 {
+            let q = query_for(i);
+            assert!(resolver.open_entity(&q, 16).is_some());
+            if i == 400 {
+                assert!(resolver.open_entity(&hot, 16).is_some());
+            }
+        }
+        assert_eq!(match_calls.load(Ordering::Relaxed), 580);
+        assert_eq!(metric_probes.load(Ordering::Relaxed), 580);
+
+        assert!(resolver.open_entity(&hot, 16).is_some());
+        assert_eq!(match_calls.load(Ordering::Relaxed), 580);
+        assert_eq!(metric_probes.load(Ordering::Relaxed), 580);
+
+        assert!(resolver.open_entity(&untouched_survivor, 16).is_some());
+        assert_eq!(
+            match_calls.load(Ordering::Relaxed),
+            580,
+            "opened_entity_cache: untouched survivor Family100 must hit (rules out clear-all)"
+        );
+        assert_eq!(metric_probes.load(Ordering::Relaxed), 580);
+
+        assert!(resolver.open_entity(&cold, 16).is_some());
+        assert_eq!(match_calls.load(Ordering::Relaxed), 581);
+        assert_eq!(metric_probes.load(Ordering::Relaxed), 581);
+    }
+
+    // 3. `opened_identity_cache` (`open_matched_entity_metrics`): direct
+    // eviction/retention proof for the 4,200-call native-handle hot path.
+    {
+        let (resolver, _, metric_probes) = make_resolver();
+        let matched_for = |i: usize| {
+            let mut c = candidate(&format!("IdFamily{i}"), 400, FontSlant::Normal, 0);
+            c.matched.metadata.design_metrics = None;
+            replace_file_identity(
+                &mut c,
+                ResolvedFontIdentity::from_file(&format!("/fixture/id-{i}.ttf"), 0, None),
+            );
+            c.matched.into_file_match().expect("file match")
+        };
+        let hot = matched_for(0);
+        let cold = matched_for(1);
+        let untouched_survivor = matched_for(100);
+        for i in 0..580 {
+            let m = matched_for(i);
+            assert!(resolver.open_matched_entity_metrics(&m, 16, None).is_some());
+            if i == 400 {
+                assert!(
+                    resolver
+                        .open_matched_entity_metrics(&hot, 16, None)
+                        .is_some()
+                );
+            }
+        }
+        assert_eq!(
+            metric_probes.load(Ordering::Relaxed),
+            580,
+            "opened_identity_cache: exact 580 probes across 580 unique identities + 1 hot hit"
+        );
+        assert!(
+            resolver
+                .open_matched_entity_metrics(&hot, 16, None)
+                .is_some()
+        );
+        assert_eq!(
+            metric_probes.load(Ordering::Relaxed),
+            580,
+            "opened_identity_cache: hot identity refreshed at i=400 must survive overflow"
+        );
+        assert!(
+            resolver
+                .open_matched_entity_metrics(&untouched_survivor, 16, None)
+                .is_some()
+        );
+        assert_eq!(
+            metric_probes.load(Ordering::Relaxed),
+            580,
+            "opened_identity_cache: untouched survivor id 100 must remain cached (rules out clear-all)"
+        );
+        assert!(
+            resolver
+                .open_matched_entity_metrics(&cold, 16, None)
+                .is_some()
+        );
+        assert_eq!(
+            metric_probes.load(Ordering::Relaxed),
+            581,
+            "opened_identity_cache: evicted cold identity 1 must miss and re-probe"
+        );
+    }
+}
+
+#[test]
+fn opened_identity_cache_separates_matched_entity_from_standalone_file_probe() {
+    // A native entity whose backend supplies `design_metrics` and a standalone
+    // `probe_file_entity_metrics` call for the exact same `(file, 0, size, weight)`
+    // must NOT alias in `opened_identity_cache` (they compute different formulas).
+    let file = neomacs_test_fonts::noto_sans_variable();
+    let path = file.to_str().unwrap().to_owned();
+    let version = Arc::new(AtomicUsize::new(0));
+    let list_calls = Arc::new(AtomicUsize::new(0));
+    let match_calls = Arc::new(AtomicUsize::new(0));
+    let metric_probes = Arc::new(AtomicUsize::new(0));
+    let resolver = FontResolver::new(Box::new(EntityCachingBackend {
+        version: Arc::clone(&version),
+        list_calls,
+        match_calls,
+        metric_probes: Arc::clone(&metric_probes),
+        missing_family: "Never".to_owned(),
+        include_missing_from_version: 0,
+    }));
+
+    let mut c = candidate("Noto Sans", 400, FontSlant::Normal, 0);
+    c.matched.metadata.design_metrics = Some(PlatformFontDesignMetrics {
+        units_per_em: 1_000,
+        ascent: 999,
+        descent: 111,
+        line_gap: 0,
+        max_advance: 777,
+        space_advance: 333,
+        average_advance: 555,
+    });
+    replace_file_identity(&mut c, ResolvedFontIdentity::from_file(&path, 0, None));
+    let matched = c.matched.into_file_match().expect("file match");
+
+    let matched_metrics = resolver
+        .open_matched_entity_metrics(&matched, 16, None)
+        .expect("matched entity metrics from design_metrics");
+    let file_metrics = resolver
+        .probe_file_entity_metrics(&path, 16, None)
+        .expect("standalone file metrics from FreeType");
+    assert_ne!(
+        matched_metrics, file_metrics,
+        "probe_file_entity_metrics must not receive cached design_metrics from open_matched_entity_metrics"
+    );
 }

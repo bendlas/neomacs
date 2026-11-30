@@ -83,8 +83,8 @@ impl TaggedHeap {
         }
         for object in &self.mapped_veclike_objects {
             // SAFETY: loader-registered headers remain live until heap teardown.
-            if unsafe { (*object.header).type_tag } == VecLikeType::HashTable {
-                expected.insert(object.header as usize);
+            if unsafe { (*object.header()).type_tag } == VecLikeType::HashTable {
+                expected.insert(object.header() as usize);
             }
         }
         assert_eq!(
@@ -157,7 +157,10 @@ impl SerialHashTableStorageCharge {
             .materialized_bytes()
             .saturating_sub(self.before.materialized_bytes());
         if grown != 0 {
-            with_tagged_heap(|heap| heap.note_allocation_bytes(grown));
+            // SAFETY: updates allocation-byte pacing counter only; never
+            // collects, re-enters `with_tagged_heap`, mints capability tokens,
+            // or mutates Lisp object payloads.
+            unsafe { with_tagged_heap(|heap| heap.note_allocation_bytes(grown)) };
         }
     }
 }

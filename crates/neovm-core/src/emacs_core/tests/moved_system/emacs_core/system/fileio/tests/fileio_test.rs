@@ -52,15 +52,19 @@ thread_local! {
     /// Previously this stored only the *last* context, which freed
     /// earlier strings and produced use-after-free panics in tests
     /// that compared results across multiple builtin calls.
-    static LAST_TEST_CTX: std::cell::RefCell<Vec<Context>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+    static LAST_TEST_CTX: std::cell::RefCell<
+        Vec<neovm_eval::emacs_core::eval::parked_context::ParkedContext>,
+    > = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 macro_rules! call_fileio_builtin {
     ($builtin:ident, $args:expr) => {{
         let mut eval = crate::emacs_core::eval_hook_installers::new_context();
         let result = $builtin(&mut eval, $args);
-        LAST_TEST_CTX.with(|slot| slot.borrow_mut().push(eval));
+        // The heap must stay allocated so later assertions can read values
+        // from earlier calls. Parking drops the TLS install without freeing
+        // that heap, so the next constructor is not a second active Context.
+        LAST_TEST_CTX.with(|slot| slot.borrow_mut().push(eval.park_for_test()));
         result
     }};
 }
@@ -467,6 +471,7 @@ fn auto_save_failure_time_survives_a_pdump_round_trip() {
     let dir = tempfile::tempdir().expect("tempdir");
     let dump_path = dir.path().join("auto-save-failure-time.pdump");
     crate::emacs_core::pdump::dump_to_file(&eval, &dump_path).expect("dump should succeed");
+    drop(eval);
     let loaded =
         crate::emacs_core::load_boot::load_from_dump(&dump_path).expect("load should succeed");
     assert_eq!(
@@ -2836,6 +2841,7 @@ fn test_builtin_set_file_modes_eval_respects_default_directory() {
         vec![Value::string("alpha.txt"), Value::fixnum(0o600)],
     )
     .unwrap();
+    drop(eval);
     assert_eq!(
         call_fileio_builtin!(
             builtin_file_modes,
@@ -3709,6 +3715,9 @@ fn test_file_system_info_eval_respects_default_directory() {
         vec![Value::string(dir.to_string_lossy().as_ref())],
     )
     .expect("absolute file-system-info");
+    // `absolute` is read after the next constructor. Park so that heap stays
+    // allocated and the slot is empty.
+    let _parked_absolute = absolute_eval.park_for_test();
 
     let mut eval = crate::emacs_core::eval_hook_installers::new_context();
     eval.set_variable(
@@ -4041,6 +4050,7 @@ fn test_builtin_substitute_in_file_name() {
     let result =
         builtin_substitute_in_file_name(&mut ev, vec![Value::string("$HOME/foo")]).unwrap();
     assert_eq!(result.as_utf8_str(), Some("$HOME/foo"));
+    drop(ev);
 
     let values = bootstrap_eval(
         r#"
@@ -5581,6 +5591,7 @@ fn test_insert_file_contents_visit_rejects_partial_and_nonempty_visits() {
         other => panic!("unexpected flow: {other:?}"),
     }
 
+    drop(eval_partial);
     let mut eval_nonempty = crate::emacs_core::eval_hook_installers::new_context();
     eval_nonempty
         .edit
@@ -5773,6 +5784,7 @@ fn test_insert_file_contents_beg_end_semantics() {
         "slice 2..4 should insert 'cd'"
     );
 
+    drop(eval_slice);
     let mut eval_empty = crate::emacs_core::eval_hook_installers::new_context();
     let inserted_zero = builtin_insert_file_contents(
         &mut eval_empty,
@@ -5795,6 +5807,7 @@ fn test_insert_file_contents_beg_end_semantics() {
         ""
     );
 
+    drop(eval_empty);
     let mut eval_tail = crate::emacs_core::eval_hook_installers::new_context();
     let inserted_tail = builtin_insert_file_contents(
         &mut eval_tail,
@@ -5817,6 +5830,7 @@ fn test_insert_file_contents_beg_end_semantics() {
         "cdef"
     );
 
+    drop(eval_tail);
     let mut eval_bad = crate::emacs_core::eval_hook_installers::new_context();
     let bad_offset = builtin_insert_file_contents(
         &mut eval_bad,
@@ -5869,6 +5883,7 @@ fn test_insert_file_contents_and_write_region_arity_bounds() {
     .expect("5-arg insert-file-contents should succeed");
     assert_eq!(list_to_vec(&insert_ok).unwrap()[1], Value::fixnum(0));
 
+    drop(eval_insert_ok);
     let mut eval_insert_bad = crate::emacs_core::eval_hook_installers::new_context();
     let insert_bad = builtin_insert_file_contents(
         &mut eval_insert_bad,
@@ -5896,6 +5911,7 @@ fn test_insert_file_contents_and_write_region_arity_bounds() {
     let out_path = dir.join("arity-out.txt");
     let out_str = out_path.to_string_lossy().to_string();
 
+    drop(eval_insert_bad);
     let mut eval_write_ok = crate::emacs_core::eval_hook_installers::new_context();
     eval_write_ok
         .edit
@@ -5917,6 +5933,7 @@ fn test_insert_file_contents_and_write_region_arity_bounds() {
     )
     .expect("7-arg write-region should succeed");
 
+    drop(eval_write_ok);
     let mut eval_write_bad = crate::emacs_core::eval_hook_installers::new_context();
     eval_write_bad
         .edit
@@ -6003,6 +6020,7 @@ fn test_eval_fileio_relative_paths_respect_default_directory() {
     let ibuf = eval_insert.edit.buffers.current_buffer().unwrap();
     assert_eq!(ibuf.buffer_string(), "alpha\n");
 
+    drop(eval_insert);
     let mut eval_write = crate::emacs_core::eval_hook_installers::new_context();
     eval_write.set_variable("default-directory", Value::string(&default_dir));
     eval_write
@@ -6017,6 +6035,7 @@ fn test_eval_fileio_relative_paths_respect_default_directory() {
     )
     .unwrap();
     assert_eq!(std::fs::read_to_string(&out_str).unwrap(), "neo");
+    drop(eval_write);
 
     let mut eval_find = create_bootstrap_evaluator_cached().expect("bootstrap evaluator");
     let rendered = format_eval_result(&eval_find.eval_str(&format!(
@@ -7119,6 +7138,7 @@ fn do_auto_save_uses_0666_without_an_existing_visited_file() {
     // A buffer visiting a file that has never been saved.
     let new_file = dir.path().join("new.txt");
     let new_auto_save = dir.path().join("#new.txt#");
+    drop(eval);
     let mut eval = crate::test_utils::new_context();
     prepare_buffer_for_auto_save(
         eval.edit
@@ -7140,6 +7160,7 @@ fn do_auto_save_uses_0666_without_an_existing_visited_file() {
     fs::write(&plain_file, "not a directory\n").expect("write regular file");
     let under_file = plain_file.join("new.txt");
     let under_file_auto_save = dir.path().join("#plain.txt!new.txt#");
+    drop(eval);
     let mut eval = crate::test_utils::new_context();
     prepare_buffer_for_auto_save(
         eval.edit
@@ -7889,7 +7910,7 @@ fn directory_files_match_reads_current_buffer_syntax_table() {
         .iter()
         .map(|v| v.as_utf8_str().unwrap().to_string())
         .collect();
-    LAST_TEST_CTX.with(|slot| slot.borrow_mut().push(eval));
+    LAST_TEST_CTX.with(|slot| slot.borrow_mut().push(eval.park_for_test()));
     assert_eq!(
         names,
         vec!["abc"],
@@ -7930,7 +7951,7 @@ fn find_file_name_handler_reads_current_buffer_syntax_table() {
     )
     .unwrap();
     let hit_name = hit.as_bare_symbol_name().map(|name| name.to_string());
-    LAST_TEST_CTX.with(|slot| slot.borrow_mut().push(eval));
+    LAST_TEST_CTX.with(|slot| slot.borrow_mut().push(eval.park_for_test()));
     assert_eq!(
         hit_name.as_deref(),
         Some("my-handler"),
@@ -9751,5 +9772,214 @@ fn file_name_primitives_drop_input_text_properties() {
             ]),
         ]),
         "file-name primitives must drop input text properties like GNU"
+    );
+}
+
+#[test]
+fn do_auto_save_preserves_old_echo_message_across_gc() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let target = dir.path().join("auto-save-msg.txt");
+    let autosave = dir.path().join("#auto-save-msg.txt#");
+    fs::write(&target, b"seed\n").expect("seed file");
+
+    let mut eval = crate::test_utils::new_context();
+    eval.set_variable("noninteractive", Value::NIL);
+    let form = format!(
+        r#"(progn
+             (setq auto-save-list-file-prefix nil)
+             (let ((buf (get-buffer-create "as-msg-gc"))
+                   (orig-sit-for (symbol-function 'sit-for)))
+               (unwind-protect
+                   (save-current-buffer
+                     (set-buffer buf)
+                     (setq buffer-file-name {target:?}
+                           buffer-auto-save-file-name {autosave:?})
+                     (insert "modified body\n")
+                     (fset 'sit-for (lambda (&rest _) (garbage-collect) t))
+                     (let ((auto-save-hook (list (lambda () (garbage-collect)))))
+                       (message "%s" (concat "saved-" "50% " "status"))
+                       (let ((before (current-message)))
+                         (do-auto-save)
+                         (let ((after (current-message))
+                               (log (save-current-buffer
+                                      (set-buffer "*Messages*")
+                                      (buffer-string))))
+                           (list before after log)))))
+                 (fset 'sit-for orig-sit-for)
+                 (if (buffer-live-p buf)
+                     (progn
+                       (save-current-buffer
+                         (set-buffer buf)
+                         (set-buffer-modified-p nil))
+                       (kill-buffer buf))))))"#,
+        target = target.to_str().expect("UTF-8 target"),
+        autosave = autosave.to_str().expect("UTF-8 autosave"),
+    );
+    let result = eval
+        .eval_str(&form)
+        .expect("do-auto-save must keep old echo message rooted across GC");
+    let items = neovm_value::value::list_to_vec(&result).expect("result list");
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0].as_utf8_str(), Some("saved-50% status"));
+    assert_eq!(
+        items[1].as_utf8_str(),
+        Some("saved-50% status"),
+        "do-auto-save must restore old echo message literally without %-formatting"
+    );
+    let log = items[2].as_utf8_str().expect("*Messages* string");
+    assert_eq!(
+        log.matches("saved-50% status").count(),
+        1,
+        "restore_message uses message3_nolog and must not duplicate the old message in *Messages*: {log:?}"
+    );
+    assert!(autosave.exists(), "auto-save file should have been written");
+}
+
+#[test]
+fn do_auto_save_preserves_heap_quit_flag_across_gc() {
+    let mut eval = crate::test_utils::new_context();
+    let result = eval
+        .eval_str(
+            r#"(progn
+                 (setq auto-save-list-file-prefix nil)
+                 (let ((auto-save-hook (list (lambda () (garbage-collect))))
+                       (inhibit-quit t))
+                   (setq quit-flag (concat "quit-" "heap-token"))
+                   (unwind-protect
+                       (progn
+                         (do-auto-save t)
+                         (let ((restored quit-flag))
+                           (setq quit-flag nil)
+                           (list (stringp restored) (equal restored "quit-heap-token"))))
+                     (setq quit-flag nil))))"#,
+        )
+        .expect("do-auto-save must keep saved quit-flag rooted across GC");
+    assert_eq!(result, Value::list(vec![Value::T, Value::T]));
+}
+
+#[test]
+fn copy_file_roots_expanded_source_across_destination_handler_gc() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src = dir.path().join("src.txt");
+    let dst = dir.path().join("dst-gc-target.txt");
+    fs::write(&src, b"copy-payload\n").expect("write src");
+
+    let mut eval = crate::test_utils::new_context();
+    let default_dir = format!("{}/", dir.path().to_str().expect("UTF-8 dir"));
+    let form = format!(
+        r#"(progn
+             (fset 'copy-gc-handler
+                   (lambda (op &rest args)
+                     (let ((inhibit-file-name-handlers
+                            (cons 'copy-gc-handler
+                                  (and (eq inhibit-file-name-operation op)
+                                       inhibit-file-name-handlers)))
+                           (inhibit-file-name-operation op))
+                       (if (eq op 'expand-file-name)
+                           (garbage-collect))
+                       (apply op args))))
+             (unwind-protect
+                 (let ((default-directory {default_dir:?})
+                       (file-name-handler-alist
+                        (cons (cons "dst-gc-target\\.txt\\'" 'copy-gc-handler)
+                              file-name-handler-alist)))
+                   (copy-file "src.txt" {dst:?} t)
+                   t)
+               (fmakunbound 'copy-gc-handler)))"#,
+        default_dir = default_dir,
+        dst = dst.to_str().expect("UTF-8 dst"),
+    );
+    let result = eval
+        .eval_str(&form)
+        .expect("copy-file must root expanded source across destination expand-file-name GC");
+    assert_eq!(result, Value::T);
+    assert_eq!(fs::read(&dst).expect("read copied dst"), b"copy-payload\n");
+}
+
+#[test]
+fn rename_file_roots_from_dfn_across_destination_handler_gc() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src = dir.path().join("rename-src.txt");
+    let dst = dir.path().join("rename-gc-target.txt");
+    fs::write(&src, b"rename-payload\n").expect("write src");
+
+    let mut eval = crate::test_utils::new_context();
+    let form = format!(
+        r#"(progn
+             (fset 'rename-gc-handler
+                   (lambda (op &rest args)
+                     (let ((inhibit-file-name-handlers
+                            (cons 'rename-gc-handler
+                                  (and (eq inhibit-file-name-operation op)
+                                       inhibit-file-name-handlers)))
+                           (inhibit-file-name-operation op))
+                       (if (eq op 'expand-file-name)
+                           (garbage-collect))
+                       (apply op args))))
+             (unwind-protect
+                 (let ((file-name-handler-alist
+                        (cons (cons "rename-gc-target\\.txt\\'" 'rename-gc-handler)
+                              file-name-handler-alist)))
+                   (rename-file {src:?} {dst:?} t)
+                   t)
+               (fmakunbound 'rename-gc-handler)))"#,
+        src = src.to_str().expect("UTF-8 src"),
+        dst = dst.to_str().expect("UTF-8 dst"),
+    );
+    let result = eval.eval_str(&form).expect(
+        "rename-file must root directory-file-name result across destination expand-file-name GC",
+    );
+    assert_eq!(result, Value::T);
+    assert!(!src.exists(), "source should have been renamed");
+    assert_eq!(
+        fs::read(&dst).expect("read renamed dst"),
+        b"rename-payload\n"
+    );
+}
+
+#[test]
+fn do_auto_save_unwinds_saved_roots_on_nonlocal_exit() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let target = dir.path().join("unwind-msg.txt");
+    let autosave = dir.path().join("#unwind-msg.txt#");
+    fs::write(&target, b"seed\n").expect("seed file");
+
+    let mut eval = crate::test_utils::new_context();
+    eval.set_variable("noninteractive", Value::NIL);
+    let roots_before = eval.save_specpdl_roots();
+    let form = format!(
+        r#"(progn
+             (setq auto-save-list-file-prefix nil)
+             (let ((buf (get-buffer-create "as-unwind-root")))
+               (unwind-protect
+                   (save-current-buffer
+                     (set-buffer buf)
+                     (setq buffer-file-name {target:?}
+                           buffer-auto-save-file-name {autosave:?})
+                     (insert "modified\n")
+                     (message "%s" (concat "before-" "throw"))
+                     (catch 'escape
+                       (let ((auto-save-hook
+                              (list (lambda ()
+                                      (garbage-collect)
+                                      (throw 'escape 'escaped)))))
+                         (do-auto-save))))
+                 (if (buffer-live-p buf)
+                     (progn
+                       (save-current-buffer
+                         (set-buffer buf)
+                         (set-buffer-modified-p nil))
+                       (kill-buffer buf))))))"#,
+        target = target.to_str().expect("UTF-8 target"),
+        autosave = autosave.to_str().expect("UTF-8 autosave"),
+    );
+    let result = eval
+        .eval_str(&form)
+        .expect("catch should capture nonlocal exit from auto-save-hook");
+    assert_eq!(result, Value::symbol("escaped"));
+    assert_eq!(
+        format!("{:?}", eval.save_specpdl_roots()),
+        format!("{roots_before:?}"),
+        "do-auto-save must restore specpdl root watermark on nonlocal exit"
     );
 }

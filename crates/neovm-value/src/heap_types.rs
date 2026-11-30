@@ -161,6 +161,8 @@ pub enum LispStringStorageKind {
 // table can hold mutator-local Values. Collector access to the atomic interval
 // pointer word is admitted separately; it never dereferences that table.
 static_assertions::assert_not_impl_any!(LispString: Send, Sync);
+// Plist `Value`s are thread-confined, so the table stays `!Send` and `!Sync`
+// even though its journal mark is a plain enum rather than a `Cell`.
 static_assertions::assert_not_impl_any!(TextPropertyTable: Send, Sync);
 
 /// Whether the declared count has a decoded-payload proof.
@@ -427,6 +429,26 @@ impl LispString {
     pub const JIT_SIZE_BYTE_UNIBYTE: i64 = SIZE_BYTE_UNIBYTE_NORMAL;
 }
 
+/// Mapped pdump bytes whose length is not the length named by the string header.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MappedStringLengthError {
+    /// Bytes actually present in the mapping, excluding the trailing NUL.
+    pub mapped_len: usize,
+    /// Byte count `size` / `size_byte` name.
+    pub header_len: usize,
+}
+
+impl std::fmt::Display for MappedStringLengthError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "mapped dump string length {} does not match header length {}",
+            self.mapped_len, self.header_len
+        )
+    }
+}
+
 impl LispString {
     /// The character count bits of the encoded size word.
     #[cfg_attr(feature = "test-support", visibility::make(pub))]
@@ -499,7 +521,10 @@ impl LispString {
         let size_byte = Self::normalize_size_byte(size_byte, false);
         Self::assert_valid_size_byte(size_byte);
         Self::assert_unibyte_count_has_no_proof(size, size_byte);
-        debug_assert_eq!(
+        // Release builds must refuse a header that names more bytes than the
+        // allocation. A debug-only check let `from_dump` publish that header,
+        // and the owned destructor then rebuilt the Vec with `len > capacity`.
+        assert_eq!(
             payload.len(),
             Self::payload_len_for(size, size_byte),
             "LispString storage length must match GNU size/size_byte fields"
@@ -707,8 +732,12 @@ impl LispString {
     }
 
     /// Reconstruct a `LispString` from pdump data with pre-computed fields.
-    /// The caller is responsible for passing consistent `data`, `size`, and
-    /// `size_byte` values (as stored in the dump file).
+    ///
+    /// `data.len()` must be the byte count those fields name
+    /// (`size_byte` when it is non-negative, otherwise the unibyte character
+    /// count in `size`). A mismatch panics before the record is published.
+    /// The character count itself may still disagree with a scan of the
+    /// bytes: GNU image reconstruction stores the dumped count.
     pub fn from_dump(data: Vec<u8>, size: usize, size_byte: i64) -> Self {
         let size = Self::character_count_word_for_image(&data, size, size_byte);
         Self::from_owned_payload(data, size, size_byte)
@@ -716,20 +745,32 @@ impl LispString {
 
     /// Build a Lisp string whose bytes live in a mapped pdump image.
     ///
+    /// A header whose byte count is not `len` is refused before any payload
+    /// read. `sbytes` follows the header, so a release build that skipped
+    /// this check would read past the mapping.
+    ///
     /// # Safety
-    /// `ptr..ptr+len+1` must remain mapped and immutable for the lifetime of
-    /// the returned `LispString`, with `ptr[len] == 0`. Mutation first copies
-    /// these bytes into owned storage.
+    /// On `Ok`, `ptr..ptr+len+1` must remain mapped and immutable for the
+    /// lifetime of the returned `LispString`, with `ptr[len] == 0`. Mutation
+    /// first copies these bytes into owned storage. `Err` does not
+    /// dereference `ptr`.
     #[doc(hidden)]
     pub unsafe fn from_mapped_bytes(
         ptr: *const u8,
         len: usize,
         size: usize,
         size_byte: i64,
-    ) -> Self {
+    ) -> Result<Self, MappedStringLengthError> {
+        let header_len = Self::payload_len_for(size, Self::normalize_size_byte(size_byte, false));
+        if len != header_len {
+            return Err(MappedStringLengthError {
+                mapped_len: len,
+                header_len,
+            });
+        }
         let mut string = unsafe { Self::from_borrowed_bytes(ptr, len, size, size_byte, false) };
         string.size = Self::character_count_word_for_image(string.as_bytes(), size, size_byte);
-        string
+        Ok(string)
     }
 
     /// `from_unibyte` from a borrowed slice, copying with the spare NUL slot
@@ -791,7 +832,8 @@ impl LispString {
         ptr: *const u8,
         len: usize,
     ) -> Result<(), String> {
-        self.validate_storage_install(ptr, len)?;
+        // SAFETY: `lookup_static_rodata` returns a NUL-terminated static slice of `len` bytes.
+        unsafe { self.validate_storage_install(ptr, len)? };
         self.data = ptr;
         self.storage_capacity = 0;
         Ok(())
@@ -814,13 +856,16 @@ impl LispString {
         let ptr = lookup_static_rodata(key, len).ok_or_else(|| {
             format!("static rodata string key {key:#x} length {len} is not registered")
         })?;
-        self.validate_storage_install(ptr, len)?;
+        // SAFETY: `lookup_static_rodata` returns a NUL-terminated static slice of `len` bytes.
+        unsafe { self.validate_storage_install(ptr, len)? };
         self.data = ptr;
         self.storage_capacity = 0;
         Ok(())
     }
 
-    fn validate_storage_install(&self, ptr: *const u8, len: usize) -> Result<(), String> {
+    /// # Safety
+    /// `ptr` must address `len + 1` initialized bytes (including the trailing NUL).
+    unsafe fn validate_storage_install(&self, ptr: *const u8, len: usize) -> Result<(), String> {
         if ptr.is_null() {
             return Err("LispString storage pointer is null".into());
         }
@@ -2094,6 +2139,14 @@ mod signed_string_positions_tests;
 #[cfg(test)]
 #[path = "heap_types/tests/character_count_kind.rs"]
 mod character_count_kind_tests;
+
+#[cfg(test)]
+#[path = "heap_types/tests/mapped_dump_len.rs"]
+mod mapped_dump_len_tests;
+
+#[cfg(test)]
+#[path = "heap_types/tests/string_dump_contract.rs"]
+mod string_dump_contract;
 
 /// Unique identifier for a process.
 ///

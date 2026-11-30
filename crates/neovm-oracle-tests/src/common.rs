@@ -17,6 +17,8 @@ use std::sync::OnceLock;
 
 #[path = "oracle_sandbox.rs"]
 pub(crate) mod oracle_sandbox;
+#[path = "oracle_zygote.rs"]
+mod oracle_zygote;
 
 use oracle_sandbox::{OracleSandbox, ResultNormalization};
 
@@ -1307,6 +1309,10 @@ pub(crate) fn run_oracle_eval(form: &str) -> Result<String, String> {
     }
 }
 
+pub(crate) fn run_neomacs_eval(form: &str) -> Result<String, String> {
+    run_neomacs_binary_eval_inner(form, &[])
+}
+
 pub(crate) fn run_oracle_eval_with_load(form: &str, load_files: &[&str]) -> Result<String, String> {
     match OracleMode::from_env() {
         OracleMode::Snapshot => run_neomacs_binary_eval_inner(form, load_files),
@@ -1366,13 +1372,17 @@ fn run_neomacs_binary_eval_with_sandbox(
     cmd.env(OracleEngine::ENV, OracleEngine::Neomacs.as_env_value());
     eval_program.configure_command(&mut cmd, WindowSystemIdentity::Neovm);
 
-    if let Some(mem_limit) = neomacs_binary_mem_limit_bytes() {
+    let mem_limit = neomacs_binary_mem_limit_bytes();
+    if let Some(mem_limit) = mem_limit {
         apply_virtual_memory_limit(&mut cmd, mem_limit);
     }
 
-    let output = cmd
-        .output()
-        .map_err(|e| format!("failed to run Neomacs binary: {e}"))?;
+    let output = match oracle_zygote::try_run_neomacs_via_zygote(&cmd, sandbox, mem_limit, None) {
+        Some(result) => result?,
+        None => cmd
+            .output()
+            .map_err(|e| format!("failed to run Neomacs binary: {e}"))?,
+    };
 
     if !output.status.success() {
         return Err(format!(
@@ -1533,6 +1543,115 @@ fn assert_oracle_parity_expect_with_sandbox(
 pub(crate) fn assert_oracle_parity_expect(form: &str, expected: expect_test::Expect) {
     let sandbox = oracle_sandbox(form, &[], &project_lisp_dir());
     assert_oracle_parity_expect_with_sandbox(form, expected, &sandbox, EvalProgram::Normalized);
+}
+
+#[cfg(unix)]
+fn run_batch_editor_eval_with_sigttou(
+    sandbox: &OracleSandbox,
+    eval_program: EvalProgram,
+    engine: OracleEngine,
+    disposition: neomacs_test_env::SignalDisposition,
+) -> Result<CapturedEvaluation, String> {
+    let mut cmd = batch_editor_command(sandbox, eval_program, engine);
+    cmd.set_sigttou_disposition(disposition);
+    let label = engine.as_env_value();
+    let output = cmd
+        .output()
+        .map_err(|error| format!("failed to run batch editor ({label}): {error}"))?;
+
+    if !output.status.success() {
+        return Err(format!(
+            "batch editor ({label}) failed: status={}\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        ));
+    }
+
+    CapturedEvaluation::from_marked_streams(
+        &String::from_utf8_lossy(&output.stdout),
+        &String::from_utf8_lossy(&output.stderr),
+        ORACLE_OUTCOME_MARKER,
+    )
+    .map_err(|error| {
+        format!(
+            "batch editor ({label}) emitted an invalid marked outcome: {error}\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        )
+    })
+}
+
+/// Evaluate `form` in GNU Emacs and Neomacs with an explicit parent `SIGTTOU`
+/// disposition (`SIG_DFL` or `SIG_IGN`) applied in the child between fork and
+/// exec, honoring `OracleMode` (`snapshot`, `verify`, `refresh`, `live`).
+#[cfg(unix)]
+pub(crate) fn assert_oracle_parity_with_sigttou_expect(
+    form: &str,
+    disposition: neomacs_test_env::SignalDisposition,
+    expected: expect_test::Expect,
+) {
+    ensure_nonempty_form(form).expect("form should not be empty");
+    let sandbox = oracle_sandbox(form, &[], &project_lisp_dir());
+    let eval_program = EvalProgram::Normalized;
+
+    match OracleMode::from_env() {
+        OracleMode::Snapshot => {
+            let neovm = run_batch_editor_eval_with_sigttou(
+                &sandbox,
+                eval_program,
+                OracleEngine::Neomacs,
+                disposition,
+            )
+            .expect("neomacs binary eval should run");
+            expected.assert_eq(&inline_expect_payload(&neovm));
+        }
+        OracleMode::Verify => {
+            let oracle = run_batch_editor_eval_with_sigttou(
+                &sandbox,
+                eval_program,
+                OracleEngine::Gnu,
+                disposition,
+            )
+            .expect("oracle eval should run");
+            let neovm = run_batch_editor_eval_with_sigttou(
+                &sandbox,
+                eval_program,
+                OracleEngine::Neomacs,
+                disposition,
+            )
+            .expect("neomacs binary eval should run");
+            expected.assert_eq(&inline_expect_payload(&oracle));
+            assert_neovm_oracle_parity(&neovm, &oracle, form);
+        }
+        OracleMode::Refresh => {
+            let oracle = run_batch_editor_eval_with_sigttou(
+                &sandbox,
+                eval_program,
+                OracleEngine::Gnu,
+                disposition,
+            )
+            .expect("oracle eval should run");
+            expected.assert_eq(&inline_expect_payload(&oracle));
+        }
+        OracleMode::Live => {
+            let oracle = run_batch_editor_eval_with_sigttou(
+                &sandbox,
+                eval_program,
+                OracleEngine::Gnu,
+                disposition,
+            )
+            .expect("oracle eval should run");
+            let neovm = run_batch_editor_eval_with_sigttou(
+                &sandbox,
+                eval_program,
+                OracleEngine::Neomacs,
+                disposition,
+            )
+            .expect("neomacs binary eval should run");
+            assert_neovm_oracle_parity(&neovm, &oracle, form);
+        }
+    }
 }
 
 /// Parity of the batch stderr `do-auto-save` writes through `message1`.
@@ -1739,9 +1858,22 @@ fn spawn_batch_editor(
     engine: OracleEngine,
 ) -> Result<std::process::Output, String> {
     let mut cmd = batch_editor_command(sandbox, eval_program, engine);
-    let output = cmd
-        .output()
-        .map_err(|error| format!("failed to run batch editor: {error}"))?;
+    let output = if matches!(engine, OracleEngine::Neomacs) {
+        match oracle_zygote::try_run_neomacs_via_zygote(
+            &cmd,
+            sandbox,
+            neomacs_binary_mem_limit_bytes(),
+            None,
+        ) {
+            Some(result) => result?,
+            None => cmd
+                .output()
+                .map_err(|error| format!("failed to run batch editor: {error}"))?,
+        }
+    } else {
+        cmd.output()
+            .map_err(|error| format!("failed to run batch editor: {error}"))?
+    };
     if output.status.success() {
         Ok(output)
     } else {

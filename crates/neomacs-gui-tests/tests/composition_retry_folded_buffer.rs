@@ -14,7 +14,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 // Both editors load this exact reusable fixture, also saved among artifacts.
@@ -89,10 +89,7 @@ fn folded_cloud_variation_selector_redisplay_survives_against_gnu() {
     let runtime = std::env::var_os("NEOMACS_RUNTIME_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|| root.clone());
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
+    let nonce = neomacs_gui_tests::unique_nonce();
     let artifacts = root.join(format!(
         "tmp/neomacs-gui-tests/composition-retry-830-{}-{nonce}",
         std::process::id()
@@ -138,8 +135,10 @@ fn folded_cloud_variation_selector_redisplay_survives_against_gnu() {
             receipt.to_string_lossy(),
         )
         .with_env("FONTCONFIG_FILE", fontconfig.to_string_lossy())
-        .with_env("GDK_BACKEND", "x11")
         .with_env("GSETTINGS_BACKEND", "memory");
+        if backend == GuiBackend::LinuxX11 {
+            plan = plan.with_env("GDK_BACKEND", "x11");
+        }
         for key in [
             "HOME",
             "XDG_CONFIG_HOME",

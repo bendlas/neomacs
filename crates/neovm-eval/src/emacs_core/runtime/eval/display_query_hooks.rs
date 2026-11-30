@@ -17,7 +17,7 @@ use std::sync::OnceLock;
 use super::data::window_state::{
     Frame, FrameManager, PresentationGeometry, PresentationId, WindowDomain, WindowRegions,
 };
-use neovm_edit::buffer::{BufferId, BufferManager};
+use neovm_edit::buffer::{BufferId, BufferManager, BufferManagerMut};
 use neovm_edit::emacs_core::display_metrics::{
     InvisibleRunContext, LineWrap, MeasuredMotion, MotionEngine, MotionRequest, WindowId,
 };
@@ -30,9 +30,10 @@ pub(crate) type DisplayFlagQuery = fn() -> bool;
 pub(crate) type FrameTTYTargetQuery = fn(&Frame) -> bool;
 
 /// Resolve (and, in batch mode, synthesize) the selected frame.
-pub(crate) type EnsureSelectedFrameId = fn(&mut FrameManager, &mut BufferManager) -> FrameId;
+pub(crate) type EnsureSelectedFrameId = fn(&mut FrameManager, &mut BufferManagerMut<'_>) -> FrameId;
 /// Mirror the selected window's point into its marker.
-pub(crate) type RememberSelectedWindowPoint = fn(&mut FrameManager, &mut BufferManager, FrameId);
+pub(crate) type RememberSelectedWindowPoint =
+    fn(&mut FrameManager, &mut BufferManagerMut<'_>, FrameId);
 /// Logical body dimensions for GNU window-change records.
 pub(crate) type WindowBodyDimensions =
     fn(&FrameManager, &BufferManager, FrameId, WindowId) -> Result<(i64, i64), Flow>;
@@ -62,6 +63,8 @@ pub(crate) type InvisibleStatusQuery = fn(&mut Context, Value) -> Result<Invisib
 /// End byte of the source run elided by the current invisibility spec.
 pub(crate) type InvisibleSourceRunEndQuery =
     fn(&mut Context, BufferId, usize, InvisibleRunContext) -> Result<Option<usize>, Flow>;
+/// GNU `autocmp_chars`'s native font/frame lookup (without invoking Lisp `font-at`).
+pub(crate) type CompositionFontOrFrameAt = fn(&mut Context, i64, Value) -> Option<Value>;
 
 /// Window/redisplay operations eval invokes at command/redisplay boundaries.
 ///
@@ -85,6 +88,7 @@ pub struct DisplayWindowHooks {
     window_hscroll: WindowHscrollQuery,
     invisible_status: InvisibleStatusQuery,
     invisible_source_run_end: InvisibleSourceRunEndQuery,
+    composition_font_or_frame_at: CompositionFontOrFrameAt,
 }
 
 impl DisplayWindowHooks {
@@ -105,6 +109,7 @@ impl DisplayWindowHooks {
         window_hscroll: WindowHscrollQuery,
         invisible_status: InvisibleStatusQuery,
         invisible_source_run_end: InvisibleSourceRunEndQuery,
+        composition_font_or_frame_at: CompositionFontOrFrameAt,
     ) -> Self {
         Self {
             ensure_selected_frame_id,
@@ -121,6 +126,7 @@ impl DisplayWindowHooks {
             window_hscroll,
             invisible_status,
             invisible_source_run_end,
+            composition_font_or_frame_at,
         }
     }
 
@@ -192,6 +198,11 @@ impl DisplayWindowHooks {
     #[doc(hidden)]
     pub fn invisible_source_run_end(&self) -> InvisibleSourceRunEndQuery {
         self.invisible_source_run_end
+    }
+
+    #[doc(hidden)]
+    pub(crate) fn composition_font_or_frame_at(&self) -> CompositionFontOrFrameAt {
+        self.composition_font_or_frame_at
     }
 }
 
@@ -307,14 +318,17 @@ fn installed_window_hooks() -> &'static DisplayWindowHooks {
 }
 
 /// Ensure a selected frame exists (synthesizing the batch frame if needed).
-pub fn ensure_selected_frame_id(frames: &mut FrameManager, buffers: &mut BufferManager) -> FrameId {
+pub fn ensure_selected_frame_id(
+    frames: &mut FrameManager,
+    buffers: &mut BufferManagerMut<'_>,
+) -> FrameId {
     (installed_window_hooks().ensure_selected_frame_id())(frames, buffers)
 }
 
 /// Mirror the selected window's point into its marker.
 pub(crate) fn remember_selected_window_point(
     frames: &mut FrameManager,
-    buffers: &mut BufferManager,
+    buffers: &mut BufferManagerMut<'_>,
     frame_id: FrameId,
 ) {
     (installed_window_hooks().remember_selected_window_point())(frames, buffers, frame_id)
@@ -404,4 +418,14 @@ pub fn window_regions_at(
     window: WindowId,
 ) -> Option<WindowRegions> {
     (installed_window_hooks().window_regions_at())(geometry, presentation, window)
+}
+
+/// Resolve GNU `autocmp_chars`'s font object (on GUI frames) or frame (on
+/// non-window frames) natively without invoking Lisp `font-at`.
+pub(crate) fn composition_font_or_frame_at(
+    eval: &mut Context,
+    pos: i64,
+    string: Value,
+) -> Option<Value> {
+    (installed_window_hooks().composition_font_or_frame_at())(eval, pos, string)
 }

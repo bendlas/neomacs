@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::tagged::gc::ProofEra;
-use crate::tagged::header::{HashTableObj, ImageResident, VecLikeHeader, VecLikeType};
+use crate::tagged::header::{HashTableObj, ImageResident};
 use crate::value::{HashTableTest, HashTableWeakness, LispHashTable};
 
 /// Real World root walk for the stopped case. The core shell passes the baton
@@ -111,14 +111,14 @@ fn pending_active_test_and_storage_authority_body<K: EraKeeper>(
     // SAFETY: this test is the sole serial keeper, with a rooted live shell;
     // it deliberately constructs refused states without entering any owner.
     unsafe {
-        (*ptr).table.test_depth.store(1, Ordering::Release);
+        (*ptr).test_depth.store(1, Ordering::Release);
         assert!(WeakSweepPermit::mint(heap, keeper, &[table]).is_err());
-        (*ptr).table.test_depth.store(0, Ordering::Release);
+        (*ptr).test_depth.store(0, Ordering::Release);
         for word in [1, super::super::table_authority::WRITER] {
-            (*ptr).table.data.authority.store(word, Ordering::Release);
+            (*ptr).authority.store(word, Ordering::Release);
             assert!(WeakSweepPermit::mint(heap, keeper, &[table]).is_err());
         }
-        (*ptr).table.data.authority.store(0, Ordering::Release);
+        (*ptr).authority.store(0, Ordering::Release);
         (*ptr).table.set_pending_dump_entries(Vec::new());
         assert!(WeakSweepPermit::mint(heap, keeper, &[table]).is_err());
         assert!(
@@ -140,38 +140,83 @@ fn permanent_mapped_and_callback_payloads_body<K: EraKeeper>(
         .cast::<HashTableObj>()
         .cast_mut();
     // SAFETY: rooted owned header, exclusive serial keeper. Restore the
-    // temporary generation marker before any real collection/destruction.
+    // temporary generation marker and registry membership before any real
+    // collection/destruction.
     unsafe {
         let header = &mut (*ptr).header.gc;
         let generation = header.generation;
         let tenured = header.tenured;
         header.make_permanent(&ImageResident::for_test());
         assert!(WeakSweepPermit::mint(heap, keeper, &[table]).is_err());
+        // A permanent weak table NOT registered in `always_swept_weak_tables_set`
+        // would be skipped by the main mark and never swept: `supported` MUST refuse.
+        assert!(supported(heap).is_err());
+        // Once registered in `always_swept_weak_tables_set` (as `promote_and_blacken_world_stopped`
+        // does for real image-resident weak tables), `supported` admits it while
+        // structural eligibility (`pending_clear && depth == 0 && authority == 0`) holds.
+        let inserted = heap.always_swept_weak_tables_set.insert(ptr);
+        assert!(supported(heap).is_ok());
+        // Structural eligibility remains strictly enforced on permanent weak tables.
+        (*ptr).table.set_pending_dump_entries(Vec::new());
+        assert!(supported(heap).is_err());
+        (*ptr).table.hydrate_pending();
+        if inserted {
+            heap.always_swept_weak_tables_set.remove(&ptr);
+        }
         header.generation = generation;
         header.tenured = tenured;
     }
     // A decoded image owns its shell, not this heap's owned-object catalog.
-    let mapped = Box::new(HashTableObj {
-        header: VecLikeHeader::new(VecLikeType::HashTable),
-        table: LispHashTable::new_with_options(
-            HashTableTest::Eq,
-            4,
-            Some(HashTableWeakness::Key),
-            1.5,
-            0.8,
-        ),
-    });
+    let mapped = Box::new(HashTableObj::new(LispHashTable::new_with_options(
+        HashTableTest::Eq,
+        4,
+        Some(HashTableWeakness::Key),
+        1.5,
+        0.8,
+    )));
     let mapped_ptr = std::ptr::from_ref(&*mapped).cast_mut();
     let mapped_value = unsafe { TaggedValue::from_veclike_ptr(mapped_ptr.cast()) };
     assert!(WeakSweepPermit::mint(heap, keeper, &[mapped_value]).is_err());
-    heap.mapped_veclike_objects
-        .push(crate::tagged::gc::arena_pages::MappedVecLikeObject::new(
+    // SAFETY: `mapped` is a live boxed `HashTableObj` kept alive across the
+    // `supported(heap)` checks and popped immediately below before drop.
+    heap.mapped_veclike_objects.push(unsafe {
+        crate::tagged::gc::arena_pages::MappedVecLikeObject::new(
             mapped_ptr.cast(),
             std::mem::size_of::<HashTableObj>(),
-        ));
+        )
+    });
+    // Pre-partition (`!dump_blackened`): a hydrated mapped weak table is
+    // traced by the normal mark and admitted, while an unhydrated one stays
+    // refused fail-closed.
+    assert!(supported(heap).is_ok());
+    unsafe {
+        (*mapped_ptr).table.set_pending_dump_entries(Vec::new());
+        assert!(supported(heap).is_err());
+        (*mapped_ptr).table.hydrate_pending();
+    }
+    // Post-partition (`partition_dump && dump_blackened`): an UNREGISTERED
+    // mapped weak table is skipped by the main mark and MUST be refused
+    // fail-closed; registering it in `always_swept_weak_tables_set` (as
+    // `promote_and_blacken_world_stopped` does) admits it while keeping unhydrated refused.
+    let saved_partition = heap.partition_dump;
+    let saved_blackened = heap.dump_blackened;
+    heap.partition_dump = true;
+    heap.dump_blackened = true;
     assert!(supported(heap).is_err());
+    let mapped_inserted = heap.always_swept_weak_tables_set.insert(mapped_ptr);
+    assert!(supported(heap).is_ok());
+    unsafe {
+        (*mapped_ptr).table.set_pending_dump_entries(Vec::new());
+        assert!(supported(heap).is_err());
+        (*mapped_ptr).table.hydrate_pending();
+    }
+    if mapped_inserted {
+        heap.always_swept_weak_tables_set.remove(&mapped_ptr);
+    }
+    heap.partition_dump = saved_partition;
+    heap.dump_blackened = saved_blackened;
     heap.mapped_veclike_objects.pop();
-    heap.alloc_user_ptr(std::ptr::null_mut(), None);
+    unsafe { heap.alloc_user_ptr(std::ptr::null_mut(), None) };
     // E3.2: user-ptr/module-function payloads are admitted; the stopped sweep
     // defers their finalizers to the post-stop drain.
     assert!(supported(heap).is_ok());
@@ -188,8 +233,12 @@ fn stopped_fence_refuses_before_mutation_and_recovers_body<K: EraKeeper>(
         .unwrap();
     let lease = KeeperTableMut::enter(&stopped, table).unwrap();
     let authority = std::ptr::from_ref(lease.authority_word());
-    let depth = std::ptr::from_ref(&lease.guarded_table().test_depth);
     drop(lease);
+    // Depth is object metadata. Capture it after the lease drops so the
+    // pointer is not tied to the keeper's WRITER hold.
+    let depth = unsafe {
+        std::ptr::from_ref(&(*table.as_veclike_ptr().unwrap().cast::<HashTableObj>()).test_depth)
+    };
     for word in [1, super::super::table_authority::WRITER] {
         // SAFETY: fault injection into the rooted shell while the actual
         // stop remains held; no storage borrow or owner exists here.

@@ -94,7 +94,7 @@ pub(crate) use world::WorldSlot;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use world::sole_owner::SoleOwnerDriver;
-pub use world::{ContextShutdownError, ObarrayWriteAccess, WorldEra};
+pub use world::{ContextShutdownError, DisplayAuthorityError, ObarrayWriteAccess, WorldEra};
 pub(crate) use world::{OwnedRootRegistryView, WorldView};
 
 pub(crate) mod subr_abi;
@@ -463,8 +463,6 @@ struct RedisplaySignature {
     active_minibuffer_window: Option<u64>,
     minibuffer_selected_window: Option<u64>,
     face_change_count: u64,
-    obarray_function_epoch: u64,
-    symbol_property_revision: neovm_value::symbol::SymbolPropertyRevision,
     redisplay_generation: u64,
     frame: Option<RedisplayFrameSignature>,
 }
@@ -528,8 +526,6 @@ impl RedisplaySignature {
         field!(active_minibuffer_window);
         field!(minibuffer_selected_window);
         field!(face_change_count);
-        field!(obarray_function_epoch);
-        field!(symbol_property_revision);
         field!(redisplay_generation);
         match (&self.frame, &other.frame) {
             (Some(a), Some(b)) => {
@@ -1397,6 +1393,33 @@ impl SavedRestrictionUnwind {
 }
 
 impl SpecBinding {
+    /// Read a logical frame's function without copying or reading its arguments.
+    /// Keep this exhaustive so a new physical frame cannot disappear from
+    /// profiler samples or caller queries until its function is accounted for.
+    #[inline]
+    #[doc(hidden)]
+    pub fn backtrace_function(&self) -> Option<Value> {
+        match self {
+            Self::Backtrace { function, .. }
+            | Self::Backtrace1 { function, .. }
+            | Self::Backtrace2 { function, .. }
+            | Self::BacktraceNative { function, .. } => Some(*function),
+            Self::Let { .. }
+            | Self::LetLocal { .. }
+            | Self::LetDefault { .. }
+            | Self::LexicalEnv { .. }
+            | Self::GcRoot { .. }
+            | Self::UnwindProtect { .. }
+            | Self::SaveExcursion { .. }
+            | Self::SaveCurrentBuffer { .. }
+            | Self::SaveRestriction { .. }
+            | Self::LoadsInProgress { .. }
+            | Self::RequireStack { .. }
+            | Self::NativeUnwind { .. }
+            | Self::Nop => None,
+        }
+    }
+
     #[doc(hidden)]
     pub fn save_restriction(state: neovm_edit::buffer::SavedRestrictionState) -> Self {
         Self::SaveRestriction {
@@ -1650,6 +1673,24 @@ impl BacktraceArgs {
     #[doc(hidden)]
     pub const BYTECODE_STACK_KIND: usize = 2;
 
+    const _BACKTRACE_ARGS_DISJOINT_FROM_DEAD: () = {
+        let dead = Value::dead_sentinel_bits();
+        let dead_kind = (dead >> Self::KIND_SHIFT) & Self::KIND_MASK;
+        assert!(
+            dead & Self::TAG_MASK != Self::DESCRIPTOR_TAG
+                || (dead_kind != Self::EVALUATED_0_KIND
+                    && dead_kind != Self::EVALUATED_KIND
+                    && dead_kind != Self::BYTECODE_STACK_KIND)
+        );
+        let eval0 = (Self::EVALUATED_0_KIND << Self::KIND_SHIFT) | Self::DESCRIPTOR_TAG;
+        let eval_n = (Self::EVALUATED_KIND << Self::KIND_SHIFT) | Self::DESCRIPTOR_TAG;
+        let bc_span = (Self::BYTECODE_STACK_KIND << Self::KIND_SHIFT) | Self::DESCRIPTOR_TAG;
+        // SAFETY: compile-time bit-pattern disjointness checks only; never dereferenced.
+        assert!(!unsafe { Value::from_bits(eval0) }.is_dead());
+        assert!(!unsafe { Value::from_bits(eval_n) }.is_dead());
+        assert!(!unsafe { Value::from_bits(bc_span) }.is_dead());
+    };
+
     /// Tests push arbitrary values as a frame's argument forms, so this
     /// constructor keeps the reserved-tag check in every build.
     #[cfg(test)]
@@ -1753,6 +1794,12 @@ impl BacktraceArgs {
     pub fn is_unevalled(self) -> bool {
         // `view()`'s first test, and its only Unevalled arm.
         self.0 & Self::TAG_MASK != Self::DESCRIPTOR_TAG
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) const fn raw_bits(self) -> usize {
+        self.0
     }
 
     #[inline]
@@ -2666,7 +2713,7 @@ pub type FontListFilter<'a> = dyn FnMut(&ListedFontEntity) -> Result<bool, Flow>
 /// GNU separates entity listing/selection from the font driver's `match`
 /// operation. A driver match is authoritative, not another style-filtered
 /// list (notably, ftfont_match deliberately omits Fontconfig style fields).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum FontSpecSelection {
     #[default]
     Enumerate,
@@ -2888,6 +2935,7 @@ pub struct FontPxProbeResult {
 #[derive(Clone, Debug, PartialEq)]
 pub struct FontEntityMetricsRequest {
     pub frame_id: neovm_value::display_vocab::FrameId,
+    pub handle: Option<neovm_value::display_vocab::FontEntityHandle>,
     pub family: Option<neovm_value::heap_types::LispString>,
     pub registry: Option<neovm_value::heap_types::LispString>,
     pub file: Option<neovm_value::heap_types::LispString>,
@@ -3715,13 +3763,12 @@ pub struct Context {
     #[allow(clippy::type_complexity)]
     pub redisplay_prepare_fn:
         Option<Box<dyn FnMut(&mut Self, RedisplayMiniGeometryRequest) -> EvalResult>>,
-    /// Frontend-installed font-shaping driver (GNU `font->driver->shape`).
-    /// The gstring contract lives in src/font.c's `Ffont_shape_gstring`; the
-    /// shaping engine lives in the display layer, so the frontend installs
-    /// this typed seam. `None` means the driver cannot shape (the subr
-    /// answers nil — no composition).
-    #[allow(clippy::type_complexity)]
-    pub font_shape_fn: Option<font_shape::FontShapeFn>,
+    /// Frontend-installed font driver vtable (`N-font-driver-vtable`, GNU
+    /// `struct font_driver`). Holds shaping (`font->driver->shape`), glyph
+    /// text extents (`font->driver->text_extents`), and sealed realized-fontset
+    /// lookup in one 16-byte slot at offset 10648. `None` in batch mode (no
+    /// display font system attached).
+    pub font_driver: Option<Box<dyn font_shape::FontDriver>>,
     /// Optional GUI observer of a complete marker-backed scroll transition.
     #[allow(clippy::type_complexity)]
     pub scroll_preview_fn: Option<
@@ -3735,12 +3782,12 @@ pub struct Context {
         >,
     >,
     /// One bounded, read-only display maintenance step during idle input waits
-    /// or a GUI command boundary when input remains queued. The delay requests
-    /// another idle wakeup; the boolean requests publication after releasing
-    /// the engine borrow. Installing this also enables periodic GUI service.
+    /// or a GUI command boundary when input remains queued. Publication is
+    /// handled natively by the frontend, never by evaluator redisplay. The
+    /// outcome requests only another idle wakeup. Installing this also enables
+    /// periodic GUI service.
     #[allow(clippy::type_complexity)]
-    pub display_idle_maintenance_fn:
-        Option<Box<dyn FnMut(&Self) -> (Option<std::time::Duration>, bool)>>,
+    pub display_idle_maintenance_fn: Option<Box<dyn FnMut(&Self) -> DisplayMaintenanceOutcome>>,
     /// Frontend-installed frame snapshot hook (`neomacs--frame-snapshot`).
     /// Same seam pattern as `redisplay_fn`: neovm-core cannot reach the
     /// layout engine, so the frontend lays out the requested frames on
@@ -4042,14 +4089,11 @@ pub struct Context {
     /// those records are still out of the manager and armed as ephemerons.
     /// Appended after the pinned layout; only the Context size grows.
     automatic_retired_processes: Option<Vec<neovm_value::heap_types::ProcessId>>,
-    /// Frontend-installed `font->driver->text_extents` seam (GNU
-    /// `font_fill_lglyph_metrics`): `composition-get-gstring` fills glyph
-    /// metrics with it before automatic-composition rules run.  `None` means
-    /// no graphics font system is available (batch: char-width-table
-    /// fallback).  Appended after the pinned layout so every earlier offset,
-    /// including the JIT-baked ones, stays put.
-    #[allow(clippy::type_complexity)]
-    pub font_glyph_metrics_fn: Option<font_shape::FontGlyphMetricsFn>,
+    /// One frame whose bounded redisplay exhausted without a publishable
+    /// candidate. The transaction consumes the owned request after the
+    /// callback. This does not advance `accepted_serial` and does not publish
+    /// glyphs. Appended last so every earlier offset stays put.
+    no_safe_handled_frame: Option<neovm_value::display_vocab::FrameId>,
 }
 
 // A mutex does not make the host hooks, Rc leases or TLS views transferable.
@@ -5195,9 +5239,40 @@ impl Context {
     #[doc(hidden)]
     pub fn sync_keyboard_runtime_binding_by_id(&mut self, sym_id: SymId, value: Value) {
         if sym_id == input_decode_map_symbol() {
-            self.command_loop.keyboard.set_input_decode_map(value);
+            let terminal_id = self
+                .input_decode_map_keyboard_forwarder()
+                .and_then(|forwarder| forwarder.binding_owner())
+                .map(|owner| owner.terminal())
+                .unwrap_or_else(|| self.command_loop.keyboard.active_terminal_id());
+            self.command_loop
+                .keyboard
+                .set_terminal_input_decode_map(terminal_id, value);
         } else if sym_id == local_function_key_map_symbol() {
-            self.command_loop.keyboard.set_local_function_key_map(value);
+            let terminal_id = self
+                .local_function_key_map_keyboard_forwarder()
+                .and_then(|forwarder| forwarder.binding_owner())
+                .map(|owner| owner.terminal())
+                .unwrap_or_else(|| self.command_loop.keyboard.active_terminal_id());
+            self.command_loop
+                .keyboard
+                .set_terminal_local_function_key_map(terminal_id, value);
+        }
+    }
+
+    pub(super) fn sync_keyboard_runtime_binding_for_terminal(
+        &mut self,
+        terminal_id: u64,
+        sym_id: SymId,
+        value: Value,
+    ) {
+        if sym_id == input_decode_map_symbol() {
+            self.command_loop
+                .keyboard
+                .set_terminal_input_decode_map(terminal_id, value);
+        } else if sym_id == local_function_key_map_symbol() {
+            self.command_loop
+                .keyboard
+                .set_terminal_local_function_key_map(terminal_id, value);
         }
     }
 
@@ -5352,6 +5427,14 @@ impl Context {
         } else if is_top_level_lexenv_sentinel(self.lexenv) {
             self.lexenv = Value::NIL;
         }
+    }
+
+    /// True when the evaluator's OS process wait backend (`polling::Poller`)
+    /// has already been initialized. Pre-fork zygote parents assert this is
+    /// `false` right before `fork()` so forked children never share one poller.
+    #[doc(hidden)]
+    pub fn has_process_wait_backend(&self) -> bool {
+        self.processes.has_wait_backend()
     }
 
     /// Reset transient evaluator state at a completed top-level boundary.
@@ -5540,7 +5623,22 @@ impl Context {
         }
     }
 
+    /// Debug builds assert at entry to an outer door before touching TLS;
+    /// release builds enforce the same refusal inside `setup_thread_locals`
+    /// before the first TLS write. The armed test-fallback heap is not a
+    /// Context.
+    #[inline]
+    fn debug_assert_outer_door_heap(&self) {
+        debug_assert!(
+            !neovm_value::tagged::gc::tagged_heap_is_installed()
+                || neovm_value::tagged::gc::tagged_heap_is_current(&self.tagged_heap)
+                || neovm_value::tagged::gc::installed_slot_is_armed_test_fallback(),
+            "dormant Context: this thread's installed heap is not this Context"
+        );
+    }
+
     pub fn eval_str(&mut self, source: &str) -> Result<Value, EvalError> {
+        self.debug_assert_outer_door_heap();
         self.setup_thread_locals();
         let forms = super::value_reader::read_all(source, self.variables()).map_err(|e| {
             EvalError::signal(
@@ -5590,6 +5688,7 @@ impl Context {
     /// Evaluate a single Value form and return a public EvalError on failure.
     /// Evaluate a single Value form, mapping Flow errors to EvalError.
     pub fn eval_form(&mut self, form: Value) -> Result<Value, EvalError> {
+        self.debug_assert_outer_door_heap();
         self.setup_thread_locals();
         let eval_result = {
             let mut boundary = special_forms::EvalBoundaryRoots::enter(self);
@@ -5613,6 +5712,7 @@ impl Context {
     /// Legacy eval_value: delegates to eval_sub inside one evaluation
     /// boundary (GNU `Feval`: the frame's temp roots die when it returns).
     pub fn eval_value(&mut self, value: &Value) -> EvalResult {
+        self.debug_assert_outer_door_heap();
         if !neovm_value::tagged::gc::tagged_heap_is_current(&self.tagged_heap) {
             self.setup_thread_locals();
         }
@@ -5623,6 +5723,7 @@ impl Context {
     /// Evaluate all forms in a source string and return per-form results.
     /// Uses the Value-native reader.
     pub fn eval_str_each(&mut self, source: &str) -> Vec<Result<Value, EvalError>> {
+        self.debug_assert_outer_door_heap();
         self.setup_thread_locals();
         let forms = match super::value_reader::read_all(source, self.variables()) {
             Ok(f) => f,
@@ -7528,6 +7629,7 @@ pub mod case_table_adapter;
 pub mod case_tables;
 pub mod display_query_hooks;
 pub mod font_shape;
+pub(crate) mod frontend_seams;
 mod gc_pacing;
 mod green_select;
 pub mod hooks_proof;
@@ -7587,13 +7689,21 @@ pub(crate) enum MainNativeWaitObservation {
 
 pub(crate) use admission::ThreadingMode;
 pub(crate) use green::GreenStartError;
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub use green::HostServiceTurnForTest;
 #[doc(hidden)]
 pub use green::switch::MainNativeHandoff;
 #[doc(hidden)]
-pub use green::{SelectTurn, green_make_thread, green_world};
+pub use green::{SelectTurn, green_make_thread, green_world, host_service_turn_active_anywhere};
 mod keyboard_forwarding;
 mod owner_bindings;
 pub(crate) use owner_bindings::{Channel, UndoTarget};
+#[cfg(not(feature = "contract-fixtures"))]
+pub(crate) use owner_bindings::{OwnerSlabHandle, OwnerSlabLease, OwnerSlabLeaseError};
+#[cfg(feature = "contract-fixtures")]
+#[doc(hidden)]
+pub use owner_bindings::{OwnerSlabHandle, OwnerSlabLease, OwnerSlabLeaseError};
 mod owner_mirrors;
 pub(crate) use owner_mirrors::ParkedOwner;
 mod variable_access;
@@ -7703,6 +7813,10 @@ pub use neovm_edit::emacs_core::redisplay_policy::RedisplayHookPolicyGuard;
 pub use neovm_edit::emacs_core::redisplay_policy::gnu_redisplay_hooks_enabled;
 #[cfg_attr(feature = "test-support", visibility::make(pub))]
 pub(crate) use redisplay_hooks::RedisplayMiniGeometrySource;
+pub use redisplay_hooks::{
+    AuxiliaryRedisplayRefusal, DisplayMaintenanceOutcome, DisplayMaintenancePublication,
+    GuiBoundaryServiceActivity,
+};
 pub use redisplay_hooks::{RedisplayMiniGeometryRequest, RedisplayMiniPreparationFailure};
 
 mod vm_shared;
@@ -7825,6 +7939,17 @@ mod gc_atomic_slot_tests;
 #[path = "tests/gc_tls_ownership_test.rs"]
 mod gc_tls_ownership_tests;
 
+#[cfg(test)]
+#[path = "tests/green_no_thread_census_tls_test.rs"]
+mod green_no_thread_census_tls_tests;
+
+#[cfg(test)]
+#[path = "tests/dormant_context_eval_test.rs"]
+mod dormant_context_eval_tests;
+
+pub mod parked_context;
+pub use parked_context::{ParkResumeError, ParkedContext};
+
 // The debug leaf guard: GC safe points, Lisp entries and binding pushes
 // refuse to run under a leaf builtin, and leaves leave state untouched.
 #[cfg(all(test, debug_assertions))]
@@ -7935,7 +8060,7 @@ pub(crate) fn park_carrier_tls() {
 /// roots, and profiling counters. Clearing the native containers of `Copy`
 /// `Value`s never dereferences a heap object. The next owner's
 /// `install_native_tables` repopulates the tables.
-pub(crate) fn reset_carrier_tls() {
+pub(in crate::emacs_core::eval) fn reset_carrier_tls() {
     #[cfg(any(test, feature = "vm-profile"))]
     var_fast::reset_carrier_tls();
     cconv_memo::reset_carrier_tls();

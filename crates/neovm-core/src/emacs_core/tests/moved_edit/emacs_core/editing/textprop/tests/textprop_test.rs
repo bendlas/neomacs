@@ -1379,6 +1379,7 @@ fn add_face_text_property_basic_and_merge_order() {
         .unwrap();
     assert_eq!(face, Value::symbol("bold"));
 
+    drop(eval);
     let mut eval = eval_with_text("abc");
     builtin_put_text_property(
         &mut eval,
@@ -1408,6 +1409,7 @@ fn add_face_text_property_basic_and_merge_order() {
         Value::list(vec![Value::symbol("italic"), Value::symbol("bold")])
     );
 
+    drop(eval);
     let mut eval = eval_with_text("abc");
     builtin_put_text_property(
         &mut eval,
@@ -1437,6 +1439,7 @@ fn add_face_text_property_basic_and_merge_order() {
         Value::list(vec![Value::symbol("bold"), Value::symbol("italic")])
     );
 
+    drop(eval);
     let mut eval = eval_with_text("abc");
     builtin_add_face_text_property(
         &mut eval,
@@ -3667,6 +3670,263 @@ fn graft_at_boundary_rehomes_predecessor_so_held_plists_survive_undo() {
         )
         .unwrap();
     assert_eq!(got, Value::T);
+}
+
+/// GNU `set_text_properties` returns nil before `modify_text_properties` when
+/// the buffer has no intervals and PROPERTIES is nil (`src/textprop.c`
+/// emacs-31.1, the `!i` branch).
+#[test]
+fn set_text_properties_nil_on_a_propertyless_buffer_is_gnu_nil() {
+    crate::test_utils::init_test_tracing();
+    let mut eval = eval_with_text("hello");
+    let tick = eval
+        .edit
+        .buffers
+        .current_buffer()
+        .expect("buffer")
+        .props_modified_tick();
+    let modified = eval
+        .edit
+        .buffers
+        .current_buffer()
+        .expect("buffer")
+        .modified_tick();
+
+    let result = builtin_set_text_properties(
+        &mut eval,
+        vec![Value::fixnum(1), Value::fixnum(6), Value::NIL],
+    )
+    .expect("set-text-properties");
+
+    assert_eq!(
+        result,
+        Value::NIL,
+        "a propertyless buffer asked for no properties returns nil"
+    );
+    let buf = eval.edit.buffers.current_buffer().expect("buffer");
+    assert_eq!(
+        buf.props_modified_tick(),
+        tick,
+        "the no-op must not record a property modification"
+    );
+    assert_eq!(
+        buf.modified_tick(),
+        modified,
+        "the no-op must not bump the buffer modification tick"
+    );
+}
+
+/// Attested by review on Emacs 31.1 `a360712c9d`: a tree anywhere in the
+/// buffer, even outside the range, makes `set-text-properties` of nil return
+/// t, advance the modified tick by one, and run `after-change-functions`.
+/// GNU `validate_interval_range` (`src/textprop.c`) is null only when the
+/// buffer has no interval tree, the range is empty, or the accessible text
+/// is empty.
+#[test]
+fn set_text_properties_nil_on_a_tree_elsewhere_records_the_change() {
+    crate::test_utils::init_test_tracing();
+    let mut eval = crate::test_utils::new_context();
+    let got = eval
+        .eval_str(
+            r#"(prin1-to-string (progn
+  (insert "hello")
+  (put-text-property 1 2 'face 'bold)
+  (setq hook-log nil)
+  (setq after-change-functions
+        (list (lambda (beg end old-len)
+                (setq hook-log (list (list beg end old-len))))))
+  (let ((tick (buffer-modified-tick)))
+    (list (set-text-properties 3 5 nil)
+          (- (buffer-modified-tick) tick)
+          hook-log))))"#,
+        )
+        .expect("tree-elsewhere set-text-properties");
+    assert_eq!(
+        got.as_utf8_str(),
+        Some("(t 1 ((3 5 2)))"),
+        "a tree outside the range still modifies and runs after-change"
+    );
+}
+
+/// The interval tree stays after its last property is removed. The attested
+/// return is `(t 1)`. After-change uses the same unchanged-extent rule as the
+/// attested `(3 5 2)`, so a 1..5 clear reports `(1 5 4)`.
+#[test]
+fn set_text_properties_nil_on_an_emptied_tree_records_the_change() {
+    crate::test_utils::init_test_tracing();
+    let mut eval = crate::test_utils::new_context();
+    let got = eval
+        .eval_str(
+            r#"(prin1-to-string (progn
+  (insert "hello")
+  (put-text-property 1 2 'face 'bold)
+  (remove-text-properties 1 2 '(face nil))
+  (setq hook-log nil)
+  (setq after-change-functions
+        (list (lambda (beg end old-len)
+                (setq hook-log (list (list beg end old-len))))))
+  (let ((tick (buffer-modified-tick)))
+    (list (set-text-properties 1 5 nil)
+          (- (buffer-modified-tick) tick)
+          hook-log))))"#,
+        )
+        .expect("emptied-tree set-text-properties");
+    assert_eq!(
+        got.as_utf8_str(),
+        Some("(t 1 ((1 5 4)))"),
+        "an emptied interval tree still modifies and runs after-change"
+    );
+}
+
+/// Attested on Emacs 31.1 `a360712c9d`: after the last string property is
+/// removed, GNU keeps `string_intervals`. Whole-string `set-text-properties`
+/// of nil then returns t and clears that tree (`src/textprop.c`).
+#[test]
+fn set_text_properties_nil_on_an_emptied_string_clears_the_kept_tree() {
+    crate::test_utils::init_test_tracing();
+    let mut eval = crate::test_utils::new_context();
+    let got = eval
+        .eval_str(
+            r#"(prin1-to-string
+  (let ((s (copy-sequence "abcd")))
+    (put-text-property 0 4 'face 'bold s)
+    (remove-text-properties 0 4 '(face nil) s)
+    (list (set-text-properties 0 4 nil s) (object-intervals s))))"#,
+        )
+        .expect("string-emptied-whole");
+    assert_eq!(
+        got.as_utf8_str(),
+        Some("(t nil)"),
+        "a kept string interval tree makes a whole-string nil set return t"
+    );
+}
+
+/// The same kept tree, asked to set nil on a subrange, splits into nil
+/// intervals. Attested `(t ((0 1 nil) (1 2 nil) (2 4 nil)))`.
+#[test]
+fn set_text_properties_nil_on_an_emptied_string_subrange_splits_the_tree() {
+    crate::test_utils::init_test_tracing();
+    let mut eval = crate::test_utils::new_context();
+    let got = eval
+        .eval_str(
+            r#"(prin1-to-string
+  (let ((s (copy-sequence "abcd")))
+    (put-text-property 0 4 'face 'bold s)
+    (remove-text-properties 0 4 '(face nil) s)
+    (list (set-text-properties 1 2 nil s) (object-intervals s))))"#,
+        )
+        .expect("string-emptied-sub");
+    assert_eq!(
+        got.as_utf8_str(),
+        Some("(t ((0 1 nil) (1 2 nil) (2 4 nil)))"),
+        "a subrange nil set splits the interval tree the removal kept"
+    );
+}
+
+/// A string that never had an interval tree still returns nil. Attested.
+#[test]
+fn set_text_properties_nil_on_a_string_with_no_tree_stays_nil() {
+    crate::test_utils::init_test_tracing();
+    let mut eval = crate::test_utils::new_context();
+    let got = eval
+        .eval_str(
+            r#"(prin1-to-string
+  (let ((s (copy-sequence "abcd")))
+    (set-text-properties 1 2 nil s)))"#,
+        )
+        .expect("string-none-sub");
+    assert_eq!(
+        got.as_utf8_str(),
+        Some("nil"),
+        "a string that never had intervals returns nil"
+    );
+}
+
+/// Regression for #51: `with_buffer_property_change` runs
+/// `signal_before_property_change` (which invokes `before-change-functions`,
+/// `undo-auto--undoable-change`, and modification hooks) before executing the
+/// property mutation closure. Heap `Value`s passed from Rust callers (such as
+/// `compose_region_internal`) must stay GC-rooted across those callbacks so GC
+/// cannot reclaim and overwrite them before they are stored in the interval
+/// table.
+#[test]
+fn text_property_mutations_root_fresh_heap_args_across_before_change_gc() {
+    crate::test_utils::init_test_tracing();
+    let mut eval = crate::test_utils::new_context();
+    eval.eval_str(
+        r#"(progn
+             (set-buffer (get-buffer-create "*textprop-gc-root*"))
+             (erase-buffer)
+             (setq buffer-undo-list nil)
+             (insert "abcdefghij\n")
+             (setq before-change-functions
+                   (list (lambda (_b _e)
+                           (garbage-collect)
+                           (let ((k 0))
+                             (while (< k 16)
+                               (cons (quote poison) k)
+                               (setq k (+ k 1))))))))"#,
+    )
+    .expect("setup before-change GC hook");
+
+    // 1. builtin_put_text_property_5 with a freshly consed, unrooted Value.
+    let fresh_put = Value::cons(
+        Value::cons(Value::fixnum(2), Value::string("X")),
+        Value::NIL,
+    );
+    builtin_put_text_property_5(
+        &mut eval,
+        Value::fixnum(1),
+        Value::fixnum(3),
+        Value::symbol("p-put"),
+        fresh_put,
+        Value::NIL,
+    )
+    .expect("put-text-property");
+
+    // 2. builtin_add_text_properties_4 with a freshly consed plist.
+    let fresh_add_val = Value::cons(Value::fixnum(10), Value::fixnum(20));
+    let fresh_add_plist = Value::list(vec![Value::symbol("p-add"), fresh_add_val]);
+    builtin_add_text_properties_4(
+        &mut eval,
+        Value::fixnum(3),
+        Value::fixnum(5),
+        fresh_add_plist,
+        Value::NIL,
+    )
+    .expect("add-text-properties");
+
+    // 3. builtin_add_face_text_property with a freshly consed face plist.
+    let fresh_face = Value::list(vec![Value::symbol(":weight"), Value::symbol("bold")]);
+    builtin_add_face_text_property(
+        &mut eval,
+        vec![Value::fixnum(5), Value::fixnum(7), fresh_face],
+    )
+    .expect("add-face-text-property");
+
+    // 4. builtin_set_text_properties with a freshly consed plist.
+    let fresh_set_val = Value::cons(Value::fixnum(30), Value::fixnum(40));
+    let fresh_set_plist = Value::list(vec![Value::symbol("p-set"), fresh_set_val]);
+    builtin_set_text_properties(
+        &mut eval,
+        vec![Value::fixnum(7), Value::fixnum(9), fresh_set_plist],
+    )
+    .expect("set-text-properties");
+
+    let got = eval
+        .eval_str(
+            r#"(prin1-to-string
+                 (list (get-text-property 1 'p-put)
+                       (get-text-property 3 'p-add)
+                       (get-text-property 5 'face)
+                       (get-text-property 7 'p-set)))"#,
+        )
+        .expect("read stored properties");
+    assert_eq!(
+        got.as_utf8_str(),
+        Some("(((2 . \"X\")) (10 . 20) (:weight bold) (30 . 40))"),
+        "every heap-allocated text property arg must survive GC inside before-change hooks"
+    );
 }
 
 /// Helper: create an evaluator with a buffer containing the given text.

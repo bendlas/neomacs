@@ -45,9 +45,11 @@ pub(crate) struct DisplayRowFace {
     pub(crate) use_default_foreground: bool,
     pub(crate) use_default_background: bool,
     pub(crate) font_family: neomacs_display_protocol::face::FaceString,
+    pub(crate) font_foundry: Option<neomacs_display_protocol::face::FaceString>,
     pub(crate) font_file_path: Option<neomacs_display_protocol::face::FaceString>,
     pub(crate) font_weight: u16,
-    pub(crate) italic: bool,
+    pub(crate) font_slant: neovm_core::face::FontSlant,
+    pub(crate) font_width: neovm_core::face::FontWidth,
     pub(crate) font_size: f32,
     pub(crate) underline_style: u8,
     pub(crate) underline_color: Option<Color>,
@@ -140,6 +142,15 @@ impl DisplayRowFaceMetrics {
         DisplayRowCharWidthPolicy::new(fallback_char_width).width(self.char_width_px)
     }
 
+    pub(crate) fn char_width_for_mode(
+        self,
+        fallback_char_width: f32,
+        mode: DisplayRowMeasurementMode,
+    ) -> f32 {
+        DisplayRowMeasurementPolicy::for_mode(mode)
+            .face_char_width(self.char_width_px, fallback_char_width)
+    }
+
     pub(crate) fn char_width_or_measured_px(
         self,
         fallback_char_width: f32,
@@ -150,7 +161,12 @@ impl DisplayRowFaceMetrics {
     }
 
     pub(crate) fn normalize_char_width(&mut self, fallback_char_width: f32) {
-        self.set_char_width_px(self.char_width_px(fallback_char_width));
+        // Realization records font facts. A narrower valid font must survive
+        // capture; the consumer's measurement policy decides whether to use
+        // its concrete pixels or the logical frame grid.
+        if !self.has_char_width(fallback_char_width) {
+            self.set_char_width_px(DisplayRowCharWidthPolicy::new(fallback_char_width).fallback());
+        }
     }
 
     pub(crate) fn include_in_layout(self, layout: &mut DisplayRowLayout) {
@@ -167,13 +183,20 @@ impl DisplayRowFaceMetrics {
 }
 
 impl DisplayRowFace {
-    fn font_selection(&self) -> crate::font::metrics::RealizedFaceFontSelection<'_> {
+    pub(crate) fn is_italic(&self) -> bool {
+        self.font_slant.is_italic()
+    }
+
+    pub(crate) fn font_selection(&self) -> crate::font::metrics::RealizedFaceFontSelection<'_> {
         crate::font::metrics::RealizedFaceFontSelection::new(
             &self.font_family,
             self.font_weight,
-            self.italic,
+            self.font_slant.is_italic(),
             self.font_size.max(1.0),
         )
+        .with_foundry(self.font_foundry.as_deref())
+        .with_slant(self.font_slant)
+        .with_width(self.font_width)
     }
 
     pub(crate) fn from_resolved(face_id: FaceId, face: &ResolvedFace) -> Self {
@@ -195,9 +218,11 @@ impl DisplayRowFace {
             use_default_foreground: face.use_default_foreground,
             use_default_background: face.use_default_background,
             font_family,
+            font_foundry: face.font_foundry.clone(),
             font_file_path: None,
             font_weight: face.font_weight,
-            italic: face.italic,
+            font_slant: face.font_slant,
+            font_width: face.font_width,
             font_size: face.font_size,
             underline_style: face.underline_style,
             underline_color: (face.underline_style > 0)
@@ -263,7 +288,7 @@ impl DisplayRowFace {
         if self.font_weight >= 700 {
             attrs |= FaceAttributes::BOLD;
         }
-        if self.italic {
+        if self.font_slant.is_italic() {
             attrs |= FaceAttributes::ITALIC;
         }
         if underline_style != UnderlineStyle::None {
@@ -324,6 +349,9 @@ impl DisplayRowFace {
             }),
             stipple: self.stipple.clone(),
             underline_placement: self.underline_position,
+            font_foundry: self.font_foundry.clone(),
+            font_slant: Some(self.font_slant.gnu_numeric()),
+            font_width: Some(self.font_width.gnu_numeric()),
         }
     }
 }
@@ -363,6 +391,21 @@ pub(crate) fn stable_face_id_for_resolved(
             &resolved_display_row_face(FaceId::new(u32::MAX), face, None).render_face(),
         )
     })
+}
+
+/// Per-edge vertical row expansion from a positive GNU `:box :line-width`,
+/// matching GNU `IT_APPLY_FACE_BOX` (`src/xdisp.c:33565-33575`): positive
+/// widths add `thick` to both ascent and descent (`+2 * thick` total height),
+/// while negative widths paint inside the glyph box (`0.0` expansion).
+fn positive_box_edge_px(face: &DisplayRowFace, device_scale: DeviceScale) -> f32 {
+    if face.box_type != BoxType::None {
+        face.box_line_width
+            .logical_geometry(device_scale)
+            .row_expansion_per_edge()
+            .get()
+    } else {
+        0.0
+    }
 }
 
 pub(crate) struct DisplayRowFaceRealizer<'a> {
@@ -434,14 +477,7 @@ impl<'a> DisplayRowFaceRealizer<'a> {
             fallback.row_height(),
         );
         let line_height = face.metrics.line_height_px().ceil();
-        let box_edge = if face.box_type != BoxType::None {
-            face.box_line_width
-                .logical_geometry(self.device_scale)
-                .row_expansion_per_edge()
-                .get()
-        } else {
-            0.0
-        };
+        let box_edge = positive_box_edge_px(&face, self.device_scale);
         let row_height = (line_height + 2.0 * box_edge).max(1.0);
         DisplayRowFallbackMetrics::from_default_face_extents(
             face.metrics.char_width_px(fallback.char_width()),
@@ -478,14 +514,9 @@ impl<'a> DisplayRowFaceRealizer<'a> {
     }
 
     fn measured_font_metrics_for_face(&mut self, face: &DisplayRowFace) -> Option<FontMetrics> {
-        self.font_metrics.as_mut().map(|svc| {
-            svc.font_metrics(
-                &face.font_family,
-                face.font_weight,
-                face.italic,
-                face.font_size,
-            )
-        })
+        self.font_metrics
+            .as_mut()
+            .map(|svc| svc.font_metrics_for_selection(face.font_selection()))
     }
 
     pub(crate) fn font_metrics_service_mut(&mut self) -> Option<&mut FontMetricsService> {
@@ -509,9 +540,7 @@ impl<'a> DisplayRowFaceRealizer<'a> {
 
         if needs_metrics && let Some(metrics) = self.measured_font_metrics_for_face(face) {
             if !face.has_char_width(fallback_char_width) {
-                face.metrics.set_char_width_px(
-                    DisplayRowCharWidthPolicy::new(fallback_char_width).width(metrics.char_width),
-                );
+                face.metrics.set_char_width_px(metrics.char_width);
             }
             if face.metrics.ascent_px() <= 0.0 && metrics.ascent > 0.0 {
                 face.metrics.set_ascent_px(metrics.ascent);
@@ -575,6 +604,17 @@ impl DisplayRowMeasurementMode {
     }
 }
 
+fn realized_selection<'face>(
+    service: Option<&crate::font::metrics::FontMetricsService>,
+    face: &'face DisplayRowFace,
+) -> crate::font::metrics::RealizedFaceFontSelection<'face> {
+    let (frame, face_epoch) = service
+        .map(crate::font::metrics::FontMetricsService::realized_fontset_context)
+        .unwrap_or((0, 0));
+    face.font_selection()
+        .with_fontset(frame, face.face_id.get(), face_epoch)
+}
+
 pub(crate) struct DisplayRowGlyphMeasurer<'a> {
     faces: &'a [DisplayRowFace],
     font_metrics: Option<&'a mut FontMetricsService>,
@@ -601,12 +641,11 @@ impl DisplayTextRunAdvancePolicy for DisplayRowTextRunAdvancePolicy<'_, '_> {
     }
 
     fn shape_span(&mut self, text: &str) -> Vec<crate::font::metrics::ShapedGlyph> {
+        let selection = realized_selection(self.measurer.font_metrics.as_deref(), self.face);
         self.measurer
             .font_metrics
             .as_mut()
-            .map(|font_metrics| {
-                font_metrics.shape_run_for_realized_face(text, self.face.font_selection())
-            })
+            .map(|font_metrics| font_metrics.shape_run_for_realized_face(text, selection))
             .unwrap_or_default()
     }
 }
@@ -673,10 +712,11 @@ impl<'a> DisplayRowGlyphMeasurer<'a> {
         GLYPH_MEASURE_CALLS.with(|calls| calls.set(calls.get() + 1));
         let face_char_width = face.char_width_px(self.fallback_char_width);
         let column_advance = f32::from(columns) * face_char_width;
+        let selection = realized_selection(self.font_metrics.as_deref(), face);
         let measured = self
             .font_metrics
             .as_mut()
-            .map(|service| service.char_width_for_realized_face(ch, face.font_selection()));
+            .map(|service| service.char_width_for_realized_face(ch, selection));
         let minimum = self.mode.minimum_glyph_advance_px(measured, column_advance);
         self.quantization
             .resolve(measured, fallback_advance_px.max(column_advance), minimum)
@@ -727,13 +767,22 @@ impl DisplayGlyphMeasurer for DisplayRowGlyphMeasurer<'_> {
             return None;
         }
         let face = self.face(face_id)?;
+        let device_scale = self
+            .font_metrics
+            .as_deref()
+            .map(FontMetricsService::device_scale)
+            .unwrap_or(DeviceScale::ONE);
+        let selection = realized_selection(self.font_metrics.as_deref(), face);
         let metrics = self
             .font_metrics
             .as_mut()?
-            .vertical_metrics_for_realized_face_char(ch, face.font_selection())?;
-        let height = metrics.line_height;
-        (height > 0.0).then(|| {
-            crate::display_row::builder::DisplayRowVerticalMetrics::new(height, metrics.ascent)
+            .vertical_metrics_for_realized_face_char(ch, selection)?;
+        (metrics.line_height > 0.0).then(|| {
+            let box_edge = positive_box_edge_px(face, device_scale);
+            crate::display_row::builder::DisplayRowVerticalMetrics::new(
+                metrics.line_height + 2.0 * box_edge,
+                metrics.ascent + box_edge,
+            )
         })
     }
 
@@ -745,12 +794,10 @@ impl DisplayGlyphMeasurer for DisplayRowGlyphMeasurer<'_> {
             return None;
         }
         let face = self.face(face_id)?;
-        let metrics = self.font_metrics.as_mut()?.font_metrics(
-            &face.font_family,
-            face.font_weight,
-            face.italic,
-            face.font_size.max(1.0),
-        );
+        let metrics = self
+            .font_metrics
+            .as_mut()?
+            .font_metrics_for_selection(face.font_selection());
         (metrics.line_height > 0.0).then(|| {
             crate::display_row::builder::DisplayRowVerticalMetrics::new(
                 metrics.line_height,
@@ -764,12 +811,10 @@ impl DisplayGlyphMeasurer for DisplayRowGlyphMeasurer<'_> {
             return None;
         }
         let face = self.face(face_id)?;
-        let metrics = self.font_metrics.as_mut()?.font_metrics(
-            &face.font_family,
-            face.font_weight,
-            face.italic,
-            face.font_size.max(1.0),
-        );
+        let metrics = self
+            .font_metrics
+            .as_mut()?
+            .font_metrics_for_selection(face.font_selection());
         (metrics.space_width.is_finite() && metrics.space_width > 0.0)
             .then_some(metrics.space_width)
     }
@@ -826,6 +871,15 @@ impl DisplayRowMeasurementPolicy {
         Self { mode }
     }
 
+    fn face_char_width(self, measured_width: f32, fallback_char_width: f32) -> f32 {
+        let policy = DisplayRowCharWidthPolicy::new(fallback_char_width);
+        if self.uses_concrete_font_geometry() && policy.has_width(measured_width) {
+            measured_width
+        } else {
+            policy.width(measured_width)
+        }
+    }
+
     pub(crate) fn uses_concrete_font_geometry(self) -> bool {
         self.mode.uses_concrete_font_geometry()
     }
@@ -870,13 +924,8 @@ impl DisplayRowMeasurementPolicy {
                 // face remapping. The grid width is only its missing-metrics
                 // fallback; flooring it here widens captured text/newline
                 // cursors even though shaping uses the smaller font advances.
-                let char_width = if self.uses_concrete_font_geometry()
-                    && fallback_width_policy.has_width(metrics.char_width)
-                {
-                    metrics.char_width
-                } else {
-                    fallback_width_policy.width(metrics.char_width)
-                };
+                let char_width =
+                    self.face_char_width(metrics.char_width, fallback_width_policy.fallback());
                 (char_width, metrics.line_height, metrics.ascent)
             })
             .unwrap_or((

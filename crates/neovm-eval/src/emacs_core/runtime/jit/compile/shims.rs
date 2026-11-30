@@ -27,9 +27,13 @@ pub(crate) extern "C" fn neovm_jit_gc_save() -> i64 {
 /// them anyway — and avoids the thread-local push for the many symbol/fixnum
 /// operands the JIT roots before calls. `gc_restore` truncates to the saved
 /// depth, so a variable push count is fine.
+///
+/// # Safety
+/// `bits` is a live `Value` word owned by the calling mutator. Rebuilding a
+/// value from any other word and reading its header is undefined behavior.
 #[unsafe(no_mangle)]
 #[cfg_attr(feature = "test-support", visibility::make(pub))]
-pub(crate) extern "C" fn neovm_jit_gc_push(bits: i64) {
+pub(crate) unsafe extern "C" fn neovm_jit_gc_push(bits: i64) {
     let v = unsafe {
         /* SAFETY: JIT constant-pool word */
         Value::from_bits(bits as usize)
@@ -66,15 +70,27 @@ pub(crate) unsafe extern "C" fn neovm_jit_gc_push_many(ptr: *const i64, count: i
 }
 
 /// Pop the scratch roots back to a saved depth.
+///
+/// # Safety
+/// `saved` is a depth this thread obtained from [`neovm_jit_gc_save`] and has
+/// not already restored past. Every root pushed after that depth belongs to
+/// the caller that is now finished with it. A smaller depth drops roots an
+/// outer frame still needs, and a later collection can free values the
+/// generated code still holds.
 #[unsafe(no_mangle)]
-pub(crate) extern "C" fn neovm_jit_gc_restore(saved: i64) {
+pub(crate) unsafe extern "C" fn neovm_jit_gc_restore(saved: i64) {
     restore_scratch_gc_roots(saved as usize);
 }
 
 /// Allocate `(cons car cdr)`. Roots car+cdr across the allocation itself; the
 /// caller roots any *other* live values first.
+///
+/// # Safety
+/// `car` and `cdr` are live `Value` words owned by the calling mutator.
+/// Rebuilding a value from any other word and reading its header is
+/// undefined behavior.
 #[unsafe(no_mangle)]
-pub extern "C" fn neovm_jit_cons(car: i64, cdr: i64) -> i64 {
+pub(crate) unsafe extern "C" fn neovm_jit_cons(car: i64, cdr: i64) -> i64 {
     // No rooting: `Value::cons` is pure allocation (`alloc_cons` — free-list
     // pop or block bump, allocate-black under a concurrent cycle) and never
     // reaches a GC safe point, so nothing can collect while `car`/`cdr` are
@@ -100,7 +116,11 @@ pub extern "C" fn neovm_jit_cons(car: i64, cdr: i64) -> i64 {
 /// while the caller's other values sit in native slots.
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn neovm_jit_make_float(value: f64) -> i64 {
-    neovm_value::tagged::gc::with_tagged_heap(|heap| heap.alloc_float_inline(value)).bits() as i64
+    // SAFETY: pure arena slot allocation (`alloc_float_inline`); never
+    // collects, sweeps, re-enters `with_tagged_heap`, mints capability tokens,
+    // or mutates existing payloads.
+    unsafe { neovm_value::tagged::gc::with_tagged_heap(|heap| heap.alloc_float_inline(value)) }
+        .bits() as i64
 }
 
 /// Cold overflow path of the JIT residual-root window (see
@@ -419,7 +439,12 @@ impl NativeExtent {
 
     /// A framed snapshot. The pointer is non-null and aligned, so it is
     /// distinct from [`Self::OUTSIDE`] and [`Self::LIVE_NO_BASES`].
-    pub(crate) fn framed(ptr: std::ptr::NonNull<JitLeafBases>) -> Self {
+    ///
+    /// # Safety
+    /// `ptr` must be aligned (`addr & 1 == 0`) and point to a live
+    /// [`JitLeafBases`] for as long as the resulting `NativeExtent` is
+    /// published in `CURRENT_LEAF_BASES`.
+    pub(crate) unsafe fn framed(ptr: std::ptr::NonNull<JitLeafBases>) -> Self {
         let addr = ptr.as_ptr() as usize;
         debug_assert_ne!(addr, 0);
         debug_assert_eq!(addr & 1, 0);
@@ -445,6 +470,80 @@ impl NativeExtent {
             None
         }
     }
+}
+
+/// RAII guard restoring `CURRENT_LEAF_BASES` after an unframed armed leaf call.
+pub(crate) struct ArmedExtentGuard {
+    saved: Option<NativeExtent>,
+}
+
+impl Drop for ArmedExtentGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if let Some(saved) = self.saved {
+            CURRENT_LEAF_BASES.with(|slot| slot.set(saved));
+        }
+    }
+}
+
+/// RAII guard restoring `CURRENT_LEAF_BASES` after a framed native leaf call.
+pub(crate) struct PublishedExtentGuard {
+    outer: NativeExtent,
+}
+
+impl Drop for PublishedExtentGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        CURRENT_LEAF_BASES.with(|slot| slot.set(self.outer));
+    }
+}
+
+/// Whether this thread is currently inside a native JIT extent.
+#[inline(always)]
+pub(crate) fn is_inside_native_extent() -> bool {
+    CURRENT_LEAF_BASES.with(|slot| slot.get().is_inside())
+}
+
+/// Mark this thread inside native code (`LIVE_NO_BASES`) when currently
+/// outside, restoring on drop without hiding an enclosing framed snapshot.
+#[inline(always)]
+pub(crate) fn enter_armed_live_extent() -> ArmedExtentGuard {
+    CURRENT_LEAF_BASES.with(|slot| {
+        let current = slot.get();
+        if current.is_outside() {
+            slot.set(NativeExtent::LIVE_NO_BASES);
+            ArmedExtentGuard {
+                saved: Some(current),
+            }
+        } else {
+            ArmedExtentGuard { saved: None }
+        }
+    })
+}
+
+/// Publish a frame-resident [`JitLeafBases`] snapshot (or `LIVE_NO_BASES` when
+/// `None`) for the lifetime of the returned guard.
+///
+/// # Safety
+/// When `ptr` is `Some(p)`, `p` must remain valid and live until the returned
+/// [`PublishedExtentGuard`] is dropped (including on unwind).
+#[inline(always)]
+pub(crate) unsafe fn publish_leaf_bases(
+    ptr: Option<std::ptr::NonNull<JitLeafBases>>,
+) -> PublishedExtentGuard {
+    let next = match ptr {
+        // SAFETY: caller guarantees `p` remains live until the guard drops.
+        Some(p) => unsafe { NativeExtent::framed(p) },
+        None => NativeExtent::LIVE_NO_BASES,
+    };
+    let outer = CURRENT_LEAF_BASES.with(|slot| slot.replace(next));
+    PublishedExtentGuard { outer }
+}
+
+/// Reset `CURRENT_LEAF_BASES` to `OUTSIDE` (test teardown helper).
+#[cfg(test)]
+pub(crate) fn clear_current_leaf_bases() {
+    CURRENT_LEAF_BASES.with(|slot| slot.set(NativeExtent::OUTSIDE));
 }
 
 std::thread_local! {
@@ -490,7 +589,7 @@ std::thread_local! {
     /// and its own guard restores it. `run_armed_leaf` publishes the tag
     /// only when the word is outside, so a raw callee does not hide the
     /// enclosing framed pointer.
-    pub(crate) static CURRENT_LEAF_BASES: std::cell::Cell<NativeExtent> =
+    static CURRENT_LEAF_BASES: std::cell::Cell<NativeExtent> =
         const { std::cell::Cell::new(NativeExtent::OUTSIDE) };
 
     /// Scratch-GC-root depth a contained panic left dead pushes above (the
@@ -553,14 +652,19 @@ pub(crate) fn shim_panic_pending() -> bool {
 /// the healing points instead — see the section comment): this keeps the
 /// wrapper's happy path free of per-call snapshot work. It never runs lisp
 /// and never allocates on the Lisp heap.
+/// # Safety
+/// `ctx` must be null or point to the dormant owner-thread [`Context`] for the
+/// active JIT shim invocation.
 #[cold]
 #[inline(never)]
-pub(crate) fn contain_jit_shim_panic(
+pub(crate) unsafe fn contain_jit_shim_panic(
     ctx: *mut u8,
     payload: Box<dyn std::any::Any + Send>,
 ) -> Result<(), Box<dyn std::any::Any + Send>> {
     let blocked = if ctx.is_null() {
-        neovm_value::tagged::gc::with_tagged_heap(|h| h.gc_locks_poisoned())
+        // SAFETY: read-only GC lock-poison probe; never collects, re-enters
+        // `with_tagged_heap`, mints capability tokens, or mutates payloads.
+        unsafe { neovm_value::tagged::gc::with_tagged_heap(|h| h.gc_locks_poisoned()) }
     } else {
         // SAFETY: seam-provided dormant Context (the shim's own vmctx
         // contract); the probe only reads two flags.
@@ -649,7 +753,8 @@ macro_rules! jit_shim_contain {
         let args_raw: *const i64 = $args_ptr;
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| $body)) {
             Ok(v) => v,
-            Err(payload) => match contain_jit_shim_panic(ctx_raw, payload) {
+            // SAFETY: `ctx_raw` is either null or the calling JIT shim's live `Context` pointer.
+            Err(payload) => match unsafe { contain_jit_shim_panic(ctx_raw, payload) } {
                 Ok(()) => {
                     // SAFETY: the seam-provided dormant Context (the shim's
                     // vmctx contract), and `args_raw` is the shim's own
@@ -672,7 +777,9 @@ macro_rules! jit_shim_contain {
     (no_ctx, $sentinel:expr, $body:expr) => {{
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| $body)) {
             Ok(v) => v,
-            Err(payload) => match contain_jit_shim_panic(core::ptr::null_mut(), payload) {
+            // SAFETY: `ctx_raw` is either null or the calling JIT shim's live `Context` pointer.
+            Err(payload) => match unsafe { contain_jit_shim_panic(core::ptr::null_mut(), payload) }
+            {
                 Ok(()) => $sentinel,
                 Err(payload) => std::panic::resume_unwind(payload),
             },
@@ -682,7 +789,8 @@ macro_rules! jit_shim_contain {
         let ctx_raw: *mut u8 = $ctx;
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| $body)) {
             Ok(v) => v,
-            Err(payload) => match contain_jit_shim_panic(ctx_raw, payload) {
+            // SAFETY: `ctx_raw` is either null or the calling JIT shim's live `Context` pointer.
+            Err(payload) => match unsafe { contain_jit_shim_panic(ctx_raw, payload) } {
                 Ok(()) => $sentinel,
                 Err(payload) => std::panic::resume_unwind(payload),
             },
@@ -727,48 +835,226 @@ pub(crate) unsafe extern "C" fn neovm_jit_call(
     nargs: i64,
     out: *mut i64,
 ) -> i64 {
+    let func_val = unsafe {
+        /* SAFETY: JIT constant-pool word */
+        Value::from_bits(func_bits as usize)
+    };
+    let nargs = nargs as usize;
+    // NATIVE-TO-NATIVE: the callee is already a bytecode object — what
+    // the compiler emits for a `cl-flet` local, a `lambda` literal or any
+    // closure held in a variable, where the object itself sits in the
+    // constants vector.
+    //
+    // Mirror `neovm_jit_call_spec`: a frameless `RawMemory` leaf taking the
+    // call's arguments as laid out runs OUTSIDE `jit_shim_contain!` (every
+    // step is a load, compare, bounded backtrace push, raw native entry, and
+    // balanced pop — none can unwind in release builds, and any panic inside
+    // a nested shim is contained there and returns `STATUS_SIGNAL`, routing
+    // through `dispatch::call_spec_finish`). Framed leaves, non-exact shapes,
+    // cold exits, and non-bytecode callees tail-call contained helpers.
+    if func_val.is_bytecode() {
+        // SAFETY: seam-provided dormant Context (fn-level contract).
+        // SAFETY (owner chain): this typed owner is not used after any cold
+        // fallback; its last access ends first (condition c absent).
+        let ctx_ref = unsafe { &mut *(ctx as *mut Context) };
+        // `run_with_bytecode_stack_probe` and `Vm::execute_from_stack_args`
+        // read `ctx.depth` AFTER incrementing it for the callee frame, so the
+        // cadence guard must test `next_depth` (entry depth 15/31/47 -> callee
+        // depth 16/32/48 delegates to `neovm_jit_call_bytecode_slow`, which
+        // increments `depth` and fires `run_with_bytecode_stack_probe_sampled`).
+        let next_depth = ctx_ref.depth + 1;
+        if ctx_ref.maybe_quit_hot_ok()
+            && !ctx_ref.debug_on_next_call_is_armed()
+            && ctx_ref.depth < ctx_ref.max_depth
+            && (next_depth < crate::emacs_core::bytecode::vm::VM_STACK_GROWTH_PROBE_START_DEPTH
+                || !next_depth.is_multiple_of(
+                    crate::emacs_core::bytecode::vm::VM_STACK_GROWTH_PROBE_INTERVAL,
+                ))
+            && let Some(bc) = func_val.bytecode_data_if_materialized()
+            && let Some(leaf_ptr) =
+                crate::emacs_core::jit::cache::armed_leaf_for_native_call(bc, nargs)
+        {
+            // SAFETY: `armed_leaf_for_native_call` returns a live/retired leaf
+            // armed under the current `leaf_slot_epoch`.
+            let leaf = unsafe { &*leaf_ptr };
+            if leaf.entry_shape == EntryShape::RawMemory
+                && leaf.is_pure_passthrough(nargs)
+                && leaf.frame_bytes != 0
+                && let Some(saved_budget) =
+                    crate::emacs_core::bytecode::vm::charge_bytecode_frame_bytes(
+                        ctx_ref,
+                        leaf.frame_bytes,
+                    )
+            {
+                let bt_count = ctx_ref.specpdl.len();
+                // SAFETY: `args_ptr` addresses `nargs` live tagged words for
+                // the call, and the backtrace frame roots `func_val` and args.
+                unsafe {
+                    ctx_ref.push_backtrace_frame_from_native_args(func_val, args_ptr, nargs);
+                }
+                ctx_ref.depth += 1;
+                let mut bits: i64 = 0;
+                // SAFETY: `args_ptr` addresses `leaf.arity` live words of a
+                // frameless memory-ABI leaf; `ctx_ref` is the dormant Context.
+                let status = unsafe {
+                    leaf.entry_call_raw_memory(
+                        std::ptr::from_mut(ctx_ref).cast::<u8>(),
+                        bc.jit_constant_base(),
+                        args_ptr,
+                        &mut bits,
+                    )
+                };
+                if status == STATUS_OK {
+                    #[cfg(any(test, debug_assertions, feature = "test-support"))]
+                    crate::emacs_core::jit::cache::NATIVE_OK_COUNT.fetch_add(1, Ordering::Relaxed);
+                    if ctx_ref.pop_native_backtrace_frame(bt_count) {
+                        ctx_ref.depth -= 1;
+                        crate::emacs_core::bytecode::vm::release_bytecode_frame(
+                            ctx_ref,
+                            saved_budget,
+                        );
+                        // SAFETY: `out` is the generated code's result stack slot.
+                        unsafe { *out = bits };
+                        return STATUS_OK;
+                    }
+                    let run = dispatch::FastRun::Done(unsafe {
+                        /* SAFETY: JIT constant-pool word */
+                        Value::from_bits(bits as usize)
+                    });
+                    // SAFETY: `ctx`, `func_val`, `leaf`, `args_ptr[..nargs]`, and `out`
+                    // uphold `call_spec_finish`'s live native activation contract.
+                    return unsafe {
+                        dispatch::call_spec_finish(
+                            ctx,
+                            func_val,
+                            leaf,
+                            args_ptr,
+                            nargs,
+                            out,
+                            bt_count,
+                            run,
+                            saved_budget,
+                        )
+                    };
+                }
+                // SAFETY: same live native activation contract as above.
+                return unsafe {
+                    dispatch::call_spec_finish(
+                        ctx,
+                        func_val,
+                        leaf,
+                        args_ptr,
+                        nargs,
+                        out,
+                        bt_count,
+                        dispatch::FastRun::Raw(status),
+                        saved_budget,
+                    )
+                };
+            }
+            // Already resolved `leaf_ptr` and bumped heat once (e.g. framed
+            // leaf, register-ABI leaf, short/rest call, unstamped, or over
+            // budget): run it directly under panic containment without
+            // re-probing `armed_leaf_for_native_call`.
+            // SAFETY: `func_val` was materialized and `leaf_ptr` was armed above.
+            return unsafe {
+                neovm_jit_call_bytecode_leaf_contained(
+                    ctx, func_val, leaf_ptr, args_ptr, nargs, out,
+                )
+            };
+        }
+        // SAFETY: `ctx` is live, `args_ptr` addresses `nargs` tagged words, `out` is writable.
+        return unsafe { neovm_jit_call_bytecode_slow(ctx, func_val, args_ptr, nargs, out) };
+    }
+    // SAFETY: `ctx` is live, `args_ptr` addresses `nargs` tagged words, and `out` is writable.
+    unsafe { neovm_jit_call_general(ctx, func_val, args_ptr, nargs, out) }
+}
+
+/// Contained entry for an already-armed bytecode leaf declined by
+/// [`neovm_jit_call`]'s uncontained `RawMemory` fast path (framed leaves,
+/// `&optional`/`&rest` marshaling, register-ABI leaves, unstamped or
+/// over-budget frames).
+///
+/// # Safety
+/// `func_val` must be a materialized bytecode value, `leaf_ptr` must be a live
+/// leaf armed for `func_val`, and `ctx`/`args_ptr`/`out` must satisfy
+/// [`neovm_jit_call`]'s contract.
+#[inline(never)]
+unsafe fn neovm_jit_call_bytecode_leaf_contained(
+    ctx: *mut u8,
+    func_val: Value,
+    leaf_ptr: *const CompiledLeaf,
+    args_ptr: *const i64,
+    nargs: usize,
+    out: *mut i64,
+) -> i64 {
     jit_shim_contain!(detach args_ptr, ctx, STATUS_SIGNAL, {
-        let func_val = unsafe { /* SAFETY: JIT constant-pool word */ Value::from_bits(func_bits as usize) };
-        let nargs = nargs as usize;
-        // NATIVE-TO-NATIVE: the callee is already a bytecode object — what
-        // the compiler emits for a `cl-flet` local, a `lambda` literal or any
-        // closure held in a variable, where the object itself sits in the
-        // constants vector. Pass the caller's call-args slot straight to its
-        // leaf: no bc_buf staging, no premarshal, no scratch-root scope, no
-        // `Vm` (the callee's backtrace frame roots it, and the poll returned
-        // Ok without collecting). `None` = not fast-pathable (not yet tiered
-        // up, wrong arity, debugger armed) and the general path runs it — and
-        // tiers it up.
-        //
-        // Only this path lives in the shim's own frame: everything else is
-        // `neovm_jit_call_general`. The apply fast path, added here as one
-        // test with this one and then as its own, cost every call on this
-        // path 4-6 instructions (elb flet +1.0%, then +1.7%).
         {
             // SAFETY: seam-provided dormant Context (fn-level contract).
-            // SAFETY (owner chain): this typed owner is not used after the raw
-            // fallback/continuation; its last access ends first (condition c absent).
             let ctx_ref = unsafe { &mut *(ctx as *mut Context) };
-            if func_val.is_bytecode()
-                && ctx_ref.maybe_quit_hot_ok()
-                // SAFETY: `args_ptr` is the generated code's call-args slot,
-                // holding `nargs` words for the whole call.
-                && let Some(outcome) =
-                    Vm::call_armed_bytecode_value_native(ctx_ref, func_val, args_ptr, nargs)
-            {
-                return native_call_status(outcome, out);
+            // SAFETY: caller materialized `func_val` and resolved `leaf_ptr`.
+            let bc = unsafe { func_val.bytecode_data_materialized_by_caller() };
+            let leaf = unsafe { &*leaf_ptr };
+            if let Some(outcome) = unsafe {
+                Vm::run_leaf_native_to_native(
+                    ctx_ref,
+                    func_val,
+                    func_val,
+                    bc,
+                    leaf,
+                    args_ptr,
+                    nargs,
+                    crate::emacs_core::bytecode::vm::CalleeFrameArgs::CallerSlot,
+                )
+            } {
+                // SAFETY: `out` is the calling JIT frame's writable `i64` result slot.
+                return unsafe { native_call_status(outcome, out) };
             }
         }
-        neovm_jit_call_general(ctx, func_val, args_ptr, nargs, out)
+        // SAFETY: `ctx`, `args_ptr[..nargs]`, and `out` satisfy `neovm_jit_call`'s contract.
+        unsafe { neovm_jit_call_stack_fallback(ctx, func_val, args_ptr, nargs, out) }
+    })
+}
+
+/// Contained slow path for a bytecode value when [`neovm_jit_call`] did not
+/// resolve an armed leaf on the uncontained fast path (unarmed, quit pending,
+/// debugger armed, depth overflow, stack probe due, or unmaterialized stub).
+///
+/// # Safety
+/// Same contract as [`neovm_jit_call`].
+#[inline(never)]
+unsafe fn neovm_jit_call_bytecode_slow(
+    ctx: *mut u8,
+    func_val: Value,
+    args_ptr: *const i64,
+    nargs: usize,
+    out: *mut i64,
+) -> i64 {
+    jit_shim_contain!(detach args_ptr, ctx, STATUS_SIGNAL, {
+        {
+            // SAFETY: seam-provided dormant Context (fn-level contract).
+            let ctx_ref = unsafe { &mut *(ctx as *mut Context) };
+            if ctx_ref.maybe_quit_hot_ok()
+                // SAFETY: `args_ptr` addresses `nargs` live tagged words.
+                && let Some(outcome) = unsafe {
+                    Vm::call_armed_bytecode_value_native(ctx_ref, func_val, args_ptr, nargs)
+                }
+            {
+                // SAFETY: `out` is the calling JIT frame's writable `i64` result slot.
+                return unsafe { native_call_status(outcome, out) };
+            }
+        }
+        // SAFETY: `ctx`, `args_ptr[..nargs]`, and `out` satisfy `neovm_jit_call`'s contract.
+        unsafe { neovm_jit_call_stack_fallback(ctx, func_val, args_ptr, nargs, out) }
     })
 }
 
 /// Deliver a native-to-native call's outcome to the generated code.
 ///
-/// SAFETY: `out` is the generated code's result stack slot (the call-shim
-/// contract).
+/// # Safety
+/// `out` must point to a writable `i64` result slot owned by the caller.
 #[inline(always)]
-fn native_call_status(
+unsafe fn native_call_status(
     outcome: crate::emacs_core::jit::cache::NativeCallOutcome,
     out: *mut i64,
 ) -> i64 {
@@ -788,67 +1074,144 @@ fn native_call_status(
     }
 }
 
-/// [`neovm_jit_call`] for every call its native-to-native path declines,
-/// inside the shim's panic containment. Same contract.
+/// [`neovm_jit_call`] for every non-bytecode callee, under its own panic
+/// containment so [`neovm_jit_call`] can tail-call it directly.
+///
+/// # Safety
+/// Same contract as [`neovm_jit_call`]: `ctx` is the live dormant owner
+/// [`Context`], `args_ptr` addresses `nargs` readable tagged words, and `out`
+/// points to a writable `i64` result slot.
 #[inline(never)]
-fn neovm_jit_call_general(
+unsafe fn neovm_jit_call_general(
     ctx: *mut u8,
     func_val: Value,
     args_ptr: *const i64,
     nargs: usize,
     out: *mut i64,
 ) -> i64 {
-    {
-        // Polled path: no quit is due, so the arguments are staged on the
-        // GC-traced `bc_buf` ONCE and both dispatches below read that same
-        // span. The builtin probe is tried first (no Vm, no scratch roots
-        // — interned symbol callees are obarray-rooted); anything else
-        // falls through to the full path WITHOUT re-staging the arguments,
-        // which is what the slow path below had to do when this block
-        // owned its own push/truncate pair.
-        // SAFETY: seam-provided dormant Context (fn-level contract).
-        // SAFETY (owner chain): this typed owner is not used after the raw
-        // fallback/continuation; its last access ends first (condition c absent).
-        let ctx_ref = unsafe { &mut *(ctx as *mut Context) };
-        if ctx_ref.maybe_quit_hot_ok() {
-            // `(apply F ...)` into a compiled F, also without leaving native
-            // code.
-            if nargs >= 2
-                && func_val.as_bare_symbol_id() == Some(Vm::apply_builtin_id())
-                && let Some(outcome) = Vm::call_apply_native(ctx_ref, func_val, args_ptr, nargs)
-            {
-                return native_call_status(outcome, out);
+    jit_shim_contain!(detach args_ptr, ctx, STATUS_SIGNAL, {
+        {
+            // SAFETY: seam-provided dormant Context (fn-level contract).
+            // SAFETY (owner chain): this typed owner is not used after the raw
+            // fallback/continuation; its last access ends first (condition c absent).
+            let ctx_ref = unsafe { &mut *(ctx as *mut Context) };
+            if ctx_ref.maybe_quit_hot_ok() {
+                // `(apply F ...)` into a compiled F, also without leaving native
+                // code.
+                if nargs >= 2
+                    && func_val.as_bare_symbol_id() == Some(Vm::apply_builtin_id())
+                    && let Some(outcome) =
+                        // SAFETY: `out` is the calling JIT frame's writable `i64` result slot.
+                        unsafe { Vm::call_apply_native(ctx_ref, func_val, args_ptr, nargs) }
+                {
+                    // SAFETY: `out` is the calling JIT frame's writable `i64` result slot.
+                    return unsafe { native_call_status(outcome, out) };
+                }
+                if let Some(sym_id) = func_val.as_bare_symbol_id()
+                    && !ctx_ref.debug_on_next_call_is_armed()
+                {
+                    use crate::emacs_core::bytecode::vm::JitBareSymbolTarget;
+                    match Vm::resolve_bare_symbol_for_jit(ctx_ref, sym_id) {
+                        JitBareSymbolTarget::ByteCode(callee) => {
+                            // Dynamic symbol-to-bytecode call (e.g. `(funcall cmpfun ...)`
+                            // where `cmpfun` is a symbol naming a compiled function): enter
+                            // the armed leaf directly from `args_ptr` without staging onto
+                            // `bc_buf`, scratch rooting, `Vm` construction, or a second
+                            // argument copy in `dispatch_bytecode_call_from_stack`.
+                            // SAFETY: `args_ptr` addresses `nargs` live tagged words for
+                            // the call, and `callee` stays rooted via `sym_id`'s function
+                            // cell + `cache::pin_redefined_function`.
+                            if let Some(outcome) = unsafe {
+                                Vm::call_armed_symbol_bytecode_native(
+                                    ctx_ref, func_val, callee, args_ptr, nargs,
+                                )
+                            } {
+                                // SAFETY: `out` is the calling JIT frame's writable `i64` result slot.
+                                return unsafe { native_call_status(outcome, out) };
+                            }
+                        }
+                        JitBareSymbolTarget::Builtin(callee) => {
+                            // `screen_fixed_builtin` handles live `SubrObj` cells
+                            // (the common case for installed builtins). Static-table
+                            // builtins resolve to a bare-symbol `raw_value()` and
+                            // screen out to the staged `call_resolved_builtin_symbol_for_jit`
+                            // path below.
+                            if let Some(entry) =
+                                dispatch::screen_fixed_builtin(callee.raw_value(), nargs)
+                            {
+                                // Direct fixed-arity builtin call straight from `args_ptr`,
+                                // skipping `bc_buf` staging/truncation.
+                                // SAFETY: `entry` was screened against the live subr for
+                                // `nargs`, and `args_ptr` addresses `nargs` live tagged words.
+                                let res = unsafe {
+                                    dispatch::run_screened_fixed_builtin(
+                                        ctx_ref, sym_id, entry, args_ptr, nargs,
+                                    )
+                                };
+                                // SAFETY: `out` is the calling JIT frame's writable `i64` result slot.
+                                return unsafe { jit_call_status(res, out) };
+                            }
+                            let args_start = ctx_ref.bc_buf.len();
+                            // SAFETY: generated code stored `nargs` words at args_ptr, and
+                            // `Value` is that word.
+                            ctx_ref.bc_buf.extend_from_slice(unsafe {
+                                core::slice::from_raw_parts(args_ptr as *const Value, nargs)
+                            });
+                            // SAFETY: this shim just staged `nargs` words at `bc_buf[args_start..]`.
+                            let res = unsafe {
+                                Vm::call_resolved_builtin_symbol_for_jit(
+                                    ctx_ref, func_val, args_start, nargs, callee,
+                                )
+                            };
+                            ctx_ref.bc_buf.truncate(args_start);
+                            // SAFETY: `out` is the calling JIT frame's writable `i64` result slot.
+                            return unsafe { jit_call_status(res, out) };
+                        }
+                        JitBareSymbolTarget::Generic => {}
+                    }
+                }
+                let args_start = ctx_ref.bc_buf.len();
+                // SAFETY: generated code stored `nargs` words at args_ptr, and
+                // `Value` is that word.
+                ctx_ref.bc_buf.extend_from_slice(unsafe {
+                    core::slice::from_raw_parts(args_ptr as *const Value, nargs)
+                });
+                // `maybe_quit_hot_ok` above tested exactly `maybe_quit`'s
+                // fast-path condition (the same loads, the asynchronous word
+                // included) and nothing between here and there can set any of
+                // them on this thread, so the generic path does not poll a
+                // second time.
+                let saved = save_scratch_gc_roots();
+                // The callee is not on bc_buf, so it needs an explicit scratch
+                // root across the call (which may GC); the arguments are
+                // already rooted on bc_buf.
+                push_scratch_gc_root(func_val);
+                let mut vm = Vm::from_context(ctx_ref);
+                let res = /* SAFETY: this shim just staged nargs words at bc_buf[args_start..]. */ unsafe { vm.call_for_jit_stack(func_val, args_start, nargs) };
+                vm.bc_buf_truncate(args_start);
+                restore_scratch_gc_roots(saved);
+                return unsafe { jit_call_status(res, out) };
             }
-            let args_start = ctx_ref.bc_buf.len();
-            // SAFETY: generated code stored `nargs` words at args_ptr, and
-            // `Value` is that word.
-            ctx_ref.bc_buf.extend_from_slice(unsafe {
-                core::slice::from_raw_parts(args_ptr as *const Value, nargs)
-            });
-            if func_val.is_bare_symbol()
-                && let Some(res) =
-                    Vm::call_builtin_symbol_for_jit(ctx_ref, func_val, args_start, nargs)
-            {
-                ctx_ref.bc_buf.truncate(args_start);
-                return jit_call_status(res, out);
-            }
-            // `maybe_quit_hot_ok` above tested exactly `maybe_quit`'s
-            // fast-path condition (the same loads, the asynchronous word
-            // included) and nothing between here and there can set any of
-            // them on this thread, so the generic path does not poll a
-            // second time.
-            let saved = save_scratch_gc_roots();
-            // The callee is not on bc_buf, so it needs an explicit scratch
-            // root across the call (which may GC); the arguments are
-            // already rooted on bc_buf.
-            push_scratch_gc_root(func_val);
-            let mut vm = Vm::from_context(ctx_ref);
-            let res = vm.call_for_jit_stack(func_val, args_start, nargs);
-            vm.bc_buf_truncate(args_start);
-            restore_scratch_gc_roots(saved);
-            return jit_call_status(res, out);
         }
-    }
+        // SAFETY: `ctx`, `args_ptr[..nargs]`, and `out` satisfy `neovm_jit_call`'s contract.
+        unsafe { neovm_jit_call_stack_fallback(ctx, func_val, args_ptr, nargs, out) }
+    })
+}
+
+/// Full stack-staged fallback inside an enclosing `jit_shim_contain!` frame:
+/// runs `maybe_quit()` and dispatches through `Vm::call_for_jit_stack`.
+///
+/// # Safety
+/// Same contract as [`neovm_jit_call`]; caller must already be inside a
+/// `jit_shim_contain!` frame.
+#[inline(never)]
+unsafe fn neovm_jit_call_stack_fallback(
+    ctx: *mut u8,
+    func_val: Value,
+    args_ptr: *const i64,
+    nargs: usize,
+    out: *mut i64,
+) -> i64 {
     let saved = save_scratch_gc_roots();
     // The callee is not on bc_buf, so it needs an explicit scratch root across
     // the call (which may GC); the arguments go straight onto the GC-traced
@@ -877,9 +1240,9 @@ fn neovm_jit_call_general(
                 core::slice::from_raw_parts(args_ptr as *const Value, nargs)
             });
             let mut vm = Vm::from_context(ctx);
-            let res = vm.call_for_jit_stack(func_val, args_start, nargs);
+            let res = /* SAFETY: this shim just staged nargs words at bc_buf[args_start..]. */ unsafe { vm.call_for_jit_stack(func_val, args_start, nargs) };
             vm.bc_buf_truncate(args_start);
-            jit_call_status(res, out)
+            unsafe { jit_call_status(res, out) }
         }
     };
     restore_scratch_gc_roots(saved);
@@ -889,10 +1252,11 @@ fn neovm_jit_call_general(
 /// Deliver a call shim's result to the generated code: the value bits through
 /// its result slot, or the `Flow` stashed for the seam to re-raise.
 ///
-/// SAFETY: `out` is the generated code's result stack slot, valid for a write
-/// for the duration of the shim call (the call-shim contract).
+/// # Safety
+/// `out` must point to a writable `i64` result slot valid for the duration of
+/// the call.
 #[inline]
-fn jit_call_status(res: Result<Value, Flow>, out: *mut i64) -> i64 {
+unsafe fn jit_call_status(res: Result<Value, Flow>, out: *mut i64) -> i64 {
     match res {
         Ok(value) => {
             unsafe { *out = value.bits() as i64 };
@@ -1829,4 +2193,21 @@ pub(crate) fn carrier_tls_fingerprint(h: &mut u64) {
         h,
         PENDING_SHIM_PANIC.with(|slot| slot.borrow().is_some() as u64),
     );
+}
+
+#[cfg(test)]
+mod native_extent_soundness_tests {
+    use super::*;
+
+    /// JIT B6: constructing a pointer-carrying `NativeExtent::framed` must
+    /// require `unsafe`.
+    #[test]
+    #[deny(unused_unsafe)]
+    fn native_extent_framed_requires_unsafe() {
+        let ptr = std::ptr::NonNull::<JitLeafBases>::dangling();
+        // SAFETY: test only inspects `bases()` equality and never dereferences `ptr`.
+        let extent = unsafe { NativeExtent::framed(ptr) };
+        assert_eq!(extent.bases(), Some(ptr));
+        assert!(extent.is_inside());
+    }
 }

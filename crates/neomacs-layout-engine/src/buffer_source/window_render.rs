@@ -17,6 +17,7 @@ use crate::display_row::metrics::DisplayRowFallbackMetrics;
 use crate::display_status_line::{
     WindowChromeRowsPlan, max_mini_window_lines, max_mini_window_lines_for_buffer,
 };
+use crate::display_text_window_row_lifecycle::TallPointRowScrollMode;
 use crate::neovm_bridge::{LayoutBufferView, RustBufferAccess};
 use crate::types::{FrameParams, WindowParams};
 use crate::viewport_resolution::ForwardViewportMeasurement;
@@ -34,24 +35,55 @@ enum SyncSourceRead {
     UncappedRetry,
 }
 
-/// How a bounded viewport read stops. The two modes differ only in whether
-/// the newline-existence query runs first: a synchronous query copies its
-/// whole geometry allowance outright, while a live viewport walk asks whether
-/// the allowance even holds the rows a viewport can show and copies only
-/// through the last preserved newline when it does.
+/// Multiplier applied to visible columns when sizing the initial character
+/// allowance for full-viewport `LineWrapMode::Truncate` walks and queries.
+///
+/// Unlike `LineWrapMode::Wrap` (where a 300-char line spans multiple visual
+/// rows), a truncated line consumes at most one visual row regardless of line
+/// length, so `(rows + 2) * cols + 1` systematically exhausts mid-viewport on
+/// truncated long-line buffers (`scrolling-long-lines`, Magit `--graph` logs).
+/// Widening the initial cap by 4x (clamped to [`MAX_TRUNCATED_INITIAL_BUDGET_CHARS`])
+/// keeps initial reads strictly `O(rows * visible_cols)` and independent of
+/// `hscroll`, while `RowsWithinChars` still cuts immediately at the
+/// `(body_read_rows + 2)`-th preserved row-breaking newline on short lines.
+const TRUNCATED_LINE_BUDGET_FACTOR: usize = 4;
+
+/// Hard upper ceiling on the widened truncated-line initial character budget
+/// (64 KiB, floored at `base_chars` if a giant viewport's unwrapped `1x` grid
+/// already exceeds 64 KiB). Prevents wide frames or large `hscroll` values from
+/// causing unbounded initial copies.
+const MAX_TRUNCATED_INITIAL_BUDGET_CHARS: usize = 65_536;
+
+/// How a bounded viewport read stops.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ViewportSourceReadMode {
-    /// Copy exactly the geometry character allowance.
+    /// Tight geometry character allowance for single-position synchronous
+    /// queries (`SynchronousQueryPosition`: `pos-visible-in-window-p`,
+    /// `posn-at-point`). (`SynchronousQueryTextExtent` / `window-text-pixel-size`
+    /// uses `WindowSourceExtent::AccessibleEnd` and bypasses bounded viewport
+    /// reads altogether.)
     CharHorizon,
-    /// Stop after the row budget's preserved newlines, never past the
-    /// geometry character allowance. Reaching the allowance is a horizon the
-    /// retry loop extends, never an end of buffer.
+    /// Full-viewport character allowance for GUI pixel-height (`Pixels`) and
+    /// GUI viewport (`Viewport`: `window-end`, `posn-at-x-y`) synchronous
+    /// queries, where shorter faces can fit more display rows than
+    /// `body_read_rows` so the read cannot cut at `body_read_rows + 2`
+    /// newlines.
+    ViewportCharHorizon,
+    /// Stop after the row budget's preserved row-breaking newlines, never past
+    /// the geometry character allowance. Used by plain live viewport walks and
+    /// row-exact `SynchronousQueryEnd` queries (TTY `Pixels`/`Rows`/`Viewport`
+    /// and GUI `Rows`). Reaching the allowance is a retryable `WindowChars`
+    /// horizon, never an end of buffer.
     RowsWithinChars,
 }
 
 /// Acquisition allowance owned by one viewport render attempt. Its numeric
 /// geometry estimate limits copied source, never ZV or visible geometry. Each
 /// mutator grows its own allowance when the canonical walk needs more source.
+///
+/// Invariant: `WindowTextReadBudget::initial` is strictly `O(rows * visible_cols)`
+/// (capped at `MAX_TRUNCATED_INITIAL_BUDGET_CHARS.max(base_chars)` for widened
+/// truncated modes) and NEVER scales with `params.hscroll`.
 #[derive(Clone, Copy)]
 struct WindowTextReadBudget {
     chars: CharLen,
@@ -63,12 +95,24 @@ impl WindowTextReadBudget {
         let cols = (params.text_bounds.width / params.char_width.max(1.0))
             .ceil()
             .max(1.0) as usize;
-        let chars = params
-            .source_interpretation_rows()
-            .saturating_add(2)
+        let rows_with_slack = params.source_interpretation_rows().saturating_add(2);
+        let base_chars = rows_with_slack
             .saturating_mul(cols)
             .saturating_add(1)
             .max(1);
+        let chars = match (params.wrap_mode, mode) {
+            (
+                crate::types::LineWrapMode::Truncate,
+                ViewportSourceReadMode::RowsWithinChars
+                | ViewportSourceReadMode::ViewportCharHorizon,
+            ) => rows_with_slack
+                .saturating_mul(cols.saturating_mul(TRUNCATED_LINE_BUDGET_FACTOR))
+                .saturating_add(1)
+                .min(MAX_TRUNCATED_INITIAL_BUDGET_CHARS.max(base_chars))
+                .max(1),
+            (crate::types::LineWrapMode::Truncate, ViewportSourceReadMode::CharHorizon)
+            | (crate::types::LineWrapMode::Wrap, _) => base_chars,
+        };
         Self {
             chars: CharLen::new(chars),
             mode,
@@ -78,16 +122,36 @@ impl WindowTextReadBudget {
     fn grow(self) -> Self {
         Self {
             chars: CharLen::new(self.chars.get().saturating_mul(2)),
-            mode: self.mode,
+            // If a retry was triggered after a `WindowRows` cut (for example,
+            // by a feature that collapsed newlines inside the row-bounded
+            // slice), promote to `CharHorizon` so the doubled character budget
+            // strictly advances past the previous `WindowRows` boundary.
+            mode: ViewportSourceReadMode::CharHorizon,
         }
     }
 
     fn apply(self, request: BufferWindowSourceRequest) -> BufferWindowSourceRequest {
         match self.mode {
-            ViewportSourceReadMode::CharHorizon => request.with_window_chars(self.chars),
+            ViewportSourceReadMode::CharHorizon | ViewportSourceReadMode::ViewportCharHorizon => {
+                request.with_window_chars(self.chars)
+            }
             ViewportSourceReadMode::RowsWithinChars => request.with_window_rows_within(self.chars),
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn initial_viewport_read_budget_chars_for_test(
+    params: &WindowParams,
+    mode: &str,
+) -> usize {
+    let mode = match mode {
+        "char_horizon" => ViewportSourceReadMode::CharHorizon,
+        "viewport_char_horizon" => ViewportSourceReadMode::ViewportCharHorizon,
+        "rows_within_chars" => ViewportSourceReadMode::RowsWithinChars,
+        other => panic!("unknown viewport read mode {other}"),
+    };
+    WindowTextReadBudget::initial(params, mode).chars.get()
 }
 
 #[cfg(test)]
@@ -137,6 +201,7 @@ where
     remeasure_chrome: bool,
     resolved_window_start: ResolvedWindowStart,
     forward_viewport_measurement: Option<ForwardViewportMeasurement>,
+    tall_point_row_scroll_mode: TallPointRowScrollMode,
 }
 
 impl<'a, B> BufferWindowRenderRequest<'a, B>
@@ -170,6 +235,7 @@ where
             remeasure_chrome: false,
             resolved_window_start,
             forward_viewport_measurement: None,
+            tall_point_row_scroll_mode: TallPointRowScrollMode::default(),
         }
     }
 
@@ -194,6 +260,11 @@ where
         self
     }
 
+    pub(crate) fn with_tall_point_row_scroll_mode(mut self, mode: TallPointRowScrollMode) -> Self {
+        self.tall_point_row_scroll_mode = mode;
+        self
+    }
+
     /// A capped source that fails to synchronize retries here, after the
     /// leaf's fontification and display-when preparation. Re-entering the
     /// outer leaf would repeat fontification callbacks that leave fontified
@@ -209,6 +280,7 @@ where
         remaining_visibility_retries: usize,
         mut cursor_only: Option<crate::incremental_layout::CursorOnlyReplay>,
         scroll: Option<crate::incremental_layout::ScrollReplay>,
+        pass_records: &mut crate::pass_records::PassRecords,
     ) -> BufferSourceRenderAttemptOutcome {
         if let Some(mode) = self.viewport_source_read_mode(scroll.is_none()) {
             // A live visibility/point retry re-enters the producer without
@@ -261,6 +333,7 @@ where
                     remeasure_chrome: self.remeasure_chrome,
                     resolved_window_start: self.resolved_window_start,
                     forward_viewport_measurement: self.forward_viewport_measurement.clone(),
+                    tall_point_row_scroll_mode: self.tall_point_row_scroll_mode,
                 };
                 let outcome = request.render_once(
                     context.reborrow(),
@@ -274,6 +347,7 @@ where
                     None,
                     SyncSourceRead::AllowHorizon,
                     Some(budget),
+                    pass_records,
                 );
                 if !matches!(
                     outcome,
@@ -304,6 +378,7 @@ where
                 scroll,
                 SyncSourceRead::AllowHorizon,
                 None,
+                pass_records,
             );
         }
         let full_request = Self {
@@ -320,6 +395,7 @@ where
             remeasure_chrome: self.remeasure_chrome,
             resolved_window_start: self.resolved_window_start,
             forward_viewport_measurement: self.forward_viewport_measurement.clone(),
+            tall_point_row_scroll_mode: self.tall_point_row_scroll_mode,
         };
         let checkpoint = context
             .output_mut()
@@ -336,6 +412,7 @@ where
             scroll,
             SyncSourceRead::AllowHorizon,
             None,
+            pass_records,
         );
         if let BufferSourceRenderAttemptOutcome::SyncSourceHorizonExhausted { replay } = outcome {
             #[cfg(test)]
@@ -366,6 +443,7 @@ where
                 replay.map(|replay| *replay),
                 SyncSourceRead::UncappedRetry,
                 None,
+                pass_records,
             )
         } else {
             outcome
@@ -375,12 +453,18 @@ where
     /// The bounded source mode for this attempt, when its acquisition may be
     /// limited by the viewport geometry.
     ///
-    /// A synchronous query copies its geometry allowance outright; a plain
-    /// live viewport walk (no edit replay to synchronize) asks the same
-    /// allowance for the rows a viewport can show, so a newline-less tail is
-    /// never walked and copied to ZV; a scroll replay keeps its own sync-stop
-    /// horizon, and an `AccessibleEnd` (mini-window) measurement must observe
-    /// the real ZV.
+    /// - `SynchronousQueryEnd` (TTY `Pixels`/`Rows`/`Viewport`, and GUI `Rows`):
+    ///   `RowsWithinChars`, cutting after `body_read_rows + 2` preserved
+    ///   row-breaking newlines within the bounded character cap.
+    /// - `SynchronousQueryEnd` (GUI `Pixels` and GUI `Viewport`):
+    ///   `ViewportCharHorizon`, using the bounded character cap without a
+    ///   row-count cut because shorter GUI faces can pack more rows.
+    /// - `SynchronousQueryPosition` (`pos-visible-in-window-p`, `posn-at-point`):
+    ///   `CharHorizon` (tight 1x geometry allowance).
+    /// - Plain live viewport walk (no edit replay to synchronize):
+    ///   `RowsWithinChars`.
+    /// - `SynchronousQueryTextExtent` (`window-text-pixel-size`) and
+    ///   mini-window `AccessibleEnd` walks return `None` (unbounded).
     fn viewport_source_read_mode(
         &self,
         plain_viewport_walk: bool,
@@ -393,7 +477,18 @@ where
             return None;
         }
         if self.position_publication.is_synchronous_query() {
-            Some(ViewportSourceReadMode::CharHorizon)
+            match self.position_publication {
+                WindowPositionPublication::SynchronousQueryEnd
+                    if !self.frame_params.window_system
+                        || self.params.measurement_rows.is_some() =>
+                {
+                    Some(ViewportSourceReadMode::RowsWithinChars)
+                }
+                WindowPositionPublication::SynchronousQueryEnd => {
+                    Some(ViewportSourceReadMode::ViewportCharHorizon)
+                }
+                _ => Some(ViewportSourceReadMode::CharHorizon),
+            }
         } else if plain_viewport_walk {
             Some(ViewportSourceReadMode::RowsWithinChars)
         } else {
@@ -410,6 +505,7 @@ where
         scroll: Option<crate::incremental_layout::ScrollReplay>,
         sync_source_read: SyncSourceRead,
         window_text_budget: Option<WindowTextReadBudget>,
+        pass_records: &mut crate::pass_records::PassRecords,
     ) -> BufferSourceRenderAttemptOutcome {
         let Self {
             frame_id,
@@ -425,6 +521,7 @@ where
             remeasure_chrome,
             resolved_window_start,
             forward_viewport_measurement,
+            tall_point_row_scroll_mode,
         } = self;
         let mut state = context;
         let buf_access = RustBufferAccess::new(buffer);
@@ -460,12 +557,7 @@ where
                     .map(|face| {
                         font_metrics.as_mut().map_or(char_w, |service| {
                             service
-                                .font_metrics(
-                                    &face.font_family,
-                                    face.font_weight,
-                                    face.italic,
-                                    face.font_size,
-                                )
+                                .font_metrics_for_selection(face.font_selection())
                                 .char_width
                         })
                     })
@@ -479,7 +571,7 @@ where
             "layout font metrics: family={:?} weight={} italic={} size={} char_w={:.2} char_h={:.2} ascent={:.2} (window char_w={:.2} char_h={:.2})",
             default_resolved.font_family,
             default_resolved.font_weight,
-            default_resolved.italic,
+            default_resolved.is_italic(),
             default_resolved.font_size,
             default_face.char_width(),
             default_face.row_height(),
@@ -550,12 +642,14 @@ where
             && params.measurement_pixels.is_none()
             && params.source_extent == crate::types::WindowSourceExtent::Viewport
         {
-            let face_line = state.with_face_services(|_resolver, font_metrics| {
+            let face_line = state.with_face_services(|resolver, font_metrics| {
                 let metrics = font_metrics.as_mut()?;
                 shorter_face_line_at_window_start(
                     buffer,
-                    resolved_window_start,
+                    params.window_id as u64,
+                    neovm_core::buffer::CharPos0::new(resolved_window_start.get().max(0) as usize),
                     default_resolved,
+                    resolver.resolver().font_sizing(),
                     metrics,
                 )
             });
@@ -644,8 +738,11 @@ where
             remaining_visibility_retries
         };
 
-        let reserve_right_special_col =
-            !frame_params.window_system && params.right_fringe_width == 0.0;
+        let reserve_right_border_col =
+            reserve_right_border_col && params.measurement_width.is_none();
+        let reserve_right_special_col = params.measurement_width.is_none()
+            && !frame_params.window_system
+            && params.right_fringe_width == 0.0;
         let mut walk_setup = BufferSourceWalkSetupRequest::from_window_geometry(
             text_source,
             params,
@@ -697,6 +794,7 @@ where
                     buffer_name,
                 ),
                 params,
+                pass_records,
             );
         }
 
@@ -711,8 +809,10 @@ where
                 window_metrics,
                 buffer_name,
             ),
+            pass_records,
             remaining_visibility_retries,
             forward_viewport_measurement,
+            tall_point_row_scroll_mode,
             local_display_policy,
             line_number_field,
             &geometry,
@@ -735,50 +835,80 @@ where
     }
 }
 
-/// Line box of a `face` text property at the window start, when that spec
-/// names a height. Named faces and specs without `:height` stay `None`, so
-/// the frame-font row count is unchanged.
-fn shorter_face_line_at_window_start<B: crate::neovm_bridge::LayoutBufferView>(
+/// Line box of a `face` text property or window-applicable overlay (including
+/// overlay `category` faces) at the window start, when that spec names a
+/// height. Named faces and specs without `:height` stay `None`, so the
+/// frame-font row count is unchanged.
+pub(crate) fn shorter_face_line_at_window_start<B: crate::neovm_bridge::LayoutBufferView>(
     buffer: &B,
-    window_start: ResolvedWindowStart,
+    window_id: u64,
+    window_start: neovm_core::buffer::CharPos0,
     default_face: &crate::neovm_bridge::ResolvedFace,
+    font_sizing: crate::font::sizing::FontSizing,
     metrics: &mut crate::font::metrics::FontMetricsService,
 ) -> Option<f32> {
     use neovm_core::emacs_core::Value;
 
-    let spec = crate::neovm_bridge::LayoutCharPropertyLookup::new(
+    let start_byte = buffer.layout_char_pos_to_emacs_byte_pos(window_start);
+    let face_lookup = crate::neovm_bridge::LayoutCharPropertyLookup::new(
         buffer,
         Value::symbol(&crate::fixed_symbols::FACE),
-    )
-    .text_value_at(
-        buffer,
-        buffer.layout_char_pos_to_emacs_byte_pos(neovm_core::buffer::CharPos0::new(
-            window_start.get().max(0) as usize,
-        )),
-    )?;
-    let font_size = face_spec_font_size(&spec, default_face.font_size)?;
-    metrics
-        .vertical_metrics_for_face_probe(
-            'X',
-            crate::font::metrics::RealizedFaceFontSelection::new(
-                default_face.font_family.as_ref(),
-                default_face.font_weight,
-                default_face.italic,
-                font_size,
-            ),
-        )
-        .map(|measured| measured.line_height)
+    );
+    let mut probe_spec = |spec: &Value| -> Option<f32> {
+        let (font_size, family) = face_spec_probe(spec, default_face.font_size, font_sizing)?;
+        metrics
+            .vertical_metrics_for_face_probe(
+                'X',
+                crate::font::metrics::RealizedFaceFontSelection::new(
+                    family
+                        .as_deref()
+                        .unwrap_or(default_face.font_family.as_ref()),
+                    default_face.font_weight,
+                    default_face.is_italic(),
+                    font_size,
+                )
+                .with_foundry(default_face.font_foundry.as_deref())
+                .with_slant(default_face.font_slant)
+                .with_width(default_face.font_width),
+            )
+            .map(|measured| measured.line_height)
+    };
+    let mut shortest = face_lookup
+        .text_value_at(buffer, start_byte)
+        .as_ref()
+        .and_then(&mut probe_spec);
+    let overlays = buffer.layout_overlays();
+    for overlay in overlays
+        .iter_overlays_at_emacs_byte_pos(start_byte)
+        .take(32)
+    {
+        if !overlays.overlay_applies_to_window(overlay, Some(window_id)) {
+            continue;
+        }
+        if let Some(height) = face_lookup
+            .effective_overlay_value(buffer, overlay)
+            .as_ref()
+            .and_then(&mut probe_spec)
+        {
+            shortest = Some(shortest.map_or(height, |current| current.min(height)));
+        }
+    }
+    shortest
 }
 
-fn face_spec_font_size(spec: &neovm_core::emacs_core::Value, inherited_px: f32) -> Option<f32> {
-    if let Some(size) = height_in_face_plist(spec, inherited_px) {
-        return Some(size);
+fn face_spec_probe(
+    spec: &neovm_core::emacs_core::Value,
+    inherited_px: f32,
+    font_sizing: crate::font::sizing::FontSizing,
+) -> Option<(f32, Option<String>)> {
+    if let Some(found) = probe_in_face_plist(spec, inherited_px, font_sizing) {
+        return Some(found);
     }
     if spec.is_cons() && !is_face_keyword(spec.cons_car()) {
         let mut cursor = *spec;
         while cursor.is_cons() {
-            if let Some(size) = face_spec_font_size(&cursor.cons_car(), inherited_px) {
-                return Some(size);
+            if let Some(found) = face_spec_probe(&cursor.cons_car(), inherited_px, font_sizing) {
+                return Some(found);
             }
             cursor = cursor.cons_cdr();
         }
@@ -786,10 +916,16 @@ fn face_spec_font_size(spec: &neovm_core::emacs_core::Value, inherited_px: f32) 
     None
 }
 
-fn height_in_face_plist(spec: &neovm_core::emacs_core::Value, inherited_px: f32) -> Option<f32> {
+fn probe_in_face_plist(
+    spec: &neovm_core::emacs_core::Value,
+    inherited_px: f32,
+    font_sizing: crate::font::sizing::FontSizing,
+) -> Option<(f32, Option<String>)> {
     if !spec.is_cons() || !is_face_keyword(spec.cons_car()) {
         return None;
     }
+    let mut height_px = None;
+    let mut family = None;
     let mut cursor = *spec;
     while cursor.is_cons() {
         let key = cursor.cons_car();
@@ -797,22 +933,26 @@ fn height_in_face_plist(spec: &neovm_core::emacs_core::Value, inherited_px: f32)
         if !rest.is_cons() {
             return None;
         }
-        if is_height_keyword(key) {
-            let value = rest.cons_car();
+        let value = rest.cons_car();
+        if height_px.is_none() && is_height_keyword(key) {
             if let Some(tenths) = value.as_fixnum() {
                 let tenths = i32::try_from(tenths).ok()?;
-                return Some(crate::font::sizing::face_height_to_gnu_x11_fallback_pixels(
-                    tenths,
-                ));
+                height_px = Some(font_sizing.face_height_to_layout_pixels(tenths));
+            } else if let Some(factor) = value.as_float() {
+                height_px = Some(inherited_px * factor as f32);
+            } else {
+                return None;
             }
-            if let Some(factor) = value.as_float() {
-                return Some(inherited_px * factor as f32);
+        } else if family.is_none() && is_family_keyword(key) {
+            if let Some(name) = value.as_utf8_str()
+                && !name.is_empty()
+            {
+                family = Some(name.to_owned());
             }
-            return None;
         }
         cursor = rest.cons_cdr();
     }
-    None
+    height_px.map(|px| (px, family))
 }
 
 /// Probe-only keyword test. Out of line, and it does not call
@@ -845,6 +985,16 @@ fn is_height_keyword(value: neovm_core::emacs_core::Value) -> bool {
         return false;
     };
     neovm_core::emacs_core::intern::lookup_interned(":height") == Some(id)
+}
+
+/// Probe-only `:family` test. Same non-interning rule as [`is_height_keyword`].
+#[cold]
+#[inline(never)]
+fn is_family_keyword(value: neovm_core::emacs_core::Value) -> bool {
+    let Some(id) = value.as_bare_symbol_id() else {
+        return false;
+    };
+    neovm_core::emacs_core::intern::lookup_interned(":family") == Some(id)
 }
 
 #[cfg(test)]

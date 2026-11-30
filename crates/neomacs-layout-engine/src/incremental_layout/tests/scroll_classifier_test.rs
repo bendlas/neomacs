@@ -88,9 +88,7 @@ fn synthetic_matrix(base: i64, n_body: usize) -> RetainedWindowMatrix {
     RetainedWindowMatrix {
         matrix,
         key: synthetic_key(base, 0),
-        redisplay_optimizations: Default::default(),
-        // Synthetic fixture: no GNU prevent raise and MODIFF 0.
-        buffer_modiff: 0,
+        gnu_accuracy: None,
         validity: MatrixValidity::Valid,
         display_snapshot: std::sync::Arc::new(WindowDisplaySnapshot {
             point_rows: None,
@@ -207,6 +205,53 @@ fn cursor_replay_margin_uses_viewport_capacity_not_emitted_rows() {
         retained.cursor_only_replay(&current).err(),
         Some(CursorOnlyDecline::PointMoveMayScrollUp),
         "a 20-row viewport keeps a six-line margin even when only five rows were emitted"
+    );
+}
+
+/// GNU `try_window` (`src/xdisp.c:21718`) checks `w->cursor.y` against the
+/// bottom scroll margin even when the cursor row ends at ZV: moving point
+/// onto a ZV row inside the bottom margin must decline cursor-only replay so
+/// redisplay can scroll.
+#[test]
+fn cursor_replay_declines_zv_row_inside_bottom_scroll_margin() {
+    let mut retained = synthetic_matrix(0, 10); // 10 rows in a 10-row viewport
+    retained.key.viewport_rows = 10;
+    retained.key.scroll_margin = ScrollMargin::from_lisp_values(3, Some(0.5));
+    // Mark the last row as ending at ZV (e.g. a 10-line buffer in a 10-row window).
+    MatrixRow::make_mut(retained.matrix.rows.last_mut().unwrap()).ends_at_zv = true;
+    let mut current = retained.key.clone();
+    current.point = 95; // row 9 (ZV), past last_usable_row = 10 - 1 - 3 = 6
+    assert_eq!(
+        retained.cursor_only_replay(&current).err(),
+        Some(CursorOnlyDecline::PointMoveMayScrollDown),
+        "moving point onto a ZV row inside the bottom scroll margin must decline"
+    );
+}
+
+/// Issue #898: localized edit replay (`BelowReuse::Prove` / `Off`) never
+/// re-derives `window_start`, so it must decline whenever `scroll-margin > 0`
+/// (matching GNU `try_window_id`, src/xdisp.c:23091-23115, and
+/// `edit_sync::sync_layout_conditions`).
+#[test]
+fn edit_replay_declines_when_scroll_margin_is_nonzero() {
+    let mut retained = synthetic_matrix(0, 5);
+    retained.key.scroll_margin = ScrollMargin::from_lisp_values(9, Some(0.25));
+    let mut current = retained.key.clone();
+    current.buffer_size += 6;
+    current.chars_modified_tick += 1;
+    current.point = 45;
+    let damage = EditDamage::new(40, 46, 6, 1);
+    assert!(
+        retained
+            .edit_replay_with(&current, damage, edit_sync::BelowReuse::Prove)
+            .is_none(),
+        "Prove edit replay must decline when scroll-margin is non-zero"
+    );
+    assert!(
+        retained
+            .edit_replay_with(&current, damage, edit_sync::BelowReuse::Off)
+            .is_none(),
+        "above-only edit replay must decline when scroll-margin is non-zero"
     );
 }
 
@@ -752,6 +797,86 @@ fn fontset_revision_invalidates_every_retained_row_fast_path() {
     after.window_start = before.window_start;
     after.chars_modified_tick += 1;
     assert!(!RetainedWindowKey::edit_eligible(&before, &after));
+}
+
+#[test]
+fn intrinsic_row_content_survives_fractional_viewport_capacity_changes() {
+    let mut before = synthetic_key(4320, 4320);
+    before.vscroll = -8;
+    before.viewport_rows = 31;
+    let mut placed = before.clone();
+    placed.window_start += 24;
+    placed.point += 24;
+    placed.vscroll = -4;
+    placed.viewport_rows = 30;
+
+    assert!(RetainedWindowKey::row_content_eligible(&before, &placed));
+    assert!(RetainedWindowKey::row_content_eligible(&placed, &before));
+    assert!(!RetainedWindowKey::cursor_only_eligible(&before, &placed));
+
+    // Foreground replay still observes capacity even without a start change:
+    // scroll margins must use the current visible viewport, not worker rows.
+    let mut capacity_only = before.clone();
+    capacity_only.viewport_rows = 30;
+    assert!(RetainedWindowKey::row_content_eligible(
+        &before,
+        &capacity_only
+    ));
+    assert!(!RetainedWindowKey::cursor_only_eligible(
+        &before,
+        &capacity_only,
+    ));
+}
+
+#[test]
+fn fractional_row_content_reuse_keeps_intrinsic_layout_invalidators() {
+    let mut before = synthetic_key(4320, 4320);
+    before.vscroll = -8;
+    before.viewport_rows = 31;
+    let mut placed = before.clone();
+    placed.window_start += 24;
+    placed.vscroll = -4;
+    placed.viewport_rows = 30;
+    assert!(RetainedWindowKey::row_content_eligible(&before, &placed));
+
+    let invalidators: [(&str, fn(&mut RetainedWindowKey)); 10] = [
+        ("body partition", |key| {
+            key.partition = WindowPartitionSignature::from_regions(
+                neovm_core::window::PresentedWindowRegions {
+                    outer: Rect::new(0.0, 0.0, 800.0, 616.0),
+                    text_body: Rect::new(0.0, 0.0, 800.0, 584.0),
+                    mode_line: Some(Rect::new(0.0, 584.0, 800.0, 16.0)),
+                    ..Default::default()
+                },
+            );
+        }),
+        ("window width", |key| {
+            key.partition = WindowPartitionSignature::from_regions(
+                neovm_core::window::PresentedWindowRegions {
+                    outer: Rect::new(0.0, 0.0, 640.0, 616.0),
+                    text_body: Rect::new(0.0, 0.0, 640.0, 600.0),
+                    mode_line: Some(Rect::new(0.0, 600.0, 640.0, 16.0)),
+                    ..Default::default()
+                },
+            );
+        }),
+        ("font set", |key| key.fontset_generation += 1),
+        ("font size", |key| key.font_pixel_size += 1.0),
+        ("character width", |key| key.char_width += 1.0),
+        ("source identity", |key| key.buffer_id += 1),
+        ("source text", |key| key.chars_modified_tick += 1),
+        ("source properties", |key| key.props_modified_tick += 1),
+        ("horizontal scroll", |key| key.hscroll += 1),
+        ("tab policy", |key| key.tab_width += 1),
+    ];
+    for (name, invalidate) in invalidators {
+        let mut changed = placed.clone();
+        invalidate(&mut changed);
+        assert!(
+            !RetainedWindowKey::row_content_eligible(&before, &changed),
+            "fractional placement must not authorize changed {name}",
+        );
+    }
 }
 
 #[test]

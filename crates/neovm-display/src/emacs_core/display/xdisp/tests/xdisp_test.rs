@@ -440,13 +440,13 @@ fn test_format_mode_line_in_state_uses_buffer_local_symbols_and_restores_buffer(
         .set_buffer_local_property(other_id, "mode-name", Value::string("Neo"))
         .expect("mode-name local should set");
 
-    let (ml_obarray, ml_owner, ml_frames, ml_buffers, ml_processes) =
+    let (ml_obarray, ml_owner, ml_frames, mut ml_buffers, ml_processes) =
         eval.mode_line_formatting_inputs_mut();
     let rendered = format_mode_line_from_state(
         VariableView::new(ml_obarray, ml_owner),
         &[],
         ml_frames,
-        ml_buffers,
+        &mut ml_buffers,
         ml_processes,
         vec![
             Value::list(vec![
@@ -532,13 +532,13 @@ fn test_format_mode_line_in_state_with_eval_keeps_shared_buffer_context_around_e
         .set_buffer_local_property(other_id, "mode-name", Value::string("Neo"))
         .expect("mode-name local should set");
 
-    let (ml_obarray, ml_owner, ml_frames, ml_buffers, ml_processes) =
+    let (ml_obarray, ml_owner, ml_frames, mut ml_buffers, ml_processes) =
         eval.mode_line_formatting_inputs_mut();
     let rendered = finish_format_mode_line_in_state_with_eval(
         VariableView::new(ml_obarray, ml_owner),
         &[],
         ml_frames,
-        ml_buffers,
+        &mut ml_buffers,
         ml_processes,
         &[
             Value::list(vec![
@@ -629,13 +629,13 @@ fn test_format_mode_line_string_valued_symbols_render_literally() {
         .set_buffer_local_property(other_id, "mode-name", Value::string("%b"))
         .expect("mode-name local should set");
 
-    let (ml_obarray, ml_owner, ml_frames, ml_buffers, ml_processes) =
+    let (ml_obarray, ml_owner, ml_frames, mut ml_buffers, ml_processes) =
         eval.mode_line_formatting_inputs_mut();
     let rendered = format_mode_line_from_state(
         VariableView::new(ml_obarray, ml_owner),
         &[],
         ml_frames,
-        ml_buffers,
+        &mut ml_buffers,
         ml_processes,
         vec![
             Value::list(vec![Value::string("%b "), Value::symbol("mode-name")]),
@@ -656,13 +656,13 @@ fn test_format_mode_line_fixnum_elements_pad_and_truncate_tail() {
     let mut eval = interactive_context();
     let other_id = eval.edit.buffers.create_buffer("xy");
 
-    let (ml_obarray, ml_owner, ml_frames, ml_buffers, ml_processes) =
+    let (ml_obarray, ml_owner, ml_frames, mut ml_buffers, ml_processes) =
         eval.mode_line_formatting_inputs_mut();
     let rendered = format_mode_line_from_state(
         VariableView::new(ml_obarray, ml_owner),
         &[],
         ml_frames,
-        ml_buffers,
+        &mut ml_buffers,
         ml_processes,
         vec![
             Value::list(vec![
@@ -687,13 +687,13 @@ fn test_format_mode_line_percent_specs_keep_gnu_field_width_and_dash_semantics()
     let mut eval = interactive_context();
     let other_id = eval.edit.buffers.create_buffer("xy");
 
-    let (ml_obarray, ml_owner, ml_frames, ml_buffers, ml_processes) =
+    let (ml_obarray, ml_owner, ml_frames, mut ml_buffers, ml_processes) =
         eval.mode_line_formatting_inputs_mut();
     let rendered = format_mode_line_from_state(
         VariableView::new(ml_obarray, ml_owner),
         &[],
         ml_frames,
-        ml_buffers,
+        &mut ml_buffers,
         ml_processes,
         vec![
             Value::string("%5b|%-|%2*"),
@@ -1854,7 +1854,7 @@ fn test_format_mode_line_percent_specs_use_window_buffer_and_completed_window_en
         .expect("frame")
         .selected_window;
     {
-        let (pf_frames, pf_buffers) = eval.frame_manager_and_buffers_mut();
+        let (pf_frames, pf_buffers) = eval.frame_manager_and_buffer_view_mut();
         let target = pf_buffers.get(target_id).expect("target buffer");
         let frame = pf_frames.get_mut(frame_id).expect("frame");
         let window = frame
@@ -4624,8 +4624,14 @@ fn test_window_line_height_eval_uses_exact_chrome_rows() {
     );
 }
 
+/// GNU `Fwindow_line_height` returns `row->y` for YPOS (window.c:2153-2156),
+/// and a current-matrix row's `y` counts from the window top, tab and header
+/// lines included. Under a 17 px header line the pinned 31.1 oracle answers
+/// `(window-line-height 0)` with `(17 0 17 0)` and `(window-line-height 1)`
+/// with `(17 1 34 0)`: VPOS is the text-row index, YPOS is not shifted to the
+/// text area.
 #[test]
-fn test_window_line_height_eval_reports_text_rows_relative_to_text_area() {
+fn test_window_line_height_eval_reports_text_rows_from_the_window_top_like_gnu() {
     crate::test_utils::init_test_tracing();
     let mut eval = interactive_context();
     let buf_id = eval
@@ -4728,11 +4734,11 @@ fn test_window_line_height_eval_reports_text_rows_relative_to_text_area() {
 
     assert_eq!(
         neovm_eval::emacs_core::print::print_value(&first),
-        "(11 0 0 0)"
+        "(11 0 12 0)"
     );
     assert_eq!(
         neovm_eval::emacs_core::print::print_value(&last),
-        "(13 1 11 0)"
+        "(13 1 23 0)"
     );
 }
 
@@ -5531,9 +5537,12 @@ fn test_posn_at_x_y_eval_uses_exact_redisplay_snapshot() {
     // stays `(3 . 1)`: GNU's after-EOL column count adds
     // `(to_x - x1) / WINDOW_FRAME_COLUMN_WIDTH` (src/dispnew.c:6428-6430), and
     // 6 pixels short of a 21-pixel glyph is no extra column.
+    // GNU `buffer_posn_from_coords` (`src/dispnew.c:6347-6348`) sets
+    // `*dx = to_x - it.current_x` and `*dy = *y - it.current_y`, so clicking
+    // `(30, 20)` inside a glyph rooted at `(24, 18)` reports `(6 . 2)`.
     assert_eq!(
         neovm_eval::emacs_core::print::print_value(&text_relative),
-        "(#<window 1> 5 (30 . 20) 0 nil 5 (3 . 1) nil (0 . 0) (21 . 30))"
+        "(#<window 1> 5 (30 . 20) 0 nil 5 (3 . 1) nil (6 . 2) (21 . 30))"
     );
 
     let whole_window = builtin_posn_at_x_y(
@@ -5553,7 +5562,7 @@ fn test_posn_at_x_y_eval_uses_exact_redisplay_snapshot() {
     // same click.
     assert_eq!(
         neovm_eval::emacs_core::print::print_value(&whole_window),
-        "(#<window 1> 5 (30 . 20) 0 nil 5 (3 . 1) nil (0 . 0) (21 . 30))"
+        "(#<window 1> 5 (30 . 20) 0 nil 5 (3 . 1) nil (6 . 2) (21 . 30))"
     );
 
     let _tty_extent = PosnExtentFixtureGuard::set(crate::window::PosnObjectExtentMode::On);
@@ -5571,7 +5580,7 @@ fn test_posn_at_x_y_eval_uses_exact_redisplay_snapshot() {
         .expect("TTY accepted click extent");
         assert_eq!(
             neovm_eval::emacs_core::print::print_value(&tty),
-            "(#<window 1> 5 (30 . 20) 0 nil 5 (3 . 1) nil (0 . 0) (1 . 0))"
+            "(#<window 1> 5 (30 . 20) 0 nil 5 (3 . 1) nil (6 . 2) (1 . 0))"
         );
     }
 }
@@ -5973,9 +5982,12 @@ fn posn_at_x_y_past_a_window_with_no_mode_line_resolves_the_window_below_it() {
         ],
     )
     .expect("posn-at-x-y");
+    // GNU `buffer_posn_from_coords` (`src/dispnew.c:6347-6348`) reports
+    // `*dy = *y - it.current_y`, so clicking `y = 352` below row 0 (`y = 0`)
+    // reports `(0 . 352)`.
     assert_eq!(
         neovm_eval::emacs_core::print::print_value(&inside_the_body),
-        "(#<window 1> 1 (0 . 352) 0 nil 1 (0 . 0) nil (0 . 0) (8 . 16))"
+        "(#<window 1> 1 (0 . 352) 0 nil 1 (0 . 0) nil (0 . 352) (8 . 16))"
     );
 
     let _tty_extent = PosnExtentFixtureGuard::set(crate::window::PosnObjectExtentMode::On);
@@ -6008,7 +6020,7 @@ fn posn_at_x_y_past_a_window_with_no_mode_line_resolves_the_window_below_it() {
     .expect("TTY origin window extent");
     assert_eq!(
         neovm_eval::emacs_core::print::print_value(&inside),
-        "(#<window 1> 1 (0 . 352) 0 nil 1 (0 . 0) nil (0 . 0) (1 . 0))"
+        "(#<window 1> 1 (0 . 352) 0 nil 1 (0 . 0) nil (0 . 352) (1 . 0))"
     );
 }
 
@@ -6080,6 +6092,1050 @@ fn posn_at_x_y_outside_every_window_answers_the_frame() {
         neovm_eval::emacs_core::print::print_value(&elements[2]),
         "(0 . 400)",
         "the click reaches the posn in frame pixels"
+    );
+}
+
+#[test]
+fn pos_visible_reports_window_relative_y_and_posn_at_point_matches_posn_at_x_y_below_chrome() {
+    // GNU `pos_visible_p` (`src/xdisp.c:1815-1816, 2063-2065`) reports Y
+    // relative to the window's top edge (including tab-line and header-line),
+    // while `Fposn_at_point` (`src/keyboard.c:13059-13102`) passes that Y
+    // directly into `Fposn_at_x_y`, which subtracts chrome height in
+    // `make_lispy_position` (`src/keyboard.c:5883`).
+    crate::test_utils::init_test_tracing();
+    let mut eval = interactive_context();
+    let buf_id = eval.edit.buffers.current_buffer().expect("buffer").id();
+    let frame_id =
+        eval.frame_manager_mut()
+            .create_frame("xdisp-posn-chrome-chain", 640, 384, buf_id);
+    let window_id = eval
+        .frame_manager()
+        .get(frame_id)
+        .expect("frame")
+        .selected_window;
+    eval.edit
+        .buffers
+        .get_mut(buf_id)
+        .expect("buffer")
+        .insert("first\nsecond\n");
+    {
+        let frame = eval.frame_manager_mut().get_mut(frame_id).expect("frame");
+        frame.set_window_system(Some(Value::symbol("neo")));
+        frame
+            .prepare_and_activate_display_presentation_for_test(
+                crate::window::geometry::PresentationId::new(1),
+                vec![crate::window::WindowDisplaySnapshot {
+                    point_rows: None,
+                    window_id,
+                    regions: crate::window::PresentedWindowRegions {
+                        outer: neomacs_display_protocol::types::Rect::new(0.0, 0.0, 640.0, 384.0),
+                        tab_line: Some(neomacs_display_protocol::types::Rect::new(
+                            0.0, 0.0, 640.0, 17.0,
+                        )),
+                        header_line: Some(neomacs_display_protocol::types::Rect::new(
+                            0.0, 17.0, 640.0, 17.0,
+                        )),
+                        text_body: neomacs_display_protocol::types::Rect::new(
+                            0.0, 34.0, 640.0, 333.0,
+                        ),
+                        mode_line: Some(neomacs_display_protocol::types::Rect::new(
+                            0.0, 367.0, 640.0, 17.0,
+                        )),
+                        ..Default::default()
+                    },
+                    regions_materialized: true,
+                    tab_line_height: 17,
+                    header_line_height: 17,
+                    mode_line_height: 17,
+                    points: vec![
+                        crate::window::DisplayPointSnapshot {
+                            role: crate::window::DisplayPointRole::Glyph,
+                            buffer_pos: LispCharPos1::new(1),
+                            x: 0,
+                            y: 34,
+                            width: 8,
+                            height: 17,
+                            row: 2,
+                            col: 0,
+                        },
+                        crate::window::DisplayPointSnapshot {
+                            role: crate::window::DisplayPointRole::Glyph,
+                            buffer_pos: LispCharPos1::new(7),
+                            x: 0,
+                            y: 51,
+                            width: 8,
+                            height: 17,
+                            row: 3,
+                            col: 0,
+                        },
+                    ],
+                    body_rows: vec![
+                        crate::window::PresentedBodyRowSnapshot {
+                            output_row: 2,
+                            body_row: 0,
+                            body_y: 0,
+                        },
+                        crate::window::PresentedBodyRowSnapshot {
+                            output_row: 3,
+                            body_row: 1,
+                            body_y: 17,
+                        },
+                    ],
+                    rows: vec![
+                        crate::window::DisplayRowSnapshot {
+                            row: 2,
+                            y: 34,
+                            height: 17,
+                            start_buffer_pos: Some(LispCharPos1::new(1)),
+                            end_buffer_pos: Some(LispCharPos1::new(6)),
+                            ..Default::default()
+                        },
+                        crate::window::DisplayRowSnapshot {
+                            row: 3,
+                            y: 51,
+                            height: 17,
+                            start_buffer_pos: Some(LispCharPos1::new(7)),
+                            end_buffer_pos: Some(LispCharPos1::new(13)),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                }],
+            )
+            .expect("presented geometry");
+    }
+
+    let pv = builtin_pos_visible_in_window_p_ctx(
+        &mut eval,
+        vec![Value::fixnum(7), Value::make_window(window_id.0), Value::T],
+    )
+    .expect("pos-visible-in-window-p");
+    assert_eq!(
+        neovm_eval::emacs_core::print::print_value(&pv),
+        "(0 51)",
+        "pos-visible-in-window-p reports window-relative Y including tab + header lines"
+    );
+
+    let pap = builtin_posn_at_point(
+        &mut eval,
+        vec![Value::fixnum(7), Value::make_window(window_id.0)],
+    )
+    .expect("posn-at-point");
+    let pxy = builtin_posn_at_x_y(
+        &mut eval,
+        vec![
+            Value::fixnum(0),
+            Value::fixnum(51),
+            Value::make_window(window_id.0),
+            Value::NIL,
+        ],
+    )
+    .expect("posn-at-x-y");
+    assert_eq!(
+        neovm_eval::emacs_core::print::print_value(&pap),
+        neovm_eval::emacs_core::print::print_value(&pxy),
+        "posn-at-point must equal posn-at-x-y at pos-visible-in-window-p's coordinates"
+    );
+    assert_eq!(
+        neovm_eval::emacs_core::print::print_value(&pap),
+        format!(
+            "(#<window {}> 7 (0 . 17) 0 nil 7 (0 . 1) nil (0 . 0) (8 . 17))",
+            window_id.0
+        )
+    );
+
+    let on_header = builtin_posn_at_x_y(
+        &mut eval,
+        vec![
+            Value::fixnum(0),
+            Value::fixnum(17),
+            Value::make_window(window_id.0),
+            Value::NIL,
+        ],
+    )
+    .expect("header-line posn-at-x-y");
+    let header_elems =
+        neovm_value::value::list_to_vec(&on_header).expect("header-line posn is a list");
+    assert_eq!(
+        neovm_eval::emacs_core::print::print_value(&header_elems[1]),
+        "header-line",
+        "GUI presented posn-at-x-y must classify header-line clicks like GNU"
+    );
+}
+
+#[test]
+fn posn_at_point_on_display_vector_rewalk_hits_previous_glyph_and_keeps_rewalk_x() {
+    // GNU `Fposn_at_point` (`src/keyboard.c:13059-13102`) builds the posn by
+    // calling `Fposn_at_x_y` with `pos_visible_p`'s gutter-less re-walk X.
+    // On `"first\n{\r\nlast\n"` with `display-line-numbers` on (32px gutter),
+    // `pos-visible-in-window-p` reports `(8 17)` for `\r` (pos 8). Hit-testing
+    // `x=8` lands on `"{"` (pos 7, x=32, width=8) while reporting `(8 . 17)`.
+    crate::test_utils::init_test_tracing();
+    let mut eval = interactive_context();
+    let buf_id = eval.edit.buffers.current_buffer().expect("buffer").id();
+    let frame_id = eval
+        .frame_manager_mut()
+        .create_frame("xdisp-posn-rewalk", 640, 384, buf_id);
+    let window_id = eval
+        .frame_manager()
+        .get(frame_id)
+        .expect("frame")
+        .selected_window;
+    eval.edit
+        .buffers
+        .get_mut(buf_id)
+        .expect("buffer")
+        .insert("first\n{\r\nlast\n");
+    eval.edit
+        .buffers
+        .get_mut(buf_id)
+        .expect("buffer")
+        .set_buffer_local("display-line-numbers", Value::T);
+    {
+        let frame = eval.frame_manager_mut().get_mut(frame_id).expect("frame");
+        frame.char_width = 8.0;
+        frame.char_height = 17.0;
+        frame.set_window_system(Some(Value::symbol("neo")));
+        frame
+            .prepare_and_activate_display_presentation_for_test(
+                crate::window::geometry::PresentationId::new(1),
+                vec![crate::window::WindowDisplaySnapshot {
+                    point_rows: None,
+                    window_id,
+                    regions: crate::window::PresentedWindowRegions {
+                        outer: neomacs_display_protocol::types::Rect::new(0.0, 0.0, 640.0, 384.0),
+                        text_body: neomacs_display_protocol::types::Rect::new(
+                            0.0, 0.0, 640.0, 367.0,
+                        ),
+                        ..Default::default()
+                    },
+                    regions_materialized: true,
+                    points: vec![
+                        crate::window::DisplayPointSnapshot {
+                            role: crate::window::DisplayPointRole::Glyph,
+                            buffer_pos: LispCharPos1::new(7),
+                            x: 32,
+                            y: 17,
+                            width: 8,
+                            height: 17,
+                            row: 1,
+                            col: 0,
+                        },
+                        crate::window::DisplayPointSnapshot {
+                            role: crate::window::DisplayPointRole::Glyph,
+                            buffer_pos: LispCharPos1::new(8),
+                            x: 40,
+                            y: 17,
+                            width: 16,
+                            height: 17,
+                            row: 1,
+                            col: 1,
+                        },
+                    ],
+                    body_rows: vec![crate::window::PresentedBodyRowSnapshot {
+                        output_row: 1,
+                        body_row: 1,
+                        body_y: 17,
+                    }],
+                    rows: vec![crate::window::DisplayRowSnapshot {
+                        row: 1,
+                        y: 17,
+                        height: 17,
+                        start_x: 32,
+                        start_col: 0,
+                        end_x: 56,
+                        end_col: 3,
+                        start_buffer_pos: Some(LispCharPos1::new(7)),
+                        end_buffer_pos: Some(LispCharPos1::new(9)),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+            )
+            .expect("presented geometry");
+    }
+
+    let pap = builtin_posn_at_point(
+        &mut eval,
+        vec![Value::fixnum(8), Value::make_window(window_id.0)],
+    )
+    .expect("posn-at-point");
+    let pxy = builtin_posn_at_x_y(
+        &mut eval,
+        vec![
+            Value::fixnum(8),
+            Value::fixnum(17),
+            Value::make_window(window_id.0),
+            Value::NIL,
+        ],
+    )
+    .expect("posn-at-x-y");
+    let pap_str = neovm_eval::emacs_core::print::print_value(&pap);
+    let pxy_str = neovm_eval::emacs_core::print::print_value(&pxy);
+    assert_eq!(pap_str, pxy_str);
+    let elems = neovm_value::value::list_to_vec(&pap).expect("posn list");
+    assert_eq!(
+        elems[1].as_int(),
+        Some(7),
+        "hit-test lands on '{{' at pos 7"
+    );
+    assert_eq!(
+        neovm_eval::emacs_core::print::print_value(&elems[2]),
+        "(8 . 17)",
+        "posn-x-y preserves the re-walk coordinate verbatim"
+    );
+    assert_eq!(
+        neovm_eval::emacs_core::print::print_value(&elems[8]),
+        "(-24 . 0)",
+        "dx = 8 - 32 = -24 matches GNU 31.1 buffer_posn_from_coords on gui-cr-lnum"
+    );
+    assert_eq!(
+        neovm_eval::emacs_core::print::print_value(&elems[9]),
+        "(8 . 17)",
+        "object width/height comes from the hit glyph '{{' (width 8), not ^M (width 16)"
+    );
+}
+
+#[test]
+fn gui_posn_at_x_y_preserves_click_xy_after_eol_col_wide_glyph_col_and_below_eob() {
+    crate::test_utils::init_test_tracing();
+    let mut eval = interactive_context();
+    let buf_id = eval.edit.buffers.current_buffer().expect("buffer").id();
+    let frame_id =
+        eval.frame_manager_mut()
+            .create_frame("xdisp-gui-click-semantics", 640, 384, buf_id);
+    let window_id = eval
+        .frame_manager()
+        .get(frame_id)
+        .expect("frame")
+        .selected_window;
+    eval.edit
+        .buffers
+        .get_mut(buf_id)
+        .expect("buffer")
+        .insert("\ta\n");
+    {
+        let frame = eval.frame_manager_mut().get_mut(frame_id).expect("frame");
+        frame.char_width = 8.0;
+        frame.char_height = 17.0;
+        frame.set_window_system(Some(Value::symbol("neo")));
+        frame
+            .prepare_and_activate_display_presentation_for_test(
+                crate::window::geometry::PresentationId::new(1),
+                vec![crate::window::WindowDisplaySnapshot {
+                    point_rows: None,
+                    window_id,
+                    regions: crate::window::PresentedWindowRegions {
+                        outer: neomacs_display_protocol::types::Rect::new(0.0, 0.0, 640.0, 384.0),
+                        text_body: neomacs_display_protocol::types::Rect::new(
+                            0.0, 0.0, 640.0, 367.0,
+                        ),
+                        ..Default::default()
+                    },
+                    regions_materialized: true,
+                    points: vec![
+                        crate::window::DisplayPointSnapshot {
+                            role: crate::window::DisplayPointRole::Glyph,
+                            buffer_pos: LispCharPos1::new(1),
+                            x: 0,
+                            y: 0,
+                            width: 64,
+                            height: 17,
+                            row: 0,
+                            col: 0,
+                        },
+                        crate::window::DisplayPointSnapshot {
+                            role: crate::window::DisplayPointRole::Glyph,
+                            buffer_pos: LispCharPos1::new(2),
+                            x: 64,
+                            y: 0,
+                            width: 8,
+                            height: 17,
+                            row: 0,
+                            col: 8,
+                        },
+                        crate::window::DisplayPointSnapshot {
+                            role: crate::window::DisplayPointRole::InsertionBoundary,
+                            buffer_pos: LispCharPos1::new(3),
+                            x: 72,
+                            y: 0,
+                            width: 8,
+                            height: 17,
+                            row: 0,
+                            col: 9,
+                        },
+                        crate::window::DisplayPointSnapshot {
+                            role: crate::window::DisplayPointRole::InsertionBoundary,
+                            buffer_pos: LispCharPos1::new(4),
+                            x: 0,
+                            y: 17,
+                            width: 8,
+                            height: 17,
+                            row: 1,
+                            col: 0,
+                        },
+                    ],
+                    body_rows: vec![
+                        crate::window::PresentedBodyRowSnapshot {
+                            output_row: 0,
+                            body_row: 0,
+                            body_y: 0,
+                        },
+                        crate::window::PresentedBodyRowSnapshot {
+                            output_row: 1,
+                            body_row: 1,
+                            body_y: 17,
+                        },
+                    ],
+                    rows: vec![
+                        crate::window::DisplayRowSnapshot {
+                            row: 0,
+                            y: 0,
+                            height: 17,
+                            start_buffer_pos: Some(LispCharPos1::new(1)),
+                            end_buffer_pos: Some(LispCharPos1::new(3)),
+                            ..Default::default()
+                        },
+                        crate::window::DisplayRowSnapshot {
+                            row: 1,
+                            y: 17,
+                            height: 17,
+                            start_buffer_pos: Some(LispCharPos1::new(4)),
+                            end_buffer_pos: Some(LispCharPos1::new(4)),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                }],
+            )
+            .expect("presented geometry");
+    }
+
+    // Inside wide TAB glyph (x=32 in 0..64): preserves click (32 . 4), col stays 0.
+    let in_tab = builtin_posn_at_x_y(
+        &mut eval,
+        vec![
+            Value::fixnum(32),
+            Value::fixnum(4),
+            Value::make_window(window_id.0),
+            Value::NIL,
+        ],
+    )
+    .expect("click inside TAB");
+    let tab_elems = neovm_value::value::list_to_vec(&in_tab).expect("tab posn");
+    assert_eq!(tab_elems[1].as_int(), Some(1));
+    assert_eq!(
+        neovm_eval::emacs_core::print::print_value(&tab_elems[2]),
+        "(32 . 4)"
+    );
+    assert_eq!(
+        neovm_eval::emacs_core::print::print_value(&tab_elems[6]),
+        "(0 . 0)"
+    );
+    assert_eq!(
+        neovm_eval::emacs_core::print::print_value(&tab_elems[8]),
+        "(32 . 4)"
+    );
+
+    // Past EOL newline (x=128 past newline at x=72, col=9 -> +7 cols = 16).
+    let after_eol = builtin_posn_at_x_y(
+        &mut eval,
+        vec![
+            Value::fixnum(128),
+            Value::fixnum(0),
+            Value::make_window(window_id.0),
+            Value::NIL,
+        ],
+    )
+    .expect("click after EOL");
+    let eol_elems = neovm_value::value::list_to_vec(&after_eol).expect("eol posn");
+    assert_eq!(eol_elems[1].as_int(), Some(3));
+    assert_eq!(
+        neovm_eval::emacs_core::print::print_value(&eol_elems[2]),
+        "(128 . 0)"
+    );
+    assert_eq!(
+        neovm_eval::emacs_core::print::print_value(&eol_elems[6]),
+        "(16 . 0)"
+    );
+    assert_eq!(
+        neovm_eval::emacs_core::print::print_value(&eol_elems[8]),
+        "(56 . 0)"
+    );
+
+    // Below last text row (y=120): resolves to EOB (pos 4), col=2, row=1.
+    let below_eob = builtin_posn_at_x_y(
+        &mut eval,
+        vec![
+            Value::fixnum(16),
+            Value::fixnum(120),
+            Value::make_window(window_id.0),
+            Value::NIL,
+        ],
+    )
+    .expect("click below EOB");
+    let eob_elems = neovm_value::value::list_to_vec(&below_eob).expect("eob posn");
+    assert_eq!(eob_elems[1].as_int(), Some(4));
+    assert_eq!(
+        neovm_eval::emacs_core::print::print_value(&eob_elems[2]),
+        "(16 . 120)"
+    );
+    assert_eq!(
+        neovm_eval::emacs_core::print::print_value(&eob_elems[6]),
+        "(2 . 1)"
+    );
+    assert_eq!(
+        neovm_eval::emacs_core::print::print_value(&eob_elems[8]),
+        "(16 . 103)"
+    );
+}
+
+#[test]
+fn posn_at_point_accepts_t_and_returns_nil_on_initial_frame() {
+    crate::test_utils::init_test_tracing();
+    let mut eval = interactive_context();
+    let buf_id = eval.edit.buffers.current_buffer().expect("buffer").id();
+    let frame_id = eval
+        .frame_manager_mut()
+        .create_frame("xdisp-posn-t", 640, 384, buf_id);
+    let window_id = eval
+        .frame_manager()
+        .get(frame_id)
+        .expect("frame")
+        .selected_window;
+    eval.edit
+        .buffers
+        .get_mut(buf_id)
+        .expect("buffer")
+        .insert("first\nsecond\n");
+    {
+        let (p0, r0) = fixture_text_row(0, 0, 1);
+        let (p1, r1) = fixture_text_row(1, 16, 7);
+        let frame = eval.frame_manager_mut().get_mut(frame_id).expect("frame");
+        frame.commit_redisplay_cache_for_test(vec![crate::window::WindowDisplaySnapshot {
+            point_rows: None,
+            window_id,
+            points: vec![p0, p1],
+            rows: vec![r0, r1],
+            ..Default::default()
+        }]);
+    }
+
+    let last = builtin_posn_at_point(&mut eval, vec![Value::T, Value::make_window(window_id.0)])
+        .expect("(posn-at-point t) must not signal wrong-type-argument");
+    let elems = neovm_value::value::list_to_vec(&last).expect("posn list");
+    assert_eq!(elems[1].as_int(), Some(7));
+
+    // Initial frame returns nil (GNU `FRAME_INITIAL_P`), while still validating
+    // invalid POS arguments.
+    eval.frame_manager_mut()
+        .get_mut(frame_id)
+        .expect("frame")
+        .initial = true;
+    let init = builtin_posn_at_point(&mut eval, vec![Value::T, Value::make_window(window_id.0)])
+        .expect("initial frame posn-at-point");
+    assert!(init.is_nil());
+    assert!(
+        builtin_posn_at_point(
+            &mut eval,
+            vec![Value::symbol("foo"), Value::make_window(window_id.0)]
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn posn_at_x_y_falls_back_to_window_bounds_when_regions_are_zero_sized() {
+    crate::test_utils::init_test_tracing();
+    let mut eval = interactive_context();
+    let scratch = eval
+        .edit
+        .buffers
+        .current_buffer_id()
+        .expect("scratch buffer");
+    let frame_id = eval
+        .frame_manager_mut()
+        .create_frame("F1", 960, 640, scratch);
+    let w1 = eval
+        .frame_manager()
+        .get(frame_id)
+        .expect("frame")
+        .window_list()[0];
+    let other_buffer = eval.edit.buffers.create_buffer("zero-region-target");
+    let w2 = eval
+        .frame_manager_mut()
+        .split_window(
+            frame_id,
+            w1,
+            crate::window::SplitDirection::Horizontal,
+            other_buffer,
+            None,
+            crate::window::SplitPlacement::AfterTarget,
+        )
+        .expect("split window");
+    let _ = eval
+        .edit
+        .buffers
+        .replace_buffer_contents(other_buffer, &"x".repeat(96));
+    let bounds = *eval
+        .frame_manager()
+        .get(frame_id)
+        .expect("frame")
+        .find_window(w2)
+        .expect("w2")
+        .bounds();
+    eval.frame_manager_mut()
+        .get_mut(frame_id)
+        .expect("mutable frame")
+        .commit_redisplay_cache_for_test(vec![crate::window::WindowDisplaySnapshot {
+            window_id: w2,
+            regions: Default::default(),
+            regions_materialized: true,
+            text_area_left_offset: 5,
+            points: vec![crate::window::DisplayPointSnapshot {
+                role: crate::window::DisplayPointRole::Glyph,
+                buffer_pos: LispCharPos1::new(77),
+                x: 20,
+                y: 0,
+                width: 8,
+                height: 16,
+                row: 0,
+                col: 2,
+            }],
+            rows: vec![crate::window::DisplayRowSnapshot {
+                row: 0,
+                y: 0,
+                height: 16,
+                start_buffer_pos: Some(LispCharPos1::new(77)),
+                end_buffer_pos: Some(LispCharPos1::new(77)),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }]);
+
+    let frame_click_x = (bounds.x + 25.0).round() as i64;
+    let frame_click_y = (bounds.y + 10.0).round() as i64;
+    let hit = eval
+        .frame_manager()
+        .get(frame_id)
+        .expect("frame")
+        .coordinate_hit_with(frame_click_x, frame_click_y, None)
+        .expect("click inside split window w2 must hit w2, not frame");
+    assert_eq!(hit.window, w2);
+
+    let posn = builtin_posn_at_x_y(
+        &mut eval,
+        vec![
+            Value::fixnum(frame_click_x),
+            Value::fixnum(frame_click_y),
+            Value::make_frame(frame_id.0),
+        ],
+    )
+    .expect("frame-relative posn-at-x-y");
+    let slots = list_to_vec(&posn).expect("posn list");
+    assert_eq!(slots[0], Value::make_window(w2.0));
+    assert_eq!(slots[1], Value::fixnum(77));
+    assert_eq!(slots[2], Value::cons(Value::fixnum(20), Value::fixnum(10)));
+}
+
+#[test]
+fn hscrolled_line_numbered_row_posn_hit_test_matches_gnu_line_number_pending() {
+    crate::test_utils::init_test_tracing();
+    let mut eval = interactive_context();
+    let scratch = eval
+        .edit
+        .buffers
+        .current_buffer_id()
+        .expect("scratch buffer");
+    let frame_id = eval
+        .frame_manager_mut()
+        .create_frame("F-r5", 640, 200, scratch);
+    let window_id = eval
+        .frame_manager()
+        .get(frame_id)
+        .expect("frame")
+        .selected_window;
+    let _ = eval
+        .edit
+        .buffers
+        .replace_buffer_contents(scratch, "0123456789abcdefghij\n");
+
+    // Single-glyph first visible char ('5', pos 6) on an hscrolled numbered row:
+    // OverlaidMarker at x=0 (pos 6, w=8), '5' at x=32 (pos 6, w=8), '6' at x=40 (pos 7, w=8), '7' at x=48 (pos 8, w=8).
+    eval.frame_manager_mut()
+        .get_mut(frame_id)
+        .expect("frame")
+        .commit_redisplay_cache_for_test(vec![crate::window::WindowDisplaySnapshot {
+            window_id,
+            regions: Default::default(),
+            regions_materialized: false,
+            points: vec![
+                crate::window::DisplayPointSnapshot {
+                    role: crate::window::DisplayPointRole::OverlaidMarker,
+                    buffer_pos: LispCharPos1::new(6),
+                    x: 0,
+                    y: 0,
+                    width: 8,
+                    height: 17,
+                    row: 0,
+                    col: 0,
+                },
+                crate::window::DisplayPointSnapshot {
+                    role: crate::window::DisplayPointRole::Glyph,
+                    buffer_pos: LispCharPos1::new(6),
+                    x: 32,
+                    y: 0,
+                    width: 8,
+                    height: 17,
+                    row: 0,
+                    col: 0,
+                },
+                crate::window::DisplayPointSnapshot {
+                    role: crate::window::DisplayPointRole::Glyph,
+                    buffer_pos: LispCharPos1::new(7),
+                    x: 40,
+                    y: 0,
+                    width: 8,
+                    height: 17,
+                    row: 0,
+                    col: 1,
+                },
+                crate::window::DisplayPointSnapshot {
+                    role: crate::window::DisplayPointRole::Glyph,
+                    buffer_pos: LispCharPos1::new(8),
+                    x: 48,
+                    y: 0,
+                    width: 8,
+                    height: 17,
+                    row: 0,
+                    col: 2,
+                },
+            ],
+            rows: vec![crate::window::DisplayRowSnapshot {
+                row: 0,
+                y: 0,
+                height: 17,
+                start_buffer_pos: Some(LispCharPos1::new(1)),
+                end_buffer_pos: Some(LispCharPos1::new(21)),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }]);
+
+    let query = |eval: &mut Context, x: i64| {
+        let posn = builtin_posn_at_x_y(
+            eval,
+            vec![
+                Value::fixnum(x),
+                Value::fixnum(0),
+                Value::make_window(window_id.0),
+            ],
+        )
+        .expect("posn-at-x-y");
+        let slots = list_to_vec(&posn).expect("posn list");
+        let pt = slots[1].as_fixnum().expect("posn point");
+        let dx = slots[8].cons_car().as_fixnum().expect("posn dx");
+        (pt, dx)
+    };
+    assert_eq!(query(&mut eval, 0), (6, 0));
+    assert_eq!(query(&mut eval, 4), (6, 4));
+    assert_eq!(query(&mut eval, 7), (6, 7));
+    assert_eq!(query(&mut eval, 8), (7, -32));
+    assert_eq!(query(&mut eval, 24), (7, -16));
+    assert_eq!(query(&mut eval, 32), (7, -8));
+    assert_eq!(query(&mut eval, 40), (7, 0));
+    assert_eq!(query(&mut eval, 48), (8, 0));
+
+    // Multi-glyph first visible char (^M, pos 11, width 16) + 'Z' (pos 12, x=48):
+    // [0, 8) hits pos 11 at x=0, [8, 48) hits pos 11 shifted to x=40, 48 hits pos 12.
+    eval.frame_manager_mut()
+        .get_mut(frame_id)
+        .expect("frame")
+        .commit_redisplay_cache_for_test(vec![crate::window::WindowDisplaySnapshot {
+            window_id,
+            regions: Default::default(),
+            regions_materialized: false,
+            points: vec![
+                crate::window::DisplayPointSnapshot {
+                    role: crate::window::DisplayPointRole::OverlaidMarker,
+                    buffer_pos: LispCharPos1::new(11),
+                    x: 0,
+                    y: 0,
+                    width: 8,
+                    height: 17,
+                    row: 0,
+                    col: 0,
+                },
+                crate::window::DisplayPointSnapshot {
+                    role: crate::window::DisplayPointRole::Glyph,
+                    buffer_pos: LispCharPos1::new(11),
+                    x: 32,
+                    y: 0,
+                    width: 16,
+                    height: 17,
+                    row: 0,
+                    col: 0,
+                },
+                crate::window::DisplayPointSnapshot {
+                    role: crate::window::DisplayPointRole::Glyph,
+                    buffer_pos: LispCharPos1::new(12),
+                    x: 48,
+                    y: 0,
+                    width: 8,
+                    height: 17,
+                    row: 0,
+                    col: 2,
+                },
+            ],
+            rows: vec![crate::window::DisplayRowSnapshot {
+                row: 0,
+                y: 0,
+                height: 17,
+                start_buffer_pos: Some(LispCharPos1::new(1)),
+                end_buffer_pos: Some(LispCharPos1::new(13)),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }]);
+    assert_eq!(query(&mut eval, 0), (11, 0));
+    assert_eq!(query(&mut eval, 4), (11, 4));
+    assert_eq!(query(&mut eval, 8), (11, -32));
+    assert_eq!(query(&mut eval, 32), (11, -8));
+    assert_eq!(query(&mut eval, 40), (11, 0));
+    assert_eq!(query(&mut eval, 48), (12, 0));
+
+    // Row terminating right after hscroll (e.g. "01234\n" at hscroll=5):
+    // no following glyph, so newline ends before line_number_pending fires.
+    eval.frame_manager_mut()
+        .get_mut(frame_id)
+        .expect("frame")
+        .commit_redisplay_cache_for_test(vec![crate::window::WindowDisplaySnapshot {
+            window_id,
+            regions: Default::default(),
+            regions_materialized: false,
+            points: vec![
+                crate::window::DisplayPointSnapshot {
+                    role: crate::window::DisplayPointRole::OverlaidMarker,
+                    buffer_pos: LispCharPos1::new(6),
+                    x: 0,
+                    y: 0,
+                    width: 8,
+                    height: 17,
+                    row: 0,
+                    col: 0,
+                },
+                crate::window::DisplayPointSnapshot {
+                    role: crate::window::DisplayPointRole::Glyph,
+                    buffer_pos: LispCharPos1::new(6),
+                    x: 32,
+                    y: 0,
+                    width: 8,
+                    height: 17,
+                    row: 0,
+                    col: 0,
+                },
+            ],
+            rows: vec![crate::window::DisplayRowSnapshot {
+                row: 0,
+                y: 0,
+                height: 17,
+                start_buffer_pos: Some(LispCharPos1::new(1)),
+                end_buffer_pos: Some(LispCharPos1::new(6)),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }]);
+    assert_eq!(query(&mut eval, 0), (6, 0));
+    assert_eq!(query(&mut eval, 8), (6, 8));
+    assert_eq!(query(&mut eval, 32), (6, 32));
+}
+
+#[test]
+fn pos_visible_and_posn_at_point_t_match_gnu_eob_and_trailing_newline_rules() {
+    crate::test_utils::init_test_tracing();
+    let mut eval = interactive_context();
+    let buf_id = eval.edit.buffers.current_buffer().expect("buffer").id();
+    let frame_id = eval
+        .frame_manager_mut()
+        .create_frame("xdisp-posn-t-r6", 640, 384, buf_id);
+    let window_id = eval
+        .frame_manager()
+        .get(frame_id)
+        .expect("frame")
+        .selected_window;
+
+    // 1. Non-newline-terminated buffer ("first\nsecond\nthird"): EOB (pos 19) is
+    //    on row 2 at x=40, so (pos-visible-in-window-p t nil t) returns (40 34)
+    //    and (posn-at-point t) hits pos 19 (not row 2 start pos 14).
+    let _ = eval
+        .edit
+        .buffers
+        .replace_buffer_contents(buf_id, "first\nsecond\nthird");
+    eval.frame_manager_mut()
+        .get_mut(frame_id)
+        .expect("frame")
+        .commit_redisplay_cache_for_test(vec![crate::window::WindowDisplaySnapshot {
+            window_id,
+            points: vec![
+                crate::window::DisplayPointSnapshot {
+                    role: crate::window::DisplayPointRole::Glyph,
+                    buffer_pos: LispCharPos1::new(14),
+                    x: 0,
+                    y: 34,
+                    width: 8,
+                    height: 17,
+                    row: 2,
+                    col: 0,
+                },
+                crate::window::DisplayPointSnapshot {
+                    role: crate::window::DisplayPointRole::InsertionBoundary,
+                    buffer_pos: LispCharPos1::new(19),
+                    x: 40,
+                    y: 34,
+                    width: 8,
+                    height: 17,
+                    row: 2,
+                    col: 5,
+                },
+            ],
+            rows: vec![
+                crate::window::DisplayRowSnapshot {
+                    row: 0,
+                    y: 0,
+                    height: 17,
+                    start_buffer_pos: Some(LispCharPos1::new(1)),
+                    end_buffer_pos: Some(LispCharPos1::new(6)),
+                    ..Default::default()
+                },
+                crate::window::DisplayRowSnapshot {
+                    row: 1,
+                    y: 17,
+                    height: 17,
+                    start_buffer_pos: Some(LispCharPos1::new(7)),
+                    end_buffer_pos: Some(LispCharPos1::new(13)),
+                    ..Default::default()
+                },
+                crate::window::DisplayRowSnapshot {
+                    row: 2,
+                    y: 34,
+                    height: 17,
+                    start_buffer_pos: Some(LispCharPos1::new(14)),
+                    end_buffer_pos: Some(LispCharPos1::new(19)),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }]);
+    let pv_no_nl = builtin_pos_visible_in_window_p_ctx(
+        &mut eval,
+        vec![Value::T, Value::make_window(window_id.0), Value::T],
+    )
+    .expect("pv(t) no-nl");
+    assert_eq!(
+        list_to_vec(&pv_no_nl).expect("pv list"),
+        vec![Value::fixnum(40), Value::fixnum(34)]
+    );
+    let pap_no_nl =
+        builtin_posn_at_point(&mut eval, vec![Value::T, Value::make_window(window_id.0)])
+            .expect("posn-at-point(t) no-nl");
+    let slots = list_to_vec(&pap_no_nl).expect("posn list");
+    assert_eq!(slots[1], Value::fixnum(19));
+    assert_eq!(slots[2], Value::cons(Value::fixnum(40), Value::fixnum(34)));
+
+    // 2. Trailing-newline buffer ("first\nsecond\nthird\n") with empty EOB row at y=51:
+    //    - On TTY (window_system = None): ascent=0 -> (0 51).
+    //    - On GUI with trailing_newline_ascent = Some(13): y = 51 - 13 = 38.
+    let _ = eval
+        .edit
+        .buffers
+        .replace_buffer_contents(buf_id, "first\nsecond\nthird\n");
+    let trailing_snapshot = crate::window::WindowDisplaySnapshot {
+        window_id,
+        trailing_newline_ascent: Some(13),
+        points: vec![
+            crate::window::DisplayPointSnapshot {
+                role: crate::window::DisplayPointRole::Glyph,
+                buffer_pos: LispCharPos1::new(14),
+                x: 0,
+                y: 34,
+                width: 8,
+                height: 17,
+                row: 2,
+                col: 0,
+            },
+            crate::window::DisplayPointSnapshot {
+                role: crate::window::DisplayPointRole::InsertionBoundary,
+                buffer_pos: LispCharPos1::new(20),
+                x: 0,
+                y: 51,
+                width: 8,
+                height: 17,
+                row: 3,
+                col: 0,
+            },
+        ],
+        rows: vec![
+            crate::window::DisplayRowSnapshot {
+                row: 0,
+                y: 0,
+                height: 17,
+                start_buffer_pos: Some(LispCharPos1::new(1)),
+                end_buffer_pos: Some(LispCharPos1::new(6)),
+                ..Default::default()
+            },
+            crate::window::DisplayRowSnapshot {
+                row: 1,
+                y: 17,
+                height: 17,
+                start_buffer_pos: Some(LispCharPos1::new(7)),
+                end_buffer_pos: Some(LispCharPos1::new(13)),
+                ..Default::default()
+            },
+            crate::window::DisplayRowSnapshot {
+                row: 2,
+                y: 34,
+                height: 17,
+                start_buffer_pos: Some(LispCharPos1::new(14)),
+                end_buffer_pos: Some(LispCharPos1::new(19)),
+                ..Default::default()
+            },
+            crate::window::DisplayRowSnapshot {
+                row: 3,
+                y: 51,
+                height: 17,
+                start_buffer_pos: Some(LispCharPos1::new(20)),
+                end_buffer_pos: Some(LispCharPos1::new(20)),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    eval.frame_manager_mut()
+        .get_mut(frame_id)
+        .expect("frame")
+        .commit_redisplay_cache_for_test(vec![trailing_snapshot.clone()]);
+    let pv_tty = builtin_pos_visible_in_window_p_ctx(
+        &mut eval,
+        vec![Value::T, Value::make_window(window_id.0), Value::T],
+    )
+    .expect("pv(t) tty trailing-nl");
+    assert_eq!(
+        list_to_vec(&pv_tty).expect("pv list"),
+        vec![Value::fixnum(0), Value::fixnum(51)]
+    );
+
+    eval.frame_manager_mut()
+        .get_mut(frame_id)
+        .expect("frame")
+        .set_window_system(Some(Value::symbol("x")));
+    let pv_gui = builtin_pos_visible_in_window_p_ctx(
+        &mut eval,
+        vec![Value::T, Value::make_window(window_id.0), Value::T],
+    )
+    .expect("pv(t) gui trailing-nl");
+    assert_eq!(
+        list_to_vec(&pv_gui).expect("pv list"),
+        vec![Value::fixnum(0), Value::fixnum(38)]
     );
 }
 
@@ -8036,9 +9092,3366 @@ fn window_text_pixel_size_reports_gnus_negative_width_for_a_retracted_from_row()
     );
 }
 
+/// GNU `handle_single_display_spec` (`src/xdisp.c:6380-6475`) consumes the
+/// text covered by `(left-fringe BITMAP [FACE])` and `(right-fringe BITMAP
+/// [FACE])` even on non-window/batch/TTY frames (and when BITMAP is nil or
+/// unknown), contributing zero inline width and zero baseline height
+/// (`src/xdisp.c:32397-32405`).  Specs without a cons cdr such as
+/// `(left-fringe)` or `(left-fringe . left-arrow)` fail `CONSP (XCDR (spec))`
+/// and leave the covered text intact.
+#[test]
+fn test_window_text_pixel_size_consumes_fringe_display_specs() {
+    crate::test_utils::init_test_tracing();
+    let sym = Value::symbol;
+    let measure_text_prop = |text: &str, start: i64, end: i64, spec: Value| -> (i64, i64) {
+        let (mut eval, selected_window) = pixel_size_tty_context();
+        let buf_id = eval
+            .edit
+            .buffers
+            .current_buffer()
+            .expect("current buffer")
+            .id();
+        eval.edit
+            .buffers
+            .get_mut(buf_id)
+            .expect("buffer")
+            .insert(text);
+        neovm_edit::emacs_core::textprop::builtin_put_text_property(
+            &mut eval,
+            vec![
+                Value::fixnum(start),
+                Value::fixnum(end),
+                sym("display"),
+                spec,
+            ],
+        )
+        .expect("put-text-property");
+        let res = builtin_window_text_pixel_size_ctx(
+            &mut eval,
+            vec![Value::make_window(selected_window as u64)],
+        )
+        .expect("window-text-pixel-size");
+        (
+            res.cons_car().as_int().expect("width"),
+            res.cons_cdr().as_int().expect("height"),
+        )
+    };
+
+    let left_arrow = Value::list(vec![sym("left-fringe"), sym("left-arrow")]);
+    let right_arrow_bold = Value::list(vec![sym("right-fringe"), sym("right-arrow"), sym("bold")]);
+    let list_wrapped = Value::list(vec![left_arrow]);
+    let vector_wrapped = Value::vector(vec![
+        Value::list(vec![sym("raise"), Value::make_float(0.5)]),
+        left_arrow,
+    ]);
+    let fringe_nil = Value::list(vec![sym("left-fringe"), Value::NIL]);
+    let fringe_unknown = Value::list(vec![sym("left-fringe"), sym("no-such-bitmap-xyz")]);
+    let fringe_int = Value::list(vec![sym("left-fringe"), Value::fixnum(123)]);
+    let fringe_no_cdr = Value::list(vec![sym("left-fringe")]);
+    let fringe_dotted = Value::cons(sym("left-fringe"), sym("left-arrow"));
+    let space3 = Value::list(vec![sym("space"), sym(":width"), Value::fixnum(3)]);
+    let fringe_then_space = Value::list(vec![left_arrow, space3]);
+    let space_then_fringe = Value::list(vec![space3, left_arrow]);
+    let when_expr_t = Value::cons(
+        sym("when"),
+        Value::cons(
+            Value::list(vec![sym("eq"), Value::fixnum(1), Value::fixnum(1)]),
+            left_arrow,
+        ),
+    );
+    let when_expr_nil = Value::cons(
+        sym("when"),
+        Value::cons(
+            Value::list(vec![sym("eq"), Value::fixnum(1), Value::fixnum(2)]),
+            left_arrow,
+        ),
+    );
+    let when_t = Value::cons(sym("when"), Value::cons(Value::T, left_arrow));
+    let disable_eval_fringe = Value::list(vec![sym("disable-eval"), left_arrow]);
+    let disable_eval_when_t = Value::list(vec![sym("disable-eval"), when_t]);
+    let disable_eval_when_expr = Value::list(vec![sym("disable-eval"), when_expr_t]);
+
+    assert_eq!(measure_text_prop("hello", 1, 2, left_arrow), (4, 1));
+    assert_eq!(measure_text_prop("hello", 1, 2, right_arrow_bold), (4, 1));
+    assert_eq!(measure_text_prop("hello", 1, 2, list_wrapped), (4, 1));
+    assert_eq!(measure_text_prop("hello", 1, 2, vector_wrapped), (4, 1));
+    assert_eq!(measure_text_prop("hello", 1, 3, fringe_nil), (3, 1));
+    assert_eq!(measure_text_prop("hello", 1, 2, fringe_unknown), (4, 1));
+    assert_eq!(measure_text_prop("hello", 1, 2, fringe_int), (4, 1));
+    assert_eq!(measure_text_prop("hello", 1, 2, fringe_no_cdr), (5, 1));
+    assert_eq!(measure_text_prop("hello", 1, 2, fringe_dotted), (5, 1));
+    assert_eq!(measure_text_prop("ab", 1, 3, left_arrow), (0, 0));
+    assert_eq!(measure_text_prop("ab\n", 1, 3, left_arrow), (0, 1));
+    assert_eq!(measure_text_prop("ab\ncd", 1, 4, left_arrow), (2, 1));
+    assert_eq!(measure_text_prop("hello", 1, 2, fringe_then_space), (4, 1));
+    assert_eq!(measure_text_prop("hello", 1, 2, space_then_fringe), (7, 1));
+    assert_eq!(measure_text_prop("hello", 1, 2, when_expr_t), (4, 1));
+    assert_eq!(measure_text_prop("hello", 1, 2, when_expr_nil), (5, 1));
+    assert_eq!(
+        measure_text_prop("hello", 1, 2, disable_eval_fringe),
+        (4, 1)
+    );
+    assert_eq!(
+        measure_text_prop("hello", 1, 2, disable_eval_when_t),
+        (4, 1)
+    );
+    assert_eq!(
+        measure_text_prop("hello", 1, 2, disable_eval_when_expr),
+        (5, 1)
+    );
+
+    // Overlay `display` and overlay `before-string` carrying `((left-fringe ...))`
+    // (diff-hl's exact shape).
+    {
+        let (mut eval, selected_window) = pixel_size_tty_context();
+        let buf_id = eval
+            .edit
+            .buffers
+            .current_buffer()
+            .expect("current buffer")
+            .id();
+        eval.edit
+            .buffers
+            .get_mut(buf_id)
+            .expect("buffer")
+            .insert("hello");
+        let ov = neovm_edit::emacs_core::buffer::builtin_make_overlay(
+            &mut eval.edit.buffers,
+            vec![Value::fixnum(1), Value::fixnum(3)],
+        )
+        .expect("make-overlay");
+        neovm_edit::emacs_core::buffer::builtin_overlay_put(
+            &mut eval,
+            vec![ov, sym("display"), left_arrow],
+        )
+        .expect("overlay-put");
+        let res = builtin_window_text_pixel_size_ctx(
+            &mut eval,
+            vec![Value::make_window(selected_window as u64)],
+        )
+        .expect("window-text-pixel-size");
+        assert_eq!(
+            (
+                res.cons_car().as_int().expect("width"),
+                res.cons_cdr().as_int().expect("height"),
+            ),
+            (3, 1)
+        );
+    }
+
+    for (buf_text, expected) in [("hello", (5, 1)), ("", (0, 0))] {
+        let (mut eval, selected_window) = pixel_size_tty_context();
+        let buf_id = eval
+            .edit
+            .buffers
+            .current_buffer()
+            .expect("current buffer")
+            .id();
+        if !buf_text.is_empty() {
+            eval.edit
+                .buffers
+                .get_mut(buf_id)
+                .expect("buffer")
+                .insert(buf_text);
+        }
+        let before = Value::string("XX");
+        set_string_text_properties_for_value(
+            before,
+            vec![StringTextPropertyRun {
+                start: 0,
+                end: 2,
+                plist: Value::list(vec![sym("display"), list_wrapped]),
+            }],
+        );
+        let ov = neovm_edit::emacs_core::buffer::builtin_make_overlay(
+            &mut eval.edit.buffers,
+            vec![Value::fixnum(1), Value::fixnum(1)],
+        )
+        .expect("make-overlay");
+        neovm_edit::emacs_core::buffer::builtin_overlay_put(
+            &mut eval,
+            vec![ov, sym("before-string"), before],
+        )
+        .expect("overlay-put");
+        let res = builtin_window_text_pixel_size_ctx(
+            &mut eval,
+            vec![Value::make_window(selected_window as u64)],
+        )
+        .expect("window-text-pixel-size");
+        assert_eq!(
+            (
+                res.cons_car().as_int().expect("width"),
+                res.cons_cdr().as_int().expect("height"),
+            ),
+            expected,
+            "overlay before-string fringe spec with buf_text={buf_text:?}"
+        );
+    }
+}
+
+/// GNU `handle_display_spec` / `handle_single_display_spec`
+/// (`src/xdisp.c:5999-6650`) models display strings in spec order: the first
+/// valid replacing spec wins (`("XY" (left-fringe ...))` and
+/// `("XY" (space :width 3))` both display `"XY"`, while
+/// `((left-fringe ...) "XY")` consumes the text and `((space :width 3) "XY")`
+/// displays the stretch).  Inside a display string, recursive replacing
+/// `display` properties are ignored (`string_from_display_prop_p`,
+/// `src/xdisp.c:6338`).
+#[test]
+fn test_window_text_pixel_size_models_display_strings() {
+    crate::test_utils::init_test_tracing();
+    let sym = Value::symbol;
+    let measure_text_prop = |text: &str, start: i64, end: i64, spec: Value| -> (i64, i64) {
+        let (mut eval, selected_window) = pixel_size_tty_context();
+        let buf_id = eval
+            .edit
+            .buffers
+            .current_buffer()
+            .expect("current buffer")
+            .id();
+        eval.edit
+            .buffers
+            .get_mut(buf_id)
+            .expect("buffer")
+            .insert(text);
+        neovm_edit::emacs_core::textprop::builtin_put_text_property(
+            &mut eval,
+            vec![
+                Value::fixnum(start),
+                Value::fixnum(end),
+                sym("display"),
+                spec,
+            ],
+        )
+        .expect("put-text-property");
+        let res = builtin_window_text_pixel_size_ctx(
+            &mut eval,
+            vec![Value::make_window(selected_window as u64)],
+        )
+        .expect("window-text-pixel-size");
+        (
+            res.cons_car().as_int().expect("width"),
+            res.cons_cdr().as_int().expect("height"),
+        )
+    };
+
+    let xy = Value::string("XY");
+    let empty = Value::string("");
+    let left_arrow = Value::list(vec![sym("left-fringe"), sym("left-arrow")]);
+    let fringe_no_cdr = Value::list(vec![sym("left-fringe")]);
+    let space3 = Value::list(vec![sym("space"), sym(":width"), Value::fixnum(3)]);
+    let raise_half = Value::list(vec![sym("raise"), Value::make_float(0.5)]);
+    let img_tty_invalid = Value::list(vec![
+        sym("image"),
+        sym(":type"),
+        sym("png"),
+        sym(":data"),
+        empty,
+    ]);
+
+    let xy_then_fringe = Value::list(vec![xy, left_arrow]);
+    let xy_then_space = Value::list(vec![xy, space3]);
+    let fringe_then_xy = Value::list(vec![left_arrow, xy]);
+    let space_then_xy = Value::list(vec![space3, xy]);
+    let xy_then_zzz = Value::list(vec![xy, Value::string("ZZZ")]);
+    let empty_then_space = Value::list(vec![empty, space3]);
+    let raise_then_xy = Value::list(vec![raise_half, xy]);
+    let vec_raise_xy = Value::vector(vec![raise_half, xy]);
+    let malformed_fringe_then_xy = Value::list(vec![fringe_no_cdr, xy]);
+    let img_tty_then_xy = Value::list(vec![img_tty_invalid, xy]);
+    let when_expr_t = Value::cons(
+        sym("when"),
+        Value::cons(
+            Value::list(vec![sym("eq"), Value::fixnum(1), Value::fixnum(1)]),
+            xy,
+        ),
+    );
+    let when_expr_nil = Value::cons(
+        sym("when"),
+        Value::cons(
+            Value::list(vec![sym("eq"), Value::fixnum(1), Value::fixnum(2)]),
+            xy,
+        ),
+    );
+    let when_list_xy = Value::list(vec![sym("when"), Value::T, xy]);
+    let when_t_xy = Value::cons(sym("when"), Value::cons(Value::T, xy));
+    let disable_eval_xy = Value::list(vec![sym("disable-eval"), xy]);
+    let disable_eval_when_t = Value::list(vec![sym("disable-eval"), when_t_xy]);
+    let disable_eval_when_expr = Value::list(vec![sym("disable-eval"), when_expr_t]);
+
+    // Nested replacing `display` property inside a display string must be ignored.
+    let nested_display = Value::string("XY");
+    set_string_text_properties_for_value(
+        nested_display,
+        vec![StringTextPropertyRun {
+            start: 0,
+            end: 2,
+            plist: Value::list(vec![sym("display"), Value::string("ZZZZZ")]),
+        }],
+    );
+    let nested_fringe = Value::string("XY");
+    set_string_text_properties_for_value(
+        nested_fringe,
+        vec![StringTextPropertyRun {
+            start: 0,
+            end: 2,
+            plist: Value::list(vec![sym("display"), left_arrow]),
+        }],
+    );
+
+    assert_eq!(measure_text_prop("hello", 1, 2, xy), (6, 1));
+    assert_eq!(measure_text_prop("hello", 1, 2, empty), (4, 1));
+    assert_eq!(measure_text_prop("ab", 1, 3, empty), (0, 0));
+    assert_eq!(measure_text_prop("ab\n", 1, 3, empty), (0, 1));
+    assert_eq!(measure_text_prop("hello", 1, 2, xy_then_fringe), (6, 1));
+    assert_eq!(measure_text_prop("hello", 1, 2, xy_then_space), (6, 1));
+    assert_eq!(measure_text_prop("hello", 1, 2, fringe_then_xy), (4, 1));
+    assert_eq!(measure_text_prop("hello", 1, 2, space_then_xy), (7, 1));
+    assert_eq!(measure_text_prop("hello", 1, 2, xy_then_zzz), (6, 1));
+    assert_eq!(measure_text_prop("hello", 1, 2, empty_then_space), (4, 1));
+    assert_eq!(measure_text_prop("hello", 1, 2, raise_then_xy), (6, 1));
+    assert_eq!(measure_text_prop("hello", 1, 2, vec_raise_xy), (6, 1));
+    assert_eq!(
+        measure_text_prop("hello", 1, 2, malformed_fringe_then_xy),
+        (6, 1)
+    );
+    assert_eq!(measure_text_prop("hello", 1, 2, img_tty_then_xy), (6, 1));
+    assert_eq!(measure_text_prop("hello", 1, 2, when_expr_t), (6, 1));
+    assert_eq!(measure_text_prop("hello", 1, 2, when_expr_nil), (5, 1));
+    assert_eq!(measure_text_prop("hello", 1, 2, when_list_xy), (5, 1));
+    assert_eq!(measure_text_prop("hello", 1, 2, disable_eval_xy), (6, 1));
+    assert_eq!(
+        measure_text_prop("hello", 1, 2, disable_eval_when_t),
+        (6, 1)
+    );
+    assert_eq!(
+        measure_text_prop("hello", 1, 2, disable_eval_when_expr),
+        (5, 1)
+    );
+    assert_eq!(
+        measure_text_prop("xhello", 2, 3, Value::string("AB\nCD")),
+        (6, 2)
+    );
+    assert_eq!(measure_text_prop("xh", 2, 3, Value::string("ab\n")), (3, 1));
+    assert_eq!(
+        measure_text_prop("xhello", 2, 3, Value::string("a\tb")),
+        (13, 1)
+    );
+    assert_eq!(measure_text_prop("hello", 1, 2, nested_display), (6, 1));
+    assert_eq!(measure_text_prop("hello", 1, 2, nested_fringe), (6, 1));
+
+    // Overlay `display` and overlay `before-string` with display-string specs.
+    {
+        let (mut eval, selected_window) = pixel_size_tty_context();
+        let buf_id = eval
+            .edit
+            .buffers
+            .current_buffer()
+            .expect("current buffer")
+            .id();
+        eval.edit
+            .buffers
+            .get_mut(buf_id)
+            .expect("buffer")
+            .insert("hello");
+        let ov = neovm_edit::emacs_core::buffer::builtin_make_overlay(
+            &mut eval.edit.buffers,
+            vec![Value::fixnum(1), Value::fixnum(3)],
+        )
+        .expect("make-overlay");
+        neovm_edit::emacs_core::buffer::builtin_overlay_put(
+            &mut eval,
+            vec![ov, sym("display"), xy_then_fringe],
+        )
+        .expect("overlay-put");
+        let res = builtin_window_text_pixel_size_ctx(
+            &mut eval,
+            vec![Value::make_window(selected_window as u64)],
+        )
+        .expect("window-text-pixel-size");
+        assert_eq!(
+            (
+                res.cons_car().as_int().expect("width"),
+                res.cons_cdr().as_int().expect("height"),
+            ),
+            (5, 1)
+        );
+    }
+
+    {
+        let (mut eval, selected_window) = pixel_size_tty_context();
+        let buf_id = eval
+            .edit
+            .buffers
+            .current_buffer()
+            .expect("current buffer")
+            .id();
+        eval.edit
+            .buffers
+            .get_mut(buf_id)
+            .expect("buffer")
+            .insert("hello");
+        let before = Value::string("a");
+        set_string_text_properties_for_value(
+            before,
+            vec![StringTextPropertyRun {
+                start: 0,
+                end: 1,
+                plist: Value::list(vec![sym("display"), xy_then_space]),
+            }],
+        );
+        let ov = neovm_edit::emacs_core::buffer::builtin_make_overlay(
+            &mut eval.edit.buffers,
+            vec![Value::fixnum(1), Value::fixnum(1)],
+        )
+        .expect("make-overlay");
+        neovm_edit::emacs_core::buffer::builtin_overlay_put(
+            &mut eval,
+            vec![ov, sym("before-string"), before],
+        )
+        .expect("overlay-put");
+        let res = builtin_window_text_pixel_size_ctx(
+            &mut eval,
+            vec![Value::make_window(selected_window as u64)],
+        )
+        .expect("window-text-pixel-size");
+        assert_eq!(
+            (
+                res.cons_car().as_int().expect("width"),
+                res.cons_cdr().as_int().expect("height"),
+            ),
+            (7, 1)
+        );
+    }
+}
+
+/// GNU `handle_single_display_spec` (`src/xdisp.c:6477-6562`) treats
+/// `((margin left-margin|right-margin) VALUE)` with valid `VALUE` (string,
+/// `(space ...)`, or GUI image/xwidget) as a replacing spec in the marginal
+/// area: it consumes covered text in the text area with zero inline width
+/// (folding baseline height when the margin content produces glyphs) and
+/// blocks later replacing specs in the same list/vector.  `((margin nil) VALUE)`
+/// and `((margin) VALUE)` render `VALUE` inline in `TEXT_AREA`; an invalid
+/// area or invalid content does not replace and falls through to later specs.
+#[test]
+fn test_window_text_pixel_size_models_margin_display_specs() {
+    crate::test_utils::init_test_tracing();
+    let sym = Value::symbol;
+    let measure_text_prop = |text: &str, start: i64, end: i64, spec: Value| -> (i64, i64) {
+        let (mut eval, selected_window) = pixel_size_tty_context();
+        let buf_id = eval
+            .edit
+            .buffers
+            .current_buffer()
+            .expect("current buffer")
+            .id();
+        eval.edit
+            .buffers
+            .get_mut(buf_id)
+            .expect("buffer")
+            .insert(text);
+        neovm_edit::emacs_core::textprop::builtin_put_text_property(
+            &mut eval,
+            vec![
+                Value::fixnum(start),
+                Value::fixnum(end),
+                sym("display"),
+                spec,
+            ],
+        )
+        .expect("put-text-property");
+        let res = builtin_window_text_pixel_size_ctx(
+            &mut eval,
+            vec![Value::make_window(selected_window as u64)],
+        )
+        .expect("window-text-pixel-size");
+        (
+            res.cons_car().as_int().expect("width"),
+            res.cons_cdr().as_int().expect("height"),
+        )
+    };
+
+    let lmargin = |v: Value| {
+        Value::list(vec![
+            Value::list(vec![sym("margin"), sym("left-margin")]),
+            v,
+        ])
+    };
+    let rmargin = |v: Value| {
+        Value::list(vec![
+            Value::list(vec![sym("margin"), sym("right-margin")]),
+            v,
+        ])
+    };
+    let margin_nil = |v: Value| Value::list(vec![Value::list(vec![sym("margin"), Value::NIL]), v]);
+    let margin_short = |v: Value| Value::list(vec![Value::list(vec![sym("margin")]), v]);
+    let margin_bogus =
+        |v: Value| Value::list(vec![Value::list(vec![sym("margin"), sym("bogus")]), v]);
+
+    let m_str = Value::string("M");
+    let xy = Value::string("XY");
+    let empty = Value::string("");
+    let space3 = Value::list(vec![sym("space"), sym(":width"), Value::fixnum(3)]);
+    let space5 = Value::list(vec![sym("space"), sym(":width"), Value::fixnum(5)]);
+    let left_arrow = Value::list(vec![sym("left-fringe"), sym("left-arrow")]);
+    let img_tty = Value::list(vec![
+        sym("image"),
+        sym(":type"),
+        sym("png"),
+        sym(":data"),
+        empty,
+    ]);
+    let invis_m = Value::string("M");
+    set_string_text_properties_for_value(
+        invis_m,
+        vec![StringTextPropertyRun {
+            start: 0,
+            end: 1,
+            plist: Value::list(vec![sym("invisible"), Value::T]),
+        }],
+    );
+
+    assert_eq!(measure_text_prop("hello", 1, 2, lmargin(m_str)), (4, 1));
+    assert_eq!(
+        measure_text_prop("hello", 1, 2, Value::list(vec![lmargin(m_str), xy])),
+        (4, 1)
+    );
+    assert_eq!(
+        measure_text_prop("hello", 1, 2, Value::list(vec![rmargin(m_str), xy])),
+        (4, 1)
+    );
+    assert_eq!(
+        measure_text_prop("hello", 1, 2, Value::list(vec![lmargin(space5), xy])),
+        (4, 1)
+    );
+    assert_eq!(measure_text_prop("hello", 1, 2, margin_nil(xy)), (6, 1));
+    assert_eq!(measure_text_prop("hello", 1, 2, margin_nil(space3)), (7, 1));
+    assert_eq!(
+        measure_text_prop(
+            "hello",
+            1,
+            2,
+            Value::list(vec![margin_nil(xy), Value::string("ZZZZ")])
+        ),
+        (6, 1)
+    );
+    assert_eq!(
+        measure_text_prop("hello", 1, 2, Value::list(vec![margin_bogus(m_str), xy])),
+        (6, 1)
+    );
+    assert_eq!(
+        measure_text_prop("hello", 1, 2, Value::list(vec![lmargin(left_arrow), xy])),
+        (6, 1)
+    );
+    assert_eq!(
+        measure_text_prop("hello", 1, 2, Value::list(vec![lmargin(img_tty), xy])),
+        (6, 1)
+    );
+    assert_eq!(measure_text_prop("hello", 1, 2, margin_short(xy)), (6, 1));
+    assert_eq!(measure_text_prop("ab", 1, 3, lmargin(m_str)), (0, 1));
+    assert_eq!(measure_text_prop("ab", 1, 3, lmargin(empty)), (0, 0));
+    assert_eq!(measure_text_prop("ab", 1, 3, lmargin(space5)), (0, 1));
+    assert_eq!(measure_text_prop("ab", 1, 3, lmargin(invis_m)), (0, 0));
+}
+
+/// GNU `handle_invisible_prop` (`src/xdisp.c:5206-5234`) honors `invisible`
+/// text properties inside both display strings and overlay strings under the
+/// buffer's `buffer-invisibility-spec`, eliding hidden spans and rendering an
+/// ellipsis (`...`) for `(PROP . t)` entries.
+#[test]
+fn test_window_text_pixel_size_honors_invisible_inside_display_strings() {
+    crate::test_utils::init_test_tracing();
+    let sym = Value::symbol;
+    let measure = |invis_spec: Option<Value>, text: &str, start: i64, end: i64, spec: Value| {
+        let (mut eval, selected_window) = pixel_size_tty_context();
+        let buf_id = eval
+            .edit
+            .buffers
+            .current_buffer()
+            .expect("current buffer")
+            .id();
+        eval.edit
+            .buffers
+            .get_mut(buf_id)
+            .expect("buffer")
+            .insert(text);
+        if let Some(invis_spec) = invis_spec {
+            let buf = eval.edit.buffers.get_mut(buf_id).expect("buffer");
+            buf.set_buffer_local("buffer-invisibility-spec", invis_spec);
+        }
+        neovm_edit::emacs_core::textprop::builtin_put_text_property(
+            &mut eval,
+            vec![
+                Value::fixnum(start),
+                Value::fixnum(end),
+                sym("display"),
+                spec,
+            ],
+        )
+        .expect("put-text-property");
+        let res = builtin_window_text_pixel_size_ctx(
+            &mut eval,
+            vec![Value::make_window(selected_window as u64)],
+        )
+        .expect("window-text-pixel-size");
+        (
+            res.cons_car().as_int().expect("width"),
+            res.cons_cdr().as_int().expect("height"),
+        )
+    };
+
+    let invis_xyz = Value::string("XYZ");
+    set_string_text_properties_for_value(
+        invis_xyz,
+        vec![StringTextPropertyRun {
+            start: 0,
+            end: 3,
+            plist: Value::list(vec![sym("invisible"), Value::T]),
+        }],
+    );
+    let partial_invis = Value::string("ABBBC");
+    set_string_text_properties_for_value(
+        partial_invis,
+        vec![StringTextPropertyRun {
+            start: 1,
+            end: 4,
+            plist: Value::list(vec![sym("invisible"), Value::T]),
+        }],
+    );
+    let invis_foo = Value::string("XYZ");
+    set_string_text_properties_for_value(
+        invis_foo,
+        vec![StringTextPropertyRun {
+            start: 0,
+            end: 3,
+            plist: Value::list(vec![sym("invisible"), sym("foo")]),
+        }],
+    );
+
+    assert_eq!(measure(None, "hello", 1, 2, invis_xyz), (4, 1));
+    assert_eq!(measure(None, "hello", 1, 2, partial_invis), (6, 1));
+    assert_eq!(
+        measure(
+            Some(Value::list(vec![sym("foo")])),
+            "hello",
+            1,
+            2,
+            invis_foo
+        ),
+        (4, 1)
+    );
+    assert_eq!(
+        measure(
+            Some(Value::list(vec![Value::cons(sym("foo"), Value::T)])),
+            "hello",
+            1,
+            2,
+            invis_foo
+        ),
+        (7, 1)
+    );
+    assert_eq!(
+        measure(
+            Some(Value::list(vec![sym("bar")])),
+            "hello",
+            1,
+            2,
+            invis_foo
+        ),
+        (7, 1)
+    );
+    assert_eq!(measure(Some(Value::NIL), "hello", 1, 2, invis_xyz), (7, 1));
+    assert_eq!(measure(None, "ab", 1, 3, invis_xyz), (0, 0));
+}
+
+/// GNU `window_text_pixel_size` (`src/xdisp.c:11867-11912`) rewinds via
+/// `move_it_by_lines (&it, 0)` -> `move_it_vertically_backward (&it, 0)`
+/// (`src/xdisp.c:11268-11347, 11511-11528`).  When `FROM` is not immediately
+/// preceded by a visible buffer newline (`FROM == BEGV` or mid-line) and
+/// carries a display string containing a visible newline, that display string
+/// is consumed as part of the rewound display-line prefix before `start_x` is
+/// recorded, whereas a newline display string at the start of a subsequent
+/// buffer line (after a buffer `\n`) starts at `start_x = 0` and opens rows.
+#[test]
+fn test_window_text_pixel_size_newline_display_string_at_from() {
+    crate::test_utils::init_test_tracing();
+    let sym = Value::symbol;
+    let measure = |text: &str,
+                   prop_start: i64,
+                   prop_end: i64,
+                   disp: &str,
+                   from: Option<i64>,
+                   to: Option<i64>| {
+        let (mut eval, selected_window) = pixel_size_tty_context();
+        let buf_id = eval
+            .edit
+            .buffers
+            .current_buffer()
+            .expect("current buffer")
+            .id();
+        eval.edit
+            .buffers
+            .get_mut(buf_id)
+            .expect("buffer")
+            .insert(text);
+        neovm_edit::emacs_core::textprop::builtin_put_text_property(
+            &mut eval,
+            vec![
+                Value::fixnum(prop_start),
+                Value::fixnum(prop_end),
+                sym("display"),
+                Value::string(disp),
+            ],
+        )
+        .expect("put-text-property");
+        let res = builtin_window_text_pixel_size_ctx(
+            &mut eval,
+            vec![
+                Value::make_window(selected_window as u64),
+                from.map(Value::fixnum).unwrap_or(Value::NIL),
+                to.map(Value::fixnum).unwrap_or(Value::NIL),
+            ],
+        )
+        .expect("window-text-pixel-size");
+        (
+            res.cons_car().as_int().expect("width"),
+            res.cons_cdr().as_int().expect("height"),
+        )
+    };
+
+    assert_eq!(measure("hello", 1, 2, "\n", None, None), (4, 1));
+    assert_eq!(measure("hello", 1, 2, "AB\nCD", None, None), (4, 1));
+    assert_eq!(measure("hello", 1, 2, "AB\n", None, None), (4, 1));
+    assert_eq!(measure("hello", 1, 2, "\nCD", None, None), (4, 1));
+    assert_eq!(measure("h", 1, 2, "AB\n", None, None), (0, 0));
+    assert_eq!(measure("h", 1, 2, "AB\nCD", None, None), (0, 1));
+    assert_eq!(measure("hello", 1, 2, "A\nB\nC", None, None), (4, 1));
+    assert_eq!(measure("xhello", 2, 3, "AB\nCD", Some(2), None), (4, 1));
+    assert_eq!(measure("xhello", 2, 3, "\n", Some(2), None), (4, 1));
+    assert_eq!(measure("ab\nhello", 4, 5, "AB\nCD", Some(4), None), (6, 2));
+    assert_eq!(measure("ab\nhello", 4, 5, "\n", Some(4), None), (4, 2));
+    assert_eq!(measure("hello", 1, 3, "AB\nCD", None, None), (3, 1));
+    assert_eq!(measure("hello", 1, 2, "AB\nCD", Some(1), Some(2)), (0, 1));
+    assert_eq!(measure("hello", 1, 2, "AB\nCD", Some(1), Some(3)), (1, 1));
+    assert_eq!(measure("hello", 1, 3, "AB\nCD", Some(2), None), (3, 1));
+    assert_eq!(measure("h\ncd", 1, 2, "AB\nCD", None, None), (2, 2));
+    assert_eq!(measure("h\nc", 1, 2, "ABCD\nEFG", None, None), (1, 2));
+}
+
+/// GNU `window_text_pixel_size` (`src/xdisp.c:11867-11912`) rewinds via
+/// `move_it_by_lines (&it, 0)` across newline-bearing overlay strings
+/// (`before-string` / `after-string`) anchored at `FROM` when `FROM` is at
+/// `BEGV` or mid-line (not immediately preceded by a buffer `\n`), resetting
+/// `it.current_x = 0` (`src/xdisp.c:11868`) while retaining any baseline height
+/// produced after the newline.  When `FROM` is mid-line (`FROM > line_start`),
+/// even a single-line overlay string at `FROM` is part of the `start_x` prefix
+/// (`src/xdisp.c:11875`).  After a buffer `\n`, `move_it_by_lines` stops at
+/// `FROM` before the overlay string so it opens rows normally.
+#[test]
+fn test_window_text_pixel_size_newline_overlay_string_at_from() {
+    crate::test_utils::init_test_tracing();
+    let sym = Value::symbol;
+    let measure_ov = |text: &str,
+                      ov_start: i64,
+                      ov_end: i64,
+                      prop: &'static str,
+                      ov_str: Value,
+                      from: Option<i64>,
+                      to: Option<i64>| {
+        let (mut eval, selected_window) = pixel_size_tty_context();
+        let buf_id = eval
+            .edit
+            .buffers
+            .current_buffer()
+            .expect("current buffer")
+            .id();
+        if !text.is_empty() {
+            eval.edit
+                .buffers
+                .get_mut(buf_id)
+                .expect("buffer")
+                .insert(text);
+        }
+        let ov = neovm_edit::emacs_core::buffer::builtin_make_overlay(
+            &mut eval.edit.buffers,
+            vec![Value::fixnum(ov_start), Value::fixnum(ov_end)],
+        )
+        .expect("make-overlay");
+        neovm_edit::emacs_core::buffer::builtin_overlay_put(&mut eval, vec![ov, sym(prop), ov_str])
+            .expect("overlay-put");
+        let res = builtin_window_text_pixel_size_ctx(
+            &mut eval,
+            vec![
+                Value::make_window(selected_window as u64),
+                from.map(Value::fixnum).unwrap_or(Value::NIL),
+                to.map(Value::fixnum).unwrap_or(Value::NIL),
+            ],
+        )
+        .expect("window-text-pixel-size");
+        (
+            res.cons_car().as_int().expect("width"),
+            res.cons_cdr().as_int().expect("height"),
+        )
+    };
+
+    assert_eq!(
+        measure_ov(
+            "hello",
+            1,
+            1,
+            "before-string",
+            Value::string("\n"),
+            None,
+            None
+        ),
+        (5, 1)
+    );
+    assert_eq!(
+        measure_ov(
+            "hello",
+            1,
+            1,
+            "before-string",
+            Value::string("AB\nCD"),
+            None,
+            None
+        ),
+        (5, 1)
+    );
+    assert_eq!(
+        measure_ov(
+            "hello",
+            1,
+            1,
+            "before-string",
+            Value::string("AB\n"),
+            None,
+            None
+        ),
+        (5, 1)
+    );
+    assert_eq!(
+        measure_ov(
+            "hello",
+            1,
+            1,
+            "before-string",
+            Value::string("\nCD"),
+            None,
+            None
+        ),
+        (5, 1)
+    );
+    assert_eq!(
+        measure_ov(
+            "hello",
+            1,
+            1,
+            "before-string",
+            Value::string("A\nB\nC"),
+            None,
+            None
+        ),
+        (5, 1)
+    );
+    assert_eq!(
+        measure_ov(
+            "",
+            1,
+            1,
+            "before-string",
+            Value::string("AB\nCD"),
+            None,
+            None
+        ),
+        (0, 1)
+    );
+    assert_eq!(
+        measure_ov("", 1, 1, "before-string", Value::string("AB\n"), None, None),
+        (0, 0)
+    );
+    assert_eq!(
+        measure_ov(
+            "hello",
+            1,
+            1,
+            "before-string",
+            Value::string("XX"),
+            None,
+            None
+        ),
+        (7, 1)
+    );
+    assert_eq!(
+        measure_ov(
+            "xhello",
+            2,
+            2,
+            "before-string",
+            Value::string("AB\nCD"),
+            Some(2),
+            None
+        ),
+        (5, 1)
+    );
+    assert_eq!(
+        measure_ov(
+            "xhello",
+            2,
+            2,
+            "before-string",
+            Value::string("XX"),
+            Some(2),
+            None
+        ),
+        (5, 1)
+    );
+    assert_eq!(
+        measure_ov(
+            "ab\nhello",
+            4,
+            4,
+            "before-string",
+            Value::string("AB\nCD"),
+            Some(4),
+            None
+        ),
+        (7, 2)
+    );
+    assert_eq!(
+        measure_ov(
+            "ab\nhello",
+            4,
+            4,
+            "before-string",
+            Value::string("\n"),
+            Some(4),
+            None
+        ),
+        (5, 2)
+    );
+    assert_eq!(
+        measure_ov(
+            "xhello",
+            1,
+            2,
+            "after-string",
+            Value::string("AB\nCD"),
+            Some(2),
+            None
+        ),
+        (5, 1)
+    );
+    assert_eq!(
+        measure_ov(
+            "ab\nhello",
+            1,
+            4,
+            "after-string",
+            Value::string("AB\nCD"),
+            Some(4),
+            None
+        ),
+        (7, 2)
+    );
+    assert_eq!(
+        measure_ov(
+            "h\ncd",
+            1,
+            1,
+            "before-string",
+            Value::string("AB\nCD"),
+            None,
+            None
+        ),
+        (2, 2)
+    );
+    assert_eq!(
+        measure_ov(
+            "h\nc",
+            1,
+            1,
+            "before-string",
+            Value::string("ABCD\nEFG"),
+            None,
+            None
+        ),
+        (1, 2)
+    );
+    assert_eq!(
+        measure_ov(
+            "hello",
+            1,
+            1,
+            "before-string",
+            Value::string("AB\nCD"),
+            Some(1),
+            Some(2)
+        ),
+        (1, 1)
+    );
+    assert_eq!(
+        measure_ov(
+            "hello",
+            2,
+            2,
+            "before-string",
+            Value::string("AB\nCD"),
+            None,
+            None
+        ),
+        (6, 2)
+    );
+    assert_eq!(
+        measure_ov(
+            "M-x ",
+            5,
+            5,
+            "before-string",
+            Value::string("\ncand1\ncand2"),
+            None,
+            None
+        ),
+        (5, 3)
+    );
+
+    // Invisible newline inside a before-string at FROM does not trigger rewind.
+    let invis_nl = Value::string("A\nB");
+    set_string_text_properties_for_value(
+        invis_nl,
+        vec![StringTextPropertyRun {
+            start: 1,
+            end: 2,
+            plist: Value::list(vec![sym("invisible"), Value::T]),
+        }],
+    );
+    assert_eq!(
+        measure_ov("hello", 1, 1, "before-string", invis_nl, None, None),
+        (7, 1)
+    );
+
+    // Two before-strings at FROM: priority 1 ("AB\n") is rewound, priority 2 ("ZZ") stays measured.
+    {
+        let (mut eval, selected_window) = pixel_size_tty_context();
+        let buf_id = eval
+            .edit
+            .buffers
+            .current_buffer()
+            .expect("current buffer")
+            .id();
+        eval.edit
+            .buffers
+            .get_mut(buf_id)
+            .expect("buffer")
+            .insert("hello");
+        let o1 = neovm_edit::emacs_core::buffer::builtin_make_overlay(
+            &mut eval.edit.buffers,
+            vec![Value::fixnum(1), Value::fixnum(1)],
+        )
+        .expect("o1");
+        neovm_edit::emacs_core::buffer::builtin_overlay_put(
+            &mut eval,
+            vec![o1, sym("priority"), Value::fixnum(1)],
+        )
+        .expect("prio1");
+        neovm_edit::emacs_core::buffer::builtin_overlay_put(
+            &mut eval,
+            vec![o1, sym("before-string"), Value::string("AB\n")],
+        )
+        .expect("bstr1");
+        let o2 = neovm_edit::emacs_core::buffer::builtin_make_overlay(
+            &mut eval.edit.buffers,
+            vec![Value::fixnum(1), Value::fixnum(1)],
+        )
+        .expect("o2");
+        neovm_edit::emacs_core::buffer::builtin_overlay_put(
+            &mut eval,
+            vec![o2, sym("priority"), Value::fixnum(2)],
+        )
+        .expect("prio2");
+        neovm_edit::emacs_core::buffer::builtin_overlay_put(
+            &mut eval,
+            vec![o2, sym("before-string"), Value::string("ZZ")],
+        )
+        .expect("bstr2");
+        let res = builtin_window_text_pixel_size_ctx(
+            &mut eval,
+            vec![Value::make_window(selected_window as u64)],
+        )
+        .expect("window-text-pixel-size");
+        assert_eq!(
+            (
+                res.cons_car().as_int().expect("width"),
+                res.cons_cdr().as_int().expect("height"),
+            ),
+            (7, 1)
+        );
+    }
+}
+
+#[test]
+fn window_text_pixel_size_hotpath_textget_fallbacks_and_from_defer() {
+    crate::test_utils::init_test_tracing();
+    let sym = Value::symbol;
+    let run_case =
+        |setup: &dyn Fn(&mut neovm_eval::emacs_core::eval::Context, BufferId)| -> (i64, i64) {
+            let (mut eval, selected_window) = pixel_size_tty_context();
+            eval.eval_str(
+                "(progn \
+               (put 'n5dcat 'invisible t) \
+               (put 'n5dcatd 'display \"QQQQQQQQ\"))",
+            )
+            .expect("define category symbols");
+            let buf_id = eval
+                .edit
+                .buffers
+                .current_buffer()
+                .expect("current buffer")
+                .id();
+            setup(&mut eval, buf_id);
+            let res = builtin_window_text_pixel_size_ctx(
+                &mut eval,
+                vec![Value::make_window(selected_window as u64)],
+            )
+            .expect("window-text-pixel-size");
+            (
+                res.cons_car().as_int().expect("width"),
+                res.cons_cdr().as_int().expect("height"),
+            )
+        };
+    let put_prop = |eval: &mut neovm_eval::emacs_core::eval::Context,
+                    start: i64,
+                    end: i64,
+                    prop: &'static str,
+                    val: Value| {
+        neovm_edit::emacs_core::textprop::builtin_put_text_property(
+            eval,
+            vec![
+                Value::fixnum(start),
+                Value::fixnum(end),
+                Value::symbol(prop),
+                val,
+            ],
+        )
+        .expect("put-text-property");
+    };
+    let add_before_string =
+        |eval: &mut neovm_eval::emacs_core::eval::Context, start: i64, end: i64, s: Value| {
+            let ov = neovm_edit::emacs_core::buffer::builtin_make_overlay(
+                &mut eval.edit.buffers,
+                vec![Value::fixnum(start), Value::fixnum(end)],
+            )
+            .expect("make-overlay");
+            neovm_edit::emacs_core::buffer::builtin_overlay_put(
+                eval,
+                vec![ov, Value::symbol("before-string"), s],
+            )
+            .expect("overlay-put");
+        };
+
+    // F1: `category` fallback in buffer intervals, overlay strings, and display strings (G1-G5).
+    assert_eq!(
+        run_case(&|eval, buf_id| {
+            eval.edit.buffers.get_mut(buf_id).unwrap().insert("hello");
+            put_prop(eval, 1, 3, "category", sym("n5dcat"));
+        }),
+        (3, 1),
+        "G1: buffer category invisible t"
+    );
+    assert_eq!(
+        run_case(&|eval, buf_id| {
+            eval.edit.buffers.get_mut(buf_id).unwrap().insert("hello");
+            put_prop(eval, 1, 3, "category", sym("n5dcatd"));
+        }),
+        (11, 1),
+        "G2: buffer category display string"
+    );
+    assert_eq!(
+        run_case(&|eval, buf_id| {
+            eval.edit.buffers.get_mut(buf_id).unwrap().insert("hello");
+            let s = Value::string("XABC");
+            set_string_text_properties_for_value(
+                s,
+                vec![StringTextPropertyRun {
+                    start: 1,
+                    end: 4,
+                    plist: Value::list(vec![sym("category"), sym("n5dcat")]),
+                }],
+            );
+            add_before_string(eval, 1, 1, s);
+        }),
+        (6, 1),
+        "G3: overlay before-string category invisible"
+    );
+    assert_eq!(
+        run_case(&|eval, buf_id| {
+            eval.edit.buffers.get_mut(buf_id).unwrap().insert("xA");
+            let disp = Value::string("ABCDE");
+            set_string_text_properties_for_value(
+                disp,
+                vec![StringTextPropertyRun {
+                    start: 2,
+                    end: 4,
+                    plist: Value::list(vec![sym("category"), sym("n5dcat")]),
+                }],
+            );
+            put_prop(eval, 2, 3, "display", disp);
+        }),
+        (4, 1),
+        "G4: display string category invisible"
+    );
+    assert_eq!(
+        run_case(&|eval, buf_id| {
+            eval.edit.buffers.get_mut(buf_id).unwrap().insert("hello");
+            let s = Value::string("XABC");
+            set_string_text_properties_for_value(
+                s,
+                vec![StringTextPropertyRun {
+                    start: 1,
+                    end: 4,
+                    plist: Value::list(vec![sym("category"), sym("n5dcatd")]),
+                }],
+            );
+            add_before_string(eval, 1, 1, s);
+        }),
+        (14, 1),
+        "G5: overlay before-string category display"
+    );
+
+    // F2: `default-text-properties` fallback on propertyless buffers and strings (D3, D4, D19).
+    assert_eq!(
+        run_case(&|eval, buf_id| {
+            eval.edit.buffers.get_mut(buf_id).unwrap().insert("hello");
+            eval.eval_str("(setq default-text-properties '(invisible t))")
+                .expect("setq default-text-properties");
+        }),
+        (0, 0),
+        "D3: buffer default-text-properties invisible"
+    );
+    assert_eq!(
+        run_case(&|eval, buf_id| {
+            eval.edit.buffers.get_mut(buf_id).unwrap().insert("hello");
+            eval.eval_str("(setq default-text-properties '(display \"Q\"))")
+                .expect("setq default-text-properties");
+        }),
+        (1, 1),
+        "D4: buffer default-text-properties display"
+    );
+    assert_eq!(
+        run_case(&|eval, buf_id| {
+            eval.edit.buffers.get_mut(buf_id).unwrap().insert("hello");
+            eval.eval_str("(setq default-text-properties '(invisible t))")
+                .expect("setq default-text-properties");
+            add_before_string(eval, 1, 1, Value::string("ABC"));
+        }),
+        (0, 0),
+        "D19: propertyless before-string honors default-text-properties invisible"
+    );
+
+    // F3: refresh cached property env even when `(when FORM . SPEC)` returns nil (E2, E4, overlay string).
+    assert_eq!(
+        run_case(&|eval, buf_id| {
+            let buf = eval.edit.buffers.get_mut(buf_id).unwrap();
+            buf.insert("abcdef");
+            buf.set_buffer_local("buffer-invisibility-spec", Value::NIL);
+            let when_spec = eval
+                .eval_str("'(when (progn (setq buffer-invisibility-spec t) nil) . \"Q\")")
+                .expect("when spec");
+            put_prop(eval, 4, 5, "display", when_spec);
+            put_prop(eval, 5, 6, "invisible", Value::T);
+        }),
+        (5, 1),
+        "E2: when-nil enables buffer-invisibility-spec"
+    );
+    assert_eq!(
+        run_case(&|eval, buf_id| {
+            eval.edit.buffers.get_mut(buf_id).unwrap().insert("abcdef");
+            let when_spec = eval
+                .eval_str(
+                    "'(when (progn (setq char-property-alias-alist '((invisible myinv))) nil) . \"Q\")",
+                )
+                .expect("when spec");
+            put_prop(eval, 4, 5, "display", when_spec);
+            put_prop(eval, 5, 6, "myinv", Value::T);
+        }),
+        (5, 1),
+        "E4: when-nil sets char-property-alias-alist"
+    );
+    assert_eq!(
+        run_case(&|eval, buf_id| {
+            let buf = eval.edit.buffers.get_mut(buf_id).unwrap();
+            buf.insert("abc");
+            buf.set_buffer_local("buffer-invisibility-spec", Value::NIL);
+            let when_spec = eval
+                .eval_str("'(when (progn (setq buffer-invisibility-spec t) nil) . \"Q\")")
+                .expect("when spec");
+            let s = Value::string("XYW");
+            set_string_text_properties_for_value(
+                s,
+                vec![
+                    StringTextPropertyRun {
+                        start: 1,
+                        end: 2,
+                        plist: Value::list(vec![sym("display"), when_spec]),
+                    },
+                    StringTextPropertyRun {
+                        start: 2,
+                        end: 3,
+                        plist: Value::list(vec![sym("invisible"), Value::T]),
+                    },
+                ],
+            );
+            add_before_string(eval, 1, 1, s);
+        }),
+        (5, 1),
+        "overlay string when-nil enables buffer-invisibility-spec for later string char"
+    );
+
+    // F4: `keep_before_origin_for_display` must follow resolved display element, not raw newline bytes (F1-F3).
+    assert_eq!(
+        run_case(&|eval, buf_id| {
+            eval.edit.buffers.get_mut(buf_id).unwrap().insert("hello");
+            let disp = Value::string("A\nB");
+            set_string_text_properties_for_value(
+                disp,
+                vec![StringTextPropertyRun {
+                    start: 1,
+                    end: 2,
+                    plist: Value::list(vec![sym("invisible"), Value::T]),
+                }],
+            );
+            put_prop(eval, 1, 2, "display", disp);
+            add_before_string(eval, 1, 1, Value::string("ZZ"));
+        }),
+        (8, 1),
+        "F1: invisible newline in display string at FROM must not swallow before-string"
+    );
+    assert_eq!(
+        run_case(&|eval, buf_id| {
+            eval.edit.buffers.get_mut(buf_id).unwrap().insert("hello");
+            let when_nil = eval.eval_str("'(when nil . \"A\\nB\")").expect("when nil");
+            put_prop(eval, 1, 2, "display", when_nil);
+            add_before_string(eval, 1, 1, Value::string("ZZ"));
+        }),
+        (7, 1),
+        "F2: false when display string at FROM must not swallow before-string"
+    );
+    assert_eq!(
+        run_case(&|eval, buf_id| {
+            eval.edit.buffers.get_mut(buf_id).unwrap().insert("hello");
+            let margin_nl = Value::list(vec![
+                Value::list(vec![sym("margin"), sym("left-margin")]),
+                Value::string("A\nB"),
+            ]);
+            put_prop(eval, 1, 2, "display", margin_nl);
+            add_before_string(eval, 1, 1, Value::string("ZZ"));
+        }),
+        (6, 1),
+        "F3: margin display string with newline at FROM must not swallow before-string"
+    );
+}
+
+#[test]
+fn window_text_pixel_size_from_rewind_f5_and_nits() {
+    crate::test_utils::init_test_tracing();
+    let sym = Value::symbol;
+    let run_case = |from: Option<i64>,
+                    to: Option<i64>,
+                    setup: &dyn Fn(&mut neovm_eval::emacs_core::eval::Context, BufferId)|
+     -> (i64, i64) {
+        let (mut eval, selected_window) = pixel_size_tty_context();
+        let buf_id = eval
+            .edit
+            .buffers
+            .current_buffer()
+            .expect("current buffer")
+            .id();
+        setup(&mut eval, buf_id);
+        let res = builtin_window_text_pixel_size_ctx(
+            &mut eval,
+            vec![
+                Value::make_window(selected_window as u64),
+                from.map(Value::fixnum).unwrap_or(Value::NIL),
+                to.map(Value::fixnum).unwrap_or(Value::NIL),
+            ],
+        )
+        .expect("window-text-pixel-size");
+        (
+            res.cons_car().as_int().expect("width"),
+            res.cons_cdr().as_int().expect("height"),
+        )
+    };
+    let put_prop = |eval: &mut neovm_eval::emacs_core::eval::Context,
+                    start: i64,
+                    end: i64,
+                    prop: &'static str,
+                    val: Value| {
+        neovm_edit::emacs_core::textprop::builtin_put_text_property(
+            eval,
+            vec![
+                Value::fixnum(start),
+                Value::fixnum(end),
+                Value::symbol(prop),
+                val,
+            ],
+        )
+        .expect("put-text-property");
+    };
+    let add_ov = |eval: &mut neovm_eval::emacs_core::eval::Context,
+                  start: i64,
+                  end: i64,
+                  props: &[(&'static str, Value)]| {
+        let ov = neovm_edit::emacs_core::buffer::builtin_make_overlay(
+            &mut eval.edit.buffers,
+            vec![Value::fixnum(start), Value::fixnum(end)],
+        )
+        .expect("make-overlay");
+        for &(k, v) in props {
+            neovm_edit::emacs_core::buffer::builtin_overlay_put(
+                eval,
+                vec![ov, Value::symbol(k), v],
+            )
+            .expect("overlay-put");
+        }
+    };
+
+    // F5 A1: mid-string newline in priority 1 before-string fails IT_POS_VALID_AFTER_MOVE_P,
+    // so GNU move_it_to(FROM + 0) pops priority 2 "ZZ" too -> (5 . 1).
+    assert_eq!(
+        run_case(None, None, &|eval, buf_id| {
+            eval.edit.buffers.get_mut(buf_id).unwrap().insert("hello");
+            add_ov(
+                eval,
+                1,
+                1,
+                &[
+                    ("priority", Value::fixnum(1)),
+                    ("before-string", Value::string("AB\nCD")),
+                ],
+            );
+            add_ov(
+                eval,
+                1,
+                1,
+                &[
+                    ("priority", Value::fixnum(2)),
+                    ("before-string", Value::string("ZZ")),
+                ],
+            );
+        }),
+        (5, 1),
+        "A1: mid-string newline pops subsequent overlay string"
+    );
+
+    // F5 A14: trailing newline in prio 1, mid-string newline in prio 2 pops prio 3 "ZZ" -> (5 . 1).
+    assert_eq!(
+        run_case(None, None, &|eval, buf_id| {
+            eval.edit.buffers.get_mut(buf_id).unwrap().insert("hello");
+            add_ov(
+                eval,
+                1,
+                1,
+                &[
+                    ("priority", Value::fixnum(1)),
+                    ("before-string", Value::string("AB\n")),
+                ],
+            );
+            add_ov(
+                eval,
+                1,
+                1,
+                &[
+                    ("priority", Value::fixnum(2)),
+                    ("before-string", Value::string("C\nDDDD")),
+                ],
+            );
+            add_ov(
+                eval,
+                1,
+                1,
+                &[
+                    ("priority", Value::fixnum(3)),
+                    ("before-string", Value::string("ZZ")),
+                ],
+            );
+        }),
+        (5, 1),
+        "A14: three-overlay mix pops trailing ZZ after mid-string newline"
+    );
+
+    // F5 A11: wrapping single-line before-string (>199 usable cols on 200-col TTY frame)
+    // fails IT_POS_VALID_AFTER_MOVE_P -> popped before buffer text -> (5 . 1).
+    for len in [200usize, 250usize] {
+        assert_eq!(
+            run_case(None, None, &|eval, buf_id| {
+                eval.edit.buffers.get_mut(buf_id).unwrap().insert("hello");
+                add_ov(
+                    eval,
+                    1,
+                    1,
+                    &[("before-string", Value::string("a".repeat(len)))],
+                );
+            }),
+            (5, 1),
+            "A11: wrapping before-string (len={len}) at FROM"
+        );
+    }
+
+    // F5 A9: display string with newline inside overlay before-string sets
+    // string_from_display_prop_p = 1 -> move_it_to(FROM + 1) skips char 1 -> (4 . 1).
+    assert_eq!(
+        run_case(None, None, &|eval, buf_id| {
+            eval.edit.buffers.get_mut(buf_id).unwrap().insert("hello");
+            let q = Value::string("Q");
+            set_string_text_properties_for_value(
+                q,
+                vec![StringTextPropertyRun {
+                    start: 0,
+                    end: 1,
+                    plist: Value::list(vec![sym("display"), Value::string("AB\nCD")]),
+                }],
+            );
+            add_ov(eval, 1, 1, &[("before-string", q)]);
+        }),
+        (4, 1),
+        "A9: display-string newline inside before-string at FROM"
+    );
+
+    // F5 A17: mid-string newline in before-string at FROM + overlay display "Q" on 1..2 -> (4 . 1).
+    assert_eq!(
+        run_case(None, None, &|eval, buf_id| {
+            eval.edit.buffers.get_mut(buf_id).unwrap().insert("hello");
+            add_ov(
+                eval,
+                1,
+                2,
+                &[
+                    ("before-string", Value::string("AB\nCD")),
+                    ("display", Value::string("Q")),
+                ],
+            );
+        }),
+        (4, 1),
+        "A17: mid-string newline before-string + overlay display at FROM"
+    );
+
+    // F5 B8: mid-line FROM=2 with before-string "AB\nCD" + text-prop display "Q" -> (4 . 1).
+    assert_eq!(
+        run_case(Some(2), None, &|eval, buf_id| {
+            eval.edit.buffers.get_mut(buf_id).unwrap().insert("xhello");
+            put_prop(eval, 2, 3, "display", Value::string("Q"));
+            add_ov(eval, 2, 2, &[("before-string", Value::string("AB\nCD"))]);
+        }),
+        (4, 1),
+        "B8: mid-line FROM before-string newline + display Q"
+    );
+
+    // N1 H1: ((space :align-to 10) "A\nB") with before-string "ZZ" must see col 2 -> (14 . 1).
+    assert_eq!(
+        run_case(None, None, &|eval, buf_id| {
+            eval.edit.buffers.get_mut(buf_id).unwrap().insert("hello");
+            let spec = Value::list(vec![
+                Value::list(vec![sym("space"), sym(":align-to"), Value::fixnum(10)]),
+                Value::string("A\nB"),
+            ]);
+            put_prop(eval, 1, 2, "display", spec);
+            add_ov(eval, 1, 1, &[("before-string", Value::string("ZZ"))]);
+        }),
+        (14, 1),
+        "H1: space :align-to 10 after before-string ZZ"
+    );
+
+    // N2 J3/J4: 9 non-replacing (raise 0) specs before "A\nB" / "A\nBCDEFGH" + before-string "ZZ" -> (4 . 1).
+    for disp_str in ["A\nB", "A\nBCDEFGH"] {
+        assert_eq!(
+            run_case(None, None, &|eval, buf_id| {
+                eval.edit.buffers.get_mut(buf_id).unwrap().insert("hello");
+                let mut items: Vec<Value> = (0..9)
+                    .map(|_| Value::list(vec![sym("raise"), Value::fixnum(0)]))
+                    .collect();
+                items.push(Value::string(disp_str));
+                put_prop(eval, 1, 2, "display", Value::list(items));
+                add_ov(eval, 1, 1, &[("before-string", Value::string("ZZ"))]);
+            }),
+            (4, 1),
+            "J3/J4: long display list before newline string ({disp_str})"
+        );
+    }
+
+    // N3 K1: overlay string runs BEFORE buffer display at FROM, so a side-effecting `when`
+    // in the before-string that replaces pos 1's display with "Q" is observed -> (6 . 1).
+    assert_eq!(
+        run_case(None, None, &|eval, buf_id| {
+            eval.edit.buffers.get_mut(buf_id).unwrap().insert("hello");
+            put_prop(eval, 1, 2, "display", Value::string("A\nB"));
+            let when_spec = eval
+                .eval_str("'(when (progn (setq buffer-invisibility-spec t) nil) . \"X\")")
+                .expect("when spec");
+            // Also verify direct `put-text-property` mutation in oracle test K1; here verify
+            // overlay-first `when` ordering via `buffer-invisibility-spec` mutation:
+            // before-string `when` enables invisibility for the `\n` in pos 1's display "A\nB",
+            // so no rewind occurs: "Z" (1) + "AB" (2) + "ello" (4) = (7 . 1).
+            let buf = eval.edit.buffers.get_mut(buf_id).unwrap();
+            buf.set_buffer_local("buffer-invisibility-spec", Value::NIL);
+            let disp = Value::string("A\nB");
+            set_string_text_properties_for_value(
+                disp,
+                vec![StringTextPropertyRun {
+                    start: 1,
+                    end: 2,
+                    plist: Value::list(vec![sym("invisible"), Value::T]),
+                }],
+            );
+            put_prop(eval, 1, 2, "display", disp);
+            let z = Value::string("Z");
+            set_string_text_properties_for_value(
+                z,
+                vec![StringTextPropertyRun {
+                    start: 0,
+                    end: 1,
+                    plist: Value::list(vec![sym("display"), when_spec]),
+                }],
+            );
+            add_ov(eval, 1, 1, &[("before-string", z)]);
+        }),
+        (7, 1),
+        "N3: overlay string when runs before buffer display at FROM"
+    );
+}
+
+#[test]
+fn window_text_pixel_size_display_before_invisible_and_tty_fringe() {
+    crate::test_utils::init_test_tracing();
+    let sym = Value::symbol;
+    let run_case =
+        |setup: &dyn Fn(&mut neovm_eval::emacs_core::eval::Context, BufferId)| -> (i64, i64) {
+            let (mut eval, selected_window) = pixel_size_tty_context();
+            let buf_id = eval
+                .edit
+                .buffers
+                .current_buffer()
+                .expect("current buffer")
+                .id();
+            setup(&mut eval, buf_id);
+            let res = builtin_window_text_pixel_size_ctx(
+                &mut eval,
+                vec![Value::make_window(selected_window as u64)],
+            )
+            .expect("window-text-pixel-size");
+            (
+                res.cons_car().as_int().expect("width"),
+                res.cons_cdr().as_int().expect("height"),
+            )
+        };
+    let put_prop = |eval: &mut neovm_eval::emacs_core::eval::Context,
+                    start: i64,
+                    end: i64,
+                    prop: &'static str,
+                    val: Value| {
+        neovm_edit::emacs_core::textprop::builtin_put_text_property(
+            eval,
+            vec![
+                Value::fixnum(start),
+                Value::fixnum(end),
+                Value::symbol(prop),
+                val,
+            ],
+        )
+        .expect("put-text-property");
+    };
+    let add_ov = |eval: &mut neovm_eval::emacs_core::eval::Context,
+                  start: i64,
+                  end: i64,
+                  props: &[(&'static str, Value)]| {
+        let ov = neovm_edit::emacs_core::buffer::builtin_make_overlay(
+            &mut eval.edit.buffers,
+            vec![Value::fixnum(start), Value::fixnum(end)],
+        )
+        .expect("make-overlay");
+        for &(k, v) in props {
+            neovm_edit::emacs_core::buffer::builtin_overlay_put(
+                eval,
+                vec![ov, Value::symbol(k), v],
+            )
+            .expect("overlay-put");
+        }
+    };
+
+    // E5: display runs before invisible (GNU it_props[], src/xdisp.c:1018-1019),
+    // so a when-nil display spec that sets default-text-properties '(invisible t)
+    // falls through to invisible at the SAME position -> hides "d", "e", "f" -> (3 . 1).
+    assert_eq!(
+        run_case(&|eval, buf_id| {
+            eval.edit.buffers.get_mut(buf_id).unwrap().insert("abcdef");
+            let when_spec = eval
+                .eval_str(
+                    "'(when (progn (setq default-text-properties '(invisible t)) nil) . \"Q\")",
+                )
+                .expect("when spec");
+            put_prop(eval, 4, 5, "display", when_spec);
+        }),
+        (3, 1),
+        "E5: when-nil display setting default-text-properties hides current char too"
+    );
+
+    // F5: replacing display beats invisible at the same position (including FROM rewind).
+    assert_eq!(
+        run_case(&|eval, buf_id| {
+            eval.edit.buffers.get_mut(buf_id).unwrap().insert("hello");
+            put_prop(eval, 1, 2, "invisible", Value::T);
+            put_prop(eval, 1, 2, "display", Value::string("A\nB"));
+            add_ov(eval, 1, 1, &[("before-string", Value::string("ZZ"))]);
+        }),
+        (4, 1),
+        "F5: display A\\nB beats invisible t at FROM and rewinds ZZ"
+    );
+
+    // Replacing display beats invisible in mid-buffer (text-prop, overlay, partial overlap)
+    // and in overlay strings.
+    assert_eq!(
+        run_case(&|eval, buf_id| {
+            eval.edit.buffers.get_mut(buf_id).unwrap().insert("hello");
+            put_prop(eval, 2, 4, "invisible", Value::T);
+            put_prop(eval, 2, 4, "display", Value::string("QQQQQ"));
+        }),
+        (8, 1),
+        "display beats invisible (both text properties)"
+    );
+    assert_eq!(
+        run_case(&|eval, buf_id| {
+            eval.edit.buffers.get_mut(buf_id).unwrap().insert("hello");
+            put_prop(eval, 2, 4, "display", Value::string("QQQ"));
+            put_prop(eval, 2, 5, "invisible", Value::T);
+        }),
+        (5, 1),
+        "display covers 2..4 while invisible hides 4..5"
+    );
+    assert_eq!(
+        run_case(&|eval, buf_id| {
+            eval.edit.buffers.get_mut(buf_id).unwrap().insert("x");
+            let s = Value::string("ab");
+            set_string_text_properties_for_value(
+                s,
+                vec![StringTextPropertyRun {
+                    start: 0,
+                    end: 2,
+                    plist: Value::list(vec![
+                        sym("invisible"),
+                        Value::T,
+                        sym("display"),
+                        Value::string("QQQQQ"),
+                    ]),
+                }],
+            );
+            add_ov(eval, 1, 1, &[("before-string", s)]);
+        }),
+        (6, 1),
+        "overlay string display beats invisible at same char"
+    );
+
+    // F4: on a TTY frame, (left-fringe ...) / (right-fringe ...) advances directly
+    // to run_end without pushing (GNU src/xdisp.c:6387-6402), skipping overlay strings
+    // anchored at the start of the fringe run (while after-strings at run_end still show).
+    assert_eq!(
+        run_case(&|eval, buf_id| {
+            eval.edit.buffers.get_mut(buf_id).unwrap().insert("hello");
+            let spec = Value::list(vec![
+                Value::list(vec![sym("left-fringe"), sym("left-arrow")]),
+                Value::string("A\nB"),
+            ]);
+            put_prop(eval, 1, 2, "display", spec);
+            add_ov(eval, 1, 1, &[("before-string", Value::string("ZZ"))]);
+        }),
+        (4, 1),
+        "F4: TTY fringe spec advances past pos 1 without showing before-string ZZ"
+    );
+    assert_eq!(
+        run_case(&|eval, buf_id| {
+            eval.edit.buffers.get_mut(buf_id).unwrap().insert("hello");
+            let spec = Value::list(vec![sym("left-fringe"), sym("left-arrow")]);
+            put_prop(eval, 2, 3, "display", spec);
+            add_ov(eval, 1, 2, &[("after-string", Value::string("ZZ"))]);
+        }),
+        (4, 1),
+        "TTY fringe at pos 2 skips after-string anchored at pos 2"
+    );
+    assert_eq!(
+        run_case(&|eval, buf_id| {
+            eval.edit.buffers.get_mut(buf_id).unwrap().insert("hello");
+            let spec = Value::list(vec![sym("left-fringe"), sym("left-arrow")]);
+            put_prop(eval, 2, 3, "display", spec);
+            add_ov(eval, 2, 3, &[("after-string", Value::string("ZZ"))]);
+        }),
+        (6, 1),
+        "TTY fringe at pos 2..3 still shows after-string anchored at pos 3"
+    );
+    assert_eq!(
+        run_case(&|eval, buf_id| {
+            eval.edit.buffers.get_mut(buf_id).unwrap().insert("hello");
+            let spec = Value::list(vec![
+                Value::list(vec![sym("margin"), sym("left-margin")]),
+                Value::string("M"),
+            ]);
+            put_prop(eval, 1, 2, "display", spec);
+            add_ov(eval, 1, 1, &[("before-string", Value::string("ZZ"))]);
+        }),
+        (6, 1),
+        "control: margin spec still shows before-string ZZ"
+    );
+}
+
+#[test]
+fn window_text_pixel_size_unified_tty_fringe_when_and_space_list() {
+    crate::test_utils::init_test_tracing();
+    let sym = Value::symbol;
+    let put_prop = |eval: &mut neovm_eval::emacs_core::eval::Context,
+                    start: i64,
+                    end: i64,
+                    name: &'static str,
+                    value: Value| {
+        neovm_edit::emacs_core::textprop::builtin_put_text_property(
+            eval,
+            vec![Value::fixnum(start), Value::fixnum(end), sym(name), value],
+        )
+        .expect("put-text-property");
+    };
+    let add_ov = |eval: &mut neovm_eval::emacs_core::eval::Context,
+                  start: i64,
+                  end: i64,
+                  props: &[(&'static str, Value)]| {
+        let ov = neovm_edit::emacs_core::buffer::builtin_make_overlay(
+            &mut eval.edit.buffers,
+            vec![Value::fixnum(start), Value::fixnum(end)],
+        )
+        .expect("make-overlay");
+        for &(k, v) in props {
+            neovm_edit::emacs_core::buffer::builtin_overlay_put(eval, vec![ov, sym(k), v])
+                .expect("overlay-put");
+        }
+    };
+    let run_case = |setup: &dyn Fn(&mut neovm_eval::emacs_core::eval::Context, BufferId),
+                    from: Value,
+                    to: Value|
+     -> (i64, i64) {
+        let (mut eval, selected_window) = pixel_size_tty_context();
+        let buf_id = eval
+            .edit
+            .buffers
+            .current_buffer()
+            .expect("current buffer")
+            .id();
+        setup(&mut eval, buf_id);
+        let result = builtin_window_text_pixel_size_ctx(
+            &mut eval,
+            vec![Value::make_window(selected_window as u64), from, to],
+        )
+        .expect("window-text-pixel-size");
+        (
+            result.cons_car().as_int().expect("width"),
+            result.cons_cdr().as_int().expect("height"),
+        )
+    };
+
+    let fboundp_car = Value::list(vec![
+        sym("fboundp"),
+        Value::list(vec![sym("quote"), sym("car")]),
+    ]);
+    let fboundp_missing = Value::list(vec![
+        sym("fboundp"),
+        Value::list(vec![sym("quote"), sym("no-such-fn-n5g-xyz")]),
+    ]);
+    let left_fringe = Value::list(vec![sym("left-fringe"), sym("left-arrow")]);
+    let space_w2 = Value::list(vec![sym("space"), sym(":width"), Value::fixnum(2)]);
+    let space_align5 = Value::list(vec![sym("space"), sym(":align-to"), Value::fixnum(5)]);
+
+    // MEDIUM-1: Lisp-evaluated `when` before TTY fringe skips scan-anchored overlay strings.
+    assert_eq!(
+        run_case(
+            &|eval, buf_id| {
+                eval.edit.buffers.get_mut(buf_id).unwrap().insert("hello");
+                let spec = Value::list(vec![
+                    sym("when"),
+                    fboundp_car,
+                    sym("left-fringe"),
+                    sym("left-arrow"),
+                ]);
+                put_prop(eval, 1, 2, "display", spec);
+                add_ov(eval, 1, 1, &[("before-string", Value::string("ZZ"))]);
+            },
+            Value::NIL,
+            Value::NIL,
+        ),
+        (4, 1),
+        "MEDIUM-1: Lisp-evaluated when true -> TTY fringe skips before-string ZZ"
+    );
+    assert_eq!(
+        run_case(
+            &|eval, buf_id| {
+                eval.edit.buffers.get_mut(buf_id).unwrap().insert("hello");
+                let spec = Value::list(vec![
+                    sym("when"),
+                    fboundp_missing,
+                    sym("left-fringe"),
+                    sym("left-arrow"),
+                ]);
+                put_prop(eval, 1, 2, "display", spec);
+                add_ov(eval, 1, 1, &[("before-string", Value::string("ZZ"))]);
+            },
+            Value::NIL,
+            Value::NIL,
+        ),
+        (7, 1),
+        "MEDIUM-1 control: Lisp-evaluated when nil keeps before-string ZZ and covered char"
+    );
+    assert_eq!(
+        run_case(
+            &|eval, buf_id| {
+                eval.edit.buffers.get_mut(buf_id).unwrap().insert("hello");
+                let spec = Value::list(vec![
+                    sym("disable-eval"),
+                    Value::list(vec![
+                        sym("when"),
+                        fboundp_car,
+                        sym("left-fringe"),
+                        sym("left-arrow"),
+                    ]),
+                ]);
+                put_prop(eval, 1, 2, "display", spec);
+                add_ov(eval, 1, 1, &[("before-string", Value::string("ZZ"))]);
+            },
+            Value::NIL,
+            Value::NIL,
+        ),
+        (7, 1),
+        "MEDIUM-1 control: disable-eval blocks non-t when form"
+    );
+
+    // MEDIUM-2: `(space ...)` (and margin space) does not set `string_from_display_prop_p`,
+    // so a later TTY `(left-fringe ...)` in the same list/vector still advances `*position`,
+    // skipping scan-anchored overlay strings while keeping the stretch element.
+    assert_eq!(
+        run_case(
+            &|eval, buf_id| {
+                eval.edit.buffers.get_mut(buf_id).unwrap().insert("hello");
+                put_prop(
+                    eval,
+                    1,
+                    2,
+                    "display",
+                    Value::list(vec![space_w2, left_fringe]),
+                );
+                add_ov(eval, 1, 1, &[("before-string", Value::string("ZZ"))]);
+            },
+            Value::NIL,
+            Value::NIL,
+        ),
+        (6, 1),
+        "MEDIUM-2: ((space :width 2) (left-fringe left-arrow)) keeps space and skips ZZ at pos 1"
+    );
+    assert_eq!(
+        run_case(
+            &|eval, buf_id| {
+                eval.edit.buffers.get_mut(buf_id).unwrap().insert("hello");
+                put_prop(
+                    eval,
+                    1,
+                    2,
+                    "display",
+                    Value::vector(vec![space_w2, left_fringe]),
+                );
+                add_ov(eval, 1, 1, &[("before-string", Value::string("ZZ"))]);
+            },
+            Value::NIL,
+            Value::NIL,
+        ),
+        (6, 1),
+        "MEDIUM-2: vector [(space :width 2) (left-fringe left-arrow)] matches list"
+    );
+    assert_eq!(
+        run_case(
+            &|eval, buf_id| {
+                eval.edit.buffers.get_mut(buf_id).unwrap().insert("hello");
+                put_prop(
+                    eval,
+                    1,
+                    2,
+                    "display",
+                    Value::list(vec![left_fringe, space_w2]),
+                );
+                add_ov(eval, 1, 1, &[("before-string", Value::string("ZZ"))]);
+            },
+            Value::NIL,
+            Value::NIL,
+        ),
+        (4, 1),
+        "fringe before space: fringe replaces first and ignores later space"
+    );
+    assert_eq!(
+        run_case(
+            &|eval, buf_id| {
+                eval.edit.buffers.get_mut(buf_id).unwrap().insert("hello");
+                put_prop(
+                    eval,
+                    1,
+                    2,
+                    "display",
+                    Value::list(vec![Value::string("A"), left_fringe]),
+                );
+                add_ov(eval, 1, 1, &[("before-string", Value::string("ZZ"))]);
+            },
+            Value::NIL,
+            Value::NIL,
+        ),
+        (7, 1),
+        "Text before fringe sets string_from_display_prop_p so fringe does NOT run"
+    );
+    assert_eq!(
+        run_case(
+            &|eval, buf_id| {
+                eval.edit.buffers.get_mut(buf_id).unwrap().insert("hello");
+                let margin_str = Value::list(vec![
+                    Value::list(vec![sym("margin"), sym("left-margin")]),
+                    Value::string("M"),
+                ]);
+                put_prop(
+                    eval,
+                    1,
+                    2,
+                    "display",
+                    Value::list(vec![margin_str, left_fringe]),
+                );
+                add_ov(eval, 1, 1, &[("before-string", Value::string("ZZ"))]);
+            },
+            Value::NIL,
+            Value::NIL,
+        ),
+        (6, 1),
+        "margin string before fringe sets string_from_display_prop_p so ZZ stays"
+    );
+    assert_eq!(
+        run_case(
+            &|eval, buf_id| {
+                eval.edit.buffers.get_mut(buf_id).unwrap().insert("hello");
+                let margin_space = Value::list(vec![
+                    Value::list(vec![sym("margin"), sym("left-margin")]),
+                    space_w2,
+                ]);
+                put_prop(
+                    eval,
+                    1,
+                    2,
+                    "display",
+                    Value::list(vec![margin_space, left_fringe]),
+                );
+                add_ov(eval, 1, 1, &[("before-string", Value::string("ZZ"))]);
+            },
+            Value::NIL,
+            Value::NIL,
+        ),
+        (4, 1),
+        "margin space before fringe does not set string_from_display_prop_p so fringe skips ZZ"
+    );
+    assert_eq!(
+        run_case(
+            &|eval, buf_id| {
+                eval.edit.buffers.get_mut(buf_id).unwrap().insert("hello");
+                put_prop(eval, 1, 2, "display", space_align5);
+                add_ov(eval, 1, 1, &[("before-string", Value::string("ZZ"))]);
+            },
+            Value::NIL,
+            Value::NIL,
+        ),
+        (9, 1),
+        "space :align-to 5 after before-string ZZ aligns from live column 2 -> total 9"
+    );
+    assert_eq!(
+        run_case(
+            &|eval, buf_id| {
+                eval.edit.buffers.get_mut(buf_id).unwrap().insert("hello");
+                put_prop(
+                    eval,
+                    2,
+                    3,
+                    "display",
+                    Value::list(vec![space_align5, left_fringe]),
+                );
+                add_ov(eval, 3, 3, &[("before-string", Value::string("XX"))]);
+            },
+            Value::NIL,
+            Value::NIL,
+        ),
+        (8, 1),
+        "((space :align-to 5) (left-fringe ...)) loads run_end overlay XX before stretch -> 8"
+    );
+    assert_eq!(
+        run_case(
+            &|eval, buf_id| {
+                eval.edit.buffers.get_mut(buf_id).unwrap().insert("hello");
+                put_prop(
+                    eval,
+                    2,
+                    3,
+                    "display",
+                    Value::list(vec![space_w2, left_fringe]),
+                );
+                add_ov(eval, 3, 3, &[("before-string", Value::string("A\nBB"))]);
+            },
+            Value::NIL,
+            Value::NIL,
+        ),
+        (7, 2),
+        "((space :width 2) (left-fringe ...)) loads multiline run_end overlay before stretch -> (7, 2)"
+    );
+
+    // Spanning-FROM and ending-at-FROM non-consumed tty_fringe_direct_advance runs
+    // must keep `before_origin` active while `scan < FROM`, so neither the stretch
+    // nor `run_end` overlay strings leak into the measured output.
+    assert_eq!(
+        run_case(
+            &|eval, buf_id| {
+                eval.edit.buffers.get_mut(buf_id).unwrap().insert("abhello");
+                put_prop(
+                    eval,
+                    2,
+                    5,
+                    "display",
+                    Value::list(vec![space_w2, left_fringe]),
+                );
+            },
+            Value::fixnum(3),
+            Value::NIL,
+        ),
+        (3, 1),
+        "spanning-FROM 2..5 (FROM=3, no ov): pre-FROM stretch stays in prefix"
+    );
+    assert_eq!(
+        run_case(
+            &|eval, buf_id| {
+                eval.edit.buffers.get_mut(buf_id).unwrap().insert("abhello");
+                put_prop(
+                    eval,
+                    2,
+                    5,
+                    "display",
+                    Value::list(vec![space_w2, left_fringe]),
+                );
+                add_ov(eval, 5, 5, &[("before-string", Value::string("ZZ"))]);
+            },
+            Value::fixnum(3),
+            Value::NIL,
+        ),
+        (3, 1),
+        "spanning-FROM 2..5 (FROM=3, ov5 ZZ): pre-FROM stretch + run_end ov stay in prefix"
+    );
+    assert_eq!(
+        run_case(
+            &|eval, buf_id| {
+                eval.edit.buffers.get_mut(buf_id).unwrap().insert("abhello");
+                put_prop(
+                    eval,
+                    2,
+                    5,
+                    "display",
+                    Value::list(vec![space_w2, left_fringe]),
+                );
+                add_ov(eval, 5, 5, &[("before-string", Value::string("A\nBB"))]);
+            },
+            Value::fixnum(3),
+            Value::NIL,
+        ),
+        (3, 1),
+        "spanning-FROM 2..5 (FROM=3, multiline ov5): stays in prefix, height=1"
+    );
+    assert_eq!(
+        run_case(
+            &|eval, buf_id| {
+                eval.edit.buffers.get_mut(buf_id).unwrap().insert("abhello");
+                put_prop(
+                    eval,
+                    2,
+                    8,
+                    "display",
+                    Value::list(vec![space_w2, left_fringe]),
+                );
+                add_ov(eval, 8, 8, &[("before-string", Value::string("ZZ"))]);
+            },
+            Value::fixnum(3),
+            Value::NIL,
+        ),
+        (0, 1),
+        "spanning-FROM 2..8 to EOB (FROM=3, ov8 ZZ): stays in prefix -> (0, 1)"
+    );
+    assert_eq!(
+        run_case(
+            &|eval, buf_id| {
+                eval.edit.buffers.get_mut(buf_id).unwrap().insert("abhello");
+                put_prop(
+                    eval,
+                    2,
+                    3,
+                    "display",
+                    Value::list(vec![space_w2, left_fringe]),
+                );
+                add_ov(eval, 3, 3, &[("before-string", Value::string("ZZ"))]);
+            },
+            Value::fixnum(3),
+            Value::NIL,
+        ),
+        (5, 1),
+        "ending-at-FROM 2..3 (FROM=3, ov3 ZZ): pre-FROM stretch + ov3 stay in prefix -> (5, 1)"
+    );
+}
+
+fn pixel_size_tty_80_context() -> (Context, i64) {
+    let mut eval = crate::test_utils::xdisp_test_upper_layer_helpers::interactive_context(|| {
+        neovm_eval::emacs_core::eval::Context::new(crate::test_utils::unit_runtime())
+    });
+    let buf_id = eval
+        .edit
+        .buffers
+        .current_buffer()
+        .expect("current buffer")
+        .id();
+    let frame_id = eval
+        .frame_manager_mut()
+        .create_frame("xdisp-xlimit-rewind-80", 80, 24, buf_id);
+    {
+        let frame = eval.frame_manager_mut().get_mut(frame_id).expect("frame");
+        frame.char_width = 1.0;
+        frame.char_height = 1.0;
+        frame.font_pixel_size = 1.0;
+        frame.set_window_system(None);
+    }
+    let selected_window = eval
+        .frame_manager()
+        .get(frame_id)
+        .expect("frame")
+        .selected_window
+        .0 as i64;
+    (eval, selected_window)
+}
+
+fn run_x_limit_rewind_tty_case(
+    setup: &dyn Fn(&mut neovm_eval::emacs_core::eval::Context, BufferId),
+    from: Value,
+    to: Value,
+    x_limit: Value,
+    y_limit: Value,
+) -> (i64, i64) {
+    let (mut eval, selected_window) = pixel_size_tty_80_context();
+    let buf_id = eval
+        .edit
+        .buffers
+        .current_buffer()
+        .expect("current buffer")
+        .id();
+    setup(&mut eval, buf_id);
+    let result = builtin_window_text_pixel_size_ctx(
+        &mut eval,
+        vec![
+            Value::make_window(selected_window as u64),
+            from,
+            to,
+            x_limit,
+            y_limit,
+        ],
+    )
+    .expect("window-text-pixel-size");
+    (
+        result.cons_car().as_int().expect("width"),
+        result.cons_cdr().as_int().expect("height"),
+    )
+}
+
+fn x_limit_put_prop(
+    eval: &mut neovm_eval::emacs_core::eval::Context,
+    start: i64,
+    end: i64,
+    name: &'static str,
+    value: Value,
+) {
+    neovm_edit::emacs_core::textprop::builtin_put_text_property(
+        eval,
+        vec![
+            Value::fixnum(start),
+            Value::fixnum(end),
+            Value::symbol(name),
+            value,
+        ],
+    )
+    .expect("put-text-property");
+}
+
+fn x_limit_add_ov(
+    eval: &mut neovm_eval::emacs_core::eval::Context,
+    start: i64,
+    end: i64,
+    props: &[(&'static str, Value)],
+) {
+    let ov = neovm_edit::emacs_core::buffer::builtin_make_overlay(
+        &mut eval.edit.buffers,
+        vec![Value::fixnum(start), Value::fixnum(end)],
+    )
+    .expect("make-overlay");
+    for &(k, v) in props {
+        neovm_edit::emacs_core::buffer::builtin_overlay_put(eval, vec![ov, Value::symbol(k), v])
+            .expect("overlay-put");
+    }
+}
+
+#[test]
+fn window_text_pixel_size_x_limit_overlay_at_from_rewinds_at_body_edge() {
+    crate::test_utils::init_test_tracing();
+    let sym = Value::symbol;
+    let space_fringe = Value::list(vec![
+        Value::list(vec![sym("space"), sym(":width"), Value::fixnum(2)]),
+        Value::list(vec![sym("left-fringe"), sym("left-arrow")]),
+    ]);
+
+    // N5-g LOW-1: 3..4 space+fringe, ov4 "ZZZZ", FROM=3, X-LIMIT=4 -> GNU (4 . 3).
+    assert_eq!(
+        run_x_limit_rewind_tty_case(
+            &|eval, buf_id| {
+                eval.edit.buffers.get_mut(buf_id).unwrap().insert("abhello");
+                x_limit_put_prop(eval, 3, 4, "display", space_fringe);
+                x_limit_add_ov(eval, 4, 4, &[("before-string", Value::string("ZZZZ"))]);
+            },
+            Value::fixnum(3),
+            Value::NIL,
+            Value::fixnum(4),
+            Value::NIL,
+        ),
+        (4, 3),
+        "GNU: (4 . 3) for 3..4 space+fringe ov4 ZZZZ FROM=3 X-LIMIT=4"
+    );
+    // TO=4 variant -> GNU (4 . 2).
+    assert_eq!(
+        run_x_limit_rewind_tty_case(
+            &|eval, buf_id| {
+                eval.edit.buffers.get_mut(buf_id).unwrap().insert("abhello");
+                x_limit_put_prop(eval, 3, 4, "display", space_fringe);
+                x_limit_add_ov(eval, 4, 4, &[("before-string", Value::string("ZZZZ"))]);
+            },
+            Value::fixnum(3),
+            Value::fixnum(4),
+            Value::fixnum(4),
+            Value::NIL,
+        ),
+        (4, 2),
+        "GNU: (4 . 2) for 3..4 space+fringe ov4 ZZZZ FROM=3 TO=4 X-LIMIT=4"
+    );
+    // BEGV space+fringe variant -> GNU (3 . 4).
+    assert_eq!(
+        run_x_limit_rewind_tty_case(
+            &|eval, buf_id| {
+                eval.edit.buffers.get_mut(buf_id).unwrap().insert("hello");
+                x_limit_put_prop(eval, 1, 2, "display", space_fringe);
+                x_limit_add_ov(eval, 2, 2, &[("before-string", Value::string("ZZZZ"))]);
+            },
+            Value::fixnum(1),
+            Value::NIL,
+            Value::fixnum(3),
+            Value::NIL,
+        ),
+        (3, 4),
+        "GNU: (3 . 4) for 1..2 space+fringe ov2 ZZZZ FROM=1 X-LIMIT=3"
+    );
+    // Plain mid-line overlay at FROM=3 -> GNU (4 . 3) and TO=4 -> GNU (4 . 2).
+    assert_eq!(
+        run_x_limit_rewind_tty_case(
+            &|eval, buf_id| {
+                eval.edit.buffers.get_mut(buf_id).unwrap().insert("abhello");
+                x_limit_add_ov(eval, 3, 3, &[("before-string", Value::string("ZZZZ"))]);
+            },
+            Value::fixnum(3),
+            Value::NIL,
+            Value::fixnum(4),
+            Value::NIL,
+        ),
+        (4, 3),
+        "GNU: (4 . 3) for plain ov3 ZZZZ FROM=3 X-LIMIT=4"
+    );
+    assert_eq!(
+        run_x_limit_rewind_tty_case(
+            &|eval, buf_id| {
+                eval.edit.buffers.get_mut(buf_id).unwrap().insert("abhello");
+                x_limit_add_ov(eval, 3, 3, &[("before-string", Value::string("ZZZZ"))]);
+            },
+            Value::fixnum(3),
+            Value::fixnum(4),
+            Value::fixnum(4),
+            Value::NIL,
+        ),
+        (4, 2),
+        "GNU: (4 . 2) for plain ov3 ZZZZ FROM=3 TO=4 X-LIMIT=4"
+    );
+    // Plain BEGV overlay at FROM=1 -> GNU (3 . 3).
+    assert_eq!(
+        run_x_limit_rewind_tty_case(
+            &|eval, buf_id| {
+                eval.edit.buffers.get_mut(buf_id).unwrap().insert("hello");
+                x_limit_add_ov(eval, 1, 1, &[("before-string", Value::string("ZZZZ"))]);
+            },
+            Value::fixnum(1),
+            Value::NIL,
+            Value::fixnum(3),
+            Value::NIL,
+        ),
+        (3, 3),
+        "GNU: (3 . 3) for plain ov1 ZZZZ FROM=1 X-LIMIT=3"
+    );
+    // Multi-overlay at mid-line FROM=3 (F1): earlier overlay ends in `\n`
+    // (calling reset_after_from_rewind(false) and clearing before_origin()),
+    // then next overlay "ZZZZZ" must run with RewindBreakProbe active so its
+    // X-LIMIT=4 soft-wrap does not trigger a spurious MidOverlayString reset.
+    assert_eq!(
+        run_x_limit_rewind_tty_case(
+            &|eval, buf_id| {
+                eval.edit.buffers.get_mut(buf_id).unwrap().insert("abhello");
+                x_limit_add_ov(
+                    eval,
+                    3,
+                    3,
+                    &[
+                        ("priority", Value::fixnum(1)),
+                        ("before-string", Value::string("A\n")),
+                    ],
+                );
+                x_limit_add_ov(
+                    eval,
+                    3,
+                    3,
+                    &[
+                        ("priority", Value::fixnum(2)),
+                        ("before-string", Value::string("ZZZZZ")),
+                    ],
+                );
+            },
+            Value::fixnum(3),
+            Value::NIL,
+            Value::fixnum(4),
+            Value::NIL,
+        ),
+        (4, 3),
+        "GNU: (4 . 3) for multi-overlay o1=A\\n + o2=ZZZZZ at FROM=3 X-LIMIT=4"
+    );
+    assert_eq!(
+        run_x_limit_rewind_tty_case(
+            &|eval, buf_id| {
+                eval.edit.buffers.get_mut(buf_id).unwrap().insert("abhello");
+                x_limit_add_ov(
+                    eval,
+                    3,
+                    3,
+                    &[
+                        ("priority", Value::fixnum(1)),
+                        ("before-string", Value::string("A\n")),
+                    ],
+                );
+                x_limit_add_ov(
+                    eval,
+                    3,
+                    3,
+                    &[
+                        ("priority", Value::fixnum(2)),
+                        ("before-string", Value::string("ZZZZZ")),
+                    ],
+                );
+            },
+            Value::fixnum(3),
+            Value::fixnum(4),
+            Value::fixnum(4),
+            Value::NIL,
+        ),
+        (4, 2),
+        "GNU: (4 . 2) for multi-overlay o1=A\\n + o2=ZZZZZ at FROM=3 TO=4 X-LIMIT=4"
+    );
+    assert_eq!(
+        run_x_limit_rewind_tty_case(
+            &|eval, buf_id| {
+                eval.edit.buffers.get_mut(buf_id).unwrap().insert("abhello");
+                x_limit_add_ov(eval, 1, 3, &[("after-string", Value::string("A\n"))]);
+                x_limit_add_ov(eval, 3, 3, &[("before-string", Value::string("ZZZZZ"))]);
+            },
+            Value::fixnum(3),
+            Value::NIL,
+            Value::fixnum(4),
+            Value::NIL,
+        ),
+        (4, 3),
+        "GNU: (4 . 3) for after-string A\\n + before-string ZZZZZ at FROM=3 X-LIMIT=4"
+    );
+    // Multi-overlay control: o1="A\n" + o2=85*'Z' MUST still rewind at body_edge=79 -> GNU (4 . 2).
+    assert_eq!(
+        run_x_limit_rewind_tty_case(
+            &|eval, buf_id| {
+                eval.edit.buffers.get_mut(buf_id).unwrap().insert("abhello");
+                x_limit_add_ov(
+                    eval,
+                    3,
+                    3,
+                    &[
+                        ("priority", Value::fixnum(1)),
+                        ("before-string", Value::string("A\n")),
+                    ],
+                );
+                x_limit_add_ov(
+                    eval,
+                    3,
+                    3,
+                    &[
+                        ("priority", Value::fixnum(2)),
+                        ("before-string", Value::string("Z".repeat(85))),
+                    ],
+                );
+            },
+            Value::fixnum(3),
+            Value::NIL,
+            Value::fixnum(4),
+            Value::NIL,
+        ),
+        (4, 2),
+        "GNU: (4 . 2) control — multi-overlay o1=A\\n + o2=85*Z at FROM=3 X-LIMIT=4 still rewinds"
+    );
+}
+
+#[test]
+fn window_text_pixel_size_x_limit_display_string_at_from_rewinds_at_body_edge() {
+    crate::test_utils::init_test_tracing();
+    assert_eq!(
+        run_x_limit_rewind_tty_case(
+            &|eval, buf_id| {
+                eval.edit.buffers.get_mut(buf_id).unwrap().insert("abhello");
+                x_limit_put_prop(eval, 3, 4, "display", Value::string("ZZZZ"));
+            },
+            Value::fixnum(3),
+            Value::NIL,
+            Value::fixnum(4),
+            Value::NIL,
+        ),
+        (4, 3),
+        "GNU: (4 . 3) for display string ZZZZ at FROM=3 X-LIMIT=4"
+    );
+    assert_eq!(
+        run_x_limit_rewind_tty_case(
+            &|eval, buf_id| {
+                eval.edit.buffers.get_mut(buf_id).unwrap().insert("hello");
+                x_limit_put_prop(eval, 1, 2, "display", Value::string("ZZZZ"));
+            },
+            Value::fixnum(1),
+            Value::NIL,
+            Value::fixnum(3),
+            Value::NIL,
+        ),
+        (3, 3),
+        "GNU: (3 . 3) for display string ZZZZ at FROM=1 X-LIMIT=3"
+    );
+}
+
+#[test]
+fn window_text_pixel_size_x_limit_plain_prefix_switches_edge_at_origin() {
+    crate::test_utils::init_test_tracing();
+    // Prefix (5 cols) > X-LIMIT (4) stays on row 1 during rewind, then wraps at X-LIMIT=4.
+    assert_eq!(
+        run_x_limit_rewind_tty_case(
+            &|eval, buf_id| {
+                eval.edit
+                    .buffers
+                    .get_mut(buf_id)
+                    .unwrap()
+                    .insert("abcdefghij");
+            },
+            Value::fixnum(6),
+            Value::NIL,
+            Value::fixnum(4),
+            Value::NIL,
+        ),
+        (4, 3),
+        "GNU: (4 . 3) for plain prefix > X-LIMIT (abcdefghij FROM=6 X-LIMIT=4)"
+    );
+    // TO=7 variant -> GNU (4 . 2).
+    assert_eq!(
+        run_x_limit_rewind_tty_case(
+            &|eval, buf_id| {
+                eval.edit
+                    .buffers
+                    .get_mut(buf_id)
+                    .unwrap()
+                    .insert("abcdefghij");
+            },
+            Value::fixnum(6),
+            Value::fixnum(7),
+            Value::fixnum(4),
+            Value::NIL,
+        ),
+        (4, 2),
+        "GNU: (4 . 2) for plain prefix > X-LIMIT TO=7 (abcdefghij FROM=6 TO=7 X-LIMIT=4)"
+    );
+    // Exact origin switch proof on 80-col TTY (body_edge = 79):
+    // 1. 82 'a's wraps against body_edge=79 before origin (landing at origin_x=3 on row 2),
+    //    then switches to X-LIMIT=4 at origin for "bcdef":
+    //    - TO=85 ("bc"): row 1 = 3 + 'b' (4), row 2 = 'c' (1) -> (4 . 2)
+    //      (wrapping prefix at X-LIMIT=4 would give origin_x=2 -> (2 . 1)).
+    //    - TO=nil ("bcdef"): row 1 = 3 + 'b' (4), row 2 = "cdef" (4) -> (4 . 2)
+    //      (no pre-origin wrap would give origin_x=82 -> 3 rows (4 . 3)).
+    // 2. 85 'a's wraps against body_edge=79 before origin (origin_x=6 > X-LIMIT=4),
+    //    then switches to X-LIMIT=4 at origin for "bcdef" -> (4 . 3).
+    assert_eq!(
+        run_x_limit_rewind_tty_case(
+            &|eval, buf_id| {
+                let s = format!("{}bcdef", "a".repeat(82));
+                eval.edit.buffers.get_mut(buf_id).unwrap().insert(&s);
+            },
+            Value::fixnum(83),
+            Value::fixnum(85),
+            Value::fixnum(4),
+            Value::NIL,
+        ),
+        (4, 2),
+        "GNU: (4 . 2) for wrap before origin (82 a's at body_edge=79 -> col 3) + TO=85 at X-LIMIT=4"
+    );
+    assert_eq!(
+        run_x_limit_rewind_tty_case(
+            &|eval, buf_id| {
+                let s = format!("{}bcdef", "a".repeat(82));
+                eval.edit.buffers.get_mut(buf_id).unwrap().insert(&s);
+            },
+            Value::fixnum(83),
+            Value::NIL,
+            Value::fixnum(4),
+            Value::NIL,
+        ),
+        (4, 2),
+        "GNU: (4 . 2) for wrap before origin (82 a's at body_edge=79 -> col 3) + wider-than-X-LIMIT bcdef"
+    );
+    assert_eq!(
+        run_x_limit_rewind_tty_case(
+            &|eval, buf_id| {
+                let s = format!("{}bcdef", "a".repeat(85));
+                eval.edit.buffers.get_mut(buf_id).unwrap().insert(&s);
+            },
+            Value::fixnum(86),
+            Value::NIL,
+            Value::fixnum(4),
+            Value::NIL,
+        ),
+        (4, 3),
+        "GNU: (4 . 3) for wrap before origin (85 a's at body_edge=79 -> col 6) + wider-than-X-LIMIT run after origin"
+    );
+}
+
+#[test]
+fn window_text_pixel_size_x_limit_truncate_prefix_clamps_before_origin_sub() {
+    crate::test_utils::init_test_tracing();
+    // GNU clamps x <= max_x (4) before subtracting start_x (5) -> (-1 . 1).
+    assert_eq!(
+        run_x_limit_rewind_tty_case(
+            &|eval, buf_id| {
+                eval.edit
+                    .buffers
+                    .get_mut(buf_id)
+                    .unwrap()
+                    .insert("abcdefghij");
+                eval.set_variable("truncate-lines", Value::T);
+            },
+            Value::fixnum(6),
+            Value::NIL,
+            Value::fixnum(4),
+            Value::NIL,
+        ),
+        (-1, 1),
+        "GNU: (-1 . 1) for truncate-lines prefix > X-LIMIT (abcdefghij FROM=6 X-LIMIT=4)"
+    );
+    // N3: FROM == TO with origin_x >= X-LIMIT: wrapping -> (4 . 1), truncating -> (-1 . 1).
+    assert_eq!(
+        run_x_limit_rewind_tty_case(
+            &|eval, buf_id| {
+                eval.edit
+                    .buffers
+                    .get_mut(buf_id)
+                    .unwrap()
+                    .insert("abcdefghij");
+            },
+            Value::fixnum(6),
+            Value::fixnum(6),
+            Value::fixnum(4),
+            Value::NIL,
+        ),
+        (4, 1),
+        "GNU: (4 . 1) for N3 FROM==TO=6 wrapping X-LIMIT=4"
+    );
+    assert_eq!(
+        run_x_limit_rewind_tty_case(
+            &|eval, buf_id| {
+                eval.edit
+                    .buffers
+                    .get_mut(buf_id)
+                    .unwrap()
+                    .insert("abcdefghij");
+                eval.set_variable("truncate-lines", Value::T);
+            },
+            Value::fixnum(6),
+            Value::fixnum(6),
+            Value::fixnum(4),
+            Value::NIL,
+        ),
+        (-1, 1),
+        "GNU: (-1 . 1) for N3 FROM==TO=6 truncating X-LIMIT=4"
+    );
+}
+
+#[test]
+fn window_text_pixel_size_x_limit_from_rewind_controls_and_single_pass() {
+    crate::test_utils::init_test_tracing();
+    let sym = Value::symbol;
+    let space_fringe = Value::list(vec![
+        Value::list(vec![sym("space"), sym(":width"), Value::fixnum(2)]),
+        Value::list(vec![sym("left-fringe"), sym("left-arrow")]),
+    ]);
+
+    // Controls: 85 'Z's wraps past body_edge=79 and still triggers FROM-rewind under
+    // X-LIMIT=4, X-LIMIT=100, and X-LIMIT=t.
+    assert_eq!(
+        run_x_limit_rewind_tty_case(
+            &|eval, buf_id| {
+                eval.edit.buffers.get_mut(buf_id).unwrap().insert("abhello");
+                x_limit_add_ov(
+                    eval,
+                    3,
+                    3,
+                    &[("before-string", Value::string("Z".repeat(85)))],
+                );
+            },
+            Value::fixnum(3),
+            Value::NIL,
+            Value::fixnum(4),
+            Value::NIL,
+        ),
+        (4, 2),
+        "GNU: (4 . 2) control — 85 Z's ov at FROM=3 wraps body_edge=79 and resets under X-LIMIT=4"
+    );
+    assert_eq!(
+        run_x_limit_rewind_tty_case(
+            &|eval, buf_id| {
+                eval.edit.buffers.get_mut(buf_id).unwrap().insert("hello");
+                x_limit_add_ov(
+                    eval,
+                    1,
+                    1,
+                    &[("before-string", Value::string("Z".repeat(85)))],
+                );
+            },
+            Value::fixnum(1),
+            Value::NIL,
+            Value::fixnum(100),
+            Value::NIL,
+        ),
+        (5, 1),
+        "GNU: (5 . 1) control — 85 Z's ov at BEGV wraps body_edge=79 under X-LIMIT=100 (without rewind: (90 . 1))"
+    );
+    assert_eq!(
+        run_x_limit_rewind_tty_case(
+            &|eval, buf_id| {
+                eval.edit.buffers.get_mut(buf_id).unwrap().insert("hello");
+                x_limit_add_ov(
+                    eval,
+                    1,
+                    1,
+                    &[("before-string", Value::string("Z".repeat(85)))],
+                );
+            },
+            Value::fixnum(1),
+            Value::NIL,
+            Value::T,
+            Value::NIL,
+        ),
+        (5, 1),
+        "GNU: (5 . 1) control — 85 Z's ov at BEGV wraps body_edge=79 under X-LIMIT=t (without rewind: (90 . 1))"
+    );
+    assert_eq!(
+        run_x_limit_rewind_tty_case(
+            &|eval, buf_id| {
+                eval.edit.buffers.get_mut(buf_id).unwrap().insert("abhello");
+                x_limit_put_prop(eval, 3, 4, "display", Value::string("Z".repeat(85)));
+            },
+            Value::fixnum(3),
+            Value::NIL,
+            Value::fixnum(4),
+            Value::NIL,
+        ),
+        (4, 1),
+        "GNU: (4 . 1) control — 85 Z's display string at FROM=3 wraps body_edge=79 and resets"
+    );
+    // Explicit newline in run_end overlay still triggers FROM-rewind.
+    assert_eq!(
+        run_x_limit_rewind_tty_case(
+            &|eval, buf_id| {
+                eval.edit.buffers.get_mut(buf_id).unwrap().insert("abhello");
+                x_limit_put_prop(eval, 3, 4, "display", space_fringe);
+                x_limit_add_ov(eval, 4, 4, &[("before-string", Value::string("A\nZZZZ"))]);
+            },
+            Value::fixnum(3),
+            Value::NIL,
+            Value::fixnum(4),
+            Value::NIL,
+        ),
+        (4, 1),
+        "GNU: (4 . 1) control — A\\nZZZZ run_end ov still triggers FROM-rewind"
+    );
+    // Y-LIMIT + X-LIMIT combinations (with and without rewind breaks).
+    assert_eq!(
+        run_x_limit_rewind_tty_case(
+            &|eval, buf_id| {
+                eval.edit.buffers.get_mut(buf_id).unwrap().insert("abhello");
+                x_limit_put_prop(eval, 3, 4, "display", space_fringe);
+                x_limit_add_ov(eval, 4, 4, &[("before-string", Value::string("ZZZZ"))]);
+            },
+            Value::fixnum(3),
+            Value::NIL,
+            Value::fixnum(4),
+            Value::fixnum(1),
+        ),
+        (4, 1),
+        "GNU: (4 . 1) control — LOW-1 with X-LIMIT=4 Y-LIMIT=1"
+    );
+    assert_eq!(
+        run_x_limit_rewind_tty_case(
+            &|eval, buf_id| {
+                eval.edit.buffers.get_mut(buf_id).unwrap().insert("abhello");
+                x_limit_put_prop(eval, 3, 4, "display", space_fringe);
+                x_limit_add_ov(eval, 4, 4, &[("before-string", Value::string("ZZZZ"))]);
+            },
+            Value::fixnum(3),
+            Value::NIL,
+            Value::fixnum(4),
+            Value::fixnum(2),
+        ),
+        (4, 2),
+        "GNU: (4 . 2) control — LOW-1 with X-LIMIT=4 Y-LIMIT=2"
+    );
+    assert_eq!(
+        run_x_limit_rewind_tty_case(
+            &|eval, buf_id| {
+                eval.edit.buffers.get_mut(buf_id).unwrap().insert("ab");
+                x_limit_add_ov(
+                    eval,
+                    1,
+                    1,
+                    &[("before-string", Value::string("Z".repeat(85)))],
+                );
+            },
+            Value::fixnum(1),
+            Value::NIL,
+            Value::fixnum(10),
+            Value::fixnum(1),
+        ),
+        (2, 1),
+        "GNU: (2 . 1) control — BEGV 85 Z's ov with X-LIMIT=10 Y-LIMIT=1 still rewinds"
+    );
+    assert_eq!(
+        run_x_limit_rewind_tty_case(
+            &|eval, buf_id| {
+                eval.edit.buffers.get_mut(buf_id).unwrap().insert("ab");
+                x_limit_add_ov(
+                    eval,
+                    1,
+                    1,
+                    &[("before-string", Value::string("123456789012345\nBB"))],
+                );
+            },
+            Value::fixnum(1),
+            Value::NIL,
+            Value::fixnum(10),
+            Value::fixnum(1),
+        ),
+        (2, 1),
+        "GNU: (2 . 1) control — BEGV multiline ov with X-LIMIT=10 Y-LIMIT=1 still rewinds"
+    );
+
+    // Single-pass proof: an overlay string carrying a Lisp-evaluated `(when ...)` display
+    // spec at FROM under X-LIMIT=3 is evaluated exactly ONCE (RewindBreakProbe runs in
+    // lockstep in the single walk rather than re-walking the overlay string).
+    {
+        let (mut eval, selected_window) = pixel_size_tty_80_context();
+        let buf_id = eval
+            .edit
+            .buffers
+            .current_buffer()
+            .expect("current buffer")
+            .id();
+        eval.edit.buffers.get_mut(buf_id).unwrap().insert("hello");
+        eval.eval_str(
+            r#"(progn
+                 (setq neomacs--xlimit-eval-count 0)
+                 (let ((s (copy-sequence "x"))
+                       (ov (make-overlay 1 1)))
+                   (put-text-property
+                    0 1 'display
+                    '(when (progn (setq neomacs--xlimit-eval-count
+                                        (1+ neomacs--xlimit-eval-count))
+                                  t)
+                       . "ZZZZ")
+                    s)
+                   (overlay-put ov 'before-string s)))"#,
+        )
+        .expect("install counting overlay");
+        let result = builtin_window_text_pixel_size_ctx(
+            &mut eval,
+            vec![
+                Value::make_window(selected_window as u64),
+                Value::fixnum(1),
+                Value::NIL,
+                Value::fixnum(3),
+            ],
+        )
+        .expect("window-text-pixel-size");
+        assert_eq!(
+            (
+                result.cons_car().as_int().expect("width"),
+                result.cons_cdr().as_int().expect("height"),
+            ),
+            (3, 3),
+            "GNU: (3 . 3) for single-pass counting overlay at FROM=1 X-LIMIT=3"
+        );
+        let count = eval
+            .eval_str("neomacs--xlimit-eval-count")
+            .expect("read count")
+            .as_int()
+            .expect("fixnum count");
+        assert_eq!(
+            count, 1,
+            "RewindBreakProbe must evaluate Lisp overlay display spec in a single pass (got {count})"
+        );
+    }
+
+    // F4: Single-pass proof for a buffer `display` `(when ... . "ZZZZ")` at BEGV under X-LIMIT=3.
+    {
+        let (mut eval, selected_window) = pixel_size_tty_80_context();
+        let buf_id = eval
+            .edit
+            .buffers
+            .current_buffer()
+            .expect("current buffer")
+            .id();
+        eval.edit.buffers.get_mut(buf_id).unwrap().insert("hello");
+        eval.eval_str(
+            r#"(progn
+                 (setq neomacs--xlimit-buf-eval-count 0)
+                 (put-text-property
+                  1 2 'display
+                  '(when (progn (setq neomacs--xlimit-buf-eval-count
+                                      (1+ neomacs--xlimit-buf-eval-count))
+                                t)
+                     . "ZZZZ")))"#,
+        )
+        .expect("install counting buffer display");
+        let result = builtin_window_text_pixel_size_ctx(
+            &mut eval,
+            vec![
+                Value::make_window(selected_window as u64),
+                Value::fixnum(1),
+                Value::NIL,
+                Value::fixnum(3),
+            ],
+        )
+        .expect("window-text-pixel-size");
+        assert_eq!(
+            (
+                result.cons_car().as_int().expect("width"),
+                result.cons_cdr().as_int().expect("height"),
+            ),
+            (3, 3),
+            "GNU: (3 . 3) for single-pass counting buffer display at FROM=1 X-LIMIT=3"
+        );
+        let count = eval
+            .eval_str("neomacs--xlimit-buf-eval-count")
+            .expect("read count")
+            .as_int()
+            .expect("fixnum count");
+        assert_eq!(
+            count, 1,
+            "RewindBreakProbe must evaluate buffer display spec in a single pass (got {count})"
+        );
+    }
+
+    // F4: Single-pass proof for a frozen `y_limit_stop` overlay walk where `RewindBreakProbe`
+    // continues scanning a later `(when ... . "A\nBB")` span past column 10 under X-LIMIT=10, Y-LIMIT=1.
+    {
+        let (mut eval, selected_window) = pixel_size_tty_80_context();
+        let buf_id = eval
+            .edit
+            .buffers
+            .current_buffer()
+            .expect("current buffer")
+            .id();
+        eval.edit.buffers.get_mut(buf_id).unwrap().insert("ab");
+        eval.eval_str(
+            r#"(progn
+                 (setq neomacs--xlimit-ylim-eval-count 0)
+                 (let ((s (copy-sequence "123456789012x"))
+                       (ov (make-overlay 1 1)))
+                   (put-text-property
+                    12 13 'display
+                    '(when (progn (setq neomacs--xlimit-ylim-eval-count
+                                        (1+ neomacs--xlimit-ylim-eval-count))
+                                  t)
+                       . "A\nBB")
+                    s)
+                   (overlay-put ov 'before-string s)))"#,
+        )
+        .expect("install counting frozen y_limit overlay");
+        let result = builtin_window_text_pixel_size_ctx(
+            &mut eval,
+            vec![
+                Value::make_window(selected_window as u64),
+                Value::fixnum(1),
+                Value::NIL,
+                Value::fixnum(10),
+                Value::fixnum(1),
+            ],
+        )
+        .expect("window-text-pixel-size");
+        assert_eq!(
+            (
+                result.cons_car().as_int().expect("width"),
+                result.cons_cdr().as_int().expect("height"),
+            ),
+            (1, 1),
+            "GNU: (1 . 1) for frozen y_limit_stop overlay with late nested display (when ... . \"A\\nBB\") (string_from_display_prop_p == 1)"
+        );
+        let count = eval
+            .eval_str("neomacs--xlimit-ylim-eval-count")
+            .expect("read count")
+            .as_int()
+            .expect("fixnum count");
+        assert_eq!(
+            count, 1,
+            "Frozen y_limit_stop probe continuation must evaluate late (when ...) once (got {count})"
+        );
+    }
+    // Companion F4 check where the `\n` lives in the overlay string itself after `(when ... . "A")`:
+    // GNU returns `(2 . 1)` (`MidOverlayString`), and `RewindBreakProbe` evaluates `(when ...)` once.
+    {
+        let (mut eval, selected_window) = pixel_size_tty_80_context();
+        let buf_id = eval
+            .edit
+            .buffers
+            .current_buffer()
+            .expect("current buffer")
+            .id();
+        eval.edit.buffers.get_mut(buf_id).unwrap().insert("ab");
+        eval.eval_str(
+            r#"(progn
+                 (setq neomacs--xlimit-ylim2-eval-count 0)
+                 (let ((s (copy-sequence "123456789012x\nBB"))
+                       (ov (make-overlay 1 1)))
+                   (put-text-property
+                    12 13 'display
+                    '(when (progn (setq neomacs--xlimit-ylim2-eval-count
+                                        (1+ neomacs--xlimit-ylim2-eval-count))
+                                  t)
+                       . "A")
+                    s)
+                   (overlay-put ov 'before-string s)))"#,
+        )
+        .expect("install counting frozen y_limit overlay with outer newline");
+        let result = builtin_window_text_pixel_size_ctx(
+            &mut eval,
+            vec![
+                Value::make_window(selected_window as u64),
+                Value::fixnum(1),
+                Value::NIL,
+                Value::fixnum(10),
+                Value::fixnum(1),
+            ],
+        )
+        .expect("window-text-pixel-size");
+        assert_eq!(
+            (
+                result.cons_car().as_int().expect("width"),
+                result.cons_cdr().as_int().expect("height"),
+            ),
+            (2, 1),
+            "GNU: (2 . 1) for frozen y_limit_stop overlay with outer \\n after (when ... . \"A\")"
+        );
+        let count = eval
+            .eval_str("neomacs--xlimit-ylim2-eval-count")
+            .expect("read count")
+            .as_int()
+            .expect("fixnum count");
+        assert_eq!(
+            count, 1,
+            "Frozen y_limit_stop outer-newline probe must evaluate (when ...) once (got {count})"
+        );
+    }
+
+    // F5: `buffer-text-pixel-size` forwards `rewind_edge: body_edge` (matching GNU `Fbuffer_text_pixel_size`).
+    let run_buffer_pixel_size_tty_case =
+        |setup: &dyn Fn(&mut Context, BufferId), x_limit: Value| -> (i64, i64) {
+            let (mut eval, selected_window) = pixel_size_tty_80_context();
+            let buf_id = eval
+                .edit
+                .buffers
+                .current_buffer()
+                .expect("current buffer")
+                .id();
+            setup(&mut eval, buf_id);
+            let result = builtin_buffer_text_pixel_size(
+                &mut eval,
+                vec![
+                    Value::NIL,
+                    Value::make_window(selected_window as u64),
+                    x_limit,
+                ],
+            )
+            .expect("buffer-text-pixel-size");
+            (
+                result.cons_car().as_int().expect("width"),
+                result.cons_cdr().as_int().expect("height"),
+            )
+        };
+    assert_eq!(
+        run_buffer_pixel_size_tty_case(
+            &|eval, buf_id| {
+                eval.edit.buffers.get_mut(buf_id).unwrap().insert("hello");
+                x_limit_add_ov(eval, 1, 1, &[("before-string", Value::string("ZZZZ"))]);
+            },
+            Value::fixnum(3),
+        ),
+        (3, 3),
+        "GNU: (3 . 3) for buffer-text-pixel-size BEGV ov ZZZZ X-LIMIT=3"
+    );
+    assert_eq!(
+        run_buffer_pixel_size_tty_case(
+            &|eval, buf_id| {
+                eval.edit.buffers.get_mut(buf_id).unwrap().insert("hello");
+                x_limit_put_prop(eval, 1, 2, "display", Value::string("ZZZZ"));
+            },
+            Value::fixnum(3),
+        ),
+        (3, 3),
+        "GNU: (3 . 3) for buffer-text-pixel-size BEGV display ZZZZ X-LIMIT=3"
+    );
+    assert_eq!(
+        run_buffer_pixel_size_tty_case(
+            &|eval, buf_id| {
+                eval.edit.buffers.get_mut(buf_id).unwrap().insert("hello");
+                x_limit_add_ov(
+                    eval,
+                    1,
+                    1,
+                    &[("before-string", Value::string("Z".repeat(85)))],
+                );
+            },
+            Value::fixnum(4),
+        ),
+        (4, 2),
+        "GNU: (4 . 2) control — buffer-text-pixel-size BEGV 85 Z's ov X-LIMIT=4 still rewinds"
+    );
+}
+
 #[cfg(test)]
 #[path = "mode_line_min_width_boundary_test.rs"]
 mod mode_line_min_width_boundary_test;
 
 #[path = "window_text_chrome_test.rs"]
 mod window_text_chrome_test;
+
+#[test]
+fn frame_snapshot_display_debug_skips_forced_redisplay() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let mut eval = interactive_context();
+    let redisplay_calls = Arc::new(AtomicUsize::new(0));
+    let redisplay_calls_cb = Arc::clone(&redisplay_calls);
+    eval.redisplay_fn = Some(Box::new(move |_eval| {
+        redisplay_calls_cb.fetch_add(1, Ordering::SeqCst);
+    }));
+    eval.frame_snapshot_fn = Some(Box::new(|_eval, req| Ok(format!("{:?}", req.format))));
+
+    // `'display-debug` must capture live state without forcing a fresh redisplay.
+    let debug_val =
+        builtin_neomacs_frame_snapshot(&mut eval, vec![Value::NIL, Value::symbol("display-debug")])
+            .expect("display-debug snapshot");
+    assert_eq!(debug_val.as_utf8_str(), Some("DisplayDebug"));
+    assert_eq!(
+        redisplay_calls.load(Ordering::SeqCst),
+        0,
+        "'display-debug must not force redisplay before capturing state"
+    );
+
+    // Control: unknown formats are still rejected.
+    let err =
+        builtin_neomacs_frame_snapshot(&mut eval, vec![Value::NIL, Value::symbol("not-a-format")])
+            .unwrap_err();
+    match err.into_kind() {
+        FlowKind::Signal(sig) => assert_eq!(sig.symbol_name(), "error"),
+        other => panic!("expected error signal, got {:?}", other),
+    }
+}
+
+#[test]
+fn posn_at_x_y_reports_display_string_object_and_charpos_only_in_text_area() {
+    use crate::window::{
+        DisplayPointRole, DisplayPointSnapshot, DisplayRowSnapshot, PresentedDisplayStringGlyph,
+        PresentedWindowDisplayStrings, WindowDisplaySnapshot,
+    };
+
+    let _legacy_extent = PosnExtentFixtureGuard::set(crate::window::PosnObjectExtentMode::Off);
+    let mut eval = interactive_context();
+    let buf_id = eval
+        .edit
+        .buffers
+        .current_buffer()
+        .expect("current buffer")
+        .id();
+    let fid = eval
+        .frame_manager_mut()
+        .create_frame("xdisp-posn-display-str", 160, 64, buf_id);
+    let wid = eval.frame_manager().get(fid).unwrap().selected_window;
+    let orig = Value::string("WXYZ");
+    let shared = unsafe { eval.share_values(&[orig]) }.expect("share display string");
+    let display_strings = PresentedWindowDisplayStrings::new(
+        shared,
+        vec![
+            PresentedDisplayStringGlyph {
+                row: 0,
+                x: 8,
+                col: 1,
+                buffer_pos: LispCharPos1::new(2),
+                string_index: 0,
+                charpos: 0,
+            },
+            PresentedDisplayStringGlyph {
+                row: 0,
+                x: 16,
+                col: 2,
+                buffer_pos: LispCharPos1::new(2),
+                string_index: 0,
+                charpos: 1,
+            },
+        ],
+    );
+    let mut snapshot = WindowDisplaySnapshot {
+        window_id: wid,
+        text_area_left_offset: 8,
+        display_strings,
+        rows: vec![DisplayRowSnapshot {
+            row: 0,
+            y: 0,
+            height: 16,
+            extra_line_spacing: 0,
+            start_x: 0,
+            start_col: 0,
+            end_x: 32,
+            end_col: 4,
+            start_buffer_pos: Some(LispCharPos1::new(1)),
+            end_buffer_pos: Some(LispCharPos1::new(4)),
+            ..Default::default()
+        }],
+        points: vec![
+            DisplayPointSnapshot {
+                role: DisplayPointRole::Glyph,
+                buffer_pos: LispCharPos1::new(1),
+                x: 0,
+                y: 0,
+                width: 8,
+                height: 16,
+                row: 0,
+                col: 0,
+            },
+            DisplayPointSnapshot {
+                role: DisplayPointRole::Glyph,
+                buffer_pos: LispCharPos1::new(2),
+                x: 8,
+                y: 0,
+                width: 8,
+                height: 16,
+                row: 0,
+                col: 1,
+            },
+            DisplayPointSnapshot {
+                role: DisplayPointRole::Glyph,
+                buffer_pos: LispCharPos1::new(2),
+                x: 16,
+                y: 0,
+                width: 8,
+                height: 16,
+                row: 0,
+                col: 2,
+            },
+            DisplayPointSnapshot {
+                role: DisplayPointRole::Glyph,
+                buffer_pos: LispCharPos1::new(4),
+                x: 24,
+                y: 0,
+                width: 8,
+                height: 16,
+                row: 0,
+                col: 3,
+            },
+        ],
+        ..Default::default()
+    };
+    snapshot.window_id = wid;
+    eval.frame_manager_mut()
+        .get_mut(fid)
+        .unwrap()
+        .commit_redisplay_cache_for_test(vec![snapshot]);
+
+    // Click on second glyph 'X' of "WXYZ": slot 4 must be `(orig . 1)` with `eq` identity.
+    let posn_x = builtin_posn_at_x_y(
+        &mut eval,
+        vec![
+            Value::fixnum(18),
+            Value::fixnum(4),
+            Value::make_window(wid.0),
+        ],
+    )
+    .expect("posn-at-x-y on X");
+    let parts = neovm_value::value::list_to_vec(&posn_x).expect("posn list");
+    assert!(
+        parts[4].is_cons(),
+        "expected (STRING . CHARPOS), got {:?}",
+        parts[4]
+    );
+    assert_eq!(
+        parts[4].cons_car(),
+        orig,
+        "must preserve Lisp `eq` string object"
+    );
+    assert_eq!(parts[4].cons_cdr().as_fixnum(), Some(1));
+    assert_eq!(parts[6].cons_car().as_fixnum(), Some(2));
+    assert_eq!(parts[8].cons_car().as_fixnum(), Some(2));
+    assert_eq!(parts[9].cons_car().as_fixnum(), Some(8));
+
+    // Click on ordinary buffer character 'a': slot 4 must be nil.
+    let posn_a = builtin_posn_at_x_y(
+        &mut eval,
+        vec![
+            Value::fixnum(2),
+            Value::fixnum(4),
+            Value::make_window(wid.0),
+        ],
+    )
+    .expect("posn-at-x-y on a");
+    let parts_a = neovm_value::value::list_to_vec(&posn_a).expect("posn list");
+    assert!(parts_a[4].is_nil());
+
+    // Click in left fringe (WHOLE = t, x = 1): slot 4 must stay nil per GNU keyboard.c:6022.
+    let posn_fringe = builtin_posn_at_x_y(
+        &mut eval,
+        vec![
+            Value::fixnum(1),
+            Value::fixnum(4),
+            Value::make_window(wid.0),
+            Value::T,
+        ],
+    )
+    .expect("posn-at-x-y on left-fringe");
+    let parts_f = neovm_value::value::list_to_vec(&posn_fringe).expect("posn list");
+    assert!(parts_f[4].is_nil());
+}

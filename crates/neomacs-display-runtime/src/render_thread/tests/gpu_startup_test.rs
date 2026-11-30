@@ -121,6 +121,31 @@ fn startup_input_keeps_lifecycle_events_synchronous() {
     assert!(input.is_empty());
 }
 
+#[test]
+fn startup_input_defers_pointer_entered_before_mouse_wheel() {
+    use winit::{dpi::PhysicalPosition, event::PointerKind};
+
+    let mut input = StartupInputReplay::new(WindowId::from_raw(1));
+    let entered = WindowEvent::PointerEntered {
+        device_id: None,
+        position: PhysicalPosition::new(200.0, 200.0),
+        primary: true,
+        kind: PointerKind::Mouse,
+    };
+    let wheel = WindowEvent::MouseWheel {
+        device_id: None,
+        delta: MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, -4.0)),
+        phase: TouchPhase::Moved,
+        timestamp: None,
+    };
+    input.defer_input(entered.clone()).unwrap();
+    input.defer_input(wheel.clone()).unwrap();
+
+    assert_eq!(input.pop_front(), Some(entered));
+    assert_eq!(input.pop_front(), Some(wheel));
+    assert!(input.is_empty());
+}
+
 fn adapter_info(backend: wgpu::Backend, driver: &str, driver_info: &str) -> wgpu::AdapterInfo {
     let mut info = wgpu::AdapterInfo::new(wgpu::DeviceType::Cpu, backend);
     info.driver = driver.into();
@@ -491,6 +516,33 @@ fn startup_watch_names_enumeration_before_an_adapter_exists() {
     assert!(warning.contains("enumeration"), "{warning}");
     assert!(warning.contains("WGPU_BACKEND=gl"), "{warning}");
     assert!(warning.contains("NEOMACS_GPU=integrated"), "{warning}");
+}
+
+#[test]
+fn enumeration_warning_names_vk_driver_files() {
+    let warning = startup_watch_warning(
+        Duration::from_secs(10),
+        false,
+        &StartupWatchPhase::Enumeration,
+    )
+    .expect("enumeration warning");
+    assert!(warning.contains("WGPU_BACKEND=gl"), "{warning}");
+    assert!(warning.contains("VK_DRIVER_FILES"), "{warning}");
+}
+
+#[test]
+fn device_line_names_the_adapter_after_enumeration_warned() {
+    assert!(
+        startup_device_watch_line(Duration::from_millis(9_900), false, "Quadro P620", "NVK")
+            .is_none()
+    );
+    let line = startup_device_watch_line(Duration::from_secs(65), false, "Quadro P620", "NVK")
+        .expect("device line after the enumeration warning");
+    assert!(line.contains("Quadro P620"), "{line}");
+    assert!(line.contains("NVK"), "{line}");
+    assert!(
+        startup_device_watch_line(Duration::from_secs(65), true, "Quadro P620", "NVK").is_none()
+    );
 }
 
 #[test]

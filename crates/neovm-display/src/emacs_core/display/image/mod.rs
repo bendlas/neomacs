@@ -13,15 +13,17 @@
 //! Image specs are property lists: (:type png :file "foo.png" :width 100 ...)
 
 use crate::emacs_core::image_catalog::{
-    AxisSize, EncodedBytes, ImageAnimationInvalidation, ImageAnimationPolicy, ImageBaseUri,
-    ImageColorContext, ImageDataSource, ImageFileName, ImageFrameIndex, ImageHeuristicMask,
-    ImageInvalidation, ImageLoadIdentity, ImageMaskKind, ImageMaskPolicy, ImageResolveRequest,
-    ImageResolveSource, ImageRotation, ImageScaleEnvironment, ImageScalePolicy, ImageSizeSpec,
-    ImageSpecIdentity, image_scale_environment, numeric_image_scale,
+    AxisSize, EncodedBytes, FailedImageExtent, ImageAnimationInvalidation, ImageAnimationPolicy,
+    ImageBaseUri, ImageColorContext, ImageDataSource, ImageFileName, ImageFrameIndex,
+    ImageHeuristicMask, ImageInvalidation, ImageLoadIdentity, ImageMaskKind, ImageMaskPolicy,
+    ImageResolveRequest, ImageResolveSource, ImageRotation, ImageScaleEnvironment,
+    ImageScalePolicy, ImageSizeSpec, ImageSpecIdentity, ImageSyncResolution,
+    image_scale_environment, numeric_image_scale,
 };
 use crate::window::DisplayFrameExt;
 use crate::window::DisplayFrameManagerExt;
 use crate::window::FRAME_ID_BASE;
+use neomacs_display_protocol::ImageColorSymbols;
 use neomacs_display_protocol::image_diagnostic::{ImageDiagnosticSubject, ImageFormatName};
 use neovm_eval::emacs_core::eval::Context;
 use neovm_value::display_vocab::ImageFilenameType;
@@ -464,6 +466,38 @@ pub(crate) fn image_spec_ascent(spec: &Value) -> ImageAscentPolicy {
     ImageAscentPolicy::Percent(50.0)
 }
 
+/// Compute GNU `lookup_image`'s failed-load geometry (`src/image.c:3573-3583`,
+/// `src/dispextern.h:3295-3296`) once from a parsed image specification: the
+/// first fixnum `:width` / `:height` value (matching `image_spec_value`,
+/// `src/image.c:1629-1652`), falling back to 30×30. Shared by the evaluator's
+/// `image_resolve_request_from_spec` and the layout engine's
+/// `parse_display_image_layout`.
+#[must_use]
+pub fn failed_image_extent_from_items(items: &[Value]) -> FailedImageExtent {
+    let mut width_val: Option<Value> = None;
+    let mut height_val: Option<Value> = None;
+    let mut index = 1;
+    while index + 1 < items.len() {
+        match ImageSpecKey::from_lisp_value(items[index]) {
+            Some(ImageSpecKey::Width) if width_val.is_none() => {
+                width_val = Some(items[index + 1]);
+            }
+            Some(ImageSpecKey::Height) if height_val.is_none() => {
+                height_val = Some(items[index + 1]);
+            }
+            _ => {}
+        }
+        index += 2;
+    }
+    let width = width_val
+        .and_then(|value| value.as_fixnum())
+        .map_or(FailedImageExtent::DEFAULT_WIDTH, |n| n as i32);
+    let height = height_val
+        .and_then(|value| value.as_fixnum())
+        .map_or(FailedImageExtent::DEFAULT_HEIGHT, |n| n as i32);
+    FailedImageExtent::new(width, height)
+}
+
 pub(crate) fn image_resolve_request_from_spec(
     spec: &Value,
     environment: ImageScaleEnvironment,
@@ -490,6 +524,9 @@ pub(crate) fn image_resolve_request_from_spec(
     let mut animation = ImageAnimationPolicy::disabled();
     // Absent `:scale` is NOT `:scale default` — see ImageScalePolicy.
     let mut scale = ImageScalePolicy::Unspecified;
+    let mut fg_color = default_colors.0;
+    let mut bg_color = default_colors.1;
+    let mut specified_bg = None;
 
     let mut i = 1usize;
     while i + 1 < items.len() {
@@ -534,9 +571,35 @@ pub(crate) fn image_resolve_request_from_spec(
                     .map(ImageScalePolicy::Explicit)
                     .unwrap_or(scale);
             }
+            Some(ImageSpecKey::Foreground) => {
+                if let Some(pixel) = value
+                    .as_lisp_string()
+                    .and_then(|name| crate::face::Color::parse(name.as_utf8_str()?))
+                    .map(|c| ((c.r as u32) << 16) | ((c.g as u32) << 8) | c.b as u32)
+                {
+                    fg_color = pixel;
+                }
+            }
+            Some(ImageSpecKey::Background) => {
+                if let Some(pixel) = value
+                    .as_lisp_string()
+                    .and_then(|name| crate::face::Color::parse(name.as_utf8_str()?))
+                    .map(|c| ((c.r as u32) << 16) | ((c.g as u32) << 8) | c.b as u32)
+                {
+                    bg_color = pixel;
+                    specified_bg = Some(pixel);
+                }
+            }
             _ => {}
         }
         i += 2;
+    }
+
+    let mut colors = ImageColorContext::from_pixels(fg_color, bg_color)
+        .with_frame_foreground(default_colors.0)
+        .with_frame_background(default_colors.1);
+    if let Some(pixel) = specified_bg {
+        colors = colors.with_specified_background(pixel);
     }
 
     Some(ImageResolveRequest {
@@ -554,11 +617,13 @@ pub(crate) fn image_resolve_request_from_spec(
         // resolves through `DEFAULT_FACE_ID` (image.c `lookup_image`). Using
         // zeros here gave the same spec a different key than the one layout
         // builds from the resolved face, so every measured image decoded twice.
-        colors: ImageColorContext::from_pixels(default_colors.0, default_colors.1),
+        colors,
+        color_symbols: image_color_symbols_from_items(&items),
         mask: image_mask_policy_from_items(&items),
         frame,
         realization: environment.resolve(scale),
         identity,
+        failed_extent: failed_image_extent_from_items(&items),
     })
 }
 
@@ -672,12 +737,69 @@ fn image_frame_char_cell_pixels(eval: &Context, frame_arg: Option<&Value>) -> Op
     Some((column_width, line_height))
 }
 
+/// GNU `xpm_valid_color_symbols_p` (`src/image.c:5720-5733`):
+/// `nil` or a proper list of `(STRING . STRING)` conses.
+fn xpm_valid_color_symbols_p(value: Value) -> bool {
+    let Some(entries) = list_to_vec(&value) else {
+        return false;
+    };
+    entries
+        .into_iter()
+        .all(|sym| sym.is_cons() && sym.cons_car().is_string() && sym.cons_cdr().is_string())
+}
+
+/// Extract the first `:color-symbols` alist from an XPM image specification's
+/// items (GNU `image_spec_value (img->spec, QCcolor_symbols, NULL)`,
+/// `src/image.c:6432, 6488-6502`).
+pub fn image_color_symbols_from_items(items: &[Value]) -> ImageColorSymbols {
+    let mut is_xpm = false;
+    let mut index = 1usize;
+    while index + 1 < items.len() {
+        if ImageSpecKey::from_lisp_value(items[index]) == Some(ImageSpecKey::Type) {
+            is_xpm = items[index + 1].as_bare_symbol_name() == Some("xpm");
+            break;
+        }
+        index += 2;
+    }
+    if !is_xpm {
+        return ImageColorSymbols::empty();
+    }
+
+    let mut index = 1usize;
+    while index + 1 < items.len() {
+        if ImageSpecKey::from_lisp_value(items[index]) == Some(ImageSpecKey::ColorSymbols) {
+            let Some(list_entries) = list_to_vec(&items[index + 1]) else {
+                return ImageColorSymbols::empty();
+            };
+            let mut entries = Vec::with_capacity(list_entries.len());
+            for sym in list_entries {
+                if sym.is_cons()
+                    && let Some(name) = sym.cons_car().as_utf8_str()
+                    && sym.cons_cdr().is_string()
+                {
+                    // Preserve entries with non-UTF-8 string cdrs as an empty
+                    // unresolvable color so they still shadow later alist
+                    // entries for the same symbol name (GNU `Fassoc`,
+                    // `src/image.c:6488-6513`).
+                    let color = sym.cons_cdr().as_utf8_str().unwrap_or("");
+                    entries.push((name.to_owned(), color.to_owned()));
+                }
+            }
+            return ImageColorSymbols::from_entries(entries);
+        }
+        index += 2;
+    }
+    ImageColorSymbols::empty()
+}
+
 /// Validate that a value looks like an image spec.
 /// Oracle-compatible shape:
 /// - list starts with symbol `image`
 /// - plist includes a supported symbolic `:type`
 /// - plist includes exactly one source key: `:file` or `:data`
 /// - source value is a string
+/// - for `:type xpm`, optional `:color-symbols` appears at most once and
+///   satisfies GNU `xpm_valid_color_symbols_p` (`src/image.c:1524-1526, 5720-5748`)
 ///
 /// Whether VALUE is an image specification accepted by `imagep`.
 /// Redisplay uses the same validation before accepting a replacement.
@@ -693,10 +815,13 @@ pub fn is_image_spec(value: &Value) -> bool {
 
     let mut type_seen = false;
     let mut type_ok = false;
+    let mut is_xpm = false;
     let mut file_seen = false;
     let mut file_ok = false;
     let mut data_seen = false;
     let mut data_ok = false;
+    let mut color_symbols_val: Option<Value> = None;
+    let mut color_symbols_dup = false;
 
     let mut i = 1usize;
     while i + 1 < items.len() {
@@ -705,9 +830,9 @@ pub fn is_image_spec(value: &Value) -> bool {
             match key {
                 ImageSpecKey::Type if !type_seen => {
                     type_seen = true;
-                    type_ok = val
-                        .as_bare_symbol_name()
-                        .is_some_and(is_supported_image_type);
+                    let name = val.as_bare_symbol_name();
+                    type_ok = name.is_some_and(is_supported_image_type);
+                    is_xpm = name == Some("xpm");
                 }
                 ImageSpecKey::File if !file_seen => {
                     file_seen = true;
@@ -717,6 +842,13 @@ pub fn is_image_spec(value: &Value) -> bool {
                     data_seen = true;
                     data_ok = val.is_string();
                 }
+                ImageSpecKey::ColorSymbols => {
+                    if color_symbols_val.is_some() {
+                        color_symbols_dup = true;
+                    } else {
+                        color_symbols_val = Some(*val);
+                    }
+                }
                 _ => {}
             }
         }
@@ -724,6 +856,12 @@ pub fn is_image_spec(value: &Value) -> bool {
     }
 
     if !type_seen || !type_ok {
+        return false;
+    }
+
+    if is_xpm
+        && (color_symbols_dup || color_symbols_val.is_some_and(|v| !xpm_valid_color_symbols_p(v)))
+    {
         return false;
     }
 
@@ -874,10 +1012,12 @@ pub(crate) fn builtin_image_size(args: Vec<Value>) -> EvalResult {
 
 /// `(image-size SPEC &optional PIXELS FRAME)` → `(WIDTH . HEIGHT)`.
 ///
-/// Mirrors GNU `Fimage_size` (`src/image.c`): after resolving the image on
-/// FRAME, return pixel size as fixnums when PIXELS is non-nil; otherwise
-/// return size in canonical character units as floats
-/// (`width / FRAME_COLUMN_WIDTH`, `height / FRAME_LINE_HEIGHT`).
+/// Mirrors GNU `Fimage_size` (`src/image.c:1655-1689`): after resolving the
+/// image on FRAME, return pixel size as fixnums when PIXELS is non-nil;
+/// otherwise return size in canonical character units as floats
+/// (`width / FRAME_COLUMN_WIDTH`, `height / FRAME_LINE_HEIGHT`). When loading
+/// fails (`img->load_failed_p`, `src/image.c:3573-3583`), logs the diagnostic
+/// and reads GNU's failed geometry from `FailedImage` without signalling.
 #[doc(hidden)]
 pub fn builtin_image_size_in_context(eval: &mut Context, args: Vec<Value>) -> EvalResult {
     expect_min_args("image-size", &args, 1)?;
@@ -915,58 +1055,79 @@ pub fn builtin_image_size_in_context(eval: &mut Context, args: Vec<Value>) -> Ev
         ));
     };
 
-    let resolved = display_host
-        .resolve_image_sync(request, environment.size_limit())
-        .map_err(|message| {
-            // `image-size` on a failing image logs in GNU (`lookup_image` runs
-            // inside `Fimage_size`) even though it also returns the
-            // placeholder size rather than signalling. The message is reported
-            // here, on the way out, so the diagnostic does not have to wait for
-            // a redisplay that may never come.
-            eval.log_pending_image_diagnostics();
-            signal("error", vec![Value::string(message)])
-        })?;
+    let resolved = display_host.resolve_image_sync(request, environment.size_limit());
     eval.log_pending_image_diagnostics();
-    let Some(image) = resolved else {
-        return Err(signal(
+
+    let pixels = args.get(1).copied().unwrap_or(Value::NIL);
+    match resolved {
+        ImageSyncResolution::Ready(image) => {
+            // Dual-extent metadata: `width`/`height` are logical layout pixels
+            // (char units and redisplay); `pixel_width`/`pixel_height` are GNU
+            // Fimage_size PIXELS space, filled at decode from
+            // `ImageRealization::report_scale`. Margins/relief are added in each
+            // space separately so HiDPI `:scale default` does not re-scale
+            // absolute margin integers.
+            let margins = ImageSpecMargins::from_image_spec(&args[0]);
+            if !pixels.is_nil() {
+                let (width_px, height_px) = margins.add_to_pixel_size(
+                    i64::from(image.metadata.reported.width()),
+                    i64::from(image.metadata.reported.height()),
+                );
+                return Ok(Value::cons(
+                    Value::fixnum(width_px.max(1)),
+                    Value::fixnum(height_px.max(1)),
+                ));
+            }
+
+            let (layout_w, layout_h) = margins.add_to_pixel_size(
+                i64::from(image.metadata.layout.width()),
+                i64::from(image.metadata.layout.height()),
+            );
+            let (column_width, line_height) = image_frame_char_cell_pixels(eval, args.get(2))
+                .ok_or_else(|| {
+                    signal(
+                        "error",
+                        vec![Value::string("Window system frame should be used")],
+                    )
+                })?;
+            Ok(Value::cons(
+                Value::make_float(layout_w as f64 / column_width),
+                Value::make_float(layout_h as f64 / line_height),
+            ))
+        }
+        ImageSyncResolution::LoadFailed(failed) => {
+            let extent = failed.failed_extent();
+            let width_px = i64::from(extent.width());
+            let height_px = i64::from(extent.height());
+            if !pixels.is_nil() {
+                return Ok(Value::cons(
+                    Value::fixnum(width_px),
+                    Value::fixnum(height_px),
+                ));
+            }
+            let (column_width, line_height) = image_frame_char_cell_pixels(eval, args.get(2))
+                .ok_or_else(|| {
+                    signal(
+                        "error",
+                        vec![Value::string("Window system frame should be used")],
+                    )
+                })?;
+            Ok(Value::cons(
+                Value::make_float(width_px as f64 / column_width),
+                Value::make_float(height_px as f64 / line_height),
+            ))
+        }
+        ImageSyncResolution::TimedOut { image_id } => Err(signal(
+            "error",
+            vec![Value::string(format!(
+                "Timed out waiting for image decode (id {image_id})"
+            ))],
+        )),
+        ImageSyncResolution::Unsupported => Err(signal(
             "error",
             vec![Value::string("Invalid image specification")],
-        ));
-    };
-
-    // Dual-extent metadata: `width`/`height` are logical layout pixels (char
-    // units and redisplay); `pixel_width`/`pixel_height` are GNU Fimage_size
-    // PIXELS space, filled at decode from `ImageRealization::report_scale`.
-    // Margins/relief are added in each space separately so HiDPI `:scale
-    // default` does not re-scale absolute margin integers.
-    let margins = ImageSpecMargins::from_image_spec(&args[0]);
-    let pixels = args.get(1).copied().unwrap_or(Value::NIL);
-    if !pixels.is_nil() {
-        let (width_px, height_px) = margins.add_to_pixel_size(
-            i64::from(image.metadata.reported.width()),
-            i64::from(image.metadata.reported.height()),
-        );
-        return Ok(Value::cons(
-            Value::fixnum(width_px.max(1)),
-            Value::fixnum(height_px.max(1)),
-        ));
+        )),
     }
-
-    let (layout_w, layout_h) = margins.add_to_pixel_size(
-        i64::from(image.metadata.layout.width()),
-        i64::from(image.metadata.layout.height()),
-    );
-    let (column_width, line_height) =
-        image_frame_char_cell_pixels(eval, args.get(2)).ok_or_else(|| {
-            signal(
-                "error",
-                vec![Value::string("Window system frame should be used")],
-            )
-        })?;
-    Ok(Value::cons(
-        Value::make_float(layout_w as f64 / column_width),
-        Value::make_float(layout_h as f64 / line_height),
-    ))
 }
 
 /// (image-mask-p SPEC &optional FRAME) -> nil
@@ -1075,14 +1236,23 @@ pub fn builtin_image_mask_p_in_context(eval: &mut Context, args: Vec<Value>) -> 
     };
 
     // Prefer a sync resolve so mask/transparency reflects decoded state, not a
-    // pending catalog probe. GNU inspects `img->mask` after `lookup_image`.
-    let resolved = display_host
-        .resolve_image_sync(request, environment.size_limit())
-        .map_err(|message| signal("error", vec![Value::string(message)]))?;
-    let Some(image) = resolved else {
-        return Ok(Value::NIL);
-    };
-    Ok(Value::bool_val(image.metadata.mask.has_clipping_mask()))
+    // pending catalog probe. GNU inspects `img->mask` after `lookup_image`
+    // (`src/image.c:1704-1708`), returning nil on failed loads without
+    // signalling.
+    let resolved = display_host.resolve_image_sync(request, environment.size_limit());
+    eval.log_pending_image_diagnostics();
+    match resolved {
+        ImageSyncResolution::Ready(image) => {
+            Ok(Value::bool_val(image.metadata.mask.has_clipping_mask()))
+        }
+        ImageSyncResolution::LoadFailed(_) | ImageSyncResolution::Unsupported => Ok(Value::NIL),
+        ImageSyncResolution::TimedOut { image_id } => Err(signal(
+            "error",
+            vec![Value::string(format!(
+                "Timed out waiting for image decode (id {image_id})"
+            ))],
+        )),
+    }
 }
 
 /// (put-image IMAGE POINT &optional STRING AREA) -> nil
@@ -1383,12 +1553,23 @@ pub fn builtin_clear_image_cache_in_context(eval: &mut Context, args: Vec<Value>
         require_image_display_host(eval)?;
     }
 
-    let invalidated = eval
+    // GNU `clear_image_cache` (`src/image.c:2405-2417`) clears every cached
+    // image (including chrome/toolbar icons) and marks frames dirty so the next
+    // redisplay reloads them. Always invalidate media on wholesale clear-all
+    // even when `catalog.entries` held no editor images, because the renderer
+    // image cache may still have held toolbar textures.
+    let cleared_after_presentation = eval.last_interaction_presentation();
+    let cleared_catalog = eval
         .display_host
         .as_ref()
         .and_then(|host| host.image_catalog())
-        .is_some_and(|catalog| catalog.invalidate(ImageInvalidation::All).changed());
-    if invalidated {
+        .is_some_and(|catalog| {
+            let _ = catalog.invalidate(ImageInvalidation::All {
+                cleared_after_presentation,
+            });
+            true
+        });
+    if cleared_catalog {
         eval.invalidate_media();
     }
     if let Some(catalog) = eval
@@ -1555,12 +1736,23 @@ pub fn builtin_image_metadata_in_context(eval: &mut Context, args: Vec<Value>) -
             vec![Value::string("Window system frame should be used")],
         )
     })?;
-    let resolved = display_host
-        .resolve_image_sync(request, environment.size_limit())
-        .map_err(|message| signal("error", vec![Value::string(message)]))?;
-    Ok(resolved
-        .map(|image| image_embedded_metadata_to_lisp(&image.metadata.embedded))
-        .unwrap_or(Value::NIL))
+    let resolved = display_host.resolve_image_sync(request, environment.size_limit());
+    eval.log_pending_image_diagnostics();
+    match resolved {
+        ImageSyncResolution::Ready(image) => {
+            Ok(image_embedded_metadata_to_lisp(&image.metadata.embedded))
+        }
+        ImageSyncResolution::LoadFailed(failed) => {
+            Ok(image_embedded_metadata_to_lisp(&failed.embedded))
+        }
+        ImageSyncResolution::Unsupported => Ok(Value::NIL),
+        ImageSyncResolution::TimedOut { image_id } => Err(signal(
+            "error",
+            vec![Value::string(format!(
+                "Timed out waiting for image decode (id {image_id})"
+            ))],
+        )),
+    }
 }
 
 /// (neomacs-image-extent SPEC &optional FRAME) -> plist or nil
@@ -1595,11 +1787,21 @@ pub fn builtin_neomacs_image_extent_in_context(eval: &mut Context, args: Vec<Val
         return Ok(Value::NIL);
     };
     let display_host = eval.display_host.as_ref().expect("checked host");
-    let resolved = display_host
-        .resolve_image_sync(request, environment.size_limit())
-        .map_err(|message| signal("error", vec![Value::string(message)]))?;
-    let Some(image) = resolved else {
-        return Ok(Value::NIL);
+    let resolved = display_host.resolve_image_sync(request, environment.size_limit());
+    eval.log_pending_image_diagnostics();
+    let image = match resolved {
+        ImageSyncResolution::Ready(image) => image,
+        ImageSyncResolution::LoadFailed(_) | ImageSyncResolution::Unsupported => {
+            return Ok(Value::NIL);
+        }
+        ImageSyncResolution::TimedOut { image_id } => {
+            return Err(signal(
+                "error",
+                vec![Value::string(format!(
+                    "Timed out waiting for image decode (id {image_id})"
+                ))],
+            ));
+        }
     };
 
     // Surface dual extents: layout for redisplay, pixel-* for GNU Fimage_size

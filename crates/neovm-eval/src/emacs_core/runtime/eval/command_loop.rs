@@ -294,6 +294,12 @@ enum ConcurrentCycleKind {
 
 static_assertions::assert_impl_all!(ConcurrentCycleKind: Send, Sync, Copy, Clone, std::fmt::Debug);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShutdownFlowPolicy {
+    Propagate,
+    Contain,
+}
+
 impl Context {
     /// Mark this evaluator as a daemon before running normal-top-level.
     /// The name is host-owned; Lisp cannot change daemonp by setting variables.
@@ -374,6 +380,61 @@ impl Context {
         self.assign_by_id(CommandLoopSymbol::InhibitRedisplay.id(), Value::T);
     }
 
+    /// Shared core of GNU `shut_down_emacs` (`src/emacs.c:3104-3160`), locking
+    /// the step order between `kill-emacs` and emergency-escape abort:
+    ///
+    /// 1. `Vrun_hooks = Qnil`, `Vinhibit_redisplay = Qt` (`enter_shut_down`);
+    /// 2. optional foreground controlling-TTY fatal diagnostic (`before_processes`);
+    ///    note that GNU also calls `reset_all_sys_modes ()` (`src/emacs.c:3117`)
+    ///    right before the diagnostic — on the emergency-escape path the
+    ///    primary TTY has already been suspended/cooked via
+    ///    `tty_suspend_terminal` before entering `run_emergency_abort`;
+    /// 3. `inhibit_sentinels = 1` + `kill_buffer_processes` (`shutdown_processes_for_exit`);
+    /// 4. `Fdo_auto_save (Qt, Qnil)` (`auto_save_hooks::do_auto_save`);
+    /// 5. `unlock_all_files` (`unlock_all_files_for_shutdown`).
+    ///
+    /// Known pre-existing gap (applies to all Neomacs shutdown paths): GNU's
+    /// `stuff_buffered_input` (`src/keyboard.c:12484-12513`, `TIOCSTI`
+    /// typeahead pushback) is not implemented.
+    fn run_shut_down_emacs_core(
+        &mut self,
+        flow_policy: ShutdownFlowPolicy,
+        before_processes: impl FnOnce(&mut Self),
+    ) -> Result<(), Flow> {
+        // Every entry to GNU shut_down_emacs repeats the native shutdown
+        // assignments, even when a previous auto-save handler escaped. The
+        // Dying boundary is permanent: only pre-boundary hook exits roll back.
+        self.enter_shut_down();
+        before_processes(self);
+        // GNU emacs.c:3154: sentinel inhibition precedes process teardown,
+        // and process teardown precedes the canonical shutdown auto-save.
+        let step_processes = super::process_hooks::shutdown_processes_for_exit(self);
+        if matches!(flow_policy, ShutdownFlowPolicy::Propagate) {
+            step_processes?;
+        }
+        // GNU calls `Fdo_auto_save (Qt, Qnil)` directly after disabling
+        // hooks (`emacs.c:3107-3110`, `:3157`). The canonical body is reached
+        // through the eval-owned auto-save table core installs at
+        // construction, independently of a redefined or unbound Lisp
+        // function cell. A handler's nonlocal exit leaves before publishing
+        // a kill-emacs request under `Propagate`; under `Contain` (the `-> !`
+        // fatal abort path) we contain any escaping `Flow` and continue to
+        // unlock files and raise `SIGABRT`.
+        let step_auto_save = super::auto_save_hooks::do_auto_save(self, Value::T, Value::NIL);
+        if matches!(flow_policy, ShutdownFlowPolicy::Propagate) {
+            step_auto_save?;
+        }
+        // GNU emacs.c:3157-3159: auto-save, then unlock_all_files. An
+        // escaping unlock handler keeps Dying but leaves before publishing;
+        // a later deliberate kill repeats both operations. The deliberate
+        // auto-save-list unlink belongs after this walk, never before it.
+        let step_unlock = self.unlock_all_files_for_shutdown();
+        if matches!(flow_policy, ShutdownFlowPolicy::Propagate) {
+            step_unlock?;
+        }
+        Ok(())
+    }
+
     /// Publish the shutdown request once hook bodies are no longer eligible.
     ///
     /// A later entry while `Dying` reaches here without running hook bodies
@@ -384,26 +445,7 @@ impl Context {
         if let Some(published) = self.shutdown_request {
             return Err(Flow::shutdown(published));
         }
-        // Every entry to GNU shut_down_emacs repeats the native shutdown
-        // assignments, even when a previous auto-save handler escaped. The
-        // Dying boundary is permanent: only pre-boundary hook exits roll back.
-        self.enter_shut_down();
-        // GNU emacs.c:3154: sentinel inhibition precedes process teardown,
-        // and process teardown precedes the canonical shutdown auto-save.
-        super::process_hooks::shutdown_processes_for_exit(self)?;
-        // GNU calls `Fdo_auto_save (Qt, Qnil)` directly after disabling
-        // hooks (`emacs.c:3107-3110`, `:3157`). The canonical body is reached
-        // through the eval-owned auto-save table core installs at
-        // construction, independently of a redefined or unbound Lisp
-        // function cell. A handler's nonlocal exit leaves before publishing
-        // this request, including a throw or a nested shutdown with its own
-        // exit code.
-        super::auto_save_hooks::do_auto_save(self, Value::T, Value::NIL)?;
-        // GNU emacs.c:3157-3159: auto-save, then unlock_all_files. An
-        // escaping unlock handler keeps Dying but leaves before publishing;
-        // a later deliberate kill repeats both operations. The deliberate
-        // auto-save-list unlink belongs after this walk, never before it.
-        self.unlock_all_files_for_shutdown()?;
+        self.run_shut_down_emacs_core(ShutdownFlowPolicy::Propagate, |_| {})?;
         self.unlink_auto_save_list_for_deliberate_exit()?;
         self.log_cconv_memo_report();
         self.log_tier_i_report();
@@ -697,6 +739,11 @@ impl Context {
                 .chain(args.iter().copied())
                 .collect(),
         );
+    }
+
+    #[doc(hidden)]
+    pub fn has_pending_safe_funcalls(&self) -> bool {
+        !self.pending_safe_funcalls.is_empty()
     }
 
     #[doc(hidden)]
@@ -1095,156 +1142,272 @@ impl Context {
             );
             return Ok(());
         }
-        self.sync_pending_resize_events();
-        // Sync window position caches from markers.  After text edits,
-        // markers have auto-adjusted but the usize caches on Window::Leaf
-        // may be stale.  Refresh them before redisplay reads positions.
-        if let Some(buffer) = self.edit.buffers.current_buffer() {
-            let buf_id = buffer.id();
-            crate::emacs_core::eval::data::window_markers::sync_all_frames_for_buffer(
-                &mut self.frames,
-                buf_id,
-            );
-        }
-        // GNU's selected-window point belongs to the selected window's buffer,
-        // even when Lisp has temporarily made another buffer current.  Refresh
-        // only the selected window cache from its own buffer; redisplay must
-        // not realign `current-buffer` with the selected window here.
-        if let Some(frame_id) = self.frames.selected_frame().map(|frame| frame.id) {
-            super::display_query_hooks::remember_selected_window_point(
-                &mut self.frames,
-                &mut self.edit.buffers,
-                frame_id,
-            );
-        }
-        super::redisplay_hooks::prepare_pending_gui_glyph_matrices(self);
-        let before_signature = self.redisplay_signature();
-        // A pending exact echo-area resize (GNU `resize_echo_area_exactly`)
-        // must still drive a redisplay even when the visible signature is
-        // otherwise unchanged: the message text can be identical while the
-        // mini-window is still grown from a previous longer message and needs
-        // to shrink back to fit. Don't skip while the request is pending.
-        if tracing::enabled!(target: "neomacs::redisplay_sig", tracing::Level::DEBUG) {
-            let captured: Vec<String> = before_signature
-                .frame
-                .as_ref()
-                .map(|frame| {
-                    frame
-                        .windows
-                        .iter()
-                        .map(|window| match &window.buffer {
-                            Some(buffer) => format!(
-                                "w{}:b{}:tick{}:chars{}:total{}",
-                                window.layout.id.0,
-                                buffer.layout.id.0,
-                                buffer.layout.modified_tick,
-                                buffer.layout.chars_modified_tick,
-                                buffer.layout.total_chars.get()
-                            ),
-                            None => format!(
-                                "w{}:b{}:NO-BUFFER-SIG",
-                                window.layout.id.0, window.layout.buffer_id.0
-                            ),
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            tracing::debug!(
-                target: "neomacs::redisplay_sig",
-                "signature windows=[{}] last_is_some={}",
-                captured.join(" "),
-                self.last_redisplay_signature.is_some()
-            );
-        }
-        if tracing::enabled!(target: "neomacs::redisplay_sig", tracing::Level::DEBUG)
-            && let Some(last) = self.last_redisplay_signature.as_ref()
-            && *last != before_signature
-        {
-            // P3.5 C0: which part of the visible state moved since the last
-            // redisplay -- the question behind every redisplay that could
-            // have been skipped and was not.
-            tracing::debug!(
-                target: "neomacs::redisplay_sig",
-                moved = ?last.moved_fields(&before_signature),
-                "signature moved"
-            );
-        }
-        // GNU `prepare_menu_bars` (xdisp.c:14237-14262) runs
-        // `pre-redisplay-function` on EVERY redisplay that is not inhibited,
-        // before the window layout, so hooks on `pre-redisplay-functions`
-        // (e.g. `global-hl-line-mode` with sticky-flag 'window, the region
-        // overlay) can refresh their overlays before redisplay reads them.
-        // It passes nil -- the selected window only -- when no window needs
-        // redisplay, which is what an unchanged visible state means here, and
-        // t otherwise (GNU's per-window list is not tracked). The skip check
-        // then reads the state the hooks left.
-        let unchanged = self.last_redisplay_signature.as_ref() == Some(&before_signature);
-        self.run_pre_redisplay_function(if unchanged { Value::NIL } else { Value::T });
-        let skip_when_forced = display_query_hooks::redisplay_idle_skip_enabled()?;
-        if (!force || skip_when_forced)
-            && !self.echo_area_resize_exact_pending
-            && self.last_redisplay_signature.is_some()
-            && self.last_redisplay_signature.as_ref() == Some(&self.redisplay_signature())
-            && !(force && self.displayed_buffer_changes_unacknowledged())
-        {
-            tracing::debug!("redisplay skipped: visible state unchanged");
-            return Ok(());
-        }
-        self.resize_minibuffer_only_frames();
-        // GNU `redisplay_internal` lifts labeled restrictions first
-        // (`reset_outermost_restrictions`, src/xdisp.c:17415) and runs the
-        // window change functions next (`run_window_change_functions`,
-        // xdisp.c:17563), BEFORE any window is hscrolled or laid out
-        // (`redisplay_windows`, then `hscroll_windows` at xdisp.c:17942).
-        // A `window-size-change-functions` member therefore observes the
-        // window as the previous redisplay left it: a fresh buffer in a
-        // `truncate-lines` window with point past the right edge reads
-        // `window-hscroll' 0 there, and the ttykey `truncate' scene recorded
-        // exactly that from GNU while this path ran the hooks after layout
-        // and read the auto-hscroll of 85 it had just computed. Same hook
-        // pass per redisplay as before; only its position moved.
-        let saved = self.edit.buffers.reset_outermost_restrictions();
-        let _ = crate::emacs_core::eval::lifecycle::run_redisplay_window_change_hooks(self);
-        // GNU `redisplay_internal` calls `hscroll_window_tree` (src/xdisp.c)
-        // before laying out windows so each window's `hscroll` follows point;
-        // for a truncated line whose point has moved off the right edge (the
-        // `C-e` case, issue #140) this keeps the cursor visible. Updating
-        // `Window::Leaf.hscroll` here makes both the layout render and
-        // `(window-hscroll)` reflect the new value (no post-layout write-back).
-        super::display_query_hooks::update_auto_hscroll(self);
-        let has_fn = self.redisplay_fn.is_some();
-        tracing::debug!("redisplay called (has_fn={})", has_fn);
-        if let Some(mut f) = self.redisplay_fn.take() {
-            f(self);
+        let guard = self.enter_legacy_redisplay_pass();
+        let eval = &mut *guard.eval;
+        let mut garbaged_frame_retries = 0usize;
+        let mut end_of_pass_retries = 0usize;
+        let mut retry_pass = false;
+        let mut retry_all_windows = false;
+        loop {
+            let visible_frames_before = eval.visible_redisplay_frame_count();
+            eval.sync_pending_resize_events();
+            let current_matrices_cleared = eval.clear_garbaged_frames();
+            // Sync window position caches from markers.  After text edits,
+            // markers have auto-adjusted but the usize caches on Window::Leaf
+            // may be stale.  Refresh them before redisplay reads positions.
+            if let Some(buffer) = eval.edit.buffers.current_buffer() {
+                let buf_id = buffer.id();
+                crate::emacs_core::eval::data::window_markers::sync_all_frames_for_buffer(
+                    &mut eval.frames,
+                    buf_id,
+                );
+            }
+            // GNU's selected-window point belongs to the selected window's buffer,
+            // even when Lisp has temporarily made another buffer current.  Refresh
+            // only the selected window cache from its own buffer; redisplay must
+            // not realign `current-buffer` with the selected window here.
+            if let Some(frame_id) = eval.frames.selected_frame().map(|frame| frame.id) {
+                let mut buffers = neovm_edit::buffer::BufferManagerMut::new(&mut eval.edit.buffers);
+                super::display_query_hooks::remember_selected_window_point(
+                    &mut eval.frames,
+                    &mut buffers,
+                    frame_id,
+                );
+            }
+            super::redisplay_hooks::prepare_pending_gui_glyph_matrices(eval);
+            let before_signature = eval.redisplay_signature();
+            // A pending exact echo-area resize (GNU `resize_echo_area_exactly`)
+            // must still drive a redisplay even when the visible signature is
+            // otherwise unchanged: the message text can be identical while the
+            // mini-window is still grown from a previous longer message and needs
+            // to shrink back to fit. Don't skip while the request is pending.
+            if tracing::enabled!(target: "neomacs::redisplay_sig", tracing::Level::DEBUG) {
+                let captured: Vec<String> = before_signature
+                    .frame
+                    .as_ref()
+                    .map(|frame| {
+                        frame
+                            .windows
+                            .iter()
+                            .map(|window| match &window.buffer {
+                                Some(buffer) => format!(
+                                    "w{}:b{}:tick{}:chars{}:total{}",
+                                    window.layout.id.0,
+                                    buffer.layout.id.0,
+                                    buffer.layout.modified_tick,
+                                    buffer.layout.chars_modified_tick,
+                                    buffer.layout.total_chars.get()
+                                ),
+                                None => format!(
+                                    "w{}:b{}:NO-BUFFER-SIG",
+                                    window.layout.id.0, window.layout.buffer_id.0
+                                ),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                tracing::debug!(
+                    target: "neomacs::redisplay_sig",
+                    "signature windows=[{}] last_is_some={}",
+                    captured.join(" "),
+                    eval.last_redisplay_signature.is_some()
+                );
+            }
+            if tracing::enabled!(target: "neomacs::redisplay_sig", tracing::Level::DEBUG)
+                && let Some(last) = eval.last_redisplay_signature.as_ref()
+                && *last != before_signature
+            {
+                // P3.5 C0: which part of the visible state moved since the last
+                // redisplay -- the question behind every redisplay that could
+                // have been skipped and was not.
+                tracing::debug!(
+                    target: "neomacs::redisplay_sig",
+                    moved = ?last.moved_fields(&before_signature),
+                    "signature moved"
+                );
+            }
+            // GNU `prepare_menu_bars` (xdisp.c:14237-14262) runs
+            // `pre-redisplay-function` on EVERY redisplay that is not inhibited,
+            // before the window layout, so hooks on `pre-redisplay-functions`
+            // (e.g. `global-hl-line-mode` with sticky-flag 'window, the region
+            // overlay) can refresh their overlays before redisplay reads them.
+            // It passes nil -- the selected window only -- when no window needs
+            // redisplay, which is what an unchanged visible state means here, and
+            // t otherwise (GNU's per-window list is not tracked). The skip check
+            // then reads the state the hooks left.
+            let unchanged = eval.last_redisplay_signature.as_ref() == Some(&before_signature);
+            let pre_all = !unchanged || current_matrices_cleared || retry_all_windows;
+            eval.run_pre_redisplay_function(if pre_all { Value::T } else { Value::NIL });
+            // GNU xdisp.c:17494-17499: snapshot `sw = XWINDOW (selected_window)`
+            // AFTER `do_pending_window_change` and `prepare_menu_bars`.
+            let selected_window_after_pre = eval.gnu_selected_window();
+            let skip_when_forced = display_query_hooks::redisplay_idle_skip_enabled()?;
+            if !retry_pass
+                && !current_matrices_cleared
+                && (!force || skip_when_forced)
+                && !eval.echo_area_resize_exact_pending
+                && eval.last_redisplay_signature.is_some()
+                && eval.last_redisplay_signature.as_ref() == Some(&eval.redisplay_signature())
+                && !(force && eval.displayed_buffer_changes_unacknowledged())
+            {
+                // GNU xdisp.c:17761-17765: even on the idle fast-exit path,
+                // check mid-pass garbaged frames, pending window changes,
+                // visible frame count, and `selected_window != sw`.
+                if eval.any_visible_frame_garbaged()
+                    && garbaged_frame_retries < super::redisplay_hooks::MAX_GARBAGED_FRAME_RETRIES
+                {
+                    garbaged_frame_retries += 1;
+                    retry_pass = true;
+                    retry_all_windows = pre_all;
+                    continue;
+                }
+                let visible_frames_changed =
+                    eval.visible_redisplay_frame_count() != visible_frames_before;
+                let pending_resize_applied = eval.sync_pending_resize_events_for_redisplay();
+                let selected_window_changed =
+                    eval.gnu_selected_window() != selected_window_after_pre;
+                if (visible_frames_changed || pending_resize_applied || selected_window_changed)
+                    && end_of_pass_retries < super::redisplay_hooks::MAX_END_OF_PASS_RETRIES
+                {
+                    end_of_pass_retries += 1;
+                    retry_pass = true;
+                    retry_all_windows = visible_frames_changed || pending_resize_applied;
+                    continue;
+                }
+                tracing::debug!("redisplay skipped: visible state unchanged");
+                return Ok(());
+            }
+            eval.resize_minibuffer_only_frames();
+            // GNU `redisplay_internal` lifts labeled restrictions first
+            // (`reset_outermost_restrictions`, src/xdisp.c:17415) and runs the
+            // window change functions next (`run_window_change_functions`,
+            // xdisp.c:17563), BEFORE any window is hscrolled or laid out
+            // (`redisplay_windows`, then `hscroll_windows` at xdisp.c:17942).
+            // A `window-size-change-functions` member therefore observes the
+            // window as the previous redisplay left it: a fresh buffer in a
+            // `truncate-lines` window with point past the right edge reads
+            // `window-hscroll' 0 there, and the ttykey `truncate' scene recorded
+            // exactly that from GNU while this path ran the hooks after layout
+            // and read the auto-hscroll of 85 it had just computed. Same hook
+            // pass per redisplay as before; only its position moved.
+            let saved = eval.edit.buffers.reset_outermost_restrictions();
+            let _ = crate::emacs_core::eval::lifecycle::run_redisplay_window_change_hooks(eval);
+            // GNU `redisplay_internal` calls `hscroll_window_tree` (src/xdisp.c)
+            // before laying out windows so each window's `hscroll` follows point;
+            // for a truncated line whose point has moved off the right edge (the
+            // `C-e` case, issue #140) this keeps the cursor visible. Updating
+            // `Window::Leaf.hscroll` here makes both the layout render and
+            // `(window-hscroll)` reflect the new value (no post-layout write-back).
+            super::display_query_hooks::update_auto_hscroll(eval);
+            let selected_frame_before_layout = eval.frames.selected_frame().map(|f| f.id);
+            let pass_considered_all_windows = current_matrices_cleared
+                || retry_all_windows
+                || eval.last_redisplay_signature.is_none()
+                || selected_frame_before_layout
+                    .and_then(|sf| eval.frames.get(sf))
+                    .is_some_and(|frame| {
+                        frame.redisplay_requested
+                            || eval.chrome_dirty.is_all_dirty_for(frame.selected_window)
+                    });
+            if !pass_considered_all_windows
+                && let Some(sf) = selected_frame_before_layout
+                && let Some(frame) = eval.frames.get_mut(sf)
+            {
+                frame.redisplay_requested = false;
+            }
+            let has_fn = eval.redisplay_fn.is_some();
+            tracing::debug!("redisplay called (has_fn={})", has_fn);
+            eval.gnu_redisplay_hooks.garbaged_retry_budget =
+                super::redisplay_hooks::MAX_GARBAGED_FRAME_RETRIES
+                    .saturating_sub(garbaged_frame_retries) as u8;
+            if let Some(mut f) = eval.redisplay_fn.take() {
+                f(eval);
+                eval.gnu_redisplay_hooks.garbaged_retry_budget = 0;
+                if let Some(flow) = eval.take_mode_line_display_flow() {
+                    eval.echo_area_resize_exact_pending = false;
+                    eval.edit.buffers.restore_outermost_restrictions(saved);
+                    eval.redisplay_fn = Some(f);
+                    return Err(flow);
+                }
+                // Face realization also runs with the legacy hook policy. Its
+                // callback flow belongs to this restored transaction boundary,
+                // otherwise one failed lookup poisons subsequent redisplays.
+                if display_query_hooks::face_realization_enabled()?
+                    && let Some(flow) = eval.take_deferred_redisplay_layout_flow()
+                {
+                    eval.echo_area_resize_exact_pending = false;
+                    eval.edit.buffers.restore_outermost_restrictions(saved);
+                    eval.redisplay_fn = Some(f);
+                    return Err(flow);
+                }
+                eval.edit.buffers.restore_outermost_restrictions(saved);
+                eval.redisplay_fn = Some(f);
+            } else {
+                eval.gnu_redisplay_hooks.garbaged_retry_budget = 0;
+                eval.edit.buffers.restore_outermost_restrictions(saved);
+            }
+            // GNU xdisp.c:17971-17973: if a redisplayable frame became garbaged
+            // during the pass, abort before acknowledging display / clearing
+            // causes and retry from `retry:`.
+            if eval.any_visible_frame_garbaged()
+                && garbaged_frame_retries < super::redisplay_hooks::MAX_GARBAGED_FRAME_RETRIES
+            {
+                garbaged_frame_retries += 1;
+                retry_pass = true;
+                retry_all_windows = pre_all;
+                continue;
+            }
+            // GNU xdisp.c:18054-18067: on the single-window fast path, if a
+            // mid-pass hook (e.g. `redraw-frame`, `redraw-display`, or face
+            // invalidation) raised `fset_redisplay(sf)`, upgrade to cause 50
+            // (`windows_or_buffers_changed = 50`) and retry from `retry:`.
+            let sf_redisplay_raised = !pass_considered_all_windows
+                && selected_frame_before_layout
+                    .and_then(|sf| eval.frames.get(sf))
+                    .is_some_and(|frame| frame.redisplay_requested);
+            if sf_redisplay_raised
+                && end_of_pass_retries < super::redisplay_hooks::MAX_END_OF_PASS_RETRIES
+            {
+                if let Some(sf) = selected_frame_before_layout
+                    && let Some(frame) = eval.frames.get_mut(sf)
+                {
+                    frame.redisplay_requested = false;
+                }
+                end_of_pass_retries += 1;
+                retry_pass = true;
+                retry_all_windows = true;
+                continue;
+            }
             // The layout pass inside `f` consumes any pending exact echo-area
             // resize (GNU `resize_echo_area_exactly`). Clear it now, once per
-            // redisplay, so a later mid-command redisplay does not keep
-            // shrinking a freshly grown message — GNU only resizes exactly at
-            // the command boundary, not on every `redisplay_window`.
-            self.echo_area_resize_exact_pending = false;
-            if let Some(flow) = self.take_mode_line_display_flow() {
-                self.edit.buffers.restore_outermost_restrictions(saved);
-                self.redisplay_fn = Some(f);
-                return Err(flow);
+            // completed pass, so a later mid-command redisplay does not keep
+            // shrinking a freshly grown message.
+            eval.echo_area_resize_exact_pending = false;
+            for id in eval.frames.frame_list() {
+                if eval.frames.frame_redisplay_p(id)
+                    && let Some(frame) = eval.frames.get_mut(id)
+                {
+                    frame.redisplay_requested = false;
+                }
             }
-            // Face realization also runs with the legacy hook policy. Its
-            // callback flow belongs to this restored transaction boundary,
-            // otherwise one failed lookup poisons subsequent redisplays.
-            if display_query_hooks::face_realization_enabled()?
-                && let Some(flow) = self.take_deferred_redisplay_layout_flow()
+            *eval.last_redisplay_signature = Some(eval.redisplay_signature());
+            // GNU xdisp.c:18158-18177: end-of-pass retry when visible frame
+            // count changed (cause 52), a pending resize actually changed frame
+            // bounds, or `selected_window` changed after `prepare_menu_bars`.
+            let visible_frames_changed =
+                eval.visible_redisplay_frame_count() != visible_frames_before;
+            let pending_resize_applied = eval.sync_pending_resize_events_for_redisplay();
+            let selected_window_changed = eval.gnu_selected_window() != selected_window_after_pre;
+            if (visible_frames_changed || pending_resize_applied || selected_window_changed)
+                && end_of_pass_retries < super::redisplay_hooks::MAX_END_OF_PASS_RETRIES
             {
-                self.edit.buffers.restore_outermost_restrictions(saved);
-                self.redisplay_fn = Some(f);
-                return Err(flow);
+                end_of_pass_retries += 1;
+                retry_pass = true;
+                retry_all_windows = visible_frames_changed || pending_resize_applied;
+                continue;
             }
-            self.edit.buffers.restore_outermost_restrictions(saved);
-            self.redisplay_fn = Some(f);
-        } else {
-            self.echo_area_resize_exact_pending = false;
-            self.edit.buffers.restore_outermost_restrictions(saved);
+            return Ok(());
         }
-        *self.last_redisplay_signature = Some(self.redisplay_signature());
-        Ok(())
     }
 
     /// Run `pre-redisplay-function` (the driver of the `pre-redisplay-functions`
@@ -1434,8 +1597,6 @@ impl Context {
             active_minibuffer_window: self.active_minibuffer_window.map(|id| id.0),
             minibuffer_selected_window: self.minibuffer_selected_window.map(|id| id.0),
             face_change_count: self.face_change_count,
-            obarray_function_epoch: self.obarray.function_epoch(),
-            symbol_property_revision: neovm_value::symbol::SymbolPropertyRevision::current(),
             redisplay_generation: self.redisplay_generation,
             frame,
         }
@@ -1475,6 +1636,11 @@ impl Context {
     /// catch. Callers that can propagate use [`Self::gc_collect_exact_flow`].
     /// This infallible form is the test/staging seam: it has no live catch to
     /// route to, so it refuses to lose a flow silently in debug builds.
+    ///
+    /// `&mut self` is the collection capability only for borrows taken from
+    /// this Context. Payload accessors still return `&'static` until Phase 1,
+    /// so a Rust local can keep an object this call frees. Rooting is precise
+    /// and does not scan the Rust stack.
     #[tracing::instrument(level = "debug", skip(self))]
     pub fn gc_collect_exact(&mut self) {
         if let Err(flow) = self.gc_collect_exact_flow() {
@@ -1549,8 +1715,7 @@ impl Context {
         &mut self,
         force_complete: bool,
     ) -> Result<(), Flow> {
-        #[cfg(debug_assertions)]
-        neovm_value::tagged::mutate::debug_assert_no_heap_mut_closure();
+        neovm_value::tagged::mutate::assert_no_heap_mut_closure();
         // Collection also compacts undo state, materializes thread buffer
         // objects and publishes GC statistics. Those operations can allocate
         // or consult semantic TLS, so activate the collecting Context before
@@ -1563,6 +1728,33 @@ impl Context {
         #[cfg(debug_assertions)]
         crate::emacs_core::bytecode::vm::debug_assert_no_live_stack_cursor();
         crate::emacs_core::subr::leaf::debug_assert_no_leaf_active!("a collection");
+        // L6.7b b4.4: inside an open parallel era, route every Baton-thread GC
+        // through `ActiveWorldSeat::exit` -> `Control::collect_era_interval` ->
+        // `ParkedWorldSeat::enter`, strictly BEFORE setting `gc_driver_active`
+        // (Q2: the keeper is the GC driver, and `enter` requires
+        // `!self.gc_driver_active` to recycle its parked `RootBatchLease`).
+        if self.green_seat_holds_era_turn() {
+            // GNU `garbage_collect` (`src/alloc.c:5779ff`): an inhibited
+            // collection inside an era interval must return early without
+            // ending the interval or taking a keeper stop.
+            if self.gc_inhibit_depth > 0 {
+                return Ok(());
+            }
+            return self.gc_collect_era_interval(force_complete);
+        }
+        if let Some(inhibit_base) = self.active_serial_collect_inhibit_base() {
+            if !force_complete || self.gc_inhibit_depth > inhibit_base {
+                return Ok(());
+            }
+            return self.gc_collect_serial_turn();
+        }
+        if self.in_active_serial_turn() {
+            // Unbridged SerialTurn (`LiveSerial::with_world` / raw
+            // `SerialTurn::with_world`): unconditionally inhibit direct
+            // TaggedHeap STW collection even under `NEOVM_HASH_TEST_PARITY=off`
+            // or direct `gc_collect_exact` calls (L6.7c (a) + F3).
+            return Ok(());
+        }
         // Inline set/restore, NOT a Drop guard (see the `gc_driver_active`
         // field doc): the body is infallible, so the trailing restore runs on
         // every normal exit (including the body's early `return`s), while a
@@ -1625,9 +1817,12 @@ impl Context {
         // True only when a whole mark+sweep cycle finishes in this call, gating
         // the once-per-collection bookkeeping below.
         let cycle_completed;
-        // SAFETY: GC is stop-the-world with exclusive `&mut self`. Root
-        // enumeration only reads Context state while seeding the collector via
-        // the raw heap pointer, which aliases `self.tagged_heap`.
+        // SAFETY: `heap_ptr` is `self`'s live `TaggedHeap` held under `&mut self`.
+        // Root enumeration only reads Context state while seeding the collector
+        // via the raw heap pointer, which aliases `self.tagged_heap`.
+        // `StoppedWorldProof` is minted ONLY inside the narrow branches below
+        // where no concurrent marker is running (never across
+        // `MarkPhase::ConcurrentRunning` or `start_concurrent_mark`).
         unsafe {
             if force_complete {
                 // Explicit GC: drive any in-flight cycle to completion, then run
@@ -1639,9 +1834,26 @@ impl Context {
                         // Joining is idempotent. Both running and explicitly
                         // joined workers leave a mark to terminate and promote.
                         self.terminate_concurrent_mark(heap_ptr);
-                        (*heap_ptr).finish_incremental_sweep_now();
+                        // SAFETY: `terminate_concurrent_mark` just joined the
+                        // concurrent marker; `&mut self` holds exclusive
+                        // stopped-world ownership for draining the sweep.
+                        neovm_value::tagged::gc::StoppedWorldProof::with_stopped_world(
+                            &mut *heap_ptr,
+                            |heap, stopped| {
+                                heap.finish_incremental_sweep_now(stopped);
+                            },
+                        );
                     }
-                    MarkPhase::Sweeping => (*heap_ptr).finish_incremental_sweep_now(),
+                    MarkPhase::Sweeping => {
+                        // SAFETY: `MarkPhase::Sweeping` has no running marker
+                        // and `&mut self` holds exclusive stopped-world access.
+                        neovm_value::tagged::gc::StoppedWorldProof::with_stopped_world(
+                            &mut *heap_ptr,
+                            |heap, stopped| {
+                                heap.finish_incremental_sweep_now(stopped);
+                            },
+                        );
+                    }
                     MarkPhase::PublishingSweep => {
                         debug_assert!(
                             false,
@@ -1653,6 +1865,7 @@ impl Context {
                 // #776: the drain above finalized any in-flight automatic
                 // cycle, so apply its retired-process batch before this
                 // explicit collection takes a fresh one.
+                // SAFETY: `heap_ptr` is `self`'s live `TaggedHeap` held exclusively during this GC cycle.
                 self.finish_automatic_retired_process_cycle(heap_ptr);
                 // Pin frame objects named by bare ids (queued input, the last
                 // event frame, mouse position) before this collection can
@@ -1706,9 +1919,17 @@ impl Context {
                 // Disarms a concurrent first cycle drained above, so this
                 // cycle traces the whole image before it promotes (see
                 // `begin_stw_collection`).
-                (*heap_ptr).begin_stw_collection();
-                self.seed_registered_mutator_roots_world_stopped(heap_ptr);
-                (*heap_ptr).complete_collection();
+                // SAFETY: any prior cycle was drained above (`MarkPhase::Idle`),
+                // no concurrent marker is running, and `&mut self` holds the
+                // exclusive stop-the-world extent across mark+sweep.
+                neovm_value::tagged::gc::StoppedWorldProof::with_stopped_world(
+                    &mut *heap_ptr,
+                    |heap, stopped| {
+                        heap.begin_stw_collection(stopped);
+                        self.seed_registered_mutator_roots_world_stopped(&raw mut *heap);
+                        heap.complete_collection(stopped);
+                    },
+                );
                 // Take every reclaimed-id list before commit. Commit uses
                 // the manager pointers; this heap use does not overlap that.
                 let reclaimed_frames = (*heap_ptr).take_reclaimed_frame_ids();
@@ -1740,10 +1961,25 @@ impl Context {
                         // counts half the consing since the last cycle could still
                         // double every cycle.
                         let overdue = (*heap_ptr).bytes_since_gc() > (*heap_ptr).gc_threshold();
-                        if overdue {
-                            (*heap_ptr).finish_incremental_sweep_now();
-                            cycle_completed = true;
-                        } else if (*heap_ptr).incremental_sweep_slice(INCREMENTAL_SWEEP_BUDGET) {
+                        // SAFETY: `MarkPhase::Sweeping` has no running marker
+                        // and `&mut self` holds exclusive stopped-world access
+                        // for this sweep slice.
+                        let drained =
+                            neovm_value::tagged::gc::StoppedWorldProof::with_stopped_world(
+                                &mut *heap_ptr,
+                                |heap, stopped| {
+                                    if overdue {
+                                        heap.finish_incremental_sweep_now(stopped);
+                                        true
+                                    } else {
+                                        heap.incremental_sweep_slice(
+                                            stopped,
+                                            INCREMENTAL_SWEEP_BUDGET,
+                                        )
+                                    }
+                                },
+                            );
+                        if drained {
                             cycle_completed = true; // sweep drained -> cycle done
                         } else {
                             return Ok(self.bank_gc_cycle_time(start)); // more sweep to do; defer bookkeeping
@@ -1800,6 +2036,7 @@ impl Context {
                     MarkPhase::Idle => {
                         // #776: settle the previous cycle before deciding this
                         // one; an abandoned batch is restored here.
+                        // SAFETY: `heap_ptr` is `self`'s live `TaggedHeap` held exclusively during this GC cycle.
                         self.finish_automatic_retired_process_cycle(heap_ptr);
                         // A retired process record is decided by a major: a
                         // generational minor treats a promoted object as black
@@ -1821,6 +2058,7 @@ impl Context {
                         // A major (forced or naturally due) arms every record;
                         // a minor arms none and keeps decided records in the
                         // ordinary root walk, as before #776.
+                        // SAFETY: `heap_ptr` is `self`'s live `TaggedHeap` held exclusively during this GC cycle.
                         self.begin_automatic_retired_process_cycle(heap_ptr, !minor);
                         if stress_cycle {
                             // A fresh automatic stress cycle is synchronous. Choose its
@@ -1828,30 +2066,53 @@ impl Context {
                             // explicit full collection and every continuation took the
                             // earlier branches and never advance this counter here.
                             (*heap_ptr).note_generation_stress_cycle_started();
-                            if minor {
-                                (*heap_ptr).begin_minor_collection().expect(
-                        "scheduler drained the preceding mark and sweep before minor admission",
-                    );
-                                self.seed_registered_mutator_roots_world_stopped(heap_ptr);
-                                (*heap_ptr).complete_minor_collection();
-                                (*heap_ptr).finish_incremental_sweep_now();
-                            } else {
-                                (*heap_ptr).begin_stw_collection();
-                                self.seed_registered_mutator_roots_world_stopped(heap_ptr);
-                                (*heap_ptr).complete_collection();
-                            }
+                            // SAFETY: `MarkPhase::Idle` has no concurrent
+                            // marker running and `&mut self` holds exclusive
+                            // stopped-world ownership for this synchronous cycle.
+                            neovm_value::tagged::gc::StoppedWorldProof::with_stopped_world(
+                                &mut *heap_ptr,
+                                |heap, stopped| {
+                                    if minor {
+                                        heap.begin_minor_collection(stopped).expect(
+                                            "scheduler drained the preceding mark and sweep before minor admission",
+                                        );
+                                        self.seed_registered_mutator_roots_world_stopped(
+                                            &raw mut *heap,
+                                        );
+                                        heap.complete_minor_collection(stopped);
+                                        heap.finish_incremental_sweep_now(stopped);
+                                    } else {
+                                        heap.begin_stw_collection(stopped);
+                                        self.seed_registered_mutator_roots_world_stopped(
+                                            &raw mut *heap,
+                                        );
+                                        heap.complete_collection(stopped);
+                                    }
+                                },
+                            );
                             cycle_completed = true;
                         } else if minor {
                             // Minor marking stops every registered mutator and visits
                             // their roots. Promotion completes before mutating resumes;
                             // the existing sweep continuation records cycle completion.
-                            (*heap_ptr).begin_minor_collection().expect(
-                    "scheduler drained the preceding mark and sweep before minor admission",
-                );
-                            self.seed_registered_mutator_roots_world_stopped(heap_ptr);
-                            (*heap_ptr).complete_minor_collection();
+                            // SAFETY: `MarkPhase::Idle` has no concurrent
+                            // marker running and `&mut self` holds exclusive
+                            // stopped-world ownership for this minor cycle.
+                            neovm_value::tagged::gc::StoppedWorldProof::with_stopped_world(
+                                &mut *heap_ptr,
+                                |heap, stopped| {
+                                    heap.begin_minor_collection(stopped).expect(
+                                        "scheduler drained the preceding mark and sweep before minor admission",
+                                    );
+                                    self.seed_registered_mutator_roots_world_stopped(
+                                        &raw mut *heap,
+                                    );
+                                    heap.complete_minor_collection(stopped);
+                                },
+                            );
                             // The minor's termination ran the reclaim; this
                             // branch returns without the completion block.
+                            // SAFETY: `heap_ptr` is `self`'s live `TaggedHeap` held exclusively during this GC cycle.
                             self.finish_automatic_retired_process_cycle(heap_ptr);
                             return Ok(self.bank_gc_cycle_time(start));
                         } else {
@@ -1864,28 +2125,31 @@ impl Context {
                             };
                             if let Some(kind) = concurrent_kind {
                                 match self.start_concurrent_mark(heap_ptr, kind) {
-                        Ok(()) => return Ok(self.bank_gc_cycle_time(start)),
-                        Err(neovm_value::tagged::gc::ConcurrentMarkAdmissionError::Excluded(_)) => {
-                            // Held facade roots choose exact synchronous GC.
-                        }
-                        Err(neovm_value::tagged::gc::ConcurrentMarkAdmissionError::ForeignHeap {
-                            ..
-                        }) => {
-                            // An exchanged heap cannot use this owner's old
-                            // census. Keep the incomplete cycle for explicit
-                            // owner recovery rather than tracing foreign roots.
-                            // No cycle started, so restore the batch we took.
-                            self.finish_automatic_retired_process_cycle(heap_ptr);
-                            return Ok(self.bank_gc_cycle_time(start));
-                        }
-                        Err(
-                            neovm_value::tagged::gc::ConcurrentMarkAdmissionError::CollectorBusy
-                            | neovm_value::tagged::gc::ConcurrentMarkAdmissionError::NotStarted,
-                        ) => {
-                            // A dropped or rejected capture keeps its gray work;
-                            // the synchronous recovery below must finish it.
-                        }
-                    }
+                                    Ok(()) => {
+                                        return Ok(self.bank_gc_cycle_time(start));
+                                    }
+                                    Err(neovm_value::tagged::gc::ConcurrentMarkAdmissionError::Excluded(_)) => {
+                                        // Held facade roots choose exact synchronous GC.
+                                    }
+                                    Err(neovm_value::tagged::gc::ConcurrentMarkAdmissionError::ForeignHeap {
+                                        ..
+                                    }) => {
+                                        // An exchanged heap cannot use this owner's old
+                                        // census. Keep the incomplete cycle for explicit
+                                        // owner recovery rather than tracing foreign roots.
+                                        // No cycle started, so restore the batch we took.
+                                        // SAFETY: `heap_ptr` is `self`'s live `TaggedHeap` held exclusively during this GC cycle.
+                                        self.finish_automatic_retired_process_cycle(heap_ptr);
+                                        return Ok(self.bank_gc_cycle_time(start));
+                                    }
+                                    Err(
+                                        neovm_value::tagged::gc::ConcurrentMarkAdmissionError::CollectorBusy
+                                        | neovm_value::tagged::gc::ConcurrentMarkAdmissionError::NotStarted,
+                                    ) => {
+                                        // A dropped or rejected capture keeps its gray work;
+                                        // the synchronous recovery below must finish it.
+                                    }
+                                }
                             }
                             match (*heap_ptr).mark_phase() {
                                 MarkPhase::StoppedMarking => {
@@ -1916,9 +2180,19 @@ impl Context {
                                 }
                                 MarkPhase::Idle => {
                                     // No concurrent state has been armed on exclusion rejection.
-                                    (*heap_ptr).begin_stw_collection();
-                                    self.seed_registered_mutator_roots_world_stopped(heap_ptr);
-                                    (*heap_ptr).complete_collection();
+                                    // SAFETY: `MarkPhase::Idle` confirms no
+                                    // concurrent marker was launched and `&mut self`
+                                    // holds exclusive stopped-world ownership.
+                                    neovm_value::tagged::gc::StoppedWorldProof::with_stopped_world(
+                                        &mut *heap_ptr,
+                                        |heap, stopped| {
+                                            heap.begin_stw_collection(stopped);
+                                            self.seed_registered_mutator_roots_world_stopped(
+                                                &raw mut *heap,
+                                            );
+                                            heap.complete_collection(stopped);
+                                        },
+                                    );
                                 }
                                 MarkPhase::ConcurrentRunning
                                 | MarkPhase::PublishingSweep
@@ -1940,7 +2214,8 @@ impl Context {
             // #776: this call finished the automatic cycle (synchronous STW,
             // stress cycle, or the last deferred-sweep slice of a concurrent
             // cycle), so apply the retired-process batch it owned.
-            self.finish_automatic_retired_process_cycle(heap_ptr);
+            // SAFETY: `heap_ptr` is `self`'s live `TaggedHeap` held exclusively during this GC cycle.
+            unsafe { self.finish_automatic_retired_process_cycle(heap_ptr) };
         }
         if !cycle_completed {
             return Ok(self.bank_gc_cycle_time(start));
@@ -1949,8 +2224,14 @@ impl Context {
         // drained, promote survivors + blacken the image + build the initial
         // remembered set. No-op for every other cycle (including the STW
         // paths, which promote inside `complete_collection`).
+        // SAFETY: `cycle_completed` means the mark joined and the sweep
+        // drained above; this driver is the heap's only writer and no
+        // callback or safepoint runs inside the closure.
         unsafe {
-            (*heap_ptr).finish_first_partition_cycle();
+            neovm_value::tagged::gc::StoppedWorldProof::with_stopped_world(
+                &mut *heap_ptr,
+                |heap, stopped| heap.finish_first_partition_cycle(stopped),
+            );
         }
         self.gc_pending = false;
         self.gc_count += 1;
@@ -1991,6 +2272,37 @@ impl Context {
         Ok(())
     }
 
+    /// Shared post-collection bookkeeping for a keeper-driven stopped major
+    /// collection (used by L6.7b b4.4 `gc_collect_era_interval` and planned
+    /// L6.7c (c) `gc_collect_serial_turn`). Syncs `gc_count` / `gcs-done` from
+    /// the keeper's authoritative `report.cycle` (`heap.gc_collections()`) so
+    /// a newly attached Context or autonomous keeper collection never causes
+    /// `gcs-done` to lag the shared heap, with no second local scan.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn finish_keeper_collection(
+        &mut self,
+        report: &neovm_value::tagged::gc::CollectionReport,
+        start: std::time::Instant,
+    ) -> Result<(), Flow> {
+        debug_assert!(report.major, "keeper collection runs a major cycle");
+        self.gc_pending = false;
+        self.gc_count = report.cycle as u64;
+        self.publish_completed_cycle(start.elapsed());
+        self.sync_gc_threshold_from_runtime_settings();
+        self.tagged_heap.drain_pending_native_destroys();
+        self.drain_pending_surface_destroys();
+        self.drain_pending_video_destroys();
+        if !self.cconv_memo_defers_gc_hooks() {
+            self.run_doomed_finalizers()?;
+            self.run_post_gc_hook();
+        }
+        if self.gc_stress {
+            self.tagged_heap.reset_bytes_since_gc();
+        }
+        Ok(())
+    }
+
     /// Bank the time of a collector call that leaves its cycle unfinished.
     ///
     /// The bank is the heap's, so every Context of this heap adds to one
@@ -2004,7 +2316,14 @@ impl Context {
     /// `deleted_processes` and are skipped by the ordinary root trace, so a
     /// field written while Lisp ran during the mark is only reachable through
     /// this refresh.
-    fn refresh_armed_retired_process_fields(&self, heap: *mut neovm_value::tagged::gc::TaggedHeap) {
+    ///
+    /// # Safety
+    /// `heap` must point to this `Context`'s live [`TaggedHeap`] while the
+    /// caller holds the exclusive GC-driver extent.
+    unsafe fn refresh_armed_retired_process_fields(
+        &self,
+        heap: *mut neovm_value::tagged::gc::TaggedHeap,
+    ) {
         let Some(ids) = self.automatic_retired_processes.as_ref() else {
             return;
         };
@@ -2026,7 +2345,11 @@ impl Context {
     /// Context until [`Self::finish_automatic_retired_process_cycle`] applies
     /// the completed cycle's result. The caller settles a stale batch from an
     /// abandoned cycle first, so records are never lost or armed twice.
-    fn begin_automatic_retired_process_cycle(
+    ///
+    /// # Safety
+    /// `heap` must point to this `Context`'s live [`TaggedHeap`] while the
+    /// caller holds the exclusive GC-driver extent.
+    unsafe fn begin_automatic_retired_process_cycle(
         &mut self,
         heap: *mut neovm_value::tagged::gc::TaggedHeap,
         arm_all: bool,
@@ -2050,7 +2373,11 @@ impl Context {
     ///
     /// Also called before a new automatic cycle takes a batch, which restores
     /// an abandoned cycle's records and disarms its maps.
-    fn finish_automatic_retired_process_cycle(
+    ///
+    /// # Safety
+    /// `heap` must point to this `Context`'s live [`TaggedHeap`] while the
+    /// caller holds the exclusive GC-driver extent and no collection borrow is active.
+    unsafe fn finish_automatic_retired_process_cycle(
         &mut self,
         heap: *mut neovm_value::tagged::gc::TaggedHeap,
     ) {
@@ -2410,7 +2737,8 @@ impl Context {
         // changed a reached process's sentinel/filter/plist. Re-snapshot the
         // armed fields now, before the termination's ephemeron fixpoint
         // decides them against this cycle's marks.
-        self.refresh_armed_retired_process_fields(heap_ptr);
+        // SAFETY: `heap_ptr` is `self`'s live `TaggedHeap` held exclusively during this GC cycle.
+        unsafe { self.refresh_armed_retired_process_fields(heap_ptr) };
         let term_t0 = std::time::Instant::now();
         let (roots_us, drain_us);
         let (ctxroots_breakdown, newsyms_us);
@@ -2461,7 +2789,16 @@ impl Context {
             let pause_t0 = std::time::Instant::now();
             (*heap_ptr).incremental_drain_all();
             drain_us = pause_t0.elapsed().as_micros();
-            (*heap_ptr).incremental_finish(bytes_before, pause_t0);
+            // SAFETY: `join_concurrent_mark` above joined the background
+            // marker; SATB and residual gray work are drained. This serial
+            // driver is the heap's only writer: no TLS-aliased writer,
+            // callback or safepoint runs inside the closure.
+            neovm_value::tagged::gc::StoppedWorldProof::with_stopped_world(
+                &mut *heap_ptr,
+                |heap, stopped| {
+                    heap.incremental_finish(stopped, bytes_before, pause_t0);
+                },
+            );
         }
         // Pause work done; stats bookkeeping + probes below are off-pause.
         #[cfg(feature = "jit")]
@@ -2728,10 +3065,17 @@ impl Context {
     /// boundary, `bytecode_branch_maybe_gc_and_quit` from the VM and the JIT,
     /// and `builtin_garbage_collect`). So
     ///
-    /// ```ignore
+    /// ```compile_fail,E0502
+    /// # use neovm_eval::emacs_core::Context;
+    /// # use neovm_value::error::EvalResult;
+    /// # use neovm_value::value::Value;
+    /// # fn use_bytes(_: &[u8]) {}
+    /// # fn check(ctx: &mut Context, v: Value, f: Value, args: Vec<Value>) -> EvalResult {
     /// let s = ctx.lisp_string(v).unwrap();
     /// ctx.apply(f, args)?;   // error[E0502]: cannot borrow `*ctx` as mutable
     /// use_bytes(s.as_bytes());
+    /// # Ok(Value::NIL)
+    /// # }
     /// ```
     ///
     /// does not compile, whereas the same code written with
@@ -2743,7 +3087,7 @@ impl Context {
     #[inline]
     #[doc(hidden)]
     pub fn lisp_string(&self, value: Value) -> Option<&neovm_value::heap_types::LispString> {
-        value.lisp_string_in(&self.tagged_heap)
+        value.lisp_string_in(self.tagged_heap.heap_ref())
     }
 
     /// [`Context::lisp_string`] with GNU's `CHECK_STRING` signal — the
@@ -2824,7 +3168,7 @@ impl Context {
     #[inline(never)]
     #[doc(hidden)]
     pub fn gc_safe_point_exact_should_collect_slow(&mut self) -> bool {
-        if self.gc_inhibit_depth > 0 {
+        if self.gc_inhibit_depth > 0 || self.in_active_serial_turn() {
             return false;
         }
         match self.tagged_heap.mark_phase() {
@@ -2985,16 +3329,16 @@ impl Context {
             self.poll_pending_input_for_throw_on_input()?;
         }
 
-        // Drain the cross-thread quit-request atomic into `Vquit_flag`.
+        // Drain the cross-thread quit-request counter into `Vquit_flag`.
         // Set by the input-bridge thread when it observes a `quit-char`
         // keystroke while the evaluator is busy (e.g. deep in bytecode
         // and not reading from `input_rx`). See
         // `Context::quit_requested` for the design rationale.
-        if self.quit_requested.is_requested()
-            && self.quit_requested.take()
-            && self.quit_flag.is_nil()
-        {
-            self.set_quit_flag_value(Value::T);
+        if self.quit_requested.is_requested() {
+            let presses = self.quit_requested.take_count();
+            if presses != 0 {
+                self.record_quit_interrupts(presses);
+            }
         }
         let quit_flag = self.quit_flag;
         if quit_flag.is_nil() || self.inhibit_quit.is_truthy() {
@@ -3076,6 +3420,100 @@ impl Context {
         self.store_variable(self.quit_flag_symbol, value);
     }
 
+    #[inline(always)]
+    #[doc(hidden)]
+    pub fn set_inhibit_quit_value(&mut self, value: Value) {
+        self.inhibit_quit = value;
+        self.store_variable(self.inhibit_quit_symbol, value);
+    }
+
+    /// Run GNU `Fdo_auto_save (Qt, Qnil)` during controlling-TTY emergency
+    /// escape (`src/keyboard.c:12671`).
+    ///
+    /// `builtin_do_auto_save` owns GNU's `oquit` save/clear/restore on normal
+    /// return (`src/fileio.c:6355-6356,6512`). Any escaping nonlocal `Flow`
+    /// (for example a `throw` out of `auto-save-hook`) is deliberately
+    /// contained here so control stays inside the emergency-escape prompt loop
+    /// and always finishes re-initializing the TTY rather than unwinding out
+    /// of cooked mode.
+    #[doc(hidden)]
+    pub fn run_emergency_auto_save(&mut self) {
+        let _ = crate::emacs_core::eval::auto_save_hooks::do_auto_save(self, Value::T, Value::NIL);
+    }
+
+    /// Run GNU `emacs_abort ()` -> `terminate_due_to_signal (SIGABRT, 40)`
+    /// (`src/sysdep.c:2401`, `src/emacs.c:441-483`, `shut_down_emacs` `:3104-3160`).
+    ///
+    /// When `attempt-orderly-shutdown-on-fatal-signal` is non-nil (and no fatal
+    /// abort is already in progress), runs GNU's orderly shutdown:
+    /// 1. `Vrun_hooks = Qnil`, `Vinhibit_redisplay = Qt` (`enter_shut_down`);
+    /// 2. `"Fatal error 6: Aborted\n"` on foreground controlling-TTY stderr;
+    /// 3. `inhibit_sentinels = 1` + `kill_buffer_processes` (`shutdown_processes_for_exit`);
+    /// 4. `Fdo_auto_save (Qt, Qnil)` (`auto_save_hooks::do_auto_save`);
+    /// 5. `unlock_all_files` (`unlock_all_files_for_shutdown`);
+    /// 6. `emacs_backtrace (40)` and `SIG_DFL` + `raise(SIGABRT)`.
+    #[doc(hidden)]
+    pub fn run_emergency_abort(&mut self) -> ! {
+        // Note: GNU's `fatal_error_in_progress` is process-wide across all
+        // fatal signal handlers; this latch guards only re-entry into
+        // `run_emergency_abort` (so a `SIGTERM` arriving during abort's
+        // auto-save could still reach `maybe_quit_slow` -> `builtin_kill_emacs`
+        // until a shared process-wide fatal-phase latch unifies both paths).
+        static FATAL_ABORT_IN_PROGRESS: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+
+        let sym = neovm_value::intern::intern("attempt-orderly-shutdown-on-fatal-signal");
+        let orderly = !self.variable_value_or_nil(sym).is_nil();
+        let mut ran_orderly = false;
+        if orderly && !FATAL_ABORT_IN_PROGRESS.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            ran_orderly = true;
+            let _ = self.run_shut_down_emacs_core(ShutdownFlowPolicy::Contain, |_| {
+                crate::emacs_core::eval::input_hooks::write_fatal_abort_diagnostic();
+            });
+        }
+        crate::emacs_core::eval::input_hooks::terminate_with_abort(ran_orderly)
+    }
+
+    /// Apply `presses` quit-character interrupts following GNU Emacs
+    /// `handle_interrupt` (`src/keyboard.c:12622-12720`):
+    ///
+    /// ```c
+    /// if (!NILP (Vquit_flag) && get_named_terminal (dev_tty))
+    ///   { /* reset_all_sys_modes, sys_suspend, resume prompts, init_all_sys_modes */ }
+    /// else
+    ///   {
+    ///     int count = NILP (Vquit_flag) ? 1 : force_quit_count + 1;
+    ///     force_quit_count = count;
+    ///     if (count == 3)
+    ///       Vinhibit_quit = Qnil;
+    ///     Vquit_flag = Qt;
+    ///   }
+    /// ```
+    ///
+    /// Scope note: Neomacs checks `quit_requested` at evaluator safe points
+    /// (`maybe_quit_slow` / `read_char`) rather than from an async `SIGINT`
+    /// signal handler, so Rust code wedged without reaching a quit poll cannot
+    /// be escaped this way (same limitation as the 1st `C-g`).
+    #[doc(hidden)]
+    pub fn record_quit_interrupts(&mut self, presses: u32) {
+        for _ in 0..presses {
+            if !self.quit_flag.is_nil()
+                && crate::emacs_core::eval::input_hooks::try_controlling_tty_emergency_escape(self)
+            {
+                continue;
+            }
+            let count = self
+                .quit_requested
+                .record_force_quit_press(self.quit_flag.is_nil());
+            if count == 3 {
+                self.set_inhibit_quit_value(Value::NIL);
+            }
+            if self.quit_flag != Value::T {
+                self.set_quit_flag_value(Value::T);
+            }
+        }
+    }
+
     #[doc(hidden)]
     pub fn quit_char(&self) -> i64 {
         *self.quit_char
@@ -3091,10 +3529,36 @@ impl Context {
         event.as_fixnum() == Some(*self.quit_char)
     }
 
+    /// Record a physical `quit-char` event consumed by `read_char` (`TtyByte`,
+    /// `TtyCharacter`, or `KeyPress`).
+    ///
+    /// The input bridge raises `quit_requested` eagerly when enqueuing a
+    /// default `C-g` so busy Lisp can be interrupted before `read_char` runs.
+    /// Consuming one matching bridge unit here reconciles with that eager
+    /// press so a single physical `C-g` is never counted twice — neither when
+    /// `read_char` runs before `maybe_quit`, nor when `maybe_quit` has already
+    /// drained the bridge raise into `quit-flag`.
     #[doc(hidden)]
     pub fn request_quit_from_keyboard_input(&mut self) {
-        if self.quit_flag_value().is_nil() {
-            self.set_quit_flag_value(Value::T);
+        let consumed_bridge = self.quit_requested.consume_one();
+        if consumed_bridge || self.quit_flag.is_nil() {
+            self.record_quit_interrupts(1);
+        }
+    }
+
+    /// GNU `read_char` (`src/keyboard.c:2809-2812`): when returning `quit-char`
+    /// while `inhibit-quit` is non-nil, clear `quit-flag` (preserving
+    /// `while-no-input`'s `throw-on-input` sentinel) so `read-event` /
+    /// `read-char` under `inhibit-quit` returns `7` without leaving
+    /// `quit-flag` set or tripping `force_quit_count` on repeated reads.
+    #[doc(hidden)]
+    pub fn clear_quit_flag_after_read_char_under_inhibit_quit(&mut self) {
+        let throw_on_input = self.variable_value_or_nil(self.throw_on_input_symbol);
+        let quit_flag = self.quit_flag_value();
+        let is_while_no_input =
+            !throw_on_input.is_nil() && equal_value(&quit_flag, &throw_on_input, 0);
+        if !quit_flag.is_nil() && !is_while_no_input {
+            self.set_quit_flag_value(Value::NIL);
         }
     }
 
@@ -3284,6 +3748,10 @@ impl Context {
 
     /// Match GNU `bytecode.c:op_branch`: after the bytecode loop's unsigned
     /// quit counter wraps, run `maybe_gc (); maybe_quit ();`.
+    ///
+    /// The wrap is one in 256 backward branches. Cold so the verified
+    /// dispatch does not reserve a register for this call.
+    #[cold]
     #[inline(never)]
     #[doc(hidden)]
     pub fn bytecode_branch_maybe_gc_and_quit(&mut self) -> Result<(), Flow> {

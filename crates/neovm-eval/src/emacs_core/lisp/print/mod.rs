@@ -1461,7 +1461,7 @@ fn print_preprocess(
             }
             ValueKind::Veclike(VecLikeType::Lambda) => {
                 if let Some(slots) = obj.closure_slots() {
-                    stack.extend(slots.iter().rev().copied());
+                    stack.extend(slots.iter().rev());
                 }
             }
             ValueKind::Veclike(VecLikeType::Macro) => {
@@ -1574,7 +1574,7 @@ fn print_preprocess_external_with_t_removal(
             }
             ValueKind::Veclike(VecLikeType::Lambda) => {
                 if let Some(slots) = obj.closure_slots() {
-                    stack.extend(slots.iter().rev().copied());
+                    stack.extend(slots.iter().rev());
                 }
             }
             ValueKind::Veclike(VecLikeType::Macro) => {
@@ -2199,7 +2199,7 @@ fn write_value_stateful_inner(
                 let print_length = state.options.print_length;
                 let count = value.as_vector_data().unwrap().len();
                 for idx in 0..count {
-                    let item = value.as_vector_data().unwrap()[idx];
+                    let item = value.as_vector_data().unwrap().at(idx);
                     if let Some(length) = print_length
                         && idx as i64 >= length
                     {
@@ -2228,7 +2228,7 @@ fn write_value_stateful_inner(
                 let print_length = state.options.print_length;
                 let count = value.as_record_data().unwrap().len();
                 for idx in 0..count {
-                    let item = value.as_record_data().unwrap()[idx];
+                    let item = value.as_record_data().unwrap().at(idx);
                     if let Some(length) = print_length
                         && idx as i64 >= length
                     {
@@ -2445,10 +2445,11 @@ fn with_bytecode_literal_slots<R>(value: &Value, f: impl FnOnce(&[Value]) -> R) 
         && let Some(items) = slots.as_vector_data()
     {
         crate::emacs_core::eval::push_scratch_gc_root(slots);
-        return Some(f(items));
+        let items = items.to_vec();
+        return Some(f(&items));
     }
 
-    let arglist = bc.arglist;
+    let arglist = bc.arglist();
     crate::emacs_core::eval::push_scratch_gc_root(arglist);
 
     // Slots 1 and 2: the objects Lisp already holds when `aref` created
@@ -2457,7 +2458,7 @@ fn with_bytecode_literal_slots<R>(value: &Value, f: impl FnOnce(&[Value]) -> R) 
     use neovm_value::tagged::header::ByteCodeSlotObject;
     let code = if let Some(code) = value.bytecode_slot_object_if_created(ByteCodeSlotObject::Code) {
         code
-    } else if let Some(bytes) = &bc.gnu_bytecode_bytes {
+    } else if let Some(bytes) = bc.gnu_bytecode_bytes() {
         Value::heap_string(neovm_value::heap_types::LispString::from_unibyte(
             bytes.as_slice().to_vec(),
         ))
@@ -2466,18 +2467,18 @@ fn with_bytecode_literal_slots<R>(value: &Value, f: impl FnOnce(&[Value]) -> R) 
     };
     crate::emacs_core::eval::push_scratch_gc_root(code);
 
-    let constants = if let Some(env) = bc.env {
+    let constants = if let Some(env) = bc.env() {
         env
     } else if let Some(constants) =
         value.bytecode_slot_object_if_created(ByteCodeSlotObject::Constants)
     {
         constants
     } else {
-        Value::vector(bc.constants.as_slice().to_vec())
+        Value::vector(bc.constants().as_slice().to_vec())
     };
     crate::emacs_core::eval::push_scratch_gc_root(constants);
 
-    let depth = bc.max_stack.value();
+    let depth = bc.max_stack().value();
     let doc = bc
         .doc_form
         .or_else(|| bc.docstring.as_ref().map(|d| Value::heap_string(d.clone())))
@@ -2717,13 +2718,13 @@ impl<'value> LiteralSlots<'value> {
         match self.source {
             LiteralSlotSource::CharTable(owner) => owner.as_char_table_obj().map_or(0, |table| {
                 [
-                    table.defalt.get(),
-                    table.parent.get(),
-                    table.purpose.get(),
-                    table.ascii.get(),
+                    table.defalt(),
+                    table.parent(),
+                    table.purpose(),
+                    table.ascii(),
                 ]
                 .len()
-                    + table.contents.len()
+                    + table.contents_len()
                     + table.extras.len()
             }),
             LiteralSlotSource::SubCharTable(owner) => owner
@@ -2744,27 +2745,27 @@ impl<'value> LiteralSlots<'value> {
             LiteralSlotSource::CharTable(owner) => {
                 let table = owner.as_char_table_obj()?;
                 let header = [
-                    table.defalt.get(),
-                    table.parent.get(),
-                    table.purpose.get(),
-                    table.ascii.get(),
+                    table.defalt(),
+                    table.parent(),
+                    table.purpose(),
+                    table.ascii(),
                 ];
                 if let Some(value) = header.get(index) {
                     return Some(*value);
                 }
                 let index = index.checked_sub(header.len())?;
-                if let Some(value) = table.contents.get(index) {
-                    return Some(value.get());
+                if let Some(value) = table.content(index) {
+                    return Some(value);
                 }
                 table
                     .extras
-                    .get(index.checked_sub(table.contents.len())?)
+                    .get(index.checked_sub(table.contents_len())?)
                     .copied()
             }
             LiteralSlotSource::SubCharTable(owner) => {
                 owner.as_sub_char_table_obj()?.contents.get(index).copied()
             }
-            LiteralSlotSource::Closure(owner) => owner.closure_slots()?.get(index).copied(),
+            LiteralSlotSource::Closure(owner) => owner.closure_slots()?.get(index),
         }
     }
 }
@@ -4124,7 +4125,7 @@ fn format_interpreted_closure_bytes(value: &Value, options: PrintOptions) -> Vec
             if index != 0 {
                 out.push(b' ');
             }
-            append_print_value_bytes(slot, &mut out, options);
+            append_print_value_bytes(&slot, &mut out, options);
         }
     }
     out.push(b']');

@@ -140,6 +140,29 @@
        (268 . 4294967040) (268 . 8)))))
 
 
+(defun image-api-wait-cache-size (pred &optional stable-seconds timeout-seconds)
+  "Wait until (funcall PRED (image-cache-size)) holds (and stays unchanged
+for STABLE-SECONDS when non-nil), bounded by TIMEOUT-SECONDS."
+  (let ((deadline (+ (float-time) (or timeout-seconds 10.0)))
+        (stable-for (or stable-seconds 0.0))
+        (stable-since nil)
+        (last-size nil))
+    (while (< (float-time) deadline)
+      (let ((size (image-cache-size)))
+        (if (funcall pred size)
+            (if (<= stable-for 0.0)
+                (setq deadline 0.0)
+              (if (eql size last-size)
+                  (when (>= (- (float-time) stable-since) stable-for)
+                    (setq deadline 0.0))
+                (setq last-size size
+                      stable-since (float-time))))
+          (setq last-size nil
+                stable-since nil)))
+      (when (> deadline 0.0)
+        (sit-for 0.05)))
+    (image-cache-size)))
+
 (defun image-api-cache ()
   ;; GNU frees the frame image cache on the caller's thread; the shared-cache
   ;; frontend must make the same post-invalidation total visible immediately.
@@ -147,20 +170,21 @@
     (switch-to-buffer buf)
     (erase-buffer)
     (redisplay t)
-    (sit-for 0.3)
-    (let* ((base (image-cache-size))
+    ;; State-gate on startup chrome icon residency rather than a blind 0.3s
+    ;; sleep: under parallel load, async GPU startup plus toolbar icon upload
+    ;; can exceed 0.3s, which would otherwise let toolbar bytes land inside
+    ;; the first image's delta window.
+    (let* ((base (image-api-wait-cache-size (lambda (n) (> n 0)) 0.3 10.0))
            (img (create-image (base64-decode-string image-api-png) 'png t :scale 1))
            (aimg (create-image (base64-decode-string image-api-alpha-png) 'png t :scale 1)))
       (goto-char (point-max))
       (insert-image img)
       (redisplay t)
-      (sit-for 0.3)
-      (let ((after-plain (image-cache-size)))
+      (let ((after-plain (image-api-wait-cache-size (lambda (n) (> n base)) 0.0 10.0)))
         (goto-char (point-max))
         (insert-image aimg)
         (redisplay t)
-        (sit-for 0.3)
-        (let* ((after-alpha (image-cache-size))
+        (let* ((after-alpha (image-api-wait-cache-size (lambda (n) (> n after-plain)) 0.0 10.0))
                ;; 5x3 opaque PNG = one RGBA pixmap; 2x1 RGBA = one pixmap.
                (plain (- after-plain base))
                (masked (- after-alpha after-plain))
@@ -190,6 +214,91 @@
       (list cleared size
             (>= settled (* 1200 900 4))
             (<= settled (+ (* 1200 900 4) 1000000))))))
+
+(defun image-api-failed ()
+  ;; GNU src/image.c:3568-3583 (lookup_image) and :1655-1733 (Fimage_size,
+  ;; Fimage_mask_p, Fimage_metadata): failed loads record DEFAULT_IMAGE_WIDTH/
+  ;; HEIGHT (30x30) or explicit fixnum :width/:height without margins/relief,
+  ;; log the diagnostic to *Messages*, and never signal.
+  (let* ((text-quoting-style 'curve)
+         (call (lambda (fn)
+                 (condition-case e
+                     (list 'ok (funcall fn))
+                   (error (list 'err (error-message-string e))))))
+         (missing (create-image "/nonexistent/neomacs-image-api-failed-837.png" 'png))
+         (bad-png (create-image "not a png" 'png t))
+         (tiny-png (base64-decode-string image-api-png))
+         (cw (float (frame-char-width)))
+         (ch (float (frame-char-height))))
+    (with-current-buffer "*Messages*"
+      (let ((inhibit-read-only t))
+        (erase-buffer)))
+    (let* ((missing-px (funcall call (lambda () (image-size missing t))))
+           (msg-after-1 (with-current-buffer "*Messages*" (buffer-string)))
+           (missing-ch (funcall call
+                                (lambda ()
+                                  (let ((sz (image-size missing nil)))
+                                    (list (floatp (car sz))
+                                          (floatp (cdr sz))
+                                          (= (car sz) (/ 30.0 cw))
+                                          (= (cdr sz) (/ 30.0 ch)))))))
+           (msg-after-2 (with-current-buffer "*Messages*" (buffer-string)))
+           (missing-mask (funcall call (lambda () (image-mask-p missing))))
+           (missing-meta (funcall call (lambda () (image-metadata missing))))
+           (msg-after-4 (with-current-buffer "*Messages*" (buffer-string))))
+      (list
+       (cons 'missing-px missing-px)
+       (cons 'msg-1 msg-after-1)
+       (cons 'missing-ch missing-ch)
+       (cons 'msg-2 msg-after-2)
+       (cons 'missing-mask missing-mask)
+       (cons 'missing-meta missing-meta)
+       (cons 'msg-4 msg-after-4)
+       (cons 'bad-png-px (funcall call (lambda () (image-size bad-png t))))
+       (cons 'bad-png-mask (funcall call (lambda () (image-mask-p bad-png))))
+       (cons 'bad-png-meta (funcall call (lambda () (image-metadata bad-png))))
+       (cons 'w50 (funcall call (lambda () (image-size (create-image "bad" 'png t :width 50) t))))
+       (cons 'h70 (funcall call (lambda () (image-size (create-image "bad" 'png t :height 70) t))))
+       (cons 'wh (funcall call (lambda () (image-size (create-image "bad" 'png t :width 50 :height 70) t))))
+       (cons 'w0 (funcall call (lambda () (image-size (create-image "bad" 'png t :width 0 :height 0) t))))
+       (cons 'wneg (funcall call (lambda () (image-size (create-image "bad" 'png t :width -5 :height -7) t))))
+       (cons 'wflt (funcall call (lambda () (image-size (create-image "bad" 'png t :width 40.5 :height 20.5) t))))
+       (cons 'wstr (funcall call (lambda () (image-size (create-image "bad" 'png t :width "50") t))))
+       (cons 'margin-relief (funcall call (lambda () (image-size (create-image "bad" 'png t :margin 10 :relief 4) t))))
+       (cons 'scaled-max (funcall call (lambda () (image-size (create-image "bad" 'png t :scale 2.0 :max-width 10 :max-height 10) t))))
+       (cons 'oversized (let ((max-image-size 0.0001))
+                          (funcall call (lambda () (image-size (create-image tiny-png 'png t) t)))))
+       (cons 'invalid-size (funcall call (lambda () (image-size '(image :type nonexistent-type-837 :data "x") t))))
+       (cons 'invalid-mask (funcall call (lambda () (image-mask-p '(image :type nonexistent-type-837 :data "x")))))
+       (cons 'invalid-meta (funcall call (lambda () (image-metadata '(image :type nonexistent-type-837 :data "x")))))
+       (cons 'nosrc-size (funcall call (lambda () (image-size '(image :type png) t))))
+       (cons 'nosrc-mask (funcall call (lambda () (image-mask-p '(image :type png)))))
+       (cons 'nosrc-meta (funcall call (lambda () (image-metadata '(image :type png)))))
+       ;; Multi-page TIFF whose selected page fails TIFFReadRGBAImage sets
+       ;; `(count N)` on img->lisp_data before returning 0 (GNU image.c:9570-9580),
+       ;; while a 1-page failing TIFF leaves metadata nil and page 1 still decodes.
+       (let* ((tiff2 (copy-sequence
+                      (base64-decode-string
+                       "SUkqAAgAAAAKAAABBAABAAAAAgAAAAEBBAABAAAAAQAAAAIBAwADAAAAhgAAAAMBAwABAAAAAQAAAAYBAwABAAAAAgAAABEBBAABAAAAjAAAABUBAwABAAAAAwAAABYBBAABAAAAAQAAABcBBAABAAAABgAAABwBAwABAAAAAQAAAJIAAAAIAAgACAD/AAD/AAAKAAABBAABAAAAAwAAAAEBBAABAAAAAgAAAAIBAwADAAAAEAEAAAMBAwABAAAAAQAAAAYBAwABAAAAAgAAABEBBAABAAAAFgEAABUBAwABAAAAAwAAABYBBAABAAAAAgAAABcBBAABAAAAEgAAABwBAwABAAAAAQAAAAAAAAAIAAgACAAA/wAA/wAA/wAA/wAA/wAA/wA="))))
+         ;; Corrupt IFD0 compression (entry 3, offset 54) -> 5 (LZW) and
+         ;; StripByteCounts (entry 8, offset 114) -> 99999 so page 0 fails decode.
+         (aset tiff2 54 5)
+         (aset tiff2 55 0)
+         (aset tiff2 114 #x9f)
+         (aset tiff2 115 #x86)
+         (aset tiff2 116 #x01)
+         (aset tiff2 117 0)
+         (let* ((tiff1 (copy-sequence tiff2))
+                (_ (progn (aset tiff1 130 0) (aset tiff1 131 0)
+                          (aset tiff1 132 0) (aset tiff1 133 0)))
+                (img2-p0 (create-image tiff2 'tiff t :index 0))
+                (img1-p0 (create-image tiff1 'tiff t :index 0))
+                (img2-p1 (create-image tiff2 'tiff t :index 1)))
+           (cons 'failed-tiff
+                 (list
+                  (list (image-size img2-p0 t) (image-metadata img2-p0))
+                  (list (image-size img1-p0 t) (image-metadata img1-p0))
+                  (list (image-size img2-p1 t) (image-metadata img2-p1))))))))))
 
 (defun image-api-write (value)
   (with-temp-file (getenv "NEOMACS_GUI_IMAGE_RESULT")
@@ -228,5 +337,6 @@
        ("tiff-links" (image-api-tiff-damaged-links))
        ("cache" (image-api-cache))
        ("cancel" (image-api-cancel))
+       ("failed" (image-api-failed))
        (_ (error "Unknown image API case: %s" case))))
     (run-at-time 1 nil (lambda () (kill-emacs 0)))))

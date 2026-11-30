@@ -25,15 +25,15 @@ enum SlotStorage {
 struct ChartableImage {
     table: CharTableObj,
     child: SubCharTableObj,
-    child_slots: [TaggedValue; 128],
-    extra_slots: [TaggedValue; 3],
+    child_slots: [AtomicTaggedValue; 128],
+    extra_slots: [AtomicTaggedValue; 3],
 }
 
 /// Only the immutable backing is borrowed after registration. The live table
 /// headers remain behind their Values, so no shared borrow spans their writes.
 struct ImageBacking {
-    child_slots: &'static [TaggedValue; 128],
-    extra_slots: &'static [TaggedValue; 3],
+    child_slots: &'static [AtomicTaggedValue; 128],
+    extra_slots: &'static [AtomicTaggedValue; 3],
 }
 
 fn image(heap: &mut TaggedHeap, storage: SlotStorage) -> (TaggedValue, ImageBacking) {
@@ -46,23 +46,22 @@ fn image_with_child(
     initial_child: TaggedValue,
 ) -> (TaggedValue, ImageBacking) {
     let image = Box::leak(Box::new(ChartableImage {
-        table: CharTableObj {
-            header: VecLikeHeader::new(VecLikeType::CharTable),
-            defalt: TaggedValue::NIL.into(),
-            parent: TaggedValue::NIL.into(),
-            purpose: TaggedValue::NIL.into(),
-            ascii: TaggedValue::NIL.into(),
-            contents: [TaggedValue::NIL; CHAR_TABLE_TOP_SLOTS].map(AtomicTaggedValue::new),
-            extras: LispValueVec::owned(vec![TaggedValue::NIL; 3]),
-        },
+        table: CharTableObj::new_for_test(
+            TaggedValue::NIL,
+            TaggedValue::NIL,
+            TaggedValue::NIL,
+            TaggedValue::NIL,
+            [TaggedValue::NIL; CHAR_TABLE_TOP_SLOTS],
+            LispValueVec::owned(vec![TaggedValue::NIL; 3]),
+        ),
         child: SubCharTableObj {
             header: VecLikeHeader::new(VecLikeType::SubCharTable),
             depth: 3,
             min_char: 0,
             contents: LispValueVec::owned(vec![initial_child; 128]),
         },
-        child_slots: [initial_child; 128],
-        extra_slots: [TaggedValue::NIL; 3],
+        child_slots: [initial_child; 128].map(AtomicTaggedValue::new),
+        extra_slots: [TaggedValue::NIL; 3].map(AtomicTaggedValue::new),
     }));
     match storage {
         SlotStorage::Owned => {}
@@ -77,7 +76,7 @@ fn image_with_child(
     // SAFETY: headers are fully initialized in process-lifetime storage and are
     // exclusively owned until registration and the admitted collection start.
     let child = unsafe { TaggedValue::from_veclike_ptr(&image.child.header) };
-    image.table.ascii.store_atomic(child);
+    image.table.set_ascii_for_test(child);
     // SAFETY: the registered extents are adjacent, live, initialized image
     // headers. The leaked allocation outlives the heap and its marker.
     unsafe {
@@ -148,12 +147,12 @@ fn mapped_char_table_fields_and_extras_mutation_follows_collector_contract() {
     }
     heap.join_concurrent_mark();
     let obj = table.as_char_table_obj().unwrap();
-    assert_eq!(obj.defalt.get(), TaggedValue::fixnum(4_095));
-    assert_eq!(obj.ascii.get(), TaggedValue::fixnum(4_095));
+    assert_eq!(obj.defalt(), TaggedValue::fixnum(4_095));
+    assert_eq!(obj.ascii(), TaggedValue::fixnum(4_095));
     assert!(
-        obj.contents
-            .iter()
-            .all(|value| value.get() == TaggedValue::fixnum(4_095))
+        obj.contents_values()
+            .into_iter()
+            .all(|value| value == TaggedValue::fixnum(4_095))
     );
     assert_eq!(obj.extras[1], TaggedValue::fixnum(4_095));
 }
@@ -188,8 +187,8 @@ fn mapped_char_table_backing_promotion_retains_capture_storage() {
         table.as_char_table_obj().unwrap().extras[1],
         TaggedValue::fixnum(16_383)
     );
-    assert!(backing.child_slots.iter().all(|value| value.is_nil()));
-    assert!(backing.extra_slots.iter().all(|value| value.is_nil()));
+    assert!(backing.child_slots.iter().all(|value| value.get().is_nil()));
+    assert!(backing.extra_slots.iter().all(|value| value.get().is_nil()));
 }
 
 #[test]
@@ -222,9 +221,9 @@ fn mapped_chartable_promotion_retains_start_graph_heap_children() {
     heap.seed_root(table);
     let bytes_before = heap.live_bytes();
     heap.incremental_drain_all();
-    heap.incremental_finish(bytes_before, std::time::Instant::now());
-    heap.finish_incremental_sweep_now();
-    heap.finish_first_partition_cycle();
+    heap.incremental_finish_for_test(bytes_before, std::time::Instant::now());
+    heap.finish_incremental_sweep_now_for_test();
+    heap.finish_first_partition_cycle_for_test();
 
     assert!(heap.owns_heap_value_for_test(head));
     assert!(heap.owns_heap_value_for_test(tail));
@@ -232,7 +231,7 @@ fn mapped_chartable_promotion_retains_start_graph_heap_children() {
     assert_eq!(head.cons_car(), TaggedValue::fixnum(19));
     assert_eq!(head.cons_cdr(), tail);
     assert_eq!(tail.cons_car(), TaggedValue::fixnum(23));
-    assert!(backing.child_slots.iter().all(|value| *value == head));
+    assert!(backing.child_slots.iter().all(|value| value.get() == head));
     for character in 0..128 {
         assert_eq!(
             ct_lookup(&table, character).unwrap(),
@@ -303,15 +302,23 @@ fn miriub3_char_table_fixed_slots_keep_cell_provenance() {
     let table = heap.alloc_char_table(TaggedValue::NIL, TaggedValue::NIL, 1);
     let object = table.as_veclike_ptr().unwrap().cast::<CharTableObj>();
     // SAFETY: the live table owns these initialized fixed cells until heap drop.
-    // Raw field projection retains the allocation's provenance across stores.
+    // Byte offsets come from `std::mem::offset_of!(CharTableObj, ...)` constants
+    // in `neovm-value`, and raw pointer arithmetic retains the allocation's
+    // provenance across stores (no other thread mutates or frees `table`).
+    let base = object.cast::<u8>();
     let slots = unsafe {
         [
-            std::ptr::addr_of!((*object).defalt),
-            std::ptr::addr_of!((*object).parent),
-            std::ptr::addr_of!((*object).purpose),
-            std::ptr::addr_of!((*object).ascii),
-            std::ptr::addr_of!((*object).contents).cast::<AtomicTaggedValue>(),
-            std::ptr::addr_of!((*object).contents)
+            base.add(neovm_value::tagged::header::CHAR_TABLE_DEFALT_OFFSET)
+                .cast::<AtomicTaggedValue>(),
+            base.add(neovm_value::tagged::header::CHAR_TABLE_PARENT_OFFSET)
+                .cast::<AtomicTaggedValue>(),
+            base.add(neovm_value::tagged::header::CHAR_TABLE_PURPOSE_OFFSET)
+                .cast::<AtomicTaggedValue>(),
+            base.add(neovm_value::tagged::header::CHAR_TABLE_ASCII_OFFSET)
+                .cast::<AtomicTaggedValue>(),
+            base.add(neovm_value::tagged::header::CHAR_TABLE_CONTENTS_OFFSET)
+                .cast::<AtomicTaggedValue>(),
+            base.add(neovm_value::tagged::header::CHAR_TABLE_CONTENTS_OFFSET)
                 .cast::<AtomicTaggedValue>()
                 .add(63),
         ]

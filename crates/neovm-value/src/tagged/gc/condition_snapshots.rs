@@ -110,7 +110,11 @@ impl ConditionPayload {
     }
 }
 
-impl PublicationPayload for ConditionPayload {
+// SAFETY: `self.table` is a heap-allocated `Box<ConditionSnapshotTable>`, so
+// the pointee address returned by `published_address` is deterministic,
+// immutable to shared readers, and stays valid and stable when
+// `ConditionPayload` moves into the predecessor vector until drop.
+unsafe impl PublicationPayload for ConditionPayload {
     type Error = ();
     type Generation = u64;
 
@@ -445,7 +449,7 @@ mod tests {
             );
 
             obarray.set_symbol_plist_id(symbol, new_head);
-            heap.collect_exact(std::iter::once(new_head));
+            heap.collect_rooted(std::iter::once(new_head));
             assert!(heap.owns_heap_value_for_test(old_head));
             assert!(heap.owns_heap_value_for_test(new_head));
             assert!(!heap.owns_heap_value_for_test(garbage));
@@ -542,7 +546,7 @@ mod tests {
         drop(held);
         assert_eq!(published.registry_len(&heap), 2);
 
-        heap.collect_exact(std::iter::empty());
+        heap.collect_rooted(std::iter::empty());
         assert!(heap.owns_heap_value_for_test(first));
         assert!(heap.owns_heap_value_for_test(second));
         assert!(!heap.owns_heap_value_for_test(refused));
@@ -591,7 +595,7 @@ mod tests {
             PublishedConditionSnapshots::mint(&mut heap, &obarray, RetentionLimits::production())
                 .unwrap();
         obarray.set_symbol_plist_id(symbol, TaggedValue::NIL);
-        heap.collect_exact(std::iter::once(table));
+        heap.collect_rooted(std::iter::once(table));
         assert_eq!(table.as_hash_table().unwrap().data.len(), 1);
         assert!(heap.owns_heap_value_for_test(head));
         {
@@ -608,7 +612,7 @@ mod tests {
         }
         published.unregister(&mut heap);
 
-        heap.collect_exact(std::iter::once(table));
+        heap.collect_rooted(std::iter::once(table));
         assert_eq!(table.as_hash_table().unwrap().data.len(), 0);
         assert!(!heap.owns_heap_value_for_test(head));
     }
@@ -646,8 +650,8 @@ mod tests {
         assert_eq!(heap.handshake.last_term_runtime_roots, start_roots + 1);
         let bytes_before = heap.live_bytes();
         heap.incremental_drain_all();
-        heap.incremental_finish(bytes_before, std::time::Instant::now());
-        heap.finish_incremental_sweep_now();
+        heap.incremental_finish_for_test(bytes_before, std::time::Instant::now());
+        heap.finish_incremental_sweep_now_for_test();
         assert!(!heap.sweep_in_progress());
         assert!(heap.owns_heap_value_for_test(head));
         assert!(!heap.owns_heap_value_for_test(garbage));
@@ -709,7 +713,7 @@ mod tests {
             PublicationChange::Published { .. }
         ));
 
-        heap.collect_exact(std::iter::empty());
+        heap.collect_rooted(std::iter::empty());
         assert!(
             !heap.owns_heap_value_for_test(freed),
             "a head only the freed descriptor walked stays owned"
@@ -776,7 +780,7 @@ mod tests {
         assert_eq!(published.registry_len(&heap), 2);
         drop(held);
 
-        heap.collect_exact(std::iter::empty());
+        heap.collect_rooted(std::iter::empty());
         assert!(heap.owns_heap_value_for_test(first));
         assert!(heap.owns_heap_value_for_test(second));
         assert!(!heap.owns_heap_value_for_test(refused));
@@ -785,7 +789,7 @@ mod tests {
             published.refresh(&mut heap, &obarray).unwrap(),
             PublicationChange::Published { .. }
         ));
-        heap.collect_exact(std::iter::empty());
+        heap.collect_rooted(std::iter::empty());
         assert!(
             !heap.owns_heap_value_for_test(first),
             "dropping the view let reclaim free the oldest head"
@@ -846,8 +850,8 @@ mod tests {
         assert_eq!(heap.handshake.last_term_runtime_roots, start_roots + 2);
         let bytes_before = heap.live_bytes();
         heap.incremental_drain_all();
-        heap.incremental_finish(bytes_before, std::time::Instant::now());
-        heap.finish_incremental_sweep_now();
+        heap.incremental_finish_for_test(bytes_before, std::time::Instant::now());
+        heap.finish_incremental_sweep_now_for_test();
         assert!(!heap.sweep_in_progress());
         assert!(
             heap.owns_heap_value_for_test(live),
@@ -923,7 +927,7 @@ mod tests {
         );
         assert_eq!(heap.payload_root_count_for_test(stacked_id), 1);
 
-        heap.collect_exact(std::iter::empty());
+        heap.collect_rooted(std::iter::empty());
         assert!(
             heap.owns_heap_value_for_test(only_live),
             "another publisher's generation dropped a live head"

@@ -9,6 +9,32 @@ use crate::{
     PresentedRegionKind, Rect, WindowMatrixEntry,
 };
 
+/// Identifies immutable coverage coordinates, independently of their content
+/// lease and logical frame. Proven identical retries may share an identity;
+/// growing a prefix may preserve the lease while changing these coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct CoveragePublicationId(std::num::NonZeroU64);
+
+impl CoveragePublicationId {
+    /// Allocate a process-unique identity for new coordinates. Exhaustion
+    /// refuses another export rather than authorizing a foreign offset.
+    pub fn allocate() -> Option<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+            next.checked_add(1)
+        })
+        .ok()
+        .and_then(std::num::NonZeroU64::new)
+        .map(Self)
+    }
+
+    pub const fn get(self) -> u64 {
+        self.0.get()
+    }
+}
+
 /// The publishing redisplay's assertion that a certified coverage epoch still
 /// describes this frame's rows, carried on publishes that re-export no
 /// coverage surface. A publish re-exports nothing whenever preparation adds no
@@ -18,6 +44,9 @@ use crate::{
 /// plus this publish's projection policy, and the compositor keeps its
 /// retained surface valid for exactly this presentation. Silence — neither a
 /// surface nor a renewal — expires the retained coverage.
+/// A renewal certifies whichever immutable export the renderer retained; it
+/// does not claim that the renderer acquired the evaluator's latest export.
+/// Exact-coordinate consumers additionally require its publication identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ScrollCoverageRenewal {
     pub window: crate::DisplayWindowId,
@@ -36,6 +65,7 @@ pub struct ResolvedScrollIntent {
     pub window: crate::DisplayWindowId,
     pub presentation: crate::PresentationId,
     pub epoch: u64,
+    pub publication: CoveragePublicationId,
     pub offset: f32,
     pub inputs: Vec<crate::input_progress::InputReceipt>,
 }
@@ -44,6 +74,7 @@ pub struct ResolvedScrollIntent {
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ScrollCoverage {
     pub epoch: u64,
+    pub publication: CoveragePublicationId,
     #[serde(default)]
     pub predict_pixels: bool,
     #[serde(default)]
@@ -63,6 +94,16 @@ pub struct ScrollCoverage {
     pub pointer_source: crate::PresentedPointerSourceMap,
 }
 
+/// Complete desired coverage for one logical frame, delivered without a new
+/// evaluator presentation. Absence revokes a window even when `base` is stale;
+/// installing a surface requires that exact base and its admitted resources.
+#[derive(Clone, Debug)]
+pub struct AuxiliaryScrollCoverage {
+    pub frame: crate::DisplayFrameId,
+    pub base: crate::PresentationId,
+    pub surfaces: Vec<Arc<ScrollSurface>>,
+}
+
 /// Materialized once on frame ingestion, shared by render clones.
 #[derive(Clone, Debug)]
 pub struct ScrollSurface {
@@ -71,6 +112,8 @@ pub struct ScrollSurface {
     fringe_bitmaps: rustc_hash::FxHashMap<u16, crate::frame_glyphs::FringeBitmapData>,
     cell_size: (f32, f32),
     scroll_bars: Vec<crate::glyph_matrix::ScrollBarItem>,
+    scroll_bar_glyphs: Vec<FrameGlyph>,
+    font_catalog_generation: crate::font::FontCatalogGeneration,
 }
 
 #[cfg(test)]
@@ -99,6 +142,7 @@ pub(crate) struct RejectedCoverageInputs {
     // Conservatively retain the whole map: a missing bitmap may become
     // available even though no successful surface identified its resources.
     fringe_bitmaps: rustc_hash::FxHashMap<u16, crate::frame_glyphs::FringeBitmapData>,
+    resources_compatible: bool,
 }
 
 impl ScrollCoverageAdmission {
@@ -107,6 +151,7 @@ impl ScrollCoverageAdmission {
             Self::Ready(surface)
         } else {
             let window = coverage.content.window_id;
+            let resources_compatible = coverage.resources_compatible_with_frame_state(frame);
             Self::Rejected(Box::new(RejectedCoverageInputs {
                 coverage,
                 presentation: frame.presentation_id,
@@ -118,6 +163,7 @@ impl ScrollCoverageAdmission {
                     .cloned()
                     .collect(),
                 fringe_bitmaps: frame.fringe_bitmaps.clone(),
+                resources_compatible,
             }))
         }
     }
@@ -152,6 +198,8 @@ impl ScrollCoverageAdmission {
                         .iter()
                         .filter(|bar| bar.window_id == coverage.content.window_id))
                     && inputs.fringe_bitmaps == frame.fringe_bitmaps
+                    && inputs.resources_compatible
+                        == coverage.resources_compatible_with_frame_state(frame)
             }
         }
     }
@@ -165,6 +213,156 @@ impl ScrollCoverageAdmission {
 }
 
 impl ScrollCoverage {
+    /// Prove every face and resolved font referenced by this coverage is owned
+    /// inside its own tables (self-closure) and keyed by its own embedded ID.
+    ///
+    /// - Every `(id, face)` in `self.faces` must satisfy `face.id == *id`, and
+    ///   every `(id, font)` in `self.fonts` must satisfy `font.id == *id`.
+    ///   Checking `contains_key` alone is insufficient: `ScrollCoverage` is
+    ///   `Serialize + Deserialize` with public maps, so `apply_auxiliary` must
+    ///   not trust the producer. Downstream render sinks index `frame_fonts` by
+    ///   `font.id` (`GlyphAtlas::install_frame_fonts`) and `frame_char_fonts` /
+    ///   `frame_shaped_clusters` by `face.id`; a mismatched key/id entry (e.g.
+    ///   `fonts[99] = ResolvedFont { id: 1 }`) would bypass map-key conflict
+    ///   checks in `resources_compatible`, flush the GPU glyph atlas, overwrite
+    ///   font `1`, or alias another face's tables.
+    /// - Every enabled row's `referenced_face_ids()` and every `FaceId` key in
+    ///   `char_fonts` / `shaped_clusters` must exist in `self.faces`.
+    /// - Every `ResolvedFontId` referenced by `self.faces[*].default_resolved_font_id`,
+    ///   `self.char_fonts`, or `self.shaped_clusters` must exist in `self.fonts`.
+    pub fn resources_self_closed(&self) -> bool {
+        let face_ids_match_keys = self.faces.iter().all(|(id, face)| face.id == *id);
+        let font_ids_match_keys = self.fonts.iter().all(|(id, font)| font.id == *id);
+        let matrix_faces_closed = self
+            .content
+            .matrix
+            .rows
+            .iter()
+            .filter(|row| row.enabled)
+            .all(|row| {
+                row.referenced_face_ids()
+                    .all(|face_id| self.faces.contains_key(&face_id))
+            });
+        let table_faces_closed = self
+            .char_fonts
+            .keys()
+            .chain(self.shaped_clusters.keys())
+            .all(|face_id| self.faces.contains_key(face_id));
+        let face_default_fonts_closed = self
+            .faces
+            .values()
+            .filter_map(|face| face.default_resolved_font_id)
+            .all(|font_id| self.fonts.contains_key(&font_id));
+        let char_fonts_closed = self.char_fonts.values().all(|chars| {
+            chars
+                .values()
+                .all(|glyph| self.fonts.contains_key(&glyph.resolved_font_id))
+        });
+        let shaped_clusters_closed = self.shaped_clusters.values().all(|clusters| {
+            clusters.values().all(|glyphs| {
+                glyphs
+                    .iter()
+                    .all(|glyph| self.fonts.contains_key(&glyph.resolved_font_id))
+            })
+        });
+        face_ids_match_keys
+            && font_ids_match_keys
+            && matrix_faces_closed
+            && table_faces_closed
+            && face_default_fonts_closed
+            && char_fonts_closed
+            && shaped_clusters_closed
+    }
+
+    /// Verify self-closure and entry-by-entry conflict freedom against `base`.
+    ///
+    /// - Additive `FaceId`s and `ResolvedFontId`s absent from `base` (under the
+    ///   same `font_catalog_generation`, enforced by `frame_resources_match` /
+    ///   `frame_buffer_resources_match` and `export_window`) are legitimate in
+    ///   Aux v2: offscreen lines in a rich buffer realize faces and weights the
+    ///   visible viewport never saw through the same `FontMetricsService`. Honest
+    ///   additions carry an openable `FontReplay` asset that the renderer replays
+    ///   verbatim via `GlyphAtlas::exact_attrs_for_resolved_font`, so
+    ///   `record_emergency_font_fallback` firing on an additive font is a
+    ///   tripwire for a forged or corrupted deserialized coverage rather than a
+    ///   normal path.
+    /// - Layout's `realize_frame_fonts` (`neomacs-layout-engine` `metrics.rs:4558-4574,
+    ///   4582-4602`) runs `realize_face_font` on every GUI face in `state.faces`
+    ///   (substituting `"monospace"` for empty `font_family`, including on
+    ///   decoration-only faces), but `realize_face_font` returns `Option<ResolvedFont>`
+    ///   and leaves `default_resolved_font_id: None` (with a `font_boundary` warning)
+    ///   when no font can be resolved. When the render thread shapes text with a face
+    ///   whose `default_resolved_font_id` is `None` and `font_file_path` is `None`
+    ///   (`glyph_atlas/mod.rs:2320-2326`), it triggers
+    ///   `record_emergency_font_fallback("layout published no font identity")`
+    ///   (fringe/stretch-only faces do not take that text-shaping path). Therefore,
+    ///   whenever either `base.fonts` or `self.fonts` carries realized fonts
+    ///   (`!fonts.is_empty() || !self.fonts.is_empty()`), any additive
+    ///   face with `default_resolved_font_id: None` is refused fail-closed — closing
+    ///   both the normal GUI path and asymmetric empty-base / populated-coverage
+    ///   cases (e.g. empty scalable catalog with a fixed bitmap font, or a
+    ///   deserialized coverage carrying realized fonts against an empty-fonts base).
+    ///   When both `fonts` and `self.fonts` are empty (headless/TTY fixtures where no
+    ///   `FontMetricsService` ran, or an all-empty-catalog base already carrying no
+    ///   realized fonts), `None` remains admitted.
+    fn resources_compatible(
+        &self,
+        faces: &crate::FrameFaceMap,
+        fonts: &crate::font::ResolvedFontTable,
+        char_fonts: &crate::font::CharFontTable,
+        shaped_clusters: &crate::font::ShapedClusterTable,
+    ) -> bool {
+        let has_realized_fonts = !fonts.is_empty() || !self.fonts.is_empty();
+        self.resources_self_closed()
+            && self.faces.iter().all(|(id, face)| match faces.get(id) {
+                Some(base) => base == face,
+                None => !has_realized_fonts || face.default_resolved_font_id.is_some(),
+            })
+            && self
+                .fonts
+                .iter()
+                .all(|(id, font)| fonts.get(id).is_none_or(|base| base == font))
+            && self.char_fonts.iter().all(|(face, chars)| {
+                chars.iter().all(|(ch, glyph)| {
+                    char_fonts
+                        .get(face)
+                        .and_then(|table| table.get(ch))
+                        .is_none_or(|base| base == glyph)
+                })
+            })
+            && self.shaped_clusters.iter().all(|(face, clusters)| {
+                clusters.iter().all(|(text, glyphs)| {
+                    shaped_clusters
+                        .get(face)
+                        .and_then(|table| table.get(text))
+                        .is_none_or(|base| base == glyphs)
+                })
+            })
+    }
+
+    /// Auxiliary publication (Aux v2) may introduce self-closed additive
+    /// faces/fonts/glyph mappings for offscreen rows, but can never carry
+    /// dangling references or conflict with any existing binding in the base
+    /// presentation. Nested maps are checked entry by entry.
+    pub fn resources_compatible_with_frame_state(&self, frame: &FrameDisplayState) -> bool {
+        self.resources_compatible(
+            &frame.faces,
+            &frame.fonts,
+            &frame.char_fonts,
+            &frame.shaped_clusters,
+        )
+    }
+
+    /// Symmetric render-thread check against the active `FrameGlyphBuffer`.
+    pub fn resources_compatible_with_frame_buffer(&self, frame: &FrameGlyphBuffer) -> bool {
+        self.resources_compatible(
+            &frame.faces,
+            &frame.fonts,
+            &frame.char_fonts,
+            &frame.shaped_clusters,
+        )
+    }
+
     /// Refuse malformed, disjoint, foreign-window or unbounded transport.
     /// Only ordinary text and whitespace are admitted by this first source
     /// domain; media and Lisp strings need their own interaction ownership.
@@ -192,6 +390,7 @@ impl ScrollCoverage {
             || self.hit_index.regions().len() != 1
             || !self.hit_index.string_positions().is_empty()
             || !self.hit_index.resize_handles().is_empty()
+            || !self.resources_compatible_with_frame_state(frame)
         {
             return None;
         }
@@ -245,9 +444,12 @@ impl ScrollCoverage {
                 .cloned(),
         );
         let mut glyphs = Vec::with_capacity(glyph_count);
+        let mut scroll_bar_glyphs = Vec::new();
         // Scroll bars supply fringe geometry but remain stationary frame chrome.
         source.for_each_glyph(|glyph| {
-            if !matches!(glyph, FrameGlyph::ScrollBar { .. }) {
+            if matches!(glyph, FrameGlyph::ScrollBar { .. }) {
+                scroll_bar_glyphs.push(glyph);
+            } else {
                 glyphs.push(glyph);
             }
         });
@@ -312,31 +514,61 @@ impl ScrollCoverage {
             fringe_bitmaps,
             cell_size: (frame.char_width, frame.char_height),
             scroll_bars: source.scroll_bars,
+            scroll_bar_glyphs,
+            font_catalog_generation: frame.font_catalog_generation,
         }))
     }
 }
 
 impl ScrollSurface {
-    /// Whether the frame resources read during admission still match: cell
-    /// size, this window's scroll bars, and referenced fringe bitmaps only.
-    /// This grants resource equality, not presentation or coverage freshness;
-    /// a caller reusing across publications must establish those separately.
-    pub fn frame_resources_match(&self, frame: &FrameDisplayState) -> bool {
-        self.cell_size == (frame.char_width, frame.char_height)
-            && self.scroll_bars.iter().eq(frame
-                .scroll_bars
-                .iter()
-                .filter(|bar| bar.window_id == self.coverage.content.window_id))
+    fn metric_and_bitmap_resources_match(
+        &self,
+        cell_size: (f32, f32),
+        catalog: crate::font::FontCatalogGeneration,
+        bitmaps: &rustc_hash::FxHashMap<u16, crate::frame_glyphs::FringeBitmapData>,
+    ) -> bool {
+        self.cell_size == cell_size
+            && self.font_catalog_generation == catalog
             && self
                 .fringe_bitmaps
                 .iter()
-                .all(|(index, bitmap)| frame.fringe_bitmaps.get(index) == Some(bitmap))
+                .all(|(index, bitmap)| bitmaps.get(index) == Some(bitmap))
     }
 
-    /// A per-publication admission also requires the original presentation.
+    /// Admission's resource footprint, without presentation or source authority.
+    pub fn frame_resources_match(&self, frame: &FrameDisplayState) -> bool {
+        self.metric_and_bitmap_resources_match(
+            (frame.char_width, frame.char_height),
+            frame.font_catalog_generation,
+            &frame.fringe_bitmaps,
+        ) && self.scroll_bars.iter().eq(frame
+            .scroll_bars
+            .iter()
+            .filter(|bar| bar.window_id == self.coverage.content.window_id))
+    }
+
+    /// The same resource proof against the renderer's materialized base. Bars
+    /// are compared in their materialized form captured by the admission walk.
+    pub fn frame_buffer_resources_match(&self, frame: &FrameGlyphBuffer) -> bool {
+        self.metric_and_bitmap_resources_match(
+            (frame.char_width, frame.char_height),
+            frame.font_catalog_generation,
+            &frame.fringe_bitmaps,
+        ) && self
+            .scroll_bar_glyphs
+            .iter()
+            .eq(frame.glyphs.iter().filter(|glyph| {
+                matches!(glyph, FrameGlyph::ScrollBar { window_id, .. }
+                if *window_id == self.coverage.content.window_id)
+            }))
+    }
+
+    /// A per-publication admission also requires the original presentation
+    /// and resource compatibility against the current frame tables.
     pub(crate) fn frame_inputs_match(&self, frame: &FrameDisplayState) -> bool {
         self.coverage.hit_index.presentation() == frame.presentation_id
             && self.frame_resources_match(frame)
+            && self.coverage.resources_compatible_with_frame_state(frame)
     }
 
     fn reusable_for(&self, coverage: &Arc<ScrollCoverage>, frame: &FrameDisplayState) -> bool {
@@ -344,6 +576,10 @@ impl ScrollSurface {
     }
 
     pub fn coverage(&self) -> &ScrollCoverage {
+        &self.coverage
+    }
+
+    pub fn coverage_arc(&self) -> &Arc<ScrollCoverage> {
         &self.coverage
     }
 
@@ -451,13 +687,32 @@ impl ScrollSurface {
             }
             frame.glyphs.push(glyph);
         }
-        frame.fringe_bitmaps.extend(self.fringe_bitmaps.clone());
-        frame.faces.extend(self.coverage.faces.clone());
-        frame.fonts.extend(self.coverage.fonts.clone());
-        frame.char_fonts.extend(self.coverage.char_fonts.clone());
-        frame
-            .shaped_clusters
-            .extend(self.coverage.shaped_clusters.clone());
+        for (index, bitmap) in &self.fringe_bitmaps {
+            frame
+                .fringe_bitmaps
+                .entry(*index)
+                .or_insert_with(|| bitmap.clone());
+        }
+        for (id, face) in &self.coverage.faces {
+            frame.faces.entry(*id).or_insert_with(|| face.clone());
+        }
+        for (id, font) in &self.coverage.fonts {
+            frame.fonts.entry(*id).or_insert_with(|| font.clone());
+        }
+        for (face, chars) in &self.coverage.char_fonts {
+            let table = frame.char_fonts.entry(*face).or_default();
+            for (ch, glyph) in chars {
+                table.entry(*ch).or_insert(*glyph);
+            }
+        }
+        for (face, clusters) in &self.coverage.shaped_clusters {
+            let table = frame.shaped_clusters.entry(*face).or_default();
+            for (text, glyphs) in clusters {
+                if !table.contains_key(text.as_ref()) {
+                    table.insert(text.clone(), glyphs.clone());
+                }
+            }
+        }
         if let Err(error) = frame.install_presented_pointer_source_map(&pointer_source) {
             frame.glyphs = original_glyphs;
             return Err(error);
@@ -544,7 +799,7 @@ mod prepared_surface_tests {
     use crate::glyph_matrix::{FringeBitmapInfo, ScrollBarItem};
     use crate::{Color, DisplayWindowId, Face, FaceId, Glyph, GlyphMatrix, GlyphRow, MatrixRow};
 
-    fn frame() -> FrameDisplayState {
+    pub(super) fn frame() -> FrameDisplayState {
         let mut state = FrameDisplayState::new(10, 2, 10.0, 10.0);
         state.presentation_id = crate::PresentationId::new(1);
         let window = DisplayWindowId::new(1);
@@ -619,6 +874,7 @@ mod prepared_surface_tests {
         });
         state.scroll_coverage.push(Arc::new(ScrollCoverage {
             epoch: 1,
+            publication: CoveragePublicationId::allocate().unwrap(),
             predict_pixels: true,
             compositor_enabled: true,
             anchor_row: 0,
@@ -964,3 +1220,7 @@ mod prepared_surface_tests {
         assert_eq!(state.prepared_scroll_admission_count(), 1);
     }
 }
+
+#[cfg(test)]
+#[path = "scroll_coverage/tests/auxiliary_resource_test.rs"]
+mod auxiliary_resource_tests;

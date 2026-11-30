@@ -9,23 +9,40 @@
 //! Record framing follows GIF89a sections 15-16 and 18-27:
 //! <https://www.w3.org/Graphics/GIF/spec-gif89a.txt>.
 
-/// Return the extension blocks preceding each image descriptor.
-///
-/// This only extracts framing and metadata; the pixel decoder remains
-/// responsible for validating image dimensions, palettes, and LZW contents.
-/// Extensions after the last image belong to the file rather than a frame,
-/// so they are discarded when the trailer is reached.
-pub(super) fn frame_extensions(data: &[u8]) -> Option<Vec<Vec<(u8, Vec<u8>)>>> {
+/// Structural framing extracted from a GIF's header and image descriptors.
+pub(super) struct GifStructure {
+    pub(super) extensions: Vec<Vec<(u8, Vec<u8>)>>,
+    /// True iff every image descriptor fits within the logical screen
+    /// (`left + width <= screen_width && top + height <= screen_height`),
+    /// matching GNU `gif_load`'s up-front check (`src/image.c:10018-10035`).
+    pub(super) all_subimages_fit_screen: bool,
+    /// True iff every image's LZW minimum code size byte is `<= 8`.
+    /// GNU `gif_load` runs `DGifSlurp` up front (`src/image.c:9992`), and
+    /// giflib 6.1.3 `DGifSetupDecompress` (`dgif_lib.c:827`) rejects only
+    /// `BitsPerPixel > 8` with `D_GIF_ERR_READ_FAILED`. Code size `0` is
+    /// accepted up front to match giflib 6.1.3 so earlier valid frames remain
+    /// decodable; `gif` 0.14.2 rejects code size `0` per-frame as a known
+    /// decoder limitation.
+    pub(super) all_code_sizes_valid: bool,
+}
+
+/// Parse the GIF record structure, returning each frame's preceding extension
+/// blocks and up-front structural validity flags matching GNU `gif_load`.
+pub(super) fn parse_structure(data: &[u8]) -> Option<GifStructure> {
     let mut remaining = data;
     match take(&mut remaining, 6)? {
         b"GIF87a" | b"GIF89a" => {}
         _ => return None,
     }
     let screen = take(&mut remaining, 7)?;
+    let screen_width = u32::from(u16::from_le_bytes([screen[0], screen[1]]));
+    let screen_height = u32::from(u16::from_le_bytes([screen[2], screen[3]]));
     take(&mut remaining, color_table_length(screen[4]))?;
 
     let mut frames = Vec::new();
     let mut extensions = Vec::new();
+    let mut all_subimages_fit_screen = true;
+    let mut all_code_sizes_valid = true;
     loop {
         match byte(&mut remaining)? {
             0x21 => {
@@ -37,12 +54,30 @@ pub(super) fn frame_extensions(data: &[u8]) -> Option<Vec<Vec<(u8, Vec<u8>)>>> {
             }
             0x2c => {
                 let descriptor = take(&mut remaining, 9)?;
+                let left = u32::from(u16::from_le_bytes([descriptor[0], descriptor[1]]));
+                let top = u32::from(u16::from_le_bytes([descriptor[2], descriptor[3]]));
+                let width = u32::from(u16::from_le_bytes([descriptor[4], descriptor[5]]));
+                let height = u32::from(u16::from_le_bytes([descriptor[6], descriptor[7]]));
+                if left.saturating_add(width) > screen_width
+                    || top.saturating_add(height) > screen_height
+                {
+                    all_subimages_fit_screen = false;
+                }
                 take(&mut remaining, color_table_length(descriptor[8]))?;
-                byte(&mut remaining)?; // LZW minimum code size.
+                let min_code_size = byte(&mut remaining)?; // LZW minimum code size.
+                if min_code_size > 8 {
+                    all_code_sizes_valid = false;
+                }
                 while sub_block(&mut remaining)?.is_some() {}
                 frames.push(std::mem::take(&mut extensions));
             }
-            0x3b => return Some(frames),
+            0x3b => {
+                return Some(GifStructure {
+                    extensions: frames,
+                    all_subimages_fit_screen,
+                    all_code_sizes_valid,
+                });
+            }
             _ => return None,
         }
     }
@@ -79,7 +114,11 @@ fn color_table_length(packed: u8) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::frame_extensions;
+    use super::parse_structure;
+
+    fn frame_extensions(data: &[u8]) -> Option<Vec<Vec<(u8, Vec<u8>)>>> {
+        parse_structure(data).map(|structure| structure.extensions)
+    }
 
     const HEADER: &[u8] = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff";
     const IMAGE: &[u8] = b"\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00";
@@ -92,6 +131,43 @@ mod tests {
         }
         data.push(0x3b);
         data
+    }
+
+    #[test]
+    fn parse_structure_flags_out_of_screen_subimages_and_invalid_lzw_code_sizes() {
+        let valid = parse_structure(&gif(&[GCE, IMAGE])).expect("valid 1x1 GIF");
+        assert!(valid.all_subimages_fit_screen);
+        assert!(valid.all_code_sizes_valid);
+
+        // Second frame extends past 1x1 screen (left=1, width=1 -> right=2 > 1).
+        let oob_image = b"\x2c\x01\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00";
+        let oob = parse_structure(&gif(&[IMAGE, oob_image])).expect("parses structure");
+        assert!(!oob.all_subimages_fit_screen);
+        assert!(oob.all_code_sizes_valid);
+
+        // Second frame has LZW min_code_size > 8 (9, 42), matching giflib 6.1.3
+        // `DGifSetupDecompress` (`dgif_lib.c:827`, `D_GIF_ERR_READ_FAILED`).
+        for bad_cs in [9u8, 42] {
+            let mut bad_image = IMAGE.to_vec();
+            bad_image[10] = bad_cs;
+            let parsed = parse_structure(&gif(&[IMAGE, &bad_image])).expect("parses structure");
+            assert!(parsed.all_subimages_fit_screen);
+            assert!(
+                !parsed.all_code_sizes_valid,
+                "min_code_size={bad_cs} must fail up-front validation"
+            );
+        }
+        // Code sizes 0..=8 (including 0, accepted by giflib 6.1.3) pass up-front
+        // validation.
+        for ok_cs in [0u8, 1, 8] {
+            let mut ok_image = IMAGE.to_vec();
+            ok_image[10] = ok_cs;
+            let parsed = parse_structure(&gif(&[IMAGE, &ok_image])).expect("parses structure");
+            assert!(
+                parsed.all_code_sizes_valid,
+                "min_code_size={ok_cs} must pass up-front validation like giflib 6.1.3"
+            );
+        }
     }
 
     #[test]

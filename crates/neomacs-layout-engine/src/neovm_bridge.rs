@@ -29,8 +29,8 @@ pub(crate) use divider_corners::{
 mod borrowed_buffer;
 mod buffer_snapshot;
 pub(crate) use borrowed_buffer::BorrowedLayoutBuffer;
-pub(crate) use buffer_snapshot::LayoutBufferSnapshot;
 use buffer_snapshot::capture_string_composition_rules;
+pub(crate) use buffer_snapshot::{LayoutBufferSnapshot, OverlaySourceMode, overlay_source_mode};
 
 #[cfg(test)]
 #[path = "neovm_bridge/tests/property_keys_support.rs"]
@@ -62,7 +62,10 @@ use face_sources::{FaceTableRoots, RootedFace};
 use neovm_core::buffer::{
     Buffer, CharPos0, CharRange, EmacsByteLen, EmacsBytePos, EmacsByteRange, LispCharPos1,
     buffer::{BufferSlotInfo, lookup_buffer_slot_by_sym_id},
-    overlay::{OverlayList, OverlayPropertyAtPoint, OverlayPropertyFilter},
+    overlay::{
+        LiveOverlayView, OverlayList, OverlayPropertyAtPoint, OverlayPropertyFilter,
+        OverlayPropertyResolver, OverlayRead,
+    },
 };
 use neovm_core::emacs_core::effect_profile::{
     EffectScope, effect_name_from_lisp, effect_operation_from_lisp,
@@ -155,6 +158,230 @@ impl DisplayLineNumbersMode {
                 }
             }
             _ => Self::Off,
+        }
+    }
+}
+
+/// Why a layout attempt's overlay view cannot certify the completed walk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OverlayViewUnusable {
+    /// The walk consumed at or past a window-range overlay view's end.
+    Exhausted,
+    /// A query read below a window-range overlay view's captured start floor.
+    Underflow,
+    /// A live overlay view's generation stamp no longer matches the buffer's
+    /// live index (Lisp mutated overlays mid-attempt).
+    Stale,
+}
+
+enum LayoutOverlayIter<S, L> {
+    Snapshot(S),
+    Live(L),
+}
+
+impl<S, L> Iterator for LayoutOverlayIter<S, L>
+where
+    S: Iterator<Item = Value>,
+    L: Iterator<Item = Value>,
+{
+    type Item = Value;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Snapshot(iter) => iter.next(),
+            Self::Live(iter) => iter.next(),
+        }
+    }
+}
+
+/// Overlay view a layout attempt reads. Both variants implement [`OverlayRead`]
+/// and dispatch statically without trait objects.
+#[derive(Clone, Copy)]
+pub(crate) enum LayoutOverlays<'a> {
+    Snapshot(&'a OverlayList),
+    Live(&'a LiveOverlayView),
+}
+
+impl<'a> LayoutOverlays<'a> {
+    pub(crate) fn is_empty(self) -> bool {
+        match self {
+            Self::Snapshot(list) => OverlayRead::is_empty(list),
+            Self::Live(live) => OverlayRead::is_empty(live),
+        }
+    }
+    pub(crate) fn may_contain_property(self, property: Value) -> bool {
+        match self {
+            Self::Snapshot(list) => OverlayRead::may_contain_property(list, property),
+            Self::Live(live) => OverlayRead::may_contain_property(live, property),
+        }
+    }
+    pub(crate) fn overlay_plist(self, overlay: Value) -> Option<Value> {
+        match self {
+            Self::Snapshot(list) => OverlayRead::overlay_plist(list, overlay),
+            Self::Live(live) => OverlayRead::overlay_plist(live, overlay),
+        }
+    }
+    pub(crate) fn overlay_get_named(self, overlay: Value, prop_name: Value) -> Option<Value> {
+        match self {
+            Self::Snapshot(list) => OverlayRead::overlay_get_named(list, overlay, prop_name),
+            Self::Live(live) => OverlayRead::overlay_get_named(live, overlay, prop_name),
+        }
+    }
+    pub(crate) fn overlay_applies_to_window(self, overlay: Value, window_id: Option<u64>) -> bool {
+        match self {
+            Self::Snapshot(list) => {
+                OverlayRead::overlay_applies_to_window(list, overlay, window_id)
+            }
+            Self::Live(live) => OverlayRead::overlay_applies_to_window(live, overlay, window_id),
+        }
+    }
+    pub(crate) fn overlay_start_emacs_byte_pos(self, overlay: Value) -> Option<EmacsBytePos> {
+        match self {
+            Self::Snapshot(list) => OverlayRead::overlay_start_emacs_byte_pos(list, overlay),
+            Self::Live(live) => OverlayRead::overlay_start_emacs_byte_pos(live, overlay),
+        }
+    }
+    pub(crate) fn overlay_end_emacs_byte_pos(self, overlay: Value) -> Option<EmacsBytePos> {
+        match self {
+            Self::Snapshot(list) => OverlayRead::overlay_end_emacs_byte_pos(list, overlay),
+            Self::Live(live) => OverlayRead::overlay_end_emacs_byte_pos(live, overlay),
+        }
+    }
+    pub(crate) fn overlays_at_emacs_byte_pos(self, pos: EmacsBytePos) -> Vec<Value> {
+        match self {
+            Self::Snapshot(list) => OverlayRead::overlays_at_emacs_byte_pos(list, pos),
+            Self::Live(live) => OverlayRead::overlays_at_emacs_byte_pos(live, pos),
+        }
+    }
+    pub(crate) fn overlays_in_emacs_byte_range(self, range: EmacsByteRange) -> Vec<Value> {
+        match self {
+            Self::Snapshot(list) => OverlayRead::overlays_in_emacs_byte_range(list, range),
+            Self::Live(live) => OverlayRead::overlays_in_emacs_byte_range(live, range),
+        }
+    }
+    pub(crate) fn next_boundary_after_emacs_byte_pos(
+        self,
+        pos: EmacsBytePos,
+    ) -> Option<EmacsBytePos> {
+        match self {
+            Self::Snapshot(list) => OverlayRead::next_boundary_after_emacs_byte_pos(list, pos),
+            Self::Live(live) => OverlayRead::next_boundary_after_emacs_byte_pos(live, pos),
+        }
+    }
+    pub(crate) fn next_property_boundary_after_until_emacs_byte_pos(
+        self,
+        pos: EmacsBytePos,
+        limit: EmacsBytePos,
+        properties: &[Value],
+    ) -> Option<EmacsBytePos> {
+        match self {
+            Self::Snapshot(list) => OverlayRead::next_property_boundary_after_until_emacs_byte_pos(
+                list, pos, limit, properties,
+            ),
+            Self::Live(live) => OverlayRead::next_property_boundary_after_until_emacs_byte_pos(
+                live, pos, limit, properties,
+            ),
+        }
+    }
+    pub(crate) fn highest_priority_overlay_property_value_at_emacs_byte_pos(
+        self,
+        pos: EmacsBytePos,
+        property: Value,
+        window_id: Option<u64>,
+    ) -> Option<Value> {
+        match self {
+            Self::Snapshot(list) => {
+                OverlayRead::highest_priority_overlay_property_value_at_emacs_byte_pos(
+                    list, pos, property, window_id,
+                )
+            }
+            Self::Live(live) => {
+                OverlayRead::highest_priority_overlay_property_value_at_emacs_byte_pos(
+                    live, pos, property, window_id,
+                )
+            }
+        }
+    }
+    pub(crate) fn sort_overlay_ids_by_priority_desc(self, overlay_ids: &mut [Value]) {
+        match self {
+            Self::Snapshot(list) => {
+                OverlayRead::sort_overlay_ids_by_priority_desc(list, overlay_ids)
+            }
+            Self::Live(live) => OverlayRead::sort_overlay_ids_by_priority_desc(live, overlay_ids),
+        }
+    }
+    pub(crate) fn sort_overlay_ids_by_priority_desc_with(
+        self,
+        overlay_ids: &mut [Value],
+        priority_of: &dyn Fn(Value) -> Option<Value>,
+    ) {
+        match self {
+            Self::Snapshot(list) => {
+                OverlayRead::sort_overlay_ids_by_priority_desc_with(list, overlay_ids, priority_of)
+            }
+            Self::Live(live) => {
+                OverlayRead::sort_overlay_ids_by_priority_desc_with(live, overlay_ids, priority_of)
+            }
+        }
+    }
+    pub(crate) fn iter_overlays_at_emacs_byte_pos(
+        self,
+        pos: EmacsBytePos,
+    ) -> impl Iterator<Item = Value> + 'a {
+        match self {
+            Self::Snapshot(list) => {
+                LayoutOverlayIter::Snapshot(OverlayRead::iter_overlays_at_emacs_byte_pos(list, pos))
+            }
+            Self::Live(live) => {
+                LayoutOverlayIter::Live(OverlayRead::iter_overlays_at_emacs_byte_pos(live, pos))
+            }
+        }
+    }
+    pub(crate) fn iter_overlays_in_accessible_emacs_byte_range(
+        self,
+        range: EmacsByteRange,
+        accessible_end: EmacsBytePos,
+    ) -> impl Iterator<Item = Value> + 'a {
+        match self {
+            Self::Snapshot(list) => LayoutOverlayIter::Snapshot(
+                OverlayRead::iter_overlays_in_accessible_emacs_byte_range(
+                    list,
+                    range,
+                    accessible_end,
+                ),
+            ),
+            Self::Live(live) => {
+                LayoutOverlayIter::Live(OverlayRead::iter_overlays_in_accessible_emacs_byte_range(
+                    live,
+                    range,
+                    accessible_end,
+                ))
+            }
+        }
+    }
+    pub(crate) fn resolve_overlay_property_at_emacs_byte_pos<R>(
+        self,
+        pos: EmacsBytePos,
+        window_id: Option<u64>,
+        property_value: R,
+    ) -> OverlayPropertyAtPoint<'a, R>
+    where
+        R: OverlayPropertyResolver,
+    {
+        match self {
+            Self::Snapshot(list) => OverlayRead::resolve_overlay_property_at_emacs_byte_pos(
+                list,
+                pos,
+                window_id,
+                property_value,
+            ),
+            Self::Live(live) => OverlayRead::resolve_overlay_property_at_emacs_byte_pos(
+                live,
+                pos,
+                window_id,
+                property_value,
+            ),
         }
     }
 }
@@ -291,7 +518,7 @@ pub(crate) trait LayoutBufferView {
     /// Start of the run containing `pos` over which `syntax-table`/`category`
     /// are constant in presence and value (backward companion).
     fn layout_previous_syntax_prop_state_run_start_char_pos(&self, pos: CharPos0) -> CharPos0;
-    fn layout_overlays(&self) -> &OverlayList;
+    fn layout_overlays(&self) -> LayoutOverlays<'_>;
     /// Exclusive character end of a window-range overlay view, or `None` for
     /// a whole-buffer view. A walk that consumes at or past it was answered
     /// from a subset and must be retried with the whole buffer.
@@ -304,11 +531,45 @@ pub(crate) trait LayoutBufferView {
     fn layout_overlay_view_start_underflow(&self) -> bool {
         false
     }
+    /// True when a live overlay view detected a generation mismatch against
+    /// the owning buffer's overlay index.
+    fn layout_overlay_view_stale(&self) -> bool {
+        false
+    }
+    /// Check whether this overlay view can certify a completed walk up to
+    /// `window_end`. Returns the specific usability defect if the attempt must
+    /// be discarded and retried.
+    fn layout_overlay_view_unusable(
+        &self,
+        window_end: neovm_core::buffer::CharPos0,
+    ) -> Option<OverlayViewUnusable> {
+        if self.layout_overlay_view_stale() {
+            return Some(OverlayViewUnusable::Stale);
+        }
+        if self.layout_overlay_view_start_underflow() {
+            return Some(OverlayViewUnusable::Underflow);
+        }
+        if self
+            .layout_overlay_view_end_char()
+            .is_some_and(|end| window_end.get() >= end.get())
+        {
+            return Some(OverlayViewUnusable::Exhausted);
+        }
+        None
+    }
     /// Automatic-composition span whose first character is `pos`.
     ///
     /// These spans are compiled from the live Lisp rule table when the
     /// immutable layout snapshot is built.  A live-buffer adapter deliberately
     /// has none: it lacks the evaluator environment needed to resolve rules.
+    fn layout_automatic_composition_spans(&self) -> &[CharRange] {
+        &[]
+    }
+    /// Upper charpos bound of bounded automatic-composition capture when
+    /// `auto-composition-mode` was active (`None` when disabled or whole-buffer).
+    fn layout_automatic_composition_capture_end(&self) -> Option<CharPos0> {
+        None
+    }
     fn layout_automatic_composition_starting_at(&self, _pos: CharPos0) -> Option<CharRange> {
         None
     }
@@ -608,8 +869,8 @@ impl LayoutBufferView for Buffer {
         self.previous_syntax_prop_state_run_start_at_char_pos(pos)
     }
 
-    fn layout_overlays(&self) -> &OverlayList {
-        self.overlays()
+    fn layout_overlays(&self) -> LayoutOverlays<'_> {
+        LayoutOverlays::Snapshot(self.overlays())
     }
 }
 
@@ -769,7 +1030,7 @@ pub fn frame_params_from_neovm(
         width: frame.width as f32,
         height: frame.height as f32,
         menu_bar_height: frame.menu_bar_height as f32,
-        tool_bar_height: frame.tool_bar_height as f32,
+        tool_bar_height: frame.reserved_tool_bar_height() as f32,
         compact_bar_height: frame.compact_bar_height as f32,
         tab_bar_height: frame.tab_bar_height as f32,
         char_width: frame.char_width,
@@ -795,7 +1056,18 @@ pub fn frame_params_from_neovm(
         divider_fg: face_fg_pixel(face_table, FixedFace::WindowDivider, fg),
         divider_first_fg: face_fg_pixel(face_table, FixedFace::WindowDividerFirstPixel, fg),
         divider_last_fg: face_fg_pixel(face_table, FixedFace::WindowDividerLastPixel, fg),
+        face_near_same_color_threshold: face_near_same_color_threshold_from_vars(vars),
     }
+}
+
+fn face_near_same_color_threshold_from_vars(vars: VariableView<'_>) -> i64 {
+    vars.value_by_name("face-near-same-color-threshold")
+        .and_then(|value| {
+            value
+                .as_fixnum()
+                .or_else(|| value.as_bignum().and_then(|big| i64::try_from(big).ok()))
+        })
+        .unwrap_or(FACE_NEAR_SAME_COLOR_THRESHOLD)
 }
 
 /// Helper: extract an integer buffer-local variable.
@@ -870,6 +1142,17 @@ fn display_mode_line_in_non_selected_windows(buffer: &Buffer, vars: VariableView
 fn effective_scroll_minibuffer_conservatively(buffer: &Buffer, vars: VariableView<'_>) -> bool {
     vars.value_in_buffer(Some(buffer), SCROLL_MINIBUFFER_CONSERVATIVELY.id())
         .is_none_or(|value| !value.is_nil())
+}
+
+/// GNU `cursor_row_fully_visible_p`'s `make-cursor-line-fully-visible` read
+/// (`src/xdisp.c:19310`) with the window's buffer current (`xdisp.c:20555`);
+/// void keeps the GNU default t.
+fn effective_make_cursor_line_fully_visible(buffer: &Buffer, vars: VariableView<'_>) -> bool {
+    vars.value_in_buffer(
+        Some(buffer),
+        neovm_core::emacs_core::intern::intern("make-cursor-line-fully-visible"),
+    )
+    .is_none_or(|value| !value.is_nil())
 }
 
 fn effective_nobreak_char_display(buffer: &Buffer, vars: VariableView<'_>) -> NobreakDisplayMode {
@@ -1209,6 +1492,207 @@ pub(crate) fn buffer_has_active_display_table<B: LayoutBufferView + ?Sized>(buff
     active_buffer_display_table(buffer).is_some()
 }
 
+/// Whether a decoded display-table entry for `'\n'` contains any newline glyph
+/// (trailing `[?$ ?\n]` or embedded `[?\n ?X]`) that triggers a display row
+/// break in GNU `next_element_from_display_vector`.
+#[inline]
+pub(crate) fn display_table_glyphs_contain_newline(decoded_text: &str) -> bool {
+    decoded_text.contains('\n')
+}
+
+/// Whether a raw `'\n'` byte breaks a display row under the buffer's active
+/// display table. Returns `true` when no display-table vector remaps `?\n`, or
+/// when its replacement vector contains `'\n'` (e.g. `[?$ ?\n]` or `[?\n ?X]`).
+/// Returns `false` for `[]` or vectors without `'\n'` (e.g. `[? ]`, `[?$]`),
+/// because GNU joins lines instead of breaking the row.
+pub(crate) fn display_table_newline_breaks_row<B: LayoutBufferView + ?Sized>(buffer: &B) -> bool {
+    let nl = neovm_core::emacs_core::emacs_char::EmacsChar::from_char('\n');
+    if !buffer_display_table_glyph_vector_p(buffer, nl) {
+        return true;
+    }
+    buffer_display_table_glyphs(buffer, nl)
+        .is_none_or(|glyphs| display_table_glyphs_contain_newline(&glyphs.text))
+}
+
+/// O(1) conservative check for whether ANY mechanism in `buffer` could collapse
+/// or split a raw `'\n'` (active display table, static or automatic
+/// composition, `display` or `invisible` text properties/overlays, or indirect
+/// `category` / `default-text-properties` / `char-property-alias-alist`).
+/// When this returns `false`, every raw `'\n'` byte is guaranteed to break the
+/// display row once with no suffix glyphs, letting truncation skip and hscroll
+/// jump take their O(1) fast paths.
+pub(crate) fn buffer_may_collapse_newlines<B: LayoutBufferView + ?Sized>(buffer: &B) -> bool {
+    if buffer_has_active_display_table(buffer) {
+        return true;
+    }
+    if !buffer.layout_automatic_composition_spans().is_empty()
+        || buffer.layout_automatic_composition_capture_end().is_some()
+    {
+        return true;
+    }
+    if buffer
+        .layout_buffer_local_value(LayoutVar::DefaultTextProperties)
+        .is_some_and(|v| !v.is_nil())
+        || buffer
+            .layout_buffer_local_value(LayoutVar::CharPropertyAliasAlist)
+            .is_some_and(|v| !v.is_nil())
+    {
+        return true;
+    }
+    for sym in [
+        &crate::fixed_symbols::COMPOSITION,
+        &crate::fixed_symbols::DISPLAY,
+        &crate::fixed_symbols::INVISIBLE,
+        &crate::fixed_symbols::CATEGORY,
+    ] {
+        if buffer.layout_text_prop_present_anywhere(Value::symbol(sym)) {
+            return true;
+        }
+    }
+    let overlays = buffer.layout_overlays();
+    if !overlays.is_empty()
+        && (overlays.may_contain_property(Value::symbol(&crate::fixed_symbols::DISPLAY))
+            || overlays.may_contain_property(Value::symbol(&crate::fixed_symbols::INVISIBLE))
+            || overlays.may_contain_property(Value::symbol(&crate::fixed_symbols::CATEGORY)))
+    {
+        return true;
+    }
+    false
+}
+
+/// Resolved replacing `display` property at a buffer byte position, shared by
+/// truncation skip (`overflow.rs`) and hscroll skip (`row_lifecycle.rs`).
+#[derive(Clone, Debug)]
+pub(crate) struct DisplayReplacementSpan {
+    pub(crate) end_byte: EmacsBytePos,
+    pub(crate) breaks_row: bool,
+    pub(crate) string_text: Option<String>,
+    pub(crate) is_stretch: bool,
+}
+
+/// Resolve whether an active replacing `display` property/overlay covers
+/// `pos_byte`, along with its covered byte end and whether a replacement string
+/// itself contains `'\n'`. Non-replacing modifiers (`raise`, `height`, etc.)
+/// return `None`.
+pub(crate) fn display_replacement_span_at<B: LayoutBufferView + ?Sized>(
+    buffer: &B,
+    pos_byte: EmacsBytePos,
+    window_id: Option<u64>,
+) -> Option<DisplayReplacementSpan> {
+    let lookup =
+        LayoutCharPropertyLookup::new(buffer, Value::symbol(&crate::fixed_symbols::DISPLAY));
+    let source = lookup.overlay_or_text_source_at(buffer, pos_byte, window_id)?;
+    let conditions = buffer.layout_display_when_conditions();
+    let pos_char = buffer.layout_emacs_byte_pos_to_char_pos(pos_byte).get() as i64;
+    let classified = crate::display_property::classify_display_property_at(
+        source.value,
+        &conditions,
+        crate::display_property::DisplayPropertyObject::Buffer,
+        buffer.layout_display_target(),
+        crate::display_when::DisplayWhenLookup::buffer_at_char_pos(pos_char),
+    );
+    let replacement = classified.replacement()?;
+    let zv = buffer.layout_point_max_emacs_byte_pos();
+    let end_byte = if let Some(overlay) = source.overlay {
+        buffer
+            .layout_overlays()
+            .overlay_end_emacs_byte_pos(overlay)
+            .map_or_else(
+                || EmacsBytePos::new(pos_byte.get().saturating_add(1)).min(zv),
+                |end| end.min(zv),
+            )
+    } else {
+        lookup
+            .effective_text_extent_at(buffer, pos_byte, EmacsByteRange::new(pos_byte, zv))
+            .map_or_else(
+                || EmacsBytePos::new(pos_byte.get().saturating_add(1)).min(zv),
+                |r| r.end(),
+            )
+    };
+    match replacement {
+        crate::display_property::DisplayReplacementProperty::String => {
+            let text = classified
+                .replacement_spec()
+                .as_lisp_string()
+                .map(|s| {
+                    s.as_utf8_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| String::from_utf8_lossy(s.as_bytes()).into_owned())
+                })
+                .unwrap_or_default();
+            let breaks_row = text.contains('\n');
+            Some(DisplayReplacementSpan {
+                end_byte,
+                breaks_row,
+                string_text: Some(text),
+                is_stretch: false,
+            })
+        }
+        crate::display_property::DisplayReplacementProperty::Stretch(_) => {
+            Some(DisplayReplacementSpan {
+                end_byte,
+                breaks_row: false,
+                string_text: None,
+                is_stretch: true,
+            })
+        }
+        crate::display_property::DisplayReplacementProperty::Media(_)
+        | crate::display_property::DisplayReplacementProperty::Fringe(_)
+        | crate::display_property::DisplayReplacementProperty::Margin(_) => {
+            Some(DisplayReplacementSpan {
+                end_byte,
+                breaks_row: false,
+                string_text: None,
+                is_stretch: false,
+            })
+        }
+    }
+}
+
+/// Whether a raw `'\n'` at `newline_charpos` breaks a display row (not
+/// collapsed by `buffer-display-table`, a valid static `composition` property,
+/// an automatic composition span, `invisible`, or a replacing `display`
+/// property/overlay).
+pub(crate) fn newline_at_charpos_breaks_row<B: LayoutBufferView + ?Sized>(
+    buffer: &B,
+    newline_charpos: CharPos0,
+    window_id: Option<u64>,
+) -> bool {
+    if !display_table_newline_breaks_row(buffer) {
+        return false;
+    }
+    let pos_byte = buffer.layout_char_pos_to_emacs_byte_pos(newline_charpos);
+    let comp_lookup =
+        LayoutCharPropertyLookup::new(buffer, Value::symbol(&crate::fixed_symbols::COMPOSITION));
+    if comp_lookup
+        .text_value_at(buffer, pos_byte)
+        .and_then(neovm_core::emacs_core::composite::composition_display_text_for_property)
+        .is_some()
+    {
+        return false;
+    }
+    let auto_spans = buffer.layout_automatic_composition_spans();
+    if !auto_spans.is_empty() {
+        let idx = auto_spans.partition_point(|span| span.end() <= newline_charpos);
+        if let Some(span) = auto_spans.get(idx)
+            && span.start() <= newline_charpos
+            && newline_charpos < span.end()
+        {
+            return false;
+        }
+    }
+    if RustTextPropAccess::new_for_optional_window(buffer, window_id)
+        .invisible_status_at(newline_charpos.get() as i64)
+        .hidden()
+    {
+        return false;
+    }
+    if let Some(repl) = display_replacement_span_at(buffer, pos_byte, window_id) {
+        return repl.breaks_row;
+    }
+    true
+}
+
 /// Whether the active display table maps `ch` to a glyph vector. This keeps
 /// text-run scanning on the cheap presence path; decoding is deferred until
 /// the mapped item is emitted.
@@ -1290,7 +1774,9 @@ pub(crate) fn buffer_glyphless_char_display<B: LayoutBufferView + ?Sized>(
 /// slot when it holds a vector of glyph codes, and otherwise falls back to the
 /// default three `.` glyphs.  We mirror the character selection; returning
 /// `None` lets the caller use the hard-coded `"..."` default.
-pub(crate) fn buffer_invisible_ellipsis_text<B: LayoutBufferView>(buffer: &B) -> Option<String> {
+pub(crate) fn buffer_invisible_ellipsis_text<B: LayoutBufferView + ?Sized>(
+    buffer: &B,
+) -> Option<String> {
     let table = active_buffer_display_table(buffer)?;
     let slot = table
         .as_char_table_obj()?
@@ -1301,7 +1787,7 @@ pub(crate) fn buffer_invisible_ellipsis_text<B: LayoutBufferView>(buffer: &B) ->
     if glyphs.is_empty() {
         return None;
     }
-    let text: String = glyphs.iter().filter_map(|g| glyph_code_char(*g)).collect();
+    let text: String = glyphs.iter().filter_map(glyph_code_char).collect();
     (!text.is_empty()).then_some(text)
 }
 
@@ -1331,10 +1817,7 @@ pub(crate) fn buffer_display_table_glyphs<B: LayoutBufferView + ?Sized>(
     let table = active_buffer_display_table(buffer)?;
     let entry = neovm_core::emacs_core::chartable::ct_ref(&table, i64::from(character.code()));
     let glyphs = entry.as_vector_data()?;
-    let decoded: Vec<_> = glyphs
-        .iter()
-        .filter_map(|glyph| glyph_code_parts(*glyph))
-        .collect();
+    let decoded: Vec<_> = glyphs.iter().filter_map(glyph_code_parts).collect();
     let text = decoded.iter().map(|(ch, _)| *ch).collect();
     let mut face_runs: Vec<DisplaySourceMappedFaceRun> = Vec::new();
     for (_, lisp_face_id) in decoded {
@@ -1641,11 +2124,16 @@ fn effective_cursor_spec(
         Some(frame_cursor_spec(frame))
     }?;
 
-    if cursor_role.is_active() {
+    // GNU `get_window_cursor_type` (xdisp.c:34670): the selected window of
+    // a window-system frame that does not hold the display's focus
+    // (`f != highlight_frame`) gets the non-selected cursor too.
+    let frame_focused =
+        frame.effective_window_system().is_none() || frame.display_focus.is_focused();
+    if cursor_role.is_active() && frame_focused {
         return Some(base);
     }
 
-    if is_minibuffer {
+    if !cursor_role.is_active() && is_minibuffer {
         return None;
     }
 
@@ -1738,6 +2226,37 @@ pub fn window_params_from_neovm_with_font_sizing(
     window_cursor_effect: Value,
     x_cursor_fore_pixel: Option<Value>,
     font_sizing: FontSizing,
+) -> Option<WindowParams> {
+    window_params_from_neovm_with_font_sizing_and_cache(
+        window,
+        buffer,
+        frame,
+        vars,
+        face_table,
+        default_font_ascent,
+        display_role,
+        window_cursor_type,
+        window_cursor_effect,
+        x_cursor_fore_pixel,
+        font_sizing,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn window_params_from_neovm_with_font_sizing_and_cache(
+    window: &Window,
+    buffer: &Buffer,
+    frame: &Frame,
+    vars: VariableView<'_>,
+    face_table: &FaceTable,
+    default_font_ascent: Option<f32>,
+    display_role: WindowDisplayRole,
+    window_cursor_type: Value,
+    window_cursor_effect: Value,
+    x_cursor_fore_pixel: Option<Value>,
+    font_sizing: FontSizing,
+    gui_distant_cache: Option<&std::sync::Arc<GuiDistantPaintCache>>,
 ) -> Option<WindowParams> {
     let WindowDisplayRole {
         is_selected,
@@ -1833,14 +2352,18 @@ pub fn window_params_from_neovm_with_font_sizing(
     // image builtins so a spec keys the image cache identically from Lisp and
     // from layout (GNU: `lookup_image` via `DEFAULT_FACE_ID`).
     let (default_fg, default_bg) = face_table.default_face_colors();
-    let face_resolver = FaceResolver::new_with_font_sizing(
+    let mut face_resolver = FaceResolver::new_with_font_sizing_and_threshold(
         face_table,
         default_fg,
         default_bg,
         frame.font_pixel_size,
         window_system,
         font_sizing,
+        face_near_same_color_threshold_from_vars(vars),
     );
+    if let Some(cache) = gui_distant_cache {
+        face_resolver.attach_gui_distant_cache(std::sync::Arc::clone(cache));
+    }
 
     // Convert neovm-core Rect to display Rect (same fields, different types).
     let display_bounds = Rect::new(bounds.x, bounds.y, bounds.width, bounds.height);
@@ -1909,6 +2432,7 @@ pub fn window_params_from_neovm_with_font_sizing(
     // (xdisp.c:21092/21103), with the window's buffer current (xdisp.c:20555),
     // so a buffer-local binding takes effect.
     let scroll_minibuffer_conservatively = effective_scroll_minibuffer_conservatively(buffer, vars);
+    let make_cursor_line_fully_visible = effective_make_cursor_line_fully_visible(buffer, vars);
     // GNU `window_scroll_margin` (src/window.c:6207) caps `scroll-margin` by
     // `maximum-scroll-margin`, which only counts when it is a float. Resolve
     // both here so every layout consumer sees the same effective margin.
@@ -2012,9 +2536,10 @@ pub fn window_params_from_neovm_with_font_sizing(
     let default_fg = buffer_default_face.fg;
     let default_bg = buffer_default_face.bg;
     // The frame's own `default` face, un-remapped: GNU's `FRAME_FOREGROUND_PIXEL`
-    // (src/image.c:6518), which a buffer's `face-remapping-alist` does not move
-    // (issue #556).
+    // and `FRAME_BACKGROUND_PIXEL` (src/image.c:6518, :10092), which a buffer's
+    // `face-remapping-alist` does not move (issue #556).
     let frame_foreground = face_resolver.default_face().fg;
+    let frame_background = face_resolver.default_face().bg;
 
     let bidi_paragraph_directions = layout_paragraph_directions(buffer, vars);
     let glyph_matrix_input = window.display()?.glyph_matrix_row_scale.snapshot();
@@ -2091,6 +2616,7 @@ pub fn window_params_from_neovm_with_font_sizing(
         scroll_conservatively,
         scroll_step,
         scroll_minibuffer_conservatively,
+        make_cursor_line_fully_visible,
         scroll_margin,
         tab_stop_list: buffer_local_list_values(buffer, LayoutVar::TabStopList)
             .iter()
@@ -2099,6 +2625,7 @@ pub fn window_params_from_neovm_with_font_sizing(
         default_fg,
         default_bg,
         frame_foreground,
+        frame_background,
         char_width,
         char_height,
         window_system: is_window_system,
@@ -2256,6 +2783,22 @@ pub fn collect_layout_params_with_font_sizing(
     default_font_ascent: Option<f32>,
     font_sizing: FontSizing,
 ) -> Option<(FrameParams, Vec<WindowParams>)> {
+    collect_layout_params_with_font_sizing_and_cache(
+        evaluator,
+        frame_id,
+        default_font_ascent,
+        font_sizing,
+        None,
+    )
+}
+
+pub(crate) fn collect_layout_params_with_font_sizing_and_cache(
+    evaluator: &Context,
+    frame_id: FrameId,
+    default_font_ascent: Option<f32>,
+    font_sizing: FontSizing,
+    gui_distant_cache: Option<&std::sync::Arc<GuiDistantPaintCache>>,
+) -> Option<(FrameParams, Vec<WindowParams>)> {
     let frame = evaluator.frame_manager().get(frame_id)?;
     let frame_is_selected = evaluator
         .frame_manager()
@@ -2295,7 +2838,7 @@ pub fn collect_layout_params_with_font_sizing(
             .frame_manager()
             .window_parameter(*win_id, &Value::symbol(&NEOMACS_CURSOR_EFFECT))
             .unwrap_or(Value::NIL);
-        if let Some(wp) = window_params_from_neovm_with_font_sizing(
+        if let Some(wp) = window_params_from_neovm_with_font_sizing_and_cache(
             window,
             buffer,
             frame,
@@ -2312,6 +2855,7 @@ pub fn collect_layout_params_with_font_sizing(
             window_cursor_effect,
             x_cursor_fore_pixel,
             font_sizing,
+            gui_distant_cache,
         ) {
             tracing::debug!(
                 "layout window cursor: win={} selected={} minibuffer={} kind={:?} width={} color=#{:06x} window-cursor-type={:?}",
@@ -2349,7 +2893,7 @@ pub fn collect_layout_params_with_font_sizing(
                 .frame_manager()
                 .window_parameter(mini_leaf.id(), &Value::symbol(&NEOMACS_CURSOR_EFFECT))
                 .unwrap_or(Value::NIL);
-            if let Some(wp) = window_params_from_neovm_with_font_sizing(
+            if let Some(wp) = window_params_from_neovm_with_font_sizing_and_cache(
                 mini_leaf,
                 buffer,
                 frame,
@@ -2366,6 +2910,7 @@ pub fn collect_layout_params_with_font_sizing(
                 window_cursor_effect,
                 x_cursor_fore_pixel,
                 font_sizing,
+                gui_distant_cache,
             ) {
                 tracing::debug!(
                     "layout window cursor: win={} selected={} minibuffer=true kind={:?} width={} color=#{:06x} window-cursor-type={:?}",
@@ -2564,11 +3109,20 @@ impl<'a, B: LayoutBufferView> RustBufferAccess<'a, B> {
         if n == 0 {
             return Some(bounds.start().get() as i64);
         }
+        // GNU `get_next_display_element` (`src/xdisp.c:8488-8513`): if the
+        // active display table remaps `?\n` without a trailing `?\n` (e.g. `[]`
+        // or `[? ]`), raw newlines join lines instead of breaking display rows.
+        if !display_table_newline_breaks_row(self.buffer) {
+            return None;
+        }
         let lookups = [
             &crate::fixed_symbols::DISPLAY,
             &crate::fixed_symbols::INVISIBLE,
+            &crate::fixed_symbols::COMPOSITION,
         ]
         .map(|symbol| LayoutCharPropertyLookup::new(self.buffer, Value::symbol(symbol)));
+        let auto_spans = self.buffer.layout_automatic_composition_spans();
+        let auto_capture_end = self.buffer.layout_automatic_composition_capture_end();
         let overlays = self.buffer.layout_overlays();
         let mut start = bounds.start();
         let mut remaining = n;
@@ -2594,6 +3148,26 @@ impl<'a, B: LayoutBufferView> RustBufferAccess<'a, B> {
                                 lookup.effective_text_extent_at(self.buffer, pos, bounds)
                             {
                                 skip_to = skip_to.max(extent.end());
+                            }
+                        }
+                        if !auto_spans.is_empty() || auto_capture_end.is_some() {
+                            let pos_char = self.buffer.layout_emacs_byte_pos_to_char_pos(pos);
+                            if auto_capture_end.is_some_and(|cap_end| pos_char >= cap_end) {
+                                // Automatic compositions past the bounded
+                                // capture horizon were not computed; refuse to
+                                // claim a non-retryable WindowRows cutoff here.
+                                return Err((false, bounds.end()));
+                            }
+                            let idx = auto_spans.partition_point(|span| span.end() <= pos_char);
+                            if let Some(span) = auto_spans.get(idx)
+                                && span.start() <= pos_char
+                                && pos_char < span.end()
+                            {
+                                let span_end = self
+                                    .buffer
+                                    .layout_char_pos_to_emacs_byte_pos(span.end())
+                                    .min(bounds.end());
+                                skip_to = skip_to.max(span_end);
                             }
                         }
                         for overlay in overlays.iter_overlays_in_accessible_emacs_byte_range(
@@ -3470,18 +4044,60 @@ impl<'a, B: LayoutBufferView + ?Sized> RustTextPropAccess<'a, B> {
     /// counting over-estimate display rows and therefore must not force
     /// screen-at-a-time visibility retries.
     fn has_display_row_collapse_between(&self, char_from: i64, char_to: i64) -> bool {
+        // Bound candidate-boundary probes using GNU's SCROLL_LIMIT-side budget
+        // (`try_scrolling`, src/xdisp.c:19393, 19408-19466). Non-carrier
+        // overlays are skipped in O(1)/O(log N) via `may_contain_property` and
+        // `OrderedFilterMask` without consuming steps; if a pathological buffer
+        // still exceeds the probe bound (e.g. hundreds of non-replacing
+        // `display` or disabled `invisible` transitions), fall back
+        // conservatively to `true` (`DisplayRowsRequired`, i.e. GNU's measured
+        // `try_scrolling` -> `recenter:` walk), never truncating the answer.
+        const MAX_COLLAPSE_PROBE_STEPS: usize =
+            (crate::scroll_policy::SCROLL_SEARCH_LIMIT_LINES as usize) * 4;
+
         let max = self.buffer.layout_point_max_char_pos().get() as i64;
         let mut charpos = char_from.clamp(0, max);
         let end = char_to.clamp(charpos, max);
+        if charpos >= end {
+            return false;
+        }
+        // A window-bounded overlay snapshot excludes overlays past
+        // `layout_overlay_view_end_char()`. Never certify `SourceLineEstimate`
+        // across a range extending past that ceiling: an `invisible` or
+        // replacing-`display` overlay beyond the snapshot end would be absent
+        // from this subset view and could cause `scroll_down_from_available_rows`
+        // to over-scroll.
+        if self
+            .buffer
+            .layout_overlay_view_end_char()
+            .is_some_and(|view_end| end > view_end.get() as i64)
+        {
+            return true;
+        }
         let end_byte = buffer_i64_charpos_to_emacs_byte_pos(self.buffer, end);
+        let invisible = Value::symbol(&INVISIBLE_TEXT_PROPERTY);
         let display = Value::symbol(&DISPLAY_TEXT_PROPERTY);
+        let collapse_props = [invisible, display];
+        let mut steps = 0usize;
 
         while charpos < end {
+            if steps >= MAX_COLLAPSE_PROBE_STEPS {
+                return true;
+            }
+            steps += 1;
+
             if self.invisible_status_at(charpos).hidden() || self.replacing_display_at(charpos) {
                 return true;
             }
 
             let bytepos = buffer_i64_charpos_to_emacs_byte_pos(self.buffer, charpos);
+            let next_invisible_text = self
+                .buffer
+                .layout_next_single_text_prop_change_after_emacs_byte_pos_bounded(
+                    bytepos, invisible, end_byte,
+                )
+                .map(|next| buffer_emacs_byte_pos_to_charpos(self.buffer, next) as i64)
+                .unwrap_or(end);
             let next_display_text = self
                 .buffer
                 .layout_next_single_text_prop_change_after_emacs_byte_pos_bounded(
@@ -3489,17 +4105,28 @@ impl<'a, B: LayoutBufferView + ?Sized> RustTextPropAccess<'a, B> {
                 )
                 .map(|next| buffer_emacs_byte_pos_to_charpos(self.buffer, next) as i64)
                 .unwrap_or(end);
-            // `next_invisible_boundary` includes every overlay endpoint, so it
-            // is also the boundary at which an overlay `display` winner may
-            // change. It separately tracks invisible text-property changes.
-            let next = self
-                .next_invisible_boundary(charpos)
+            let next_overlay = self
+                .buffer
+                .layout_overlays()
+                .next_property_boundary_after_until_emacs_byte_pos(
+                    bytepos,
+                    end_byte,
+                    &collapse_props,
+                )
+                .map(|next| buffer_emacs_byte_pos_to_charpos(self.buffer, next) as i64)
+                .unwrap_or(end);
+            let next = next_invisible_text
                 .min(next_display_text)
+                .min(next_overlay)
                 .min(end);
             charpos = next.max(charpos.saturating_add(1));
         }
 
-        false
+        // Symmetric lower-bound guard: if `char_from` fell below a bounded
+        // snapshot's `view_query_floor`, `note_overlay_view_query` latched
+        // underflow; refuse to certify `SourceLineEstimate` for an unobserved
+        // prefix.
+        self.buffer.layout_overlay_view_start_underflow()
     }
 
     /// Combined `invisible` status at `charpos` from the `invisible` text
@@ -3560,21 +4187,22 @@ impl<'a, B: LayoutBufferView + ?Sized> RustTextPropAccess<'a, B> {
         // Turns this per-redisplay scan from O(buffer) into O(window).
         // Mirrors GNU's TEXT_PROP_DISTANCE_LIMIT cap in `compute_stop_pos`.
         let scan_limit = EmacsBytePos::new(bytepos.get().saturating_add(INVISIBLE_SCAN_BYTE_LIMIT));
+        let max_char = self.buffer.layout_point_max_char_pos().get();
+        let max_byte = buffer_i64_charpos_to_emacs_byte_pos(self.buffer, max_char as i64);
+        let invisible = Value::symbol(&INVISIBLE_TEXT_PROPERTY);
         let next_text_change = self
             .buffer
             .layout_next_single_text_prop_change_after_emacs_byte_pos_bounded(
-                bytepos,
-                Value::symbol(&INVISIBLE_TEXT_PROPERTY),
-                scan_limit,
+                bytepos, invisible, scan_limit,
             )
             .map(|next| buffer_emacs_byte_pos_to_charpos(self.buffer, next))
-            .unwrap_or_else(|| self.buffer.layout_point_max_char_pos().get());
+            .unwrap_or(max_char);
         let next_overlay_change = self
             .buffer
             .layout_overlays()
-            .next_boundary_after_emacs_byte_pos(bytepos)
+            .next_property_boundary_after_until_emacs_byte_pos(bytepos, max_byte, &[invisible])
             .map(|next| buffer_emacs_byte_pos_to_charpos(self.buffer, next))
-            .unwrap_or_else(|| self.buffer.layout_point_max_char_pos().get());
+            .unwrap_or(max_char);
         next_text_change.min(next_overlay_change) as i64
     }
 
@@ -3623,8 +4251,12 @@ impl<'a, B: LayoutBufferView + ?Sized> RustTextPropAccess<'a, B> {
             .buffer
             .layout_overlays()
             .overlays_in_emacs_byte_range(scan_range);
-        overlay_ids.sort();
-        overlay_ids.dedup();
+        // Deduplicate by object identity (`eq`), NOT `Value::eq` (Lisp `equal`):
+        // two distinct overlays at the same endpoints with equal-text
+        // `before-string`s (e.g. `" "` carrying different `display` fringe specs)
+        // compare `equal` because Lisp `equal` ignores string text properties.
+        overlay_ids.sort_by_key(|v| v.bits());
+        overlay_ids.dedup_by_key(|v| v.bits());
 
         for oid in overlay_ids {
             if !self.overlay_applies_to_window(oid) {
@@ -3908,24 +4540,29 @@ fn color_to_pixel(c: &NeoColor) -> u32 {
     c.to_pixel()
 }
 
-/// Check if two colors are perceptually close.
-///
-/// GNU Emacs uses this for `:distant-foreground`: when the foreground
-/// is too similar to the background, swap to the distant foreground
-/// for readability.  Uses simple RGB distance threshold.
-fn colors_close(a: u32, b: u32) -> bool {
-    let ar = (a >> 16) & 0xFF;
-    let ag = (a >> 8) & 0xFF;
-    let ab = a & 0xFF;
-    let br = (b >> 16) & 0xFF;
-    let bg = (b >> 8) & 0xFF;
-    let bb = b & 0xFF;
-    let dr = ar.abs_diff(br);
-    let dg = ag.abs_diff(bg);
-    let db = ab.abs_diff(bb);
-    // Weighted Euclidean distance (human perception weights R more than B)
-    // Threshold ~30 in each channel ≈ 2700 squared distance
-    (dr * dr * 3 + dg * dg * 4 + db * db * 2) < 3000
+/// GNU `face-near-same-color-threshold`'s default (src/xfaces.c:7749).
+pub(crate) const FACE_NEAR_SAME_COLOR_THRESHOLD: i64 = 30_000;
+
+/// GNU `color_distance` (src/xfaces.c:4768-4789), Riemersma's metric on the
+/// 16-bit channels of two loaded colors. A packed sRGB channel C loads as
+/// `C * 257` (`#rrggbb` parses to `0xrrrr`).
+fn color_distance(a: u32, b: u32) -> i64 {
+    let channel = |pixel: u32, shift: u32| i64::from((pixel >> shift) & 0xFF) * 257;
+    let (ar, ag, ab) = (channel(a, 16), channel(a, 8), channel(a, 0));
+    let (br, bg, bb) = (channel(b, 16), channel(b, 8), channel(b, 0));
+    let (r, g, bl) = (ar - br, ag - bg, ab - bb);
+    let r_mean = (ar + br) >> 1;
+    ((((2 * 65536 + r_mean) * r * r) >> 16)
+        + 4 * g * g
+        + (((2 * 65536 + 65535 - r_mean) * bl * bl) >> 16))
+        >> 16
+}
+
+/// Whether `:distant-foreground` replaces the foreground: GNU
+/// `load_face_colors` swaps when `color_distance (bg, fg)` is below
+/// `face-near-same-color-threshold` (src/xfaces.c:1417-1419).
+fn colors_close(a: u32, b: u32, threshold: i64) -> bool {
+    color_distance(a, b) < threshold
 }
 
 /// Resolve a `:stipple` string — a built-in bitmap name (`gray3`, …) or an XBM
@@ -4000,12 +4637,21 @@ pub struct ResolvedFace {
     pub use_default_background: bool,
     /// Font family name.
     pub font_family: neomacs_display_protocol::face::FaceString,
+    /// Font foundry name (e.g. `"SRC"`), inherited from `default`.
+    pub font_foundry: Option<neomacs_display_protocol::face::FaceString>,
     /// Font weight (CSS 100-900).
     pub font_weight: u16,
-    /// Italic flag.
-    pub italic: bool,
+    /// Full GNU font slant (normal, italic, oblique, reverse-italic, reverse-oblique).
+    pub font_slant: neovm_core::face::FontSlant,
+    /// Full GNU font width (ultra-condensed .. ultra-expanded).
+    pub font_width: neovm_core::face::FontWidth,
     /// Font size in pixels.
     pub font_size: f32,
+    /// Merged logical `:height` in tenths of a point (`LFACE_HEIGHT_INDEX`),
+    /// retained so relative `:height` floats merge in tenths of a point before
+    /// `POINT_TO_PIXEL` conversion like GNU `merge_face_heights`
+    /// (`src/xfaces.c:2253-2270`).
+    font_height_tenths: Option<i32>,
     /// Underline style, GNU's `enum face_underline_type`
     /// (src/dispextern.h:1760-1765): 0=none, 1=line, 2=double-line, 3=wave,
     /// 4=dots, 5=dashes.
@@ -4048,6 +4694,13 @@ pub struct ResolvedFace {
     /// Original color attributes retained across merges; paint colors are
     /// intentionally not reversible (inverse defaults and distant colors).
     color_state: FaceColorState,
+    /// Whether GUI realization swapped `:distant-foreground` (`Some(true)`),
+    /// kept the face's own color (`Some(false)`), or had no GUI distant
+    /// decision (`None`, e.g. TTY or no `:distant-foreground`).
+    gui_distant_applied: Option<bool>,
+    /// Which decoration colors were defaulted from realized `fg` or `bg`
+    /// rather than given an explicit color (`src/xfaces.c:6386-6415`).
+    defaulted_decorations: DefaultedDecorationColors,
     /// Fully merged logical attributes, before terminal color callbacks.
     /// The owning frame/layout attempt confines this immutable snapshot to its
     /// mutator; Arc shares strings and attributes without sharing Lisp mutation.
@@ -4086,9 +4739,12 @@ impl Default for ResolvedFace {
             use_default_foreground: false,
             use_default_background: false,
             font_family: neomacs_display_protocol::face::empty_face_string(),
+            font_foundry: None,
             font_weight: 400,
-            italic: false,
+            font_slant: neovm_core::face::FontSlant::Normal,
+            font_width: neovm_core::face::FontWidth::Normal,
             font_size: 14.0,
+            font_height_tenths: None,
             underline_style: 0,
             underline_position: NeoUnderlinePosition::FontMetric,
             underline_color: 0,
@@ -4104,6 +4760,8 @@ impl Default for ResolvedFace {
             overstrike: false,
             terminal_inverse_video: false,
             color_state: FaceColorState::Seed,
+            gui_distant_applied: None,
+            defaulted_decorations: DefaultedDecorationColors::default(),
             source_attributes: None,
             canonical_tty_role: None,
             tty_space_identity: TtySpaceIdentity::Unknown,
@@ -4141,9 +4799,12 @@ impl PartialEq for ResolvedFace {
             && self.use_default_foreground == other.use_default_foreground
             && self.use_default_background == other.use_default_background
             && self.font_family == other.font_family
+            && self.font_foundry == other.font_foundry
             && self.font_weight == other.font_weight
-            && self.italic == other.italic
+            && self.font_slant == other.font_slant
+            && self.font_width == other.font_width
             && self.font_size == other.font_size
+            && self.font_height_tenths == other.font_height_tenths
             && self.underline_style == other.underline_style
             && self.underline_position == other.underline_position
             && self.underline_color == other.underline_color
@@ -4171,7 +4832,157 @@ impl PartialEq for ResolvedFace {
     }
 }
 
+/// Which decoration color slots were defaulted from realized `fg` or `bg`
+/// rather than given an explicit color (GNU `src/xfaces.c:6386-6415`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+struct DefaultedDecorationColors(u8);
+
+impl DefaultedDecorationColors {
+    const UNDERLINE_FG: u8 = 1 << 0;
+    const OVERLINE_FG: u8 = 1 << 1;
+    const STRIKE_THROUGH_FG: u8 = 1 << 2;
+    const BOX_FG: u8 = 1 << 3;
+    const BOX_BG: u8 = 1 << 4;
+
+    fn set(&mut self, bit: u8, active: bool) {
+        if active {
+            self.0 |= bit;
+        } else {
+            self.0 &= !bit;
+        }
+    }
+
+    fn has(self, bit: u8) -> bool {
+        (self.0 & bit) != 0
+    }
+}
+
+/// Logical pre-threshold identity of a GUI face that carries
+/// `:distant-foreground`, mirroring GNU `lookup_face` / `lface_equal_p`
+/// (`src/xfaces.c:4517-4526, 5064-5093`).
+///
+/// Keyed by merged source color attributes and non-color logical attributes
+/// (independent of realized `fg`/`bg` pixels and of `face-near-same-color-threshold`),
+/// so an already-realized face keeps its realization-time swap decision across
+/// unrelated relayouts until `(clear-face-cache)` / `face_change` retires the
+/// frame's face cache.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct GuiDistantFaceKey {
+    color_attributes: FaceColorAttributes,
+    font_family: neomacs_display_protocol::face::FaceString,
+    font_foundry: Option<neomacs_display_protocol::face::FaceString>,
+    font_weight: u16,
+    font_slant: neovm_core::face::FontSlant,
+    font_width: neovm_core::face::FontWidth,
+    font_size_bits: u32,
+    font_height_tenths: Option<i32>,
+    underline_style: u8,
+    underline_position: NeoUnderlinePosition,
+    underline_explicit_color: Option<u32>,
+    strike_through: bool,
+    strike_through_explicit_color: Option<u32>,
+    overline: bool,
+    overline_explicit_color: Option<u32>,
+    box_type: u8,
+    box_explicit_color: Option<u32>,
+    box_line_width: BoxLineWidth,
+    extend: bool,
+    overstrike: bool,
+    stipple: Option<std::sync::Arc<neomacs_display_protocol::StipplePattern>>,
+}
+
+// `StipplePattern` holds only `(u32, u32, Vec<u8>)`, so `PartialEq` is total.
+impl Eq for GuiDistantFaceKey {}
+
+impl std::hash::Hash for GuiDistantFaceKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.color_attributes.hash(state);
+        self.font_family.hash(state);
+        self.font_foundry.hash(state);
+        self.font_weight.hash(state);
+        self.font_slant.hash(state);
+        self.font_width.hash(state);
+        self.font_size_bits.hash(state);
+        self.font_height_tenths.hash(state);
+        self.underline_style.hash(state);
+        match self.underline_position {
+            NeoUnderlinePosition::FontMetric => 0u8.hash(state),
+            NeoUnderlinePosition::DescentLine { pixels_above } => {
+                1u8.hash(state);
+                pixels_above.hash(state);
+            }
+        }
+        self.underline_explicit_color.hash(state);
+        self.strike_through.hash(state);
+        self.strike_through_explicit_color.hash(state);
+        self.overline.hash(state);
+        self.overline_explicit_color.hash(state);
+        self.box_type.hash(state);
+        self.box_explicit_color.hash(state);
+        self.box_line_width.hash(state);
+        self.extend.hash(state);
+        self.overstrike.hash(state);
+        if let Some(stipple) = &self.stipple {
+            1u8.hash(state);
+            stipple.width.hash(state);
+            stipple.height.hash(state);
+            stipple.bits.hash(state);
+        } else {
+            0u8.hash(state);
+        }
+    }
+}
+
+/// Per-frame realization-time `:distant-foreground` swap verdicts, scoped to
+/// one `FaceEpoch` (`FrameFaceArena`).
+pub(crate) type GuiDistantPaintCache = rustc_hash::FxHashMap<GuiDistantFaceKey, bool>;
+
 impl ResolvedFace {
+    pub fn is_italic(&self) -> bool {
+        self.font_slant.is_italic()
+    }
+
+    pub(crate) fn font_selection(&self) -> crate::font::metrics::RealizedFaceFontSelection<'_> {
+        let family = if self.font_family.is_empty() {
+            "monospace"
+        } else {
+            self.font_family.as_ref()
+        };
+        crate::font::metrics::RealizedFaceFontSelection::new(
+            family,
+            self.font_weight,
+            self.font_slant.is_italic(),
+            self.font_size.max(1.0),
+        )
+        .with_foundry(self.font_foundry.as_deref())
+        .with_slant(self.font_slant)
+        .with_width(self.font_width)
+    }
+
+    fn apply_neo_face_font_style(&mut self, face: &NeoFace) {
+        if let Some(family) = face.family_runtime_string_shared() {
+            self.font_family = family;
+        }
+        if let Some(foundry) = face
+            .foundry
+            .as_ref()
+            .and_then(|value| value.as_lisp_string())
+            .map(|value| neovm_core::emacs_core::emacs_char::to_utf8_lossy(value.as_bytes()))
+            .filter(|value| !value.is_empty())
+        {
+            self.font_foundry = Some(std::sync::Arc::from(foundry));
+        }
+        if let Some(weight) = face.weight {
+            self.font_weight = weight.css_weight();
+        }
+        if let Some(slant) = face.slant {
+            self.font_slant = slant;
+        }
+        if let Some(width) = face.width {
+            self.font_width = width;
+        }
+    }
+
     fn require_generic_tty_lookup(&mut self) {
         self.canonical_tty_role = None;
         self.tty_space_identity = TtySpaceIdentity::Unknown;
@@ -4190,6 +5001,116 @@ impl ResolvedFace {
                 CachedFaceSlot::Default => TtySpaceIdentity::CanonicalDefault,
                 CachedFaceSlot::NonDefault => TtySpaceIdentity::OtherRealized,
             };
+    }
+
+    fn sync_defaulted_decoration_colors(&mut self) {
+        if self.underline_style != 0
+            && self
+                .defaulted_decorations
+                .has(DefaultedDecorationColors::UNDERLINE_FG)
+        {
+            self.underline_color = self.fg;
+        }
+        if self.overline
+            && self
+                .defaulted_decorations
+                .has(DefaultedDecorationColors::OVERLINE_FG)
+        {
+            self.overline_color = self.fg;
+        }
+        if self.strike_through
+            && self
+                .defaulted_decorations
+                .has(DefaultedDecorationColors::STRIKE_THROUGH_FG)
+        {
+            self.strike_through_color = self.fg;
+        }
+        if self.box_type != 0 {
+            if self
+                .defaulted_decorations
+                .has(DefaultedDecorationColors::BOX_FG)
+            {
+                self.box_color = self.fg;
+            } else if self
+                .defaulted_decorations
+                .has(DefaultedDecorationColors::BOX_BG)
+            {
+                self.box_color = self.bg;
+            }
+        }
+    }
+
+    pub(crate) fn gui_distant_face_key(&self) -> Option<GuiDistantFaceKey> {
+        let FaceColorState::Realized(color_attributes) = self.color_state else {
+            return None;
+        };
+        if !color_attributes.has_distant_foreground() {
+            return None;
+        }
+        let underline_explicit_color = (self.underline_style != 0
+            && !self
+                .defaulted_decorations
+                .has(DefaultedDecorationColors::UNDERLINE_FG))
+        .then_some(self.underline_color);
+        let overline_explicit_color = (self.overline
+            && !self
+                .defaulted_decorations
+                .has(DefaultedDecorationColors::OVERLINE_FG))
+        .then_some(self.overline_color);
+        let strike_through_explicit_color = (self.strike_through
+            && !self
+                .defaulted_decorations
+                .has(DefaultedDecorationColors::STRIKE_THROUGH_FG))
+        .then_some(self.strike_through_color);
+        let box_explicit_color = (self.box_type != 0
+            && !self
+                .defaulted_decorations
+                .has(DefaultedDecorationColors::BOX_FG)
+            && !self
+                .defaulted_decorations
+                .has(DefaultedDecorationColors::BOX_BG))
+        .then_some(self.box_color);
+        Some(GuiDistantFaceKey {
+            color_attributes,
+            font_family: self.font_family.clone(),
+            font_foundry: self.font_foundry.clone(),
+            font_weight: self.font_weight,
+            font_slant: self.font_slant,
+            font_width: self.font_width,
+            font_size_bits: self.font_size.to_bits(),
+            font_height_tenths: self.font_height_tenths,
+            underline_style: self.underline_style,
+            underline_position: self.underline_position,
+            underline_explicit_color,
+            strike_through: self.strike_through,
+            strike_through_explicit_color,
+            overline: self.overline,
+            overline_explicit_color,
+            box_type: self.box_type,
+            box_explicit_color,
+            box_line_width: self.box_line_width,
+            extend: self.extend,
+            overstrike: self.overstrike,
+            stipple: self.stipple.clone(),
+        })
+    }
+
+    pub(crate) fn gui_distant_realization(&self) -> Option<(GuiDistantFaceKey, bool)> {
+        let applied = self.gui_distant_applied?;
+        Some((self.gui_distant_face_key()?, applied))
+    }
+
+    fn reapply_gui_distant_decision(&mut self, use_distant: bool) {
+        if self.gui_distant_applied == Some(use_distant) {
+            return;
+        }
+        let FaceColorState::Realized(color_attributes) = self.color_state else {
+            return;
+        };
+        color_attributes
+            .realize_with_cached_distant(use_distant)
+            .install(self);
+        self.sync_defaulted_decoration_colors();
     }
 
     fn install_realized_tty_colors(&mut self, realized: &NeoFace) {
@@ -4277,6 +5198,7 @@ impl ResolvedFace {
         };
         std::sync::Arc::ptr_eq(left, right)
             && self.font_size == other.font_size
+            && self.font_height_tenths == other.font_height_tenths
             && self.lisp_name == other.lisp_name
             && self.canonical_tty_role == other.canonical_tty_role
             && self.tty_space_identity == other.tty_space_identity
@@ -4692,6 +5614,14 @@ pub struct FaceResolver {
     composed_sources: std::rc::Rc<std::cell::RefCell<ComposedSourceCache>>,
     font_sizing: FontSizing,
     frame_font_domain: FrameFontDomain,
+    /// Frame-scoped snapshot of Lisp `face-near-same-color-threshold`
+    /// (`src/xfaces.c:1417-1425, 7737-7749`).
+    near_same_color_threshold: i64,
+    /// Committed per-frame `:distant-foreground` swap verdicts for the current
+    /// `FaceEpoch`, mirroring GNU's `FRAME_FACE_CACHE(f)` (`lookup_face`,
+    /// `src/xfaces.c:5064-5093`). Empty for standalone/unit resolvers or after
+    /// `(clear-face-cache)` / `face_change`.
+    committed_gui_distant_cache: std::sync::Arc<GuiDistantPaintCache>,
 }
 
 /// Shared-source interning for face compositions, mirroring GNU's face cache
@@ -5069,17 +5999,54 @@ fn basic_face_role_for_symbol_object(value: Value) -> Option<BasicFace> {
 }
 
 impl FaceResolver {
-    fn resolve_face_height(&self, height: &FaceHeight, inherited_size: f32) -> f32 {
-        let candidate = match height {
+    fn resolve_face_height(
+        &self,
+        height: &FaceHeight,
+        inherited_size: f32,
+        inherited_tenths: Option<i32>,
+    ) -> (f32, Option<i32>) {
+        match height {
             FaceHeight::Absolute(tenths) => {
-                FaceSizeCandidate::Absolute(self.font_sizing.face_height_to_layout_pixels(*tenths))
+                let px = self.font_sizing.face_height_to_layout_pixels(*tenths);
+                let candidate = FaceSizeCandidate::Absolute(px);
+                let size = self
+                    .frame_font_domain
+                    .resolve_face_size(candidate, inherited_size);
+                let resolved_tenths = if *tenths > 0 && px > 0.0 {
+                    Some(*tenths)
+                } else {
+                    inherited_tenths
+                };
+                (size, resolved_tenths)
             }
             FaceHeight::Relative(factor) => {
-                FaceSizeCandidate::Relative(inherited_size * *factor as f32)
+                if matches!(self.frame_font_domain, FrameFontDomain::Graphic { .. })
+                    && let Some(base_tenths) = inherited_tenths
+                {
+                    // GNU `merge_face_heights` (src/xfaces.c:2265):
+                    // `make_fixnum (XFLOAT_DATA (from) * XFIXNUM (to))` truncates
+                    // toward zero in tenths of a point before `POINT_TO_PIXEL`.
+                    let merged_tenths = (*factor * f64::from(base_tenths)) as i32;
+                    let candidate = FaceSizeCandidate::Relative(
+                        self.font_sizing.face_height_to_layout_pixels(merged_tenths),
+                    );
+                    let size = self
+                        .frame_font_domain
+                        .resolve_face_size(candidate, inherited_size);
+                    let resolved_tenths = if merged_tenths > 0 {
+                        Some(merged_tenths)
+                    } else {
+                        inherited_tenths
+                    };
+                    return (size, resolved_tenths);
+                }
+                let candidate = FaceSizeCandidate::Relative(inherited_size * *factor as f32);
+                let size = self
+                    .frame_font_domain
+                    .resolve_face_size(candidate, inherited_size);
+                (size, None)
             }
-        };
-        self.frame_font_domain
-            .resolve_face_size(candidate, inherited_size)
+        }
     }
 
     /// Commit the default font that the graphic backend actually opened.
@@ -5088,7 +6055,18 @@ impl FaceResolver {
     pub(crate) fn retain_opened_default_font_size(&mut self, opened_size: GraphicFontSizePx) {
         // The realized default may be shared with the previous transaction's
         // pin; a backend font installation is the rare case that must fork it.
-        std::sync::Arc::make_mut(&mut self.default_face).font_size = opened_size.get();
+        let df = std::sync::Arc::make_mut(&mut self.default_face);
+        let opened = opened_size.get();
+        let tenths_match_opened = df.font_height_tenths.is_some_and(|tenths| {
+            (self.font_sizing.face_height_to_layout_pixels(tenths) - opened).abs() < 0.5
+        });
+        if !tenths_match_opened {
+            df.font_height_tenths = Some(
+                self.font_sizing
+                    .face_height_tenths_for_layout_pixels(opened.round().max(1.0) as u32),
+            );
+        }
+        df.font_size = opened;
         self.frame_font_domain
             .retain_opened_graphic_size(opened_size);
     }
@@ -5130,6 +6108,10 @@ impl FaceResolver {
         )
     }
 
+    pub(crate) fn font_sizing(&self) -> FontSizing {
+        self.font_sizing
+    }
+
     pub fn new_with_font_sizing(
         face_table: &FaceTable,
         default_fg: u32,
@@ -5137,6 +6119,26 @@ impl FaceResolver {
         default_font_size: f32,
         window_system: Option<String>,
         font_sizing: FontSizing,
+    ) -> Self {
+        Self::new_with_font_sizing_and_threshold(
+            face_table,
+            default_fg,
+            default_bg,
+            default_font_size,
+            window_system,
+            font_sizing,
+            FACE_NEAR_SAME_COLOR_THRESHOLD,
+        )
+    }
+
+    pub fn new_with_font_sizing_and_threshold(
+        face_table: &FaceTable,
+        default_fg: u32,
+        default_bg: u32,
+        default_font_size: f32,
+        window_system: Option<String>,
+        font_sizing: FontSizing,
+        near_same_color_threshold: i64,
     ) -> Self {
         let frame_font_domain =
             FrameFontDomain::for_frame(window_system.is_some(), default_font_size);
@@ -5152,22 +6154,24 @@ impl FaceResolver {
         } else {
             df.set_frame_default_background(default_bg);
         }
-        df.font_family = neo_default
-            .family_runtime_string_shared()
-            .unwrap_or_else(neomacs_display_protocol::face::empty_face_string);
-        df.font_weight = neo_default
-            .weight
-            .map(FontWeight::css_weight)
-            .unwrap_or(FontWeight::NORMAL.css_weight());
-        df.italic = neo_default.slant.map(|s| s.is_italic()).unwrap_or(false);
-        let requested_default_size = match &neo_default.height {
-            Some(FaceHeight::Absolute(tenths)) => font_sizing.face_height_to_layout_pixels(*tenths),
-            _ => default_font_size,
+        df.font_family = neomacs_display_protocol::face::empty_face_string();
+        df.font_weight = FontWeight::NORMAL.css_weight();
+        df.apply_neo_face_font_style(&neo_default);
+        let (requested_default_size, default_height_tenths) = match &neo_default.height {
+            Some(FaceHeight::Absolute(tenths)) if *tenths > 0 => {
+                let px = font_sizing.face_height_to_layout_pixels(*tenths);
+                (px, (px > 0.0).then_some(*tenths))
+            }
+            Some(FaceHeight::Absolute(tenths)) => {
+                (font_sizing.face_height_to_layout_pixels(*tenths), None)
+            }
+            _ => (default_font_size, None),
         };
         df.font_size = frame_font_domain.resolve_face_size(
             FaceSizeCandidate::Absolute(requested_default_size),
             default_font_size,
         );
+        df.font_height_tenths = default_height_tenths;
         df.extend = neo_default.extend.unwrap_or(false);
         df.overstrike = neo_default.overstrike;
 
@@ -5176,18 +6180,28 @@ impl FaceResolver {
             df.underline_style = underline_style_to_u8(&ul.style);
             df.underline_color = ul.color.as_ref().map(color_to_pixel).unwrap_or(0);
             df.terminal_underline_color = ul.color.as_ref().and_then(|color| color.terminal);
+            df.defaulted_decorations
+                .set(DefaultedDecorationColors::UNDERLINE_FG, ul.color.is_none());
         }
         // Overline
         if neo_default.overline == Some(true) {
             df.overline = true;
+            df.defaulted_decorations.set(
+                DefaultedDecorationColors::OVERLINE_FG,
+                neo_default.overline_color.is_none(),
+            );
         }
         // Strike-through
         if neo_default.strike_through == Some(true) {
             df.strike_through = true;
+            df.defaulted_decorations.set(
+                DefaultedDecorationColors::STRIKE_THROUGH_FG,
+                neo_default.strike_through_color.is_none(),
+            );
         }
         FaceColorAttributes::from_base(&df)
             .merge(&neo_default)
-            .realize()
+            .realize(near_same_color_threshold)
             .install(&mut df);
         apply_box_border(&mut df, &neo_default.box_border);
 
@@ -5204,7 +6218,35 @@ impl FaceResolver {
             composed_sources: std::rc::Rc::new(std::cell::RefCell::default()),
             font_sizing,
             frame_font_domain,
+            near_same_color_threshold,
+            committed_gui_distant_cache: std::sync::Arc::default(),
         }
+    }
+
+    pub(crate) fn attach_gui_distant_cache(&mut self, cache: std::sync::Arc<GuiDistantPaintCache>) {
+        self.committed_gui_distant_cache = cache;
+        if self.is_window_system() && !self.committed_gui_distant_cache.is_empty() {
+            let mut df = (*self.default_face).clone();
+            self.apply_cached_gui_distant_decision(&mut df);
+            self.default_face = std::sync::Arc::new(df);
+        }
+    }
+
+    pub(crate) fn gui_distant_cache(&self) -> &std::sync::Arc<GuiDistantPaintCache> {
+        &self.committed_gui_distant_cache
+    }
+
+    fn apply_cached_gui_distant_decision(&self, rf: &mut ResolvedFace) {
+        if !self.is_window_system() || self.committed_gui_distant_cache.is_empty() {
+            return;
+        }
+        let Some(key) = rf.gui_distant_face_key() else {
+            return;
+        };
+        let Some(&cached_use_distant) = self.committed_gui_distant_cache.get(&key) else {
+            return;
+        };
+        rf.reapply_gui_distant_decision(cached_use_distant);
     }
 
     /// Bind the pure resolver to the real terminal frame. Basic-face colors
@@ -5990,20 +7032,14 @@ impl FaceResolver {
         rf.retain_source_over(self, base, face, face_identity);
         FaceColorAttributes::from_base(base)
             .merge(face)
-            .realize()
+            .realize(self.near_same_color_threshold)
             .install(&mut rf);
+        rf.sync_defaulted_decoration_colors();
 
-        if let Some(family) = face.family_runtime_string_shared() {
-            rf.font_family = family;
-        }
-        if let Some(weight) = face.weight {
-            rf.font_weight = weight.css_weight();
-        }
-        if let Some(slant) = face.slant {
-            rf.italic = slant.is_italic();
-        }
+        rf.apply_neo_face_font_style(face);
         if let Some(height) = &face.height {
-            rf.font_size = self.resolve_face_height(height, rf.font_size);
+            (rf.font_size, rf.font_height_tenths) =
+                self.resolve_face_height(height, rf.font_size, rf.font_height_tenths);
         }
 
         match &face.underline {
@@ -6013,6 +7049,8 @@ impl FaceResolver {
                 rf.underline_position = NeoUnderlinePosition::FontMetric;
                 rf.underline_color = 0;
                 rf.terminal_underline_color = None;
+                rf.defaulted_decorations
+                    .set(DefaultedDecorationColors::UNDERLINE_FG, false);
             }
             FaceDecoration::Enabled(underline) => {
                 rf.underline_style = underline_style_to_u8(&underline.style);
@@ -6029,6 +7067,10 @@ impl FaceResolver {
                     .as_ref()
                     .map(color_to_pixel)
                     .unwrap_or(rf.fg);
+                rf.defaulted_decorations.set(
+                    DefaultedDecorationColors::UNDERLINE_FG,
+                    underline.color.is_none(),
+                );
                 // GNU does NOT default the terminal slot to the foreground:
                 // `realize_tty_face` leaves `face->underline_color` at 0 for an
                 // underline with no `:color` of its own (src/xfaces.c:6741,
@@ -6045,20 +7087,34 @@ impl FaceResolver {
             // `:overline COLOR` (handled just below) overrides.
             if overline {
                 rf.overline_color = rf.fg;
+                rf.defaulted_decorations
+                    .set(DefaultedDecorationColors::OVERLINE_FG, true);
+            } else {
+                rf.defaulted_decorations
+                    .set(DefaultedDecorationColors::OVERLINE_FG, false);
             }
         }
         if let Some(color) = &face.overline_color {
             rf.overline_color = color_to_pixel(color);
+            rf.defaulted_decorations
+                .set(DefaultedDecorationColors::OVERLINE_FG, false);
         }
         if let Some(strike) = face.strike_through {
             rf.strike_through = strike;
             // Same rule for `:strike-through t` -> face foreground.
             if strike {
                 rf.strike_through_color = rf.fg;
+                rf.defaulted_decorations
+                    .set(DefaultedDecorationColors::STRIKE_THROUGH_FG, true);
+            } else {
+                rf.defaulted_decorations
+                    .set(DefaultedDecorationColors::STRIKE_THROUGH_FG, false);
             }
         }
         if let Some(color) = &face.strike_through_color {
             rf.strike_through_color = color_to_pixel(color);
+            rf.defaulted_decorations
+                .set(DefaultedDecorationColors::STRIKE_THROUGH_FG, false);
         }
         apply_box_border(&mut rf, &face.box_border);
         if let Some(extend) = face.extend {
@@ -6076,6 +7132,7 @@ impl FaceResolver {
             rf.stipple = Some(std::sync::Arc::new(pat));
         }
 
+        self.apply_cached_gui_distant_decision(&mut rf);
         rf
     }
 
@@ -6639,6 +7696,37 @@ impl FaceResolver {
         })
     }
 
+    /// GNU `lookup_derived_face (w, f, symbol, base_face_id, false)` (xfaces.c):
+    /// resolve a named face (symbol or string) merged over `base`, returning
+    /// `None` without recording a diagnostic when `val` does not name a defined
+    /// or remapped face.
+    pub(crate) fn resolve_remapped_derived_face_over(
+        &self,
+        remapping: BufferFaceRemapping,
+        base: &ResolvedFace,
+        val: &Value,
+    ) -> Option<ResolvedFace> {
+        let name = Self::face_name_from_value(val)?;
+        if name == "nil" {
+            return None;
+        }
+        let remapped = Self::buffer_face_remapping_specs(remapping, name).is_some();
+        if !remapped && (name == "default" || self.face_table.get(name).is_none()) {
+            return None;
+        }
+        let mut remap_stack = Vec::new();
+        self.resolve_buffer_named_face_overlay_spec_inner(
+            remapping,
+            name,
+            &mut remap_stack,
+            0,
+            FaceReferenceDiagnostics::Suppress,
+        )
+        .map(|contribution| {
+            self.apply_specified_face_over(base, &contribution.face, contribution.identity.as_ref())
+        })
+    }
+
     /// Resolve NAME in a captured displayed-window face environment.
     ///
     /// Keeping this operation beside the remapping interpreter prevents
@@ -7161,24 +8249,19 @@ impl FaceResolver {
 
         FaceColorAttributes::from_base(&self.default_face)
             .merge(face)
-            .realize()
+            .realize(self.near_same_color_threshold)
             .install(&mut rf);
+        rf.sync_defaulted_decoration_colors();
 
-        // Font family
-        if let Some(family) = face.family_runtime_string_shared() {
-            rf.font_family = family;
-        }
-        // Font weight
-        if let Some(w) = &face.weight {
-            rf.font_weight = w.css_weight();
-        }
-        // Font slant
-        if let Some(s) = &face.slant {
-            rf.italic = s.is_italic();
-        }
+        // Font style (family, foundry, weight, slant+italic, width)
+        rf.apply_neo_face_font_style(face);
         // Font height
         if let Some(h) = &face.height {
-            rf.font_size = self.resolve_face_height(h, self.default_face.font_size);
+            (rf.font_size, rf.font_height_tenths) = self.resolve_face_height(
+                h,
+                self.default_face.font_size,
+                self.default_face.font_height_tenths,
+            );
         }
 
         // Underline
@@ -7189,6 +8272,8 @@ impl FaceResolver {
                 rf.underline_position = NeoUnderlinePosition::FontMetric;
                 rf.underline_color = 0;
                 rf.terminal_underline_color = None;
+                rf.defaulted_decorations
+                    .set(DefaultedDecorationColors::UNDERLINE_FG, false);
             }
             FaceDecoration::Enabled(underline) => {
                 rf.underline_style = underline_style_to_u8(&underline.style);
@@ -7205,6 +8290,10 @@ impl FaceResolver {
                     .as_ref()
                     .map(color_to_pixel)
                     .unwrap_or(rf.fg);
+                rf.defaulted_decorations.set(
+                    DefaultedDecorationColors::UNDERLINE_FG,
+                    underline.color.is_none(),
+                );
                 // GNU does NOT default the terminal slot to the foreground:
                 // `realize_tty_face` leaves `face->underline_color` at 0 for an
                 // underline with no `:color` of its own (src/xfaces.c:6741,
@@ -7222,10 +8311,17 @@ impl FaceResolver {
             // `:overline COLOR` (just below) overrides.
             if over {
                 rf.overline_color = rf.fg;
+                rf.defaulted_decorations
+                    .set(DefaultedDecorationColors::OVERLINE_FG, true);
+            } else {
+                rf.defaulted_decorations
+                    .set(DefaultedDecorationColors::OVERLINE_FG, false);
             }
         }
         if let Some(c) = &face.overline_color {
             rf.overline_color = color_to_pixel(c);
+            rf.defaulted_decorations
+                .set(DefaultedDecorationColors::OVERLINE_FG, false);
         }
         // Strike-through
         if let Some(st) = face.strike_through {
@@ -7233,10 +8329,17 @@ impl FaceResolver {
             // Same rule for `:strike-through t` -> face foreground.
             if st {
                 rf.strike_through_color = rf.fg;
+                rf.defaulted_decorations
+                    .set(DefaultedDecorationColors::STRIKE_THROUGH_FG, true);
+            } else {
+                rf.defaulted_decorations
+                    .set(DefaultedDecorationColors::STRIKE_THROUGH_FG, false);
             }
         }
         if let Some(c) = &face.strike_through_color {
             rf.strike_through_color = color_to_pixel(c);
+            rf.defaulted_decorations
+                .set(DefaultedDecorationColors::STRIKE_THROUGH_FG, false);
         }
         // Box border
         apply_box_border(&mut rf, &face.box_border);
@@ -7256,6 +8359,7 @@ impl FaceResolver {
             rf.stipple = Some(std::sync::Arc::new(pat));
         }
 
+        self.apply_cached_gui_distant_decision(&mut rf);
         rf
     }
 
@@ -7308,22 +8412,40 @@ fn apply_box_border(face: &mut ResolvedFace, border: &FaceDecoration<NeoBoxBorde
         FaceDecoration::Disabled => {
             face.box_type = 0;
             face.box_line_width = BoxLineWidth::default();
+            face.defaulted_decorations
+                .set(DefaultedDecorationColors::BOX_FG, false);
+            face.defaulted_decorations
+                .set(DefaultedDecorationColors::BOX_BG, false);
         }
         FaceDecoration::Enabled(border) => {
             face.box_type = border.style.gnu_code();
-            face.box_color = border
-                .color
-                .as_ref()
-                .map(color_to_pixel)
-                .unwrap_or_else(|| {
-                    match border.style {
-                        NeoBoxStyle::Simple => face.fg,
-                        // GNU flat-button uses the face background directly;
-                        // 3D relief uses it as the base of the shadow colors.
-                        NeoBoxStyle::Flat | NeoBoxStyle::Raised | NeoBoxStyle::Pressed => face.bg,
+            if let Some(color) = &border.color {
+                face.box_color = color_to_pixel(color);
+                face.defaulted_decorations
+                    .set(DefaultedDecorationColors::BOX_FG, false);
+                face.defaulted_decorations
+                    .set(DefaultedDecorationColors::BOX_BG, false);
+            } else {
+                match border.style {
+                    NeoBoxStyle::Simple => {
+                        face.box_color = face.fg;
+                        face.defaulted_decorations
+                            .set(DefaultedDecorationColors::BOX_FG, true);
+                        face.defaulted_decorations
+                            .set(DefaultedDecorationColors::BOX_BG, false);
                     }
-                });
-            face.box_line_width = BoxLineWidth::from_gnu(border.width);
+                    // GNU flat-button uses the face background directly;
+                    // 3D relief uses it as the base of the shadow colors.
+                    NeoBoxStyle::Flat | NeoBoxStyle::Raised | NeoBoxStyle::Pressed => {
+                        face.box_color = face.bg;
+                        face.defaulted_decorations
+                            .set(DefaultedDecorationColors::BOX_FG, false);
+                        face.defaulted_decorations
+                            .set(DefaultedDecorationColors::BOX_BG, true);
+                    }
+                }
+            }
+            face.box_line_width = BoxLineWidth::from_gnu_pair(border.vertical_width, border.width);
         }
     }
 }

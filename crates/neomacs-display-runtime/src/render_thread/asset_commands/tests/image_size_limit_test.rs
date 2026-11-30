@@ -38,6 +38,7 @@ fn decode(source: ImageProbeSource<'_>, limit: ImageSizeLimit) -> Result<(), Ima
             ImageRotation::None,
             ImageRealization::default(),
             ImageColorContext::default(),
+            neomacs_display_protocol::ImageColorSymbols::empty(),
             ImageMaskPolicy::Preserve,
             ImageAnimationPolicy::disabled(),
             ImageFrameIndex::default(),
@@ -52,6 +53,7 @@ fn decode(source: ImageProbeSource<'_>, limit: ImageSizeLimit) -> Result<(), Ima
             ImageRotation::None,
             ImageRealization::default(),
             ImageColorContext::default(),
+            neomacs_display_protocol::ImageColorSymbols::empty(),
             ImageMaskPolicy::Preserve,
             ImageAnimationPolicy::disabled(),
             ImageFrameIndex::default(),
@@ -65,6 +67,7 @@ fn decode(source: ImageProbeSource<'_>, limit: ImageSizeLimit) -> Result<(), Ima
         .wait_for_terminal(load, Duration::from_secs(5))
         .expect("CPU decoder must publish a terminal result")
         .map(|_| ())
+        .map_err(|failure| failure.diagnostic)
 }
 
 fn refused(result: Result<(), ImageDiagnostic>) -> String {

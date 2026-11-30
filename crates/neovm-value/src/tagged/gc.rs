@@ -60,6 +60,7 @@ mod publication;
 #[cfg(test)]
 mod publication_owner_seam;
 mod publication_roots;
+pub use super::heap_ref::{HeapMut, HeapRef};
 #[doc(hidden)]
 pub use cache_root_scan::CacheRootScan;
 
@@ -494,7 +495,7 @@ pub struct TaggedHeap {
     canonical_empty_strings: CanonicalEmptyStrings,
     /// Receives when the GC thread has exited its mark loop (so the mutator's
     /// termination can safely take over the gray queue). Set at start.
-    gc_exited: Option<std::sync::mpsc::Receiver<ConcurrentMarkResult>>,
+    gc_exited: MarkExitSlot,
     /// Collector-owned generation state; mutator logs live in MutatorGcState.
     generational: generational::GenState,
     /// Cons cell block allocator.
@@ -522,7 +523,7 @@ pub struct TaggedHeap {
     /// minor, so any of them would otherwise never re-register itself for the
     /// weak sweep and its entries would be pinned forever (a weak-table leak:
     /// GNU re-sweeps every weak table on every GC). Populated by
-    /// `promote_and_blacken` and `promote_arena_pages` (every weak-table
+    /// `promote_and_blacken_world_stopped` and `promote_arena_pages` (every weak-table
     /// survivor) and at mapped-dump registration; seeded into
     /// `weak_hash_tables` at the start of every `mark_and_sweep_weak_tables`
     /// so these tables are swept against the CURRENT cycle's marks exactly
@@ -767,7 +768,7 @@ pub struct TaggedHeap {
     /// linked here — the list sweeps free with `Box::from_raw`.
     all_objects: *mut GcHeader,
     /// Intrusive linked list of TENURED non-cons heap objects (the old
-    /// generation). Filled at first-cycle promotion (`promote_and_blacken`);
+    /// generation). Filled at first-cycle promotion (`promote_and_blacken_world_stopped`);
     /// these are permanently black and are NEVER cleared or swept, so the
     /// minor-GC walk skips them entirely. Freed only at heap teardown.
     tenured_objects: *mut GcHeader,
@@ -1005,7 +1006,7 @@ pub struct TaggedHeap {
     mark_in_progress: bool,
     /// True between a concurrent mark's start and termination handshakes — the
     /// mutator runs while the GC thread marks.
-    concurrent_mark_running: bool,
+    concurrent_mark_running: ConcurrentMarkFlag,
 
     // --- Incremental sweep state (step 8). After a mark terminates, the sweep
     // is deferred and drained in bounded slices at later safe points, so the
@@ -1077,6 +1078,17 @@ pub struct TaggedHeap {
     card_table_base_5: Cell<u8>,
     card_table_base_6: Cell<u8>,
     card_table_base_7: Cell<u8>,
+    /// Concurrent-mark launches on this heap, mod 2^16. A `StoppedWorldProof`
+    /// snapshots it at mint, so a marker launched (and perhaps already
+    /// finished) inside a proof's body fails the proof's next use even when
+    /// `concurrent_mark_running` reads false again (ABA). It is declared here,
+    /// after the last byte-sized field, so it occupies the bool cluster's
+    /// existing tail padding: the frozen shipping layout (`store_layout.rs`,
+    /// `cold_gc.rs`) keeps its size and every pinned offset. 16 bits suffice:
+    /// a stale proof escapes only if a multiple of 65,536 launches happens
+    /// inside one synchronous proof body, where a single launch is already a
+    /// protocol violation.
+    mark_launch_epoch: u16,
     /// Executing mutator's protocol followed by this heap's stopped-handshake
     /// window mirrors. The journal allocation stays with ObservationWorld.
     store: std::mem::MaybeUninit<super::collection_reads::StoreState>,
@@ -1252,7 +1264,8 @@ impl TaggedHeap {
             mark_parity: MarkParity::Two,
             mark_in_progress: false,
             incremental_mark_us: 0,
-            concurrent_mark_running: false,
+            concurrent_mark_running: ConcurrentMarkFlag::new(),
+            mark_launch_epoch: 0,
             satb_handoff: std::sync::Arc::new(SatbHandoff::new()),
             _satb_owner_layout_reserve: FxHashSet::default(),
             _satb_layout_reserve: mutator_gc::MutatorSatbSlot::new(identity),
@@ -1270,7 +1283,7 @@ impl TaggedHeap {
             _satb_string_layout_reserve: FxHashSet::default(),
             gc_stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             gc_wake: std::sync::Arc::new((std::sync::Mutex::new(()), std::sync::Condvar::new())),
-            gc_exited: None,
+            gc_exited: MarkExitSlot::empty(),
             pending_obarray_scan: None,
             concurrent_obarray_start_slots: None,
             retired_vector_buffers: Vec::new(),
@@ -1520,7 +1533,7 @@ impl TaggedHeap {
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn jit_cons_window_for_test(&self) -> (usize, usize) {
-        (self.jit.cons_cur.get(), self.jit.cons_lim.get())
+        (self.jit.cons_cur(), self.jit.cons_lim())
     }
 
     /// Era follow-up row: copied snapshot of the heap's region statistics.
@@ -1630,7 +1643,7 @@ impl TaggedHeap {
         #[cfg(debug_assertions)]
         self.debug_assert_remembered_membership(record.owner);
         if self.generational.enabled {
-            if self.concurrent_mark_running && self.generational.major_in_progress {
+            if self.concurrent_mark_running() && self.generational.major_in_progress {
                 if record.owner.is_cons() {
                     // A claimed cons can gain an existing white old object;
                     // SATB preimages and allocate-black births do not cover it.
@@ -1652,7 +1665,8 @@ impl TaggedHeap {
             }
             // Concurrent majors use SATB plus P-all. Persistent image-owner
             // additions still log locally; ordinary R resumes after termination.
-            if self.concurrent_mark_running || record.value.is_none_or(|value| !value.is_fixnum()) {
+            if self.concurrent_mark_running() || record.value.is_none_or(|value| !value.is_fixnum())
+            {
                 self.remember_owner(record.owner);
             }
         } else if self.partition_dump
@@ -1666,7 +1680,7 @@ impl TaggedHeap {
         // owner's current children are its PRE-overwrite values; logging them
         // keeps the start-of-cycle snapshot live. Nothing is re-read later, so
         // the concurrent GC thread never touches a reallocated owner.
-        if self.concurrent_mark_running {
+        if self.concurrent_mark_running() {
             // The background GC thread is marking — log overwritten children to
             // the shared buffer it drains (not the local gray queue, which
             // belongs to the GC thread for the duration). This SATB barrier keeps
@@ -1905,11 +1919,11 @@ impl TaggedHeap {
         size_of::<ByteCodeObj>()
             .saturating_add(data.resident_ops_capacity().saturating_mul(size_of::<Op>()))
             .saturating_add(
-                data.constants
+                data.constants()
                     .owned_capacity()
                     .saturating_mul(size_of::<TaggedValue>()),
             )
-            .saturating_add(data.params.named().map_or(0, |params| {
+            .saturating_add(data.params().named().map_or(0, |params| {
                 params
                     .required
                     .capacity()
@@ -1921,8 +1935,7 @@ impl TaggedHeap {
                     .saturating_mul(size_of::<GnuByteOffsetMapEntry>()),
             )
             .saturating_add(
-                data.gnu_bytecode_bytes
-                    .as_ref()
+                data.gnu_bytecode_bytes()
                     .map_or(0, |bytes| bytes.owned_bytes()),
             )
             .saturating_add(Self::vector_storage_bytes(&data.extra_slots))
@@ -1957,7 +1970,9 @@ impl TaggedHeap {
         size_of::<ObarrayObj>().saturating_add(Self::lisp_value_vec_storage_bytes(&obj.buckets))
     }
 
-    fn object_bytes_from_header(header: *const GcHeader) -> usize {
+    /// # Safety
+    /// `header` must point to a live, initialized GC object header.
+    unsafe fn object_bytes_from_header(header: *const GcHeader) -> usize {
         unsafe {
             match (*header).kind {
                 HeapObjectKind::String => Self::string_object_bytes(&*(header as *const StringObj)),
@@ -2094,17 +2109,17 @@ impl TaggedHeap {
         };
         stats = stats.add(PayloadLayout {
             logical_bytes: data
-                .constants
+                .constants()
                 .len()
                 .saturating_mul(size_of::<TaggedValue>()),
             capacity_bytes: data
-                .constants
+                .constants()
                 .owned_capacity()
                 .saturating_mul(size_of::<TaggedValue>()),
-            owned: data.constants.owned_capacity() > 0,
+            owned: data.constants().owned_capacity() > 0,
             mapped: false,
         });
-        if let Some(params) = data.params.named() {
+        if let Some(params) = data.params().named() {
             stats = stats.add(Self::lambda_params_payload_layout(params));
         }
         if let Some(offsets) = data.resident_gnu_byte_offset_map() {
@@ -2117,7 +2132,7 @@ impl TaggedHeap {
                 mapped: false,
             });
         }
-        if let Some(bytes) = &data.gnu_bytecode_bytes {
+        if let Some(bytes) = data.gnu_bytecode_bytes() {
             stats = stats.add(PayloadLayout {
                 logical_bytes: bytes.len(),
                 capacity_bytes: bytes.owned_bytes(),
@@ -2151,7 +2166,9 @@ impl TaggedHeap {
         stats
     }
 
-    fn boxed_class(header: *const GcHeader) -> &'static str {
+    /// # Safety
+    /// `header` must point to a live, initialized GC object header.
+    unsafe fn boxed_class(header: *const GcHeader) -> &'static str {
         unsafe {
             match (*header).kind {
                 HeapObjectKind::String => "string",
@@ -2197,13 +2214,16 @@ impl TaggedHeap {
         }
     }
 
-    fn note_boxed_list_layout(
+    /// # Safety
+    /// `header` must be null or the head of a valid linked list of initialized GC objects.
+    unsafe fn note_boxed_list_layout(
         &self,
         mut header: *const GcHeader,
         stats: &mut Vec<BoxedKindLayoutStats>,
     ) {
         while !header.is_null() {
-            let class = Self::boxed_class(header);
+            // SAFETY: `header` is a live node on `self`'s boxed object list visited with exclusive heap access.
+            let class = unsafe { Self::boxed_class(header) };
             let index = stats
                 .iter()
                 .position(|item| item.class == class)
@@ -2218,7 +2238,8 @@ impl TaggedHeap {
             item.objects += 1;
             item.known_bytes = item
                 .known_bytes
-                .saturating_add(self.collector_object_bytes(header));
+                // SAFETY: `header` is a live node on `self`'s boxed object list visited with exclusive heap access.
+                .saturating_add(unsafe { self.collector_object_bytes(header) });
             unsafe {
                 item.tenured_objects += usize::from((*header).tenured);
                 header = (*header).gc_link();
@@ -2288,7 +2309,9 @@ impl TaggedHeap {
     }
 
     /// Link a veclike object into the all_objects list.
-    fn link_veclike(&mut self, header: *mut VecLikeHeader) {
+    /// # Safety
+    /// `header` must point to a freshly allocated, initialized `VecLikeHeader`.
+    unsafe fn link_veclike(&mut self, header: *mut VecLikeHeader) {
         unsafe {
             (*header).gc.next = self.all_objects;
             (*header).gc.flags = (*header).gc.flags.with_boxed();
@@ -2351,6 +2374,10 @@ mod pacer_tests;
 #[cfg(test)]
 #[path = "gc/tests/string_pacing_census_test.rs"]
 mod string_pacing_census_tests;
+
+#[cfg(test)]
+#[path = "gc/tests/string_interval_clear_test.rs"]
+mod string_interval_clear_tests;
 
 #[cfg(any(test, feature = "test-support"))]
 #[path = "gc/tests/ownership_test.rs"]
@@ -2474,12 +2501,20 @@ mod pacing;
 pub use concurrent::MarkFinishError;
 #[doc(hidden)]
 pub use concurrent::MarkPhase;
+mod collector_tables_slot;
 mod heap_identity;
 pub use heap_identity::HeapIdentity;
+mod heap_ptr;
+use heap_ptr::HeapPtr;
+mod mark_channel;
+use mark_channel::{ConcurrentMarkFlag, MarkExitSlot};
 mod mark_word;
 use mark_word::{MarkStack, MarkWord};
 mod satb;
 use satb::SatbHandoff;
+mod stopped_world_proof;
+#[doc(hidden)]
+pub use stopped_world_proof::StoppedWorldProof;
 pub(crate) mod mapped_veclike_scan;
 #[cfg(test)]
 #[path = "gc/tests/mutator_registry_test.rs"]
@@ -2489,13 +2524,6 @@ pub mod scan_contract;
 /// Production young-log bridge for `scan_contract::SingleMutatorWorld`,
 /// kept out of the fixture-included source (CG-5 mechanism (b)).
 mod scan_contract_bridge;
-/// Test-support constructor for `scan_contract::StoppedMutatorsProof`.
-/// Kept out of scan_contract.rs so that file stays free of `test-support`
-/// cfg tokens beyond its pre-existing visibility attr (CG-5 mechanism (b)):
-/// the compile-fail fixtures `#[path]`-include it from a scratch crate that
-/// does not declare the feature.
-#[cfg(any(test, feature = "test-support"))]
-mod scan_contract_test_support;
 use mapped_veclike_scan::MappedVeclikeScanSnapshot;
 #[cfg(test)]
 #[path = "gc/tests/shutdown_tests.rs"]
@@ -2644,6 +2672,8 @@ pub use facade_mark::{
     QuiescentCollector, heap_transfer,
 };
 pub use mutator_registration::FunctionCallCache;
+#[cfg(any(test, feature = "test-support"))]
+pub use mutator_registration::HeapWord;
 pub use mutator_registration::KeeperTableMut;
 pub use mutator_registration::MutatorPermit;
 pub use mutator_registration::NativeRoots;
@@ -2663,15 +2693,18 @@ pub use mutator_registration::TableRef;
 pub(crate) use mutator_registration::symbol_functions::boundary as function_boundary_testkit;
 pub use mutator_registration::{
     AllStopped, CollectionError, CollectionReport, FunctionActivation, FunctionError,
-    FunctionSelection, KeeperSymbols, MinorCollectionError, Mode, Mutator, OwnerRootSlot,
-    ParallelExecutionAdmission, ParallelHeapEra, Phase, PlainSymbolBacking, PollOutcome,
-    RegistrationError, RendezvousError, Request, RunAccess, RunSlice, Snapshot, SymbolHandle,
+    FunctionSelection, KeeperSymbols, MinorCollectionError, Mode, Mutator, NumericAllocError,
+    NumericClass, OwnerRootSlot, ParallelExecutionAdmission, ParallelHeapEra, Phase,
+    PlainSymbolBacking, PollOutcome, RegistrationError, RendezvousError, Request, RunAccess,
+    RunSlice, Snapshot, SymbolHandle,
 };
 pub use mutator_registration::{
     AllStoppedFailure, MutatorEntry, MutatorFinishFailure, MutatorStartFailure, NativeReturn,
-    RegistrationCensus, ResumeGcImageFailure, RootedRetireFailure, StoppedSummaries,
-    YoungWorkerLoan,
+    RegistrationCensus, ResumeGcImageFailure, RingClient, RootedRetireFailure, SerialClient,
+    SerialGrant, StopAttempt, StopPending, StoppedSummaries, YoungWorkerLoan,
 };
+#[doc(hidden)]
+pub use mutator_registration::{EraGraceReceipt, SymbolTableGraceReclaim};
 pub use mutator_registration::{
     FunctionStep, GlobalError, InitialInternError, MutatorKey, Rendezvous,
 };
@@ -2682,6 +2715,7 @@ pub use mutator_registration::{
 // error identity (E0432 -> E0603) without making the path usable, so it is
 // scoped to this crate's own no-feature test build with the same guard-legal
 // spelling as collection_reads (condition (d)).
+use mutator_registration::TraceWitness;
 #[cfg(all(any(test, feature = "test-support"), not(feature = "test-support")))]
 pub(crate) use mutator_registration::{EraCoreHofExt, RunAccessHofExt, RunAccessUnaryExt};
 
@@ -2722,9 +2756,7 @@ pub use jit_state::{
     HEAP_JIT_CONS_LIM, HEAP_JIT_FLOAT_CUR, HEAP_JIT_FLOAT_LIM, JitHeapState,
 };
 #[doc(hidden)]
-pub use owner_alloc_region::{
-    ConsTailRefund, FloatTailRefund, OwnerAllocRegion, OwnerRegionRefund,
-};
+pub use owner_alloc_region::{ConsTailRefund, OwnerAllocRegion, OwnerRegionRefund};
 /// Allocation regions: sources, give-back, exact counters, black across
 /// the phase flags, and the close at every collector entry.
 #[cfg(test)]

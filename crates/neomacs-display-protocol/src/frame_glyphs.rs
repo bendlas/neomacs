@@ -253,6 +253,7 @@ pub enum FrameGlyph {
         height: f32,
         face_id: FaceId,
         box_vertical_edges: BoxVerticalEdges,
+        presentation: crate::image::ImageGlyphPresentation,
     },
 
     /// Video glyph (inline in buffer)
@@ -309,11 +310,13 @@ pub enum FrameGlyph {
     /// Fringe bitmap drawn in a window's left or right fringe column. The
     /// monochrome bits live once per frame in
     /// [`FrameGlyphBuffer::fringe_bitmaps`], keyed by `bitmap_index`; the
-    /// renderer expands them to foreground quads in the fringe column. GNU draws
-    /// these via `rif->draw_fringe_bitmap`.
+    /// renderer paints them with the face's foreground over its background.
+    /// GNU draws these via `rif->draw_fringe_bitmap`.
     FringeBitmap {
         window_id: DisplayWindowId,
         row_role: GlyphRowRole,
+        /// The band the row shows in: for a buffer-text row the window's text
+        /// area, so a row partly scrolled under a header line is clipped.
         clip_rect: Option<Rect>,
         /// Frame-absolute X of the fringe column's left edge.
         x: f32,
@@ -329,6 +332,8 @@ pub enum FrameGlyph {
         face_id: FaceId,
         /// Which fringe this bitmap belongs to.
         side: FringeSide,
+        /// The row's own bitmap, or an overlay painted on top of it.
+        kind: FringeBitmapKind,
     },
 
     /// Window background
@@ -790,6 +795,19 @@ pub struct WindowCursor {
     /// True for the selected window's cursor (the former phys_cursor). Effects
     /// and the slide animation target this entry.
     pub active: bool,
+    /// Optional owning window whose `text_body` clips this cursor. Decorative
+    /// cursors (`neomacs-visual-cursors`) carry synthetic negative `window_id`s
+    /// for effect-profile identity while still clipping to their owning window.
+    #[serde(default)]
+    pub clip_window_id: Option<DisplayWindowId>,
+}
+
+impl WindowCursor {
+    /// Window ID used to look up the `WindowInfo::text_body` clip rectangle.
+    #[inline]
+    pub fn clip_window_id(&self) -> DisplayWindowId {
+        self.clip_window_id.unwrap_or(self.window_id)
+    }
 }
 
 /// Which fringe a [`FrameGlyph::FringeBitmap`] belongs to.
@@ -797,6 +815,18 @@ pub struct WindowCursor {
 pub enum FringeSide {
     Left,
     Right,
+}
+
+/// Which of GNU's two fringe-bitmap draws a [`FrameGlyph::FringeBitmap`] is:
+/// `draw_fringe_bitmap_1`'s `overlay` argument (src/fringe.c).
+///
+/// A row's own bitmap covers its fringe strip with its face's background and
+/// paints its set bits in the face's foreground. An overlay, the overlay
+/// arrow, paints its set bits only, over whatever the row's bitmap left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum FringeBitmapKind {
+    RowBitmap,
+    Overlay,
 }
 
 /// Resolved fringe-bitmap data embedded once per frame in
@@ -846,6 +876,64 @@ impl StipplePattern {
             height,
             bits: bits.to_vec(),
         })
+    }
+
+    /// Foreground quads for this bitmap tiled over a rectangle at `(x, y)`.
+    ///
+    /// GNU samples the bitmap at the frame pixel. `xterm.c` leaves the tile
+    /// origin on the frame drawable; the offscreen pixmap path sets
+    /// `XSetTSOrigin(-s->x, -s->y)` so that same phase survives. indent-bars
+    /// rotates its bitmap for that frame origin. Each set bit is one logical
+    /// pixel. The rect pipeline scales those quads to device pixels once.
+    pub fn covered_runs(
+        &self,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+    ) -> Vec<(f32, f32, f32, f32)> {
+        let mut runs = Vec::new();
+        if self.width == 0 || self.height == 0 || width <= 0.0 || height <= 0.0 {
+            return runs;
+        }
+        let bytes_per_row = self.width.div_ceil(8) as usize;
+        let period_x = self.width as i64;
+        let period_y = self.height as i64;
+        let w_pixels = width.ceil() as u32;
+        let h_pixels = height.ceil() as u32;
+        for py in 0..h_pixels {
+            let pat_y = ((y + py as f32).floor() as i64).rem_euclid(period_y) as u32;
+            let mut px = 0u32;
+            while px < w_pixels {
+                let pat_x = ((x + px as f32).floor() as i64).rem_euclid(period_x) as u32;
+                if !self.bit_at(pat_x, pat_y, bytes_per_row) {
+                    px += 1;
+                    continue;
+                }
+                let run_start = px;
+                px += 1;
+                while px < w_pixels {
+                    let pat_x2 = ((x + px as f32).floor() as i64).rem_euclid(period_x) as u32;
+                    if !self.bit_at(pat_x2, pat_y, bytes_per_row) {
+                        break;
+                    }
+                    px += 1;
+                }
+                runs.push((
+                    x + run_start as f32,
+                    y + py as f32,
+                    (px - run_start) as f32,
+                    1.0,
+                ));
+            }
+        }
+        runs
+    }
+
+    fn bit_at(&self, pat_x: u32, pat_y: u32, bytes_per_row: usize) -> bool {
+        let byte_idx = pat_y as usize * bytes_per_row + (pat_x / 8) as usize;
+        let bit_idx = pat_x % 8;
+        byte_idx < self.bits.len() && (self.bits[byte_idx] >> bit_idx) & 1 != 0
     }
 
     /// Parse an X BitMap (XBM) source file into a stipple pattern, mirroring
@@ -1560,6 +1648,9 @@ impl FrameGlyphBuffer {
             default_resolved_font_id: None,
             stipple: None,
             underline_placement: crate::face::UnderlinePosition::default(),
+            font_foundry: None,
+            font_slant: None,
+            font_width: None,
         }
     }
 
@@ -2030,6 +2121,7 @@ impl FrameGlyphBuffer {
             height,
             face_id: self.current_face_id,
             box_vertical_edges: BoxVerticalEdges::Both,
+            presentation: crate::image::ImageGlyphPresentation::Texture,
         });
     }
 
@@ -2113,6 +2205,7 @@ impl FrameGlyphBuffer {
         bitmap_index: u16,
         face_id: FaceId,
         side: FringeSide,
+        kind: FringeBitmapKind,
     ) {
         self.glyphs.push(FrameGlyph::FringeBitmap {
             window_id: self.current_window_id,
@@ -2125,6 +2218,7 @@ impl FrameGlyphBuffer {
             bitmap_index,
             face_id,
             side,
+            kind,
         });
     }
 
@@ -2157,6 +2251,7 @@ impl FrameGlyphBuffer {
             cursor_fg: Color::BLACK,
             ascent: 0.0,
             active: false,
+            clip_window_id: None,
         });
     }
 
@@ -2309,6 +2404,7 @@ impl FrameGlyphBuffer {
             cursor_fg: cursor.cursor_fg,
             ascent: cursor.ascent,
             active: true,
+            clip_window_id: None,
         };
         // Exactly one active entry per window: replace an existing active entry
         // for this window rather than duplicating it.

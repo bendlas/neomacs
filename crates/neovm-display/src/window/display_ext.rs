@@ -159,10 +159,6 @@ pub trait DisplayFrameExt {
 
     fn face_hash_table(&self) -> Value;
 
-    fn defer_next_gui_parameter_resize(&mut self);
-
-    fn should_defer_gui_parameter_resize(&self) -> bool;
-
     fn queue_pending_gui_resize(
         &mut self,
         width_cols: i64,
@@ -559,14 +555,6 @@ impl DisplayFrameExt for Frame {
         self.face_hash_table
     }
 
-    fn defer_next_gui_parameter_resize(&mut self) {
-        self.defer_next_gui_parameter_resize = true;
-    }
-
-    fn should_defer_gui_parameter_resize(&self) -> bool {
-        self.defer_next_gui_parameter_resize || self.pending_gui_resize.is_some()
-    }
-
     fn queue_pending_gui_resize(
         &mut self,
         width_cols: i64,
@@ -574,7 +562,6 @@ impl DisplayFrameExt for Frame {
         host_target: Option<(u32, u32)>,
     ) -> GuiResizeRequestId {
         let request_id = self.allocate_gui_resize_request_id();
-        self.defer_next_gui_parameter_resize = false;
         self.pending_gui_resize = Some(PendingGuiResize {
             request_id,
             width_cols,
@@ -591,7 +578,6 @@ impl DisplayFrameExt for Frame {
     }
 
     fn clear_pending_gui_resize(&mut self) {
-        self.defer_next_gui_parameter_resize = false;
         self.pending_gui_resize = None;
     }
 
@@ -817,6 +803,31 @@ impl DisplayFrameExt for Frame {
                 self.menu_bar_height = 0;
                 self.tool_bar_height = 0;
                 self.compact_bar_height = self.compact_bar_pixel_height_from_parameters();
+            }
+        }
+        // GNU `free_frame_tool_bar` zeroes `FRAME_TOOLBAR_*` when the line
+        // count goes to 0 (gtkutil.c:6168-6206) and does not clear
+        // `n_tool_bar_items`. Compact presentation stores a 0 height while
+        // `tool-bar-lines` stays 1, and that must not clear an allocation.
+        // A positive count calls `update_frame_tool_bar` before the next
+        // redisplay (xfns.c:1902-1908). Height is projected above, so the
+        // restored allocation is what the following explicit size includes.
+        #[cfg(target_os = "linux")]
+        {
+            use neovm_eval::emacs_core::eval::data::window_state::ToolkitToolBar;
+            if self
+                .known_frame_parameter_int(FrameParam::ToolBarLines)
+                .unwrap_or(0)
+                <= 0
+            {
+                if matches!(self.toolkit_tool_bar, ToolkitToolBar::Allocated) {
+                    self.tool_bar_items_packed = true;
+                }
+                self.toolkit_tool_bar = ToolkitToolBar::Unallocated {
+                    explicit_size_omitted: false,
+                };
+            } else if self.tool_bar_items_packed {
+                self.toolkit_tool_bar = ToolkitToolBar::Allocated;
             }
         }
         self.sync_window_area_bounds();
@@ -1222,6 +1233,7 @@ impl DisplayFrameExt for Frame {
             })
             .flatten();
         self.clear_pending_gui_resize();
+        self.tty_device_size = None;
         self.width = width;
         self.height = height;
         if let (Some(mini), Some(height)) = (self.minibuffer_leaf.as_mut(), resized_mini_height) {
@@ -1264,6 +1276,10 @@ impl DisplayFrameExt for Frame {
             let minibuffer_lines = i64::from(self.minibuffer_leaf.is_some());
             let text_lines = (frame_lines - minibuffer_lines).max(1);
             self.set_parameter(Value::symbol("height"), Value::fixnum(frame_lines));
+            self.set_parameter(
+                Value::symbol("neovm--frame-total-cols"),
+                Value::fixnum(cols),
+            );
             self.set_parameter(
                 Value::symbol("neovm--frame-total-lines"),
                 Value::fixnum(total_terminal_lines),
@@ -1361,10 +1377,8 @@ impl DisplayFrameExt for Frame {
     /// outstanding explicit resize intent must remain available to flush/wait.
     fn refresh_geometry_for_changed_font(&mut self, buffers: &BufferManager) {
         let pending = self.pending_gui_resize.take();
-        let defer = self.defer_next_gui_parameter_resize;
         self.resize_pixelwise_with_buffer_constraints(buffers, self.width, self.height);
         self.pending_gui_resize = pending;
-        self.defer_next_gui_parameter_resize = defer;
     }
 
     /// Apply a live physical frame resize while honoring Lisp-visible window
@@ -2367,6 +2381,19 @@ impl DisplayFrameManagerExt for FrameManager {
             let Some(buffer) = window.buffer_id().and_then(|id| buffers.get(id)) else {
                 return false;
             };
+            if let Some(accuracy) = window
+                .display()
+                .and_then(|display| display.redisplay_output())
+                .and_then(|output| output.gnu_accuracy)
+            {
+                // GNU accepted post-callback ticks may be current while Neo's
+                // original produced-row inputs and dirty spans remain stale.
+                return !accuracy.source_is_current_for(
+                    buffer.id(),
+                    buffer.modified_tick(),
+                    buffer.overlay_modified_tick(),
+                );
+            }
             if buffer.changed_char_range().is_some() {
                 return true;
             }

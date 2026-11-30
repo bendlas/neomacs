@@ -801,8 +801,6 @@ fn region_observed_at(
 
 #[test]
 fn tracked_mouse_motion_ignores_keyboard_modifiers_but_keeps_position() {
-    let (mut eval, frame_id, _) = frame_with_a_divider();
-    eval.eval_str("(setq track-mouse t)").unwrap();
     let mut plain_position = None;
     for modifiers in [
         Modifiers::none(),
@@ -816,6 +814,12 @@ fn tracked_mouse_motion_ignores_keyboard_modifiers_but_keeps_position() {
             alt: true,
         },
     ] {
+        // A fresh frame per variant: GNU reports a movement only when the
+        // pointer leaves the glyph it was last over (`x_note_mouse_movement`,
+        // xterm.c:14740-14773), so a repeated motion at the same position in
+        // one session is no event at all. Each variant here is a first motion.
+        let (mut eval, frame_id, _) = frame_with_a_divider();
+        eval.eval_str("(setq track-mouse t)").unwrap();
         let event = eval
             .handle_read_char_input_event(
                 InputEvent::MouseMove {
@@ -831,11 +835,9 @@ fn tracked_mouse_motion_ignores_keyboard_modifiers_but_keeps_position() {
         assert_eq!(event.cons_car(), Value::symbol("mouse-movement"));
         let position = event.cons_cdr().cons_car();
         let xy = position.cons_cdr().cons_cdr().cons_car();
-        let position = (
-            position.cons_car(),
-            xy.cons_car().as_fixnum(),
-            xy.cons_cdr().as_fixnum(),
-        );
+        // Each variant has its own frame, so only the pixel position is
+        // comparable across them.
+        let position = (xy.cons_car().as_fixnum(), xy.cons_cdr().as_fixnum());
         if let Some(expected) = plain_position {
             assert_eq!(
                 position, expected,
@@ -2530,7 +2532,10 @@ fn display_idle_maintenance_yields_to_input_and_avoids_nested_or_timed_reads() {
     let observed = calls.clone();
     eval.display_idle_maintenance_fn = Some(Box::new(move |_| {
         observed.set(observed.get() + 1);
-        (Some(std::time::Duration::from_millis(1)), false)
+        DisplayMaintenanceOutcome {
+            next_wake: Some(std::time::Duration::from_millis(1)),
+            publication: DisplayMaintenancePublication::Idle,
+        }
     }));
     assert!(
         eval.display_idle_maintenance_deadline(false, false)
@@ -3216,5 +3221,72 @@ fn a_moved_double_click_release_keeps_gnu_modifier_order() {
         release.cons_car(),
         Value::symbol("double-drag-mouse-1"),
         "the double-click modifier precedes the drag modifier"
+    );
+}
+
+#[test]
+fn double_down_mouse_fallback_preserves_unstripped_command_keys_for_interactive_e() {
+    crate::test_utils::init_test_tracing();
+    let mut eval = crate::test_utils::runtime_startup_context();
+    let result = eval
+        .eval_str(
+            r#"(let ((map (make-sparse-keymap))
+                     (posn (list (selected-window) 1 '(0 . 0) 0))
+                     (got nil))
+                 (define-key map [down-mouse-1]
+                   (lambda (ev)
+                     (interactive "e")
+                     (setq got
+                           (list (car ev)
+                                 (event-modifiers ev)
+                                 (mapcar #'car-safe (append (this-command-keys-vector) nil))
+                                 (mapcar #'car-safe (append (this-single-command-keys) nil))
+                                 (mapcar #'car-safe (append (this-single-command-raw-keys) nil))
+                                 (car-safe last-command-event)
+                                 (car-safe last-input-event)
+                                 (car-safe last-nonmenu-event)))))
+                 (let ((overriding-local-map map))
+                   (execute-kbd-macro (vector (list 'double-down-mouse-1 posn 2))))
+                 got)"#,
+        )
+        .expect("double-down-mouse-1 fallback eval");
+    assert_eq!(
+        crate::emacs_core::print::print_value(&result),
+        "(double-down-mouse-1 (double down) (double-down-mouse-1) (double-down-mouse-1) (double-down-mouse-1) down-mouse-1 double-down-mouse-1 down-mouse-1)"
+    );
+}
+
+#[test]
+fn read_event_inside_execute_kbd_macro_updates_last_input_event() {
+    crate::test_utils::init_test_tracing();
+    let mut eval = crate::test_utils::runtime_startup_context();
+    let result = eval
+        .eval_str(
+            r#"(let* ((map (make-sparse-keymap))
+                      (posn (list (selected-window) 1 '(0 . 0) 0))
+                      (in-cmd nil)
+                      (in-post nil)
+                      (post-command-hook
+                       (list (lambda ()
+                               (setq in-post (list (car-safe last-command-event)
+                                                   (car-safe last-input-event)))))))
+                 (define-key map [down-mouse-1]
+                   (lambda (_ev)
+                     (interactive "e")
+                     (let* ((before num-nonmacro-input-events)
+                            (nxt (read-event)))
+                       (setq in-cmd (list (car-safe nxt)
+                                          (car-safe last-command-event)
+                                          (car-safe last-input-event)
+                                          (- num-nonmacro-input-events before))))))
+                 (let ((overriding-local-map map))
+                   (execute-kbd-macro (vector (list 'down-mouse-1 posn)
+                                              (list 'mouse-1 posn))))
+                 (list in-cmd in-post))"#,
+        )
+        .expect("read-event inside execute-kbd-macro eval");
+    assert_eq!(
+        crate::emacs_core::print::print_value(&result),
+        "((mouse-1 down-mouse-1 mouse-1 0) (down-mouse-1 mouse-1))"
     );
 }

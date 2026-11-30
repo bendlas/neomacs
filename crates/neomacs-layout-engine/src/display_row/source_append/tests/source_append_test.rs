@@ -480,7 +480,7 @@ impl DisplayHost for RecordingAppendImageHost {
         &self,
         _request: ImageResolveRequest,
         _limit: neovm_core::emacs_core::image_catalog::ImageSizeLimit,
-    ) -> Result<Option<ReadyImage>, String> {
+    ) -> neovm_core::emacs_core::image_catalog::ImageSyncResolution {
         panic!("append display source rendering must not use synchronous image resolution");
     }
 
@@ -838,6 +838,7 @@ fn display_row_transition_request_context_builds_line_break_and_overflow_request
     assert_eq!(transition, DisplayTextRowTransition::BeganNextRow);
     assert_eq!(line_ctx.geometry.row(), 1);
     assert_eq!(line_ctx.row_y_positions.recorded(), &[0.0, 20.0]);
+    drop(line_ctx);
 
     let mut wrap_ctx = RowTransitionTestContext::new("transition-context-overflow");
     let DisplaySourceTextCharOverflowAction::CharacterWrap { transition } =
@@ -910,6 +911,7 @@ fn display_row_text_window_transition_context_emits_line_break_and_overflow() {
     assert_eq!(transition, DisplayTextRowTransition::BeganNextRow);
     assert_eq!(line_ctx.geometry.row(), 1);
     assert_eq!(line_ctx.row_y_positions.recorded(), &[0.0, 18.0]);
+    drop(line_ctx);
 
     let mut overflow_ctx = RowTransitionTestContext::new("text-window-transition-overflow");
     let DisplaySourceTextCharOverflowAction::CharacterWrap { transition } =
@@ -1156,6 +1158,7 @@ fn buffer_hscroll_skip_preserves_line_break_action() {
         8,
         &snapshot,
         0,
+        None,
     )
     .expect("hscroll skip action");
 
@@ -1186,6 +1189,7 @@ fn buffer_hscroll_skip_consumes_tab_to_next_stop() {
         8,
         &snapshot,
         0,
+        None,
     )
     .expect("hscroll skip action");
 
@@ -1220,6 +1224,7 @@ fn buffer_hscroll_skip_consumes_wide_char_columns() {
         8,
         &snapshot,
         0,
+        None,
     )
     .expect("hscroll skip action");
 
@@ -1240,6 +1245,7 @@ fn buffer_hscroll_skip_consumes_wide_char_columns() {
         8,
         &snapshot,
         0,
+        None,
     )
     .expect("left truncation replacement action");
 
@@ -1274,6 +1280,7 @@ fn buffer_hscroll_skip_keeps_marker_pending_while_still_skipping() {
         8,
         &snapshot,
         0,
+        None,
     )
     .expect("hscroll skip action");
 
@@ -2988,6 +2995,10 @@ fn buffer_text_line_break_render_request_emits_row_transition_and_syncs_position
         buffer.insert("\nnext");
     }
     let snapshot = current_buffer_snapshot(&eval, buf_id);
+    let retainer = eval.owned_root_retainer();
+    // The row fixture installs its own heap. The buffer snapshot stays
+    // allocated on this parked heap, which is no longer the active Context.
+    let _parked = eval.park_for_test();
     let mut context = RowTransitionTestContext::new("line-break-render-request");
     let active_face = test_active_face_state(FaceId::new(9), 8.0);
     let text = b"\nnext";
@@ -3043,7 +3054,7 @@ fn buffer_text_line_break_render_request_emits_row_transition_and_syncs_position
         None,
         charpos,
         0,
-        StringSourceRootScope::Rooted(eval.owned_root_retainer()),
+        StringSourceRootScope::Rooted(retainer),
     );
 
     let continuation = BufferSourceLineBreakRenderRequest::new(
@@ -3378,6 +3389,7 @@ fn buffer_text_truncation_skip_action_reports_transition_continuation() {
     let action = BufferSourceTruncationSkipAction {
         charpos: 12,
         reached_line_break: false,
+        crossed_buffer_newline: false,
         source_position: DisplaySourceTextPosition::new(0, 12),
     };
 
@@ -3396,6 +3408,7 @@ fn buffer_text_truncation_skip_action_syncs_after_visible_transition() {
     let action = BufferSourceTruncationSkipAction {
         charpos: 12,
         reached_line_break: true,
+        crossed_buffer_newline: true,
         source_position: DisplaySourceTextPosition::new(0, 12),
     };
     let mut position = DisplaySourceTextPosition::new(2, 9);
@@ -3418,6 +3431,7 @@ fn buffer_text_truncation_skip_action_skips_sync_when_transition_exhausted() {
     let action = BufferSourceTruncationSkipAction {
         charpos: 12,
         reached_line_break: true,
+        crossed_buffer_newline: true,
         source_position: DisplaySourceTextPosition::new(0, 12),
     };
     let mut position = DisplaySourceTextPosition::new(2, 9);
@@ -3725,7 +3739,6 @@ fn buffer_text_special_wrap_source_action_applies_transition_state() {
 
 #[test]
 fn buffer_text_special_overflow_render_request_wraps_then_keeps_prepared_append() {
-    let mut context = RowTransitionTestContext::new("special-overflow-wrap-request");
     let mut eval = neovm_core::emacs_core::eval_hook_installers::new_context();
     let buf_id = eval
         .buffer_manager()
@@ -3737,6 +3750,9 @@ fn buffer_text_special_overflow_render_request_wraps_then_keeps_prepared_append(
         buffer.insert("a");
     }
     let snapshot = current_buffer_snapshot(&eval, buf_id);
+    let retainer = eval.owned_root_retainer();
+    let _parked = eval.park_for_test();
+    let mut context = RowTransitionTestContext::new("special-overflow-wrap-request");
     let prepared_append = DisplaySourceSpecialCharPreparedAppend::new(
         DisplaySourceSpecialDisplayKind::Control,
         DisplaySourceSpecialCharAppendPlan::new(
@@ -3801,7 +3817,7 @@ fn buffer_text_special_overflow_render_request_wraps_then_keeps_prepared_append(
         None,
         charpos,
         0,
-        StringSourceRootScope::Rooted(eval.owned_root_retainer()),
+        StringSourceRootScope::Rooted(retainer),
     );
 
     let outcome = BufferSourceSpecialOverflowRenderRequest::new(
@@ -8252,8 +8268,6 @@ fn buffer_text_window_body_install_request_records_positions_and_edge_markers() 
         41,
         3,
         i64::MAX,
-        100,
-        4,
         true,
         false,
         0,
@@ -8263,16 +8277,19 @@ fn buffer_text_window_body_install_request_records_positions_and_edge_markers() 
         face_resolver.default_face(),
         8.0,
     ))
-    .install_and_apply(TextWindowBodyInstallState::new(
-        TextWindowOutputTarget::from_builder(&mut builder),
-        &mut output_emitter,
-        crate::display_status_line::ChromeRowRenderServices::new(
-            &mut font_metrics,
-            &face_resolver,
-            &mut face_ids,
-            StringSourceRootScope::Rooted(eval.owned_root_retainer()),
+    .install_and_apply(
+        TextWindowBodyInstallState::new(
+            TextWindowOutputTarget::from_builder(&mut builder),
+            &mut output_emitter,
+            crate::display_status_line::ChromeRowRenderServices::new(
+                &mut font_metrics,
+                &face_resolver,
+                &mut face_ids,
+                StringSourceRootScope::Rooted(eval.owned_root_retainer()),
+            ),
         ),
-    ));
+        |pos| EmacsBytePos::new(97 + pos.get()),
+    );
 
     assert_eq!(positions.window_start(), LispCharPos1::new(4));
     assert_eq!(positions.window_end_lisp(), LispCharPos1::new(8));
@@ -8688,6 +8705,149 @@ fn terminal_right_border_padding_uses_the_effective_window_default_face() {
             .all(|glyph| glyph.face_id == expected_padding_face_id),
         "the terminal border's synthetic spaces must preserve the window-remapped default face"
     );
+}
+
+#[test]
+fn right_edge_truncation_marker_measures_text_area_only_with_margins() {
+    // Issue #702 / GNU `src/xdisp.c:26608-26650`: truncation glyph installation
+    // operates strictly on `TEXT_AREA`. Margin glyphs in `LeftMargin` and
+    // `RightMargin` live in their own structural areas and must never cause
+    // `install_text_window_right_edge_markers` to trim real text columns.
+    let table = FaceTable::new();
+    let face_resolver = FaceResolver::new(&table, 0x00ffffff, 0x000000, 14.0, None);
+    let mut builder = crate::output::builder::DisplayOutputBuilder::new();
+    builder.begin_window(1, 3, 20, Rect::new(0.0, 0.0, 160.0, 48.0), true);
+
+    // Row 0: 19 ASCII text chars + 10-col right margin (Magit log shape).
+    builder.begin_row(0, GlyphRowRole::Text);
+    for ch in "abcdefghij123456789".chars() {
+        write_char_to_current_row_with_width(&mut builder, ch, FaceId::new(0), 0, 8.0);
+    }
+    builder.end_row();
+
+    // Row 1: 4-col left margin + 19 ASCII text chars + 10-col right margin.
+    builder.begin_row(1, GlyphRowRole::Text);
+    for ch in "0123456789ABCDEFGHI".chars() {
+        write_char_to_current_row_with_width(&mut builder, ch, FaceId::new(0), 0, 8.0);
+    }
+    builder.end_row();
+
+    // Row 2: 18 ASCII chars + 1 double-width CJK char filling cols 18..20 +
+    // 10-col right margin; trimming for `$` at col 19 must pop the wide char
+    // and fill both cut cells with `$$` without touching the right margin.
+    builder.begin_row(2, GlyphRowRole::Text);
+    for ch in "0123456789ABCDEFGH".chars() {
+        write_char_to_current_row_with_width(&mut builder, ch, FaceId::new(0), 0, 8.0);
+    }
+    builder.end_row();
+
+    use neomacs_display_protocol::glyph_matrix::{Glyph, GlyphRow};
+    struct SeedRightMargin;
+    impl crate::output::row_request::DisplayWindowRowMutation for SeedRightMargin {
+        type Output = ();
+        fn apply(self, row: &mut GlyphRow, _matrix_cols: usize) {
+            for ch in "RightMrgin".chars() {
+                row.glyphs[GlyphArea::RightMargin.index()].push(Glyph::char(ch, FaceId::new(1), 0));
+            }
+        }
+    }
+    for row_idx in 0..3 {
+        let _ = builder.apply_current_window_row_mutation(row_idx, SeedRightMargin);
+    }
+
+    struct SeedRow1LeftMargin;
+    impl crate::output::row_request::DisplayWindowRowMutation for SeedRow1LeftMargin {
+        type Output = ();
+        fn apply(self, row: &mut GlyphRow, _matrix_cols: usize) {
+            for ch in "LEFT".chars() {
+                row.glyphs[GlyphArea::LeftMargin.index()].push(Glyph::char(ch, FaceId::new(2), 0));
+            }
+        }
+    }
+    let _ = builder.apply_current_window_row_mutation(1, SeedRow1LeftMargin);
+
+    struct SeedRow2WideEdge;
+    impl crate::output::row_request::DisplayWindowRowMutation for SeedRow2WideEdge {
+        type Output = ();
+        fn apply(self, row: &mut GlyphRow, _matrix_cols: usize) {
+            let mut wide = Glyph::char('日', FaceId::new(0), 0);
+            wide.wide = true;
+            wide.pixel_width = 16.0;
+            let mut pad = Glyph::char(' ', FaceId::new(0), 0);
+            pad.padding = true;
+            pad.pixel_width = 0.0;
+            row.glyphs[GlyphArea::Text.index()].push(wide);
+            row.glyphs[GlyphArea::Text.index()].push(pad);
+        }
+    }
+    let _ = builder.apply_current_window_row_mutation(2, SeedRow2WideEdge);
+
+    let mut row_flags = crate::display_row::geometry::DisplayRowFlags::new(3);
+    for idx in 0..3 {
+        row_flags.mark(
+            idx,
+            crate::display_row::geometry::DisplayRowFlagKind::Truncated,
+        );
+    }
+
+    let mut face_ids = FrameFaceAttempt::for_test_with_next_id(10);
+    builder.set_face_attempt(face_ids.clone());
+    let default_face = face_resolver.default_face();
+    let mut font_metrics = None;
+    crate::display_row::special_glyphs::install_text_window_right_edge_markers(
+        &mut builder,
+        crate::display_status_line::ChromeRowRenderServices::new(
+            &mut font_metrics,
+            &face_resolver,
+            &mut face_ids,
+            StringSourceRootScope::CallbackFree,
+        ),
+        crate::display_row::special_glyphs::TextWindowRightEdgeMarkers {
+            display_text_row_base: 0,
+            output_cols: 20,
+            column: crate::display_row::special_glyphs::TextWindowRightEdgeMarkerColumn::LastColumn,
+            row_flags: &row_flags,
+            face_id: FaceId::new(0),
+            face: default_face,
+            char_width: 8.0,
+        },
+    );
+    builder.end_window();
+
+    let state = builder.finish(20, 3, 8.0, 16.0);
+    let matrix = &state.window_matrices[0].matrix;
+    let area_str = |row: usize, area: GlyphArea| -> String {
+        matrix.rows[row].glyphs[area.index()]
+            .iter()
+            .filter(|g| !g.padding)
+            .map(|g| match g.glyph_type {
+                GlyphType::Char { ch } => ch,
+                _ => '?',
+            })
+            .collect()
+    };
+
+    assert_eq!(
+        area_str(0, GlyphArea::Text),
+        "abcdefghij123456789$",
+        "right margin must not shorten TEXT_AREA before the truncation marker"
+    );
+    assert_eq!(area_str(0, GlyphArea::RightMargin), "RightMrgin");
+
+    assert_eq!(
+        area_str(1, GlyphArea::Text),
+        "0123456789ABCDEFGHI$",
+        "left and right margins must not shorten TEXT_AREA before the truncation marker"
+    );
+    assert_eq!(area_str(1, GlyphArea::LeftMargin), "LEFT");
+    assert_eq!(area_str(1, GlyphArea::RightMargin), "RightMrgin");
+
+    assert_eq!(
+        area_str(2, GlyphArea::Text),
+        "0123456789ABCDEFGH$$",
+        "cutting a double-width char at the edge must fill both cells with $$ while preserving margins"
+    );
+    assert_eq!(area_str(2, GlyphArea::RightMargin), "RightMrgin");
 }
 
 #[test]
@@ -11228,6 +11388,7 @@ fn buffer_display_property_replacement_outcome_applies_walk_state_and_cursor() {
             DisplayPropertyReplacementCursorPolicy::FaceChar,
         ),
         skip_to: 4,
+        skip_to_byte_idx: None,
     };
     let mut byte_idx = "a".len();
     let mut charpos = 1;
@@ -11261,6 +11422,82 @@ fn buffer_display_property_replacement_outcome_applies_walk_state_and_cursor() {
     assert_eq!(cursor.byte_idx, "a".len());
     assert_eq!(cursor.col, 1);
     assert_eq!(cursor.slot_width, Some(8.0));
+}
+
+#[test]
+fn buffer_display_property_replacement_outcome_jumps_directly_when_byte_end_is_known() {
+    // Raw unibyte binary payload (as in `image-mode` for a GIF buffer): bytes
+    // >= 0xC0 would confuse UTF-8 decoding and scanning megabytes byte by byte
+    // stalls animation (#823). With `skip_to_byte_idx` known from the Emacs
+    // byte span, the walk jumps in O(1).
+    let raw_gif_like: &[u8] = &[0x47, 0x49, 0x46, 0xC0, 0xFF, 0xE0, 0x80, 0x3B];
+    let outcome = BufferDisplayPropertyTextReplacementOutcome {
+        replacement: DisplayPropertyReplacementAppendOutcome::new(
+            DisplayRowPosition::new(0.0, 0),
+            DisplayRowPosition::new(480.0, 60),
+            DisplayPropertyReplacementCursorPolicy::FaceChar,
+        ),
+        skip_to: raw_gif_like.len() as i64,
+        skip_to_byte_idx: Some(raw_gif_like.len()),
+    };
+    let mut byte_idx = 0usize;
+    let mut charpos = 0i64;
+    let mut x = 0.0;
+    let mut col = 0usize;
+    let active_face = test_active_face_state(FaceId::new(7), 8.0);
+    let geometry = DisplayRowGeometryState::new(0, 0.0, 0.0, 16.0, 12.0);
+    let mut cursor_info = CursorCaptureState::new();
+    {
+        let mut progress =
+            DisplaySourceProgressState::new(&mut byte_idx, &mut charpos, &mut x, &mut col);
+        outcome.apply_to_progress_and_cursor(
+            raw_gif_like,
+            &mut progress,
+            &mut cursor_info,
+            &active_face,
+            &geometry,
+            0,
+            0,
+            &mut LineNumberRenderState::new(false, 1, 0),
+        );
+    }
+    assert_eq!(byte_idx, raw_gif_like.len());
+    assert_eq!(charpos, raw_gif_like.len() as i64);
+    assert_eq!(x, 480.0);
+    assert_eq!(col, 60);
+
+    // Jumping past a bounded viewport copy (`skip_to_byte_idx > text.len()`)
+    // advances directly to the replacement's true end without retrying copies
+    // across megabytes of covered buffer text (#823).
+    let beyond_horizon = BufferDisplayPropertyTextReplacementOutcome {
+        replacement: DisplayPropertyReplacementAppendOutcome::new(
+            DisplayRowPosition::new(0.0, 0),
+            DisplayRowPosition::new(480.0, 60),
+            DisplayPropertyReplacementCursorPolicy::FaceChar,
+        ),
+        skip_to: 19_335_521,
+        skip_to_byte_idx: Some(19_335_521),
+    };
+    let mut byte_idx = 0usize;
+    let mut charpos = 0i64;
+    let mut x = 0.0;
+    let mut col = 0usize;
+    {
+        let mut progress =
+            DisplaySourceProgressState::new(&mut byte_idx, &mut charpos, &mut x, &mut col);
+        beyond_horizon.apply_to_progress_and_cursor(
+            raw_gif_like,
+            &mut progress,
+            &mut CursorCaptureState::new(),
+            &active_face,
+            &geometry,
+            0,
+            0,
+            &mut LineNumberRenderState::new(false, 1, 0),
+        );
+    }
+    assert_eq!(byte_idx, 19_335_521);
+    assert_eq!(charpos, 19_335_521);
 }
 
 #[test]
@@ -11568,10 +11805,12 @@ fn test_display_space_window_params() -> WindowParams {
         scroll_conservatively: 0,
         scroll_step: 0,
         scroll_minibuffer_conservatively: true,
+        make_cursor_line_fully_visible: true,
         scroll_margin: neovm_core::window::ScrollMargin::default(),
         tab_stop_list: vec![],
         default_fg: 0xFFFFFF,
         frame_foreground: 0xFFFFFF,
+        frame_background: 0x000000,
         default_bg: 0x000000,
         char_width: 8.0,
         char_height: 16.0,
@@ -11783,6 +12022,7 @@ fn display_replacement_media_append_item_names_display_and_cursor_extents() {
         horizontal_margin: 0.0,
         vertical_margin: 0.0,
         opaque_background: None,
+        presentation: neomacs_display_protocol::ImageGlyphPresentation::Texture,
     });
 
     let ordinary = DisplayReplacementMediaSourceItem::new(
@@ -11806,6 +12046,7 @@ fn display_replacement_media_append_item_names_display_and_cursor_extents() {
         horizontal_margin: 0.0,
         vertical_margin: 0.0,
         opaque_background: None,
+        presentation: neomacs_display_protocol::ImageGlyphPresentation::Texture,
     });
     let xwidget_cursor = DisplayReplacementMediaSourceItem::new(
         xwidget_media,
@@ -11828,6 +12069,7 @@ fn positive_image_box_width_expands_layout_and_insets_content() {
         horizontal_margin: 0.0,
         vertical_margin: 0.0,
         opaque_background: None,
+        presentation: neomacs_display_protocol::ImageGlyphPresentation::Texture,
     })
     .with_positive_box_line_width(2.0)
     .apply_positive_box_expansion(neomacs_display_protocol::face::BoxVerticalEdges::Both);
@@ -11859,6 +12101,7 @@ fn positive_image_box_width_respects_slice_and_terminal_boundaries() {
         horizontal_margin: 0.0,
         vertical_margin: 0.0,
         opaque_background: None,
+        presentation: neomacs_display_protocol::ImageGlyphPresentation::Texture,
     })
     .with_positive_box_line_width(2.0)
     .apply_positive_box_expansion(neomacs_display_protocol::face::BoxVerticalEdges::Both);
@@ -11898,6 +12141,7 @@ fn display_replacement_media_append_item_resolves_direct_media_property() {
         neovm_core::emacs_core::image_catalog::ImageScaleEnvironment::default(),
         None,
         0,
+        0,
     )
     .expect("direct media replacement");
 
@@ -11926,6 +12170,7 @@ fn display_replacement_media_append_item_resolves_placeholder_item_without_host(
         neovm_core::emacs_core::image_catalog::ImageScaleEnvironment::default(),
         None,
         0,
+        0,
     )
     .expect("image placeholder");
 
@@ -11950,6 +12195,7 @@ fn display_replacement_media_append_item_names_row_extent_policy() {
             horizontal_margin: 0.0,
             vertical_margin: 0.0,
             opaque_background: None,
+            presentation: neomacs_display_protocol::ImageGlyphPresentation::Texture,
         }),
         active_face.metrics().row_height(),
         active_face.metrics().ascent(),
@@ -12615,6 +12861,7 @@ fn display_replacement_append_context_installs_image_replacements() {
             horizontal_margin: 0.0,
             vertical_margin: 0.0,
             opaque_background: None,
+            presentation: neomacs_display_protocol::ImageGlyphPresentation::Texture,
         }),
         active_face.metrics().row_height(),
         active_face.metrics().ascent(),
@@ -12779,6 +13026,7 @@ fn display_replacement_append_context_crops_an_image_wider_than_the_text_area() 
             horizontal_margin: 0.0,
             vertical_margin: 0.0,
             opaque_background: None,
+            presentation: neomacs_display_protocol::ImageGlyphPresentation::Texture,
         }),
         active_face.metrics().row_height(),
         active_face.metrics().ascent(),
@@ -12941,6 +13189,7 @@ fn display_replacement_row_render_reports_an_image_the_row_refuses() {
             horizontal_margin: 0.0,
             vertical_margin: 0.0,
             opaque_background: None,
+            presentation: neomacs_display_protocol::ImageGlyphPresentation::Texture,
         }),
         active_face.metrics().row_height(),
         active_face.metrics().ascent(),
@@ -13016,6 +13265,7 @@ fn display_replacement_row_render_reports_an_image_the_row_refuses() {
                     horizontal_margin: 0.0,
                     vertical_margin: 0.0,
                     opaque_background: None,
+                    presentation: neomacs_display_protocol::ImageGlyphPresentation::Texture,
                 }),
                 active_face.metrics().row_height(),
                 active_face.metrics().ascent(),

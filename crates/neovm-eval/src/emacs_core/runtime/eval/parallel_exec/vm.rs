@@ -12,11 +12,13 @@
 //! [`VmEscape`], after the [`VmPoll`] edges r1 §6 names.
 //!
 //! An escape completion is a typed contract, checked before anything is
-//! applied: the operand counts against [`static_stack_effect`] (R3), and the
-//! serial record tokens against the top run of each LIFO (R1). A `Flow` from
-//! an escape ends the run and nothing resumes over it (R2): handler landing
-//! pads are an E6-P prerequisite, not a silent default. A contract fault
-//! keeps the scene it describes and refuses further work.
+//! applied: ordinary escapes return [`EscapeCompletion`] (L1 single-token
+//! handler pushes, L2/L7 delta-free `Caught`/`Flow`, R3 operand counts, R1
+//! serial LIFOs), while dynamic-record unwinds (`Op::Unbind` and V8's
+//! `unwind_to_handler`) return [`UnwindCompletion`]. A `Flow` ends the run and
+//! settles to `Idle`; a `Caught` drives GNU-order unwinding to the matched
+//! owner handler's [`LandingPad`]. A contract fault keeps the scene it
+//! describes and poisons the engine.
 //!
 //! Every [`Value`] that must survive a poll is reachable from the published
 //! arena: the frame's segment is the arena's operand vector, and a step
@@ -27,26 +29,36 @@
 
 #![allow(dead_code)]
 
+use super::super::owner_bindings::OwnerRecordId;
+use super::backtrace::{
+    BacktraceDebugError, BacktraceDebugUpdate, OwnerBacktraceView, OwnerStopState,
+    StoppedOwnerBacktrace,
+};
 use super::dispatch::opcode_slot;
 use super::effective::{
-    EffectivePlainKey, EraId, PlainAccess, PlainRefusal, ShapeGeneration, effective_plain_bind,
-    effective_plain_read, effective_plain_unbind, effective_plain_write,
+    EffectivePlainKey, EraId, PlainAccess, PlainRefusal, PlainUnbind, PlainUnbindError,
+    ShapeGeneration, effective_plain_bind, effective_plain_read, effective_plain_unbind_checked,
+    effective_plain_write,
 };
 use super::engine::{CoreOutcome, EngineFault, RecordStack};
 use super::frames::{
-    FrameArena, FrameId, HandlerMark, OperandCursor, OwnerRecord, OwnerRecordMark, Pc, PollBudget,
-    RootGroup, RootHandle, RootRevokeError, SerialHandlerToken, SerialRecordToken, VmFrame,
+    ExitFlags, FrameArena, FrameId, HandlerMark, LandingPad, OperandCursor, OwnerHandler,
+    OwnerRecord, OwnerRecordMark, Pc, PollBudget, ReturnTo, RootGroup, RootHandle,
+    RootPublishError, RootRevokeError, SerialHandlerToken, SerialRecordToken, VmFrame,
 };
-use crate::emacs_core::bytecode::Op;
 use crate::emacs_core::bytecode::arith_kind::ArithGenericKind;
+use crate::emacs_core::bytecode::function_slots::FunctionParamsExt as _;
+use crate::emacs_core::bytecode::value_api::TaggedValueBytecodeExt;
+use crate::emacs_core::bytecode::vm::{bytecode_frame_bytes, charge_frame_position};
+use crate::emacs_core::bytecode::{ByteCodeFunction, FunctionParams, Op, Vm};
 use crate::emacs_core::eval::Context;
 use crate::emacs_core::eval::world::poll::PollOutcome;
 use crate::emacs_core::subr::effect_schema::{
-    ArithOperands, ParallelArm, PlainVarAccess, SealedAuthority, WorldSplit,
+    ArithOperands, ParallelArm, PlainVarAccess, ReturnDisposition, SealedAuthority, WorldSplit,
 };
 use neovm_value::error::{Flow, signal};
 use neovm_value::intern::{NIL_SYM_ID, SymId};
-use neovm_value::tagged::gc::RendezvousError;
+use neovm_value::tagged::gc::{RegistrationError, RendezvousError};
 use neovm_value::value::Value;
 use std::num::NonZeroU32;
 
@@ -67,8 +79,9 @@ pub(crate) struct StackEffect {
 /// black-box over every `Op` variant. Where the table differs from the
 /// verifier, the verifier records nothing: it `continue`s on the opcodes
 /// that end a flow, and `Return` here carries the frame's value to its
-/// caller (`Breturn`: `val = TOP` … `TOP = val`, bytecode.c:897-921) and
-/// `Throw` consumes tag and value (`vm.rs`, the serial `Throw` arm).
+/// caller (`Breturn`: `val = TOP` … `TOP = val`, bytecode.c:897-921).
+/// `Throw` refuses a depth below two and does not fall through; the
+/// table's `(2, 0)` is that operand count (`vm.rs`, the serial `Throw` arm).
 pub(crate) fn static_stack_effect(op: &Op) -> StackEffect {
     /// The verifier's `usize` arithmetic, kept in `u16` without a panic on a
     /// payload at the type's edge.
@@ -172,15 +185,36 @@ pub(crate) fn static_stack_effect(op: &Op) -> StackEffect {
 /// `branch_to!` quitcounter edge of GNU `op_branch` (bytecode.c:861-866).
 /// [`VmPoll::vm_call`] runs before `Call`, `Apply`, `CallBuiltin` and
 /// `CallBuiltinSym`: GNU `Bcall`'s `maybe_quit` (bytecode.c:781).
-/// [`VmPoll::serial_request`] runs before every escape. Publication rule as
-/// on `engine::OwnerPoll`: a `Value` must not be carried unrooted across a
-/// call.
+/// [`VmPoll::serial_request`] runs before every escape.
+/// [`VmPoll::vm_refill`] serves an instruction-boundary [`Step::Refill`].
+///
+/// Publication rule as on `engine::OwnerPoll`: a `Value` must not be carried
+/// unrooted across a call. Close-before-publish invariant (#12246): no cons
+/// region or numeric run may remain open outside a live `RunAccess` —
+/// `RunAccess` borrows `&mut Mutator`, its `Drop` poisons the registry if any
+/// run is left open, and `publish_roots` refuses `Loan` while admitted. That
+/// structural guarantee holds at all four edges.
 pub(crate) trait VmPoll {
     fn vm_back_edge(&mut self, arena: &FrameArena) -> Result<PollOutcome, RendezvousError>;
 
     fn vm_call(&mut self, arena: &FrameArena) -> Result<PollOutcome, RendezvousError>;
 
     fn serial_request(&mut self, arena: &FrameArena) -> Result<PollOutcome, RendezvousError>;
+
+    /// The driver's refill at an instruction boundary (V5; peer #12100,
+    /// #12241, #12246): with no run open (per the structural `RunAccess`
+    /// invariant above), publish (`poll_region_refill`) -> the stopped grant
+    /// (`resume_cons_storage` mints the class pool on demand, gcpace's N2) ->
+    /// restore the generation -> reacquire. No serial ticket, no Baton.
+    /// Production cons grants stay gated on L6.5 routing serial GC through
+    /// the stop session (#13084, #13088). One call per [`Step::Refill`];
+    /// `Ok` means the same pc may re-dispatch, and the caller does not assume
+    /// progress — an `Err` is the poll fault and ends the run.
+    fn vm_refill(
+        &mut self,
+        arena: &FrameArena,
+        class: NumericClass,
+    ) -> Result<PollOutcome, RendezvousError>;
 }
 
 /// The sealed cons authorities this slice runs through the serial core:
@@ -211,6 +245,11 @@ pub(crate) trait VmSealed {
     ) -> CoreOutcome;
 }
 
+/// The numeric class an allocation was refused for (V5; E4 item4 C2).
+/// Re-exported from `neovm_value::tagged::gc` so the VM and `RunAccess`
+/// share one canonical type.
+pub(crate) use neovm_value::tagged::gc::NumericClass;
+
 /// Why the owner-local arithmetic port produced no value.
 #[derive(Debug)]
 pub(crate) enum ArithRefusal {
@@ -220,6 +259,21 @@ pub(crate) enum ArithRefusal {
     /// The builtin's `Flow`: a wrong-type operand, an integer zero divisor
     /// (§2.4).
     Flow(Flow),
+    /// The owner's reserve for `class` is exhausted (V5). Produced only
+    /// after every operand check - a marker or a wrong type is decided
+    /// first - and before anything is touched: the step leaves the op
+    /// un-executed at its instruction boundary, and the driver refills
+    /// (E4 item4 C2, peer #12095/#12100; the pool is gcpace's N2). The
+    /// port never polls or publishes itself; a refusal is not a fault.
+    Exhausted(NumericClass),
+    /// A registration or era-poison failure from the owner's allocator
+    /// (e.g. poisoned between an `Ok` refill and the retry, M1 / #12221).
+    /// Converted via `RendezvousError::from`: `RegistrationError::Poisoned`
+    /// surfaces as `VmOutcome::Fault(EngineFault::Poll(RendezvousError::Poisoned))`,
+    /// while other registration errors surface as
+    /// `VmOutcome::Fault(EngineFault::Poll(RendezvousError::Registration(..)))` —
+    /// never as a Lisp signal.
+    Fault(RegistrationError),
 }
 
 /// The owner-local arithmetic port (E4-DESIGN R6; the approved `ArithOps`
@@ -249,6 +303,18 @@ pub(crate) trait VmPlain: PlainAccess {
     fn generation(&self) -> (EraId, ShapeGeneration);
 }
 
+/// One serial unwind step, issued by the VM's unwind loop (V8 L3) or `Unbind`
+/// walk (V2 migration, V8 §10) in GNU `unwind_to_catch`/`unbind_to` order
+/// (`src/eval.c:1445-1454, 3946-3957`).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct SerialUnwind {
+    /// Serial handler markers to remove first, innermost first (popped after
+    /// their records per L3 / `src/eval.c:1449-1452`).
+    pub pop_handlers: Vec<SerialHandlerToken>,
+    /// Contiguous run of serial records to unbind, innermost first.
+    pub unbind: Vec<SerialRecordToken>,
+}
+
 /// Why an opcode escaped.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum EscapeWhy {
@@ -261,11 +327,23 @@ pub(crate) enum EscapeWhy {
         access: PlainVarAccess,
         refusal: PlainRefusal,
     },
-    /// `Unbind n` reached a run of consecutive serial records (R1b): the
-    /// request names exactly those tokens, innermost first, and the
-    /// completion's `popped` is that run.
-    SerialUnbind {
-        records: Vec<SerialRecordToken>,
+    /// Unified serial unwind step (V8 §4/§10, replacing V2's `SerialUnbind`):
+    /// `Unbind n` emits `pop_handlers: []` and `unbind: run`; V8's unwind loop
+    /// batches finished intermediate handlers into `pop_handlers` and issues
+    /// one final `unbind: []` pop+landing request.
+    SerialUnwind(SerialUnwind),
+    /// `Unbind n` or V8's L3 unwind reached an owner binding whose symbol the
+    /// unbind-time re-validation refused (N-v2-unbind-revalidate): GNU's
+    /// `do_one_unbind` for a `SPECPDL_LET` re-reads the symbol as the binding
+    /// leaves (`src/eval.c:3848-3870`), so a watcher added while the binding
+    /// was live is notified through `set_internal`. The serial side undoes
+    /// this one binding, taking the slab record `record`; the owner restored
+    /// nothing. The executor's entry left before the escape (GNU's order,
+    /// `src/eval.c:3948-3957`), so the walk's check after it is that the
+    /// record is gone from the slab.
+    PlainUnbind {
+        symbol: SymId,
+        record: OwnerRecordId,
     },
 }
 
@@ -281,23 +359,6 @@ pub(crate) struct VmEscapeRequest {
     pub operands: OperandCursor,
 }
 
-/// What the serial side did with the operands.
-#[derive(Debug)]
-pub(crate) enum EscapeStack {
-    /// The fall-through effect. `jump` is a branch target inside the same
-    /// code, taken in place of the next pc; only `Switch` reports one (a hit
-    /// leaves through `op_branch`, bytecode.c:1752-1758). Any other opcode
-    /// reporting a jump is a [`EngineFault::DispatchContract`]. V8's handler
-    /// landing pads get their own shape.
-    Completed {
-        consumed: u16,
-        produced: Vec<Value>,
-        jump: Option<u32>,
-    },
-    /// The serial side signaled or threw.
-    Flow(Flow),
-}
-
 /// The serial binding records one escape removed and added. `popped` is
 /// innermost first and must be the LIFO's top run; `pushed` is outermost
 /// first.
@@ -307,21 +368,57 @@ pub(crate) struct RecordDelta {
     pub pushed: Vec<SerialRecordToken>,
 }
 
-/// The serial handler records one escape removed and added; order and rule
-/// are [`RecordDelta`]'s.
+/// The serial handler records one escape removed and added. `popped` is
+/// innermost first and must be the LIFO's top run; `pushed` is at most one
+/// token (V8 L1: only `PushCatch`, `PushConditionCase`, and
+/// `PushConditionCaseRaw` install a handler with one computed [`LandingPad`]).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct HandlerDelta {
     pub popped: Vec<SerialHandlerToken>,
-    pub pushed: Vec<SerialHandlerToken>,
+    pub pushed: Option<SerialHandlerToken>,
 }
 
-/// One escape's result (r1 R1/R3): the operand effect and the record LIFO
-/// deltas.
+/// Result of an ordinary opcode escape ([`VmEscape::escape`], r1 R1/R3, V8
+/// L1/L2/L7).
+///
+/// L2 and L7 are structural: ordinary `Caught` and `Flow` cannot carry
+/// [`RecordDelta`] or [`HandlerDelta`] at all. Only
+/// `Return(NeedsSerialCleanup)` may report `CleanupCaught` with the serial
+/// prefix already popped above the returning frame's bases.
 #[derive(Debug)]
-pub(crate) struct EscapeCompletion {
-    pub stack: EscapeStack,
-    pub records: RecordDelta,
-    pub handlers: HandlerDelta,
+pub(crate) enum EscapeCompletion {
+    /// The fall-through effect (or `Switch` branch / `Return` value) plus
+    /// checked LIFO deltas. `jump` is valid only for `Op::Switch` (a hit
+    /// leaves through `op_branch`, `src/bytecode.c:1752-1758`).
+    Completed {
+        consumed: u16,
+        produced: Vec<Value>,
+        jump: Option<u32>,
+        records: RecordDelta,
+        handlers: HandlerDelta,
+    },
+    /// An ordinary opcode signaled or threw into an owner handler (V8 L2;
+    /// GNU `signal_or_quit` / `Fthrow`, `src/eval.c:1464-1481, 1996-2064`).
+    /// Structurally carries no record or handler deltas: the serial side
+    /// unwound only what this escape pushed.
+    Caught {
+        handler: SerialHandlerToken,
+        value: Value,
+    },
+    /// `Return(NeedsSerialCleanup)` signaled while running the returning
+    /// frame's serial cleanup or `debug-on-exit` into a caller's owner
+    /// handler: carries only the serial records and handlers already popped
+    /// above the returning frame's `bind_base`/`handler_base` (never pushes).
+    /// Rejected on any other opcode.
+    CleanupCaught {
+        handler: SerialHandlerToken,
+        value: Value,
+        popped_records: Vec<SerialRecordToken>,
+        popped_handlers: Vec<SerialHandlerToken>,
+    },
+    /// The serial side signaled or threw past every owner handler (V8 L7).
+    /// Structurally carries no record or handler deltas.
+    Flow(Flow),
 }
 
 impl EscapeCompletion {
@@ -329,21 +426,87 @@ impl EscapeCompletion {
     /// effect with nil operands, no jump and no record change.
     pub fn fall_through(op: &Op) -> Self {
         let StackEffect { consumed, produced } = static_stack_effect(op);
-        Self {
-            stack: EscapeStack::Completed {
-                consumed,
-                produced: vec![Value::NIL; produced as usize],
-                jump: None,
-            },
+        Self::Completed {
+            consumed,
+            produced: vec![Value::NIL; produced as usize],
+            jump: None,
             records: RecordDelta::default(),
             handlers: HandlerDelta::default(),
         }
     }
 }
 
+/// Result of a dynamic-record unwind request ([`VmEscape::unwind`], shared by
+/// `Op::Unbind(n)` and `VmExec::unwind_to_handler`, V8 L2/L3/L5/§10).
+///
+/// Structurally carries no operand stack effects, no handler pushes, and no
+/// pushed records on `Caught` or `Flow` (L2).
+#[derive(Debug)]
+pub(crate) enum UnwindCompletion {
+    /// Every requested handler and binding record unwound cleanly.
+    /// `pushed_records` holds any serial records pushed by cleanup Lisp (must
+    /// be empty for a Lisp-free `SerialUnwind { unbind: [] }`).
+    Completed {
+        popped_handlers: Vec<SerialHandlerToken>,
+        popped_records: Vec<SerialRecordToken>,
+        pushed_records: Vec<SerialRecordToken>,
+    },
+    /// A cleanup that ran Lisp (`!SerialUnwind::unbind.is_empty()` or
+    /// `PlainUnbind`) signaled or threw into an owner handler (V8 L5 /
+    /// HIGH-1). Structurally carries no pushed records or handlers (L2).
+    /// For `SerialUnwind`, `popped_records` must be a non-empty prefix of
+    /// `unwind.unbind` (GNU `src/eval.c:3955`, decrement before `do_one_unbind`).
+    Caught {
+        handler: SerialHandlerToken,
+        value: Value,
+        popped_handlers: Vec<SerialHandlerToken>,
+        popped_records: Vec<SerialRecordToken>,
+    },
+    /// A cleanup that ran Lisp signaled or threw past every owner handler
+    /// (V8 L7). Structurally carries no deltas.
+    Flow(Flow),
+}
+
 /// The serial side of an escape. The production impl arrives with E5.
 pub(crate) trait VmEscape {
-    fn escape(&mut self, request: VmEscapeRequest, arena: &FrameArena) -> EscapeCompletion;
+    /// Ordinary opcode escape (`World` ops, refused `Plain` access, marker
+    /// arithmetic, `Return(NeedsSerialCleanup)`).
+    ///
+    /// `plain` is the owner's Plain storage. PROVISIONAL HARNESS SCAFFOLDING
+    /// (peer #13059): production releases the executor's Plain lease BY VALUE
+    /// into the serial turn and hands a fresh lease back. G1's production
+    /// `VmEscape` removes this parameter.
+    fn escape(
+        &mut self,
+        request: VmEscapeRequest,
+        arena: &FrameArena,
+        plain: &mut dyn PlainAccess,
+    ) -> EscapeCompletion;
+
+    /// Dynamic-record unwind escape (`EscapeWhy::SerialUnwind` and
+    /// `EscapeWhy::PlainUnbind`), shared by `Op::Unbind(n)` and V8's
+    /// `unwind_to_handler`.
+    fn unwind(
+        &mut self,
+        request: VmEscapeRequest,
+        arena: &FrameArena,
+        plain: &mut dyn PlainAccess,
+    ) -> UnwindCompletion;
+
+    /// Pending `backtrace-debug` flag updates recorded while the serial escape
+    /// inspected the stopped owner's [`OwnerBacktraceView`] (V6). Drained once
+    /// right when `escape` returns and applied while the owner is still stopped
+    /// at the escape boundary (only when the completion passes R2/R3/R1).
+    fn take_debug_on_exit_updates(&mut self) -> Vec<BacktraceDebugUpdate> {
+        Vec::new()
+    }
+
+    /// Fresh [`CallEnv`] snapshot supplied by the serial side at run start and
+    /// after every checked escape completion (V7 §4). `None` keeps the
+    /// executor's current [`CallEnv`].
+    fn refresh_call_env(&mut self) -> Option<CallEnv> {
+        None
+    }
 }
 
 /// The lowered code one run executes.
@@ -356,6 +519,330 @@ pub(crate) struct VmProgram<'a> {
     pub constants: &'a [Value],
     pub function: Value,
     pub code: Value,
+}
+
+/// Entry frame descriptor for [`VmExec::run_with_code`] (V7 §5).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct VmEntry {
+    pub function: Value,
+    pub code: Value,
+    pub frame_bytes: usize,
+}
+
+/// Why [`VmCode::program`] could not resolve a frame's `code` value (V7 §5).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CodeRefusal {
+    NotByteCode,
+    NotMaterialized,
+    NotDecoded,
+}
+
+/// Why an `Op::Call(n)` escaped instead of pushing an owner-local child frame
+/// (V7 §4). Every variant is decided read-only before any mutation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CallEscape {
+    /// Subr, interpreted closure, alias, autoload, macro, non-function,
+    /// unbound symbol, or symbol with position.
+    NotByteCode,
+    /// Unmaterialized pdump stub (`bytecode_data_if_materialized` is `None`).
+    NotMaterialized,
+    /// A lazy GNU decode/proof/admission `OnceLock` is not yet initialized.
+    ColdAdmission,
+    /// The serial iterative predicate refuses (`env`, `&rest`, dynamic params,
+    /// `max_stack > ITERATIVE_FRAME_LIMIT`, unsealed/unverified).
+    Ineligible,
+    /// `nargs` outside `required..=nonrest`: serial signals with exact backtrace.
+    WrongNargs,
+    /// `arena.depth() + 1 > CallEnv.depth_limit`: serial raises floor & signals.
+    Depth,
+    /// `charge_frame_position` failed: serial signals `"Bytecode stack overflow"`.
+    StackBudget,
+    /// `debug-on-next-call` is armed (checked first before resolving).
+    DebugOnNextCall,
+    /// `internal--compiler-function-overrides` is active (symbol callees).
+    CompilerOverrides,
+    /// Function epoch moved since last `CallEnv` refresh (symbol callees only).
+    FunctionEpoch,
+}
+
+/// Typed classification of an `Op::Call(n)` (V7 §4, C1/C4).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CallClass {
+    /// Push a child frame. Every field is a fact the classifier read; the
+    /// stepper re-derives nothing.
+    OwnerLocal {
+        code: Value,
+        nonrest: u16,
+        frame_bytes: usize,
+    },
+    /// Take today's `Call` escape stub with the caller untouched.
+    Escape(CallEscape),
+}
+
+/// Owner-private snapshot of call-admission environment (V7 §4).
+/// Refreshed at run start and after every escape completion.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct CallEnv {
+    pub depth_limit: u32,
+    pub debug_on_next_call: bool,
+    pub compiler_overrides: bool,
+    pub function_epoch: u64,
+}
+
+impl Default for CallEnv {
+    fn default() -> Self {
+        Self {
+            depth_limit: FRAME_DEPTH_LIMIT,
+            debug_on_next_call: false,
+            compiler_overrides: false,
+            function_epoch: 0,
+        }
+    }
+}
+
+/// Result of reading a bare symbol's live function cell for V7 classification.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SymbolCallLookup {
+    /// The World's function epoch (or obarray generation) changed since `CallEnv`.
+    EpochChanged,
+    /// Live function cell is bound to `Value`.
+    Bound(Value),
+    /// Empty or explicitly unbound function cell.
+    Unbound,
+}
+
+/// The program and call-classification port passed by reference to
+/// [`VmExec::run_with_code`] (V7 C3, §5).
+pub(crate) trait VmCode {
+    /// The lowered program of a frame's `code` object.
+    fn program(&self, code: Value) -> Result<VmProgram<'_>, CodeRefusal>;
+
+    /// Classify `Op::Call(nargs)` read-only before any mutation (§4).
+    fn classify_call(
+        &self,
+        designator: Value,
+        nargs: u16,
+        env: &CallEnv,
+        arena: &FrameArena,
+    ) -> CallClass;
+
+    /// Optional E7-P.1 Tier-1 bounded straight-line leaf `nmjit` entry hook.
+    ///
+    /// Invoked in [`VmExec::step_call`] ONLY after `vm_call` poll succeeded and
+    /// `classify_call` returned `CallClass::OwnerLocal`, so arity,
+    /// `debug-on-next-call`, `compiler_overrides`, `function_epoch`, depth
+    /// limit, and stack budget have already been verified.
+    ///
+    /// Returning `None` (no compiled leaf, backend unavailable, retired entry,
+    /// non-immediate argument, or contention) seamlessly falls back to the
+    /// owner-local bytecode child frame with identical observable semantics.
+    ///
+    /// Returning `Some(ImmediateResult)` enforces at the type level that no
+    /// unvalidated heap pointer can cross the Tier-1 leaf boundary.
+    fn try_tier1_leaf(
+        &self,
+        _code: Value,
+        _args: &[Value],
+    ) -> Option<neovm_value::tagged::gc::ImmediateResult> {
+        None
+    }
+}
+
+/// Pure classifier for E7-P.1 Tier-1 straight-line scalar leaf bytecode
+/// functions eligible for `NmjitCodeRegistry::compile_scalar`.
+///
+/// Recognizes only closed, side-effect-free, fixed-arity stack-param bytecode
+/// functions with zero calls, zero allocations, zero branches, and zero loops:
+/// - `[Op::Nil, Op::Return]` -> `ScalarProgram::Constant(ImmediateResult::Nil)`
+/// - `[Op::True, Op::Return]` -> `ScalarProgram::Constant(ImmediateResult::True)`
+/// - `[Op::Constant(idx), Op::Return]` with immediate constant -> `ScalarProgram::Constant(imm)`
+/// - 1-arg `[Op::Return]` or `[Op::StackRef(0), Op::Return]` -> `ScalarProgram::Argument`
+pub(crate) fn classify_tier1_scalar_leaf(
+    bc: &ByteCodeFunction,
+) -> Option<crate::emacs_core::jit::parallel::ScalarProgram> {
+    use crate::emacs_core::jit::parallel::ScalarProgram;
+    use neovm_value::tagged::gc::ImmediateResult;
+
+    if bc.env().is_some() {
+        return None;
+    }
+    let shape = bc.params().stack_shape()?;
+    let params_on_stack = match bc.params() {
+        FunctionParams::Stack(_) => true,
+        FunctionParams::Dynamic(_) => false,
+        FunctionParams::Named(_) => bc.lexical() || bc.arglist().is_fixnum(),
+    };
+    if !params_on_stack || shape.rest().is_present() || shape.required() != shape.nonrest() {
+        return None;
+    }
+    let ops = ready_bytecode_ops(bc)?;
+    match ops {
+        [Op::Nil, Op::Return] => Some(ScalarProgram::Constant(ImmediateResult::Nil)),
+        [Op::True, Op::Return] => Some(ScalarProgram::Constant(ImmediateResult::True)),
+        [Op::Constant(idx), Op::Return] => {
+            let val = *bc.constants().get(*idx as usize)?;
+            let imm = ImmediateResult::from_word(val.bits()).ok()?;
+            Some(ScalarProgram::Constant(imm))
+        }
+        [Op::Return] | [Op::StackRef(0), Op::Return] if shape.required() == 1 => {
+            Some(ScalarProgram::Argument)
+        }
+        _ => None,
+    }
+}
+
+/// Read-only instruction slice for an admitted [`ByteCodeFunction`] (V7).
+/// Never initializes a cold lazy GNU decode cell; returns `None` when an
+/// undecoded lazy cell is present so the call escapes instead.
+pub(crate) fn ready_bytecode_ops(func: &ByteCodeFunction) -> Option<&[Op]> {
+    match func.lazy_gnu_code() {
+        Some(lazy) => lazy.decoded_ready().map(|decoded| decoded.ops().as_slice()),
+        None => Some(func.ops().as_slice()),
+    }
+}
+
+/// Resolve a materialized, decoded [`ByteCodeFunction`] value into a
+/// [`VmProgram`] without writing any shared lazy cell (V7 §5).
+pub(crate) fn program_from_bytecode(code: Value) -> Result<VmProgram<'static>, CodeRefusal> {
+    if !code.is_bytecode() {
+        return Err(CodeRefusal::NotByteCode);
+    }
+    let Some(bc) = code.bytecode_data_if_materialized() else {
+        return Err(CodeRefusal::NotMaterialized);
+    };
+    let Some(ops) = ready_bytecode_ops(bc) else {
+        return Err(CodeRefusal::NotDecoded);
+    };
+    Ok(VmProgram {
+        ops,
+        constants: bc.constants().as_slice(),
+        function: code,
+        code,
+    })
+}
+
+/// Production pure classifier for a materialized [`ByteCodeFunction`] (V7 §4,
+/// S1/S2/S4). Never mutates any shared `OnceLock`.
+pub(crate) fn classify_bytecode_function(
+    callee_value: Value,
+    bc: &ByteCodeFunction,
+    nargs: u16,
+    env: &CallEnv,
+    arena: &FrameArena,
+) -> CallClass {
+    let nargs_usize = usize::from(nargs);
+    match Vm::iterative_admission_if_known(bc, nargs_usize) {
+        None => return CallClass::Escape(CallEscape::ColdAdmission),
+        Some(false) => {
+            // S2: `Some(false)` from the peek conflates `Ineligible` and
+            // `WrongNargs`. Re-check `nargs` against the pure template reads
+            // `(required, nonrest)` so the escape reason is precise while
+            // keeping `iterative_admission_if_known` the single authority.
+            let is_wrong_nargs = bc.env().is_none()
+                && bc.params().stack_shape().is_some_and(|shape| {
+                    let params_on_stack = match bc.params() {
+                        FunctionParams::Stack(_) => true,
+                        FunctionParams::Dynamic(_) => false,
+                        FunctionParams::Named(_) => bc.lexical() || bc.arglist().is_fixnum(),
+                    };
+                    let has_named_params = shape.nonrest() > 0;
+                    !shape.rest().is_present()
+                        && (!has_named_params || params_on_stack)
+                        && (nargs_usize < shape.required() || nargs_usize > shape.nonrest())
+                });
+            return CallClass::Escape(if is_wrong_nargs {
+                CallEscape::WrongNargs
+            } else {
+                CallEscape::Ineligible
+            });
+        }
+        Some(true) => {}
+    }
+    if ready_bytecode_ops(bc).is_none() {
+        return CallClass::Escape(CallEscape::ColdAdmission);
+    }
+    let Some(nonrest) = bc
+        .params()
+        .stack_shape()
+        .and_then(|shape| u16::try_from(shape.nonrest()).ok())
+    else {
+        return CallClass::Escape(CallEscape::Ineligible);
+    };
+    // S4: Depth and StackBudget come AFTER shape/arity classification so the
+    // escape reason matches what the serial path would signal.
+    if arena.depth().saturating_add(1) > env.depth_limit {
+        return CallClass::Escape(CallEscape::Depth);
+    }
+    let max_stack = bc.max_stack().get();
+    if charge_frame_position(arena.bc_position(), max_stack).is_none() {
+        return CallClass::Escape(CallEscape::StackBudget);
+    }
+    CallClass::OwnerLocal {
+        code: callee_value,
+        nonrest,
+        frame_bytes: bytecode_frame_bytes(max_stack),
+    }
+}
+
+/// Production pure classifier over a call designator (direct bytecode or bare
+/// symbol) plus `CallEnv` and `FrameArena` (V7 §4, S1–S4).
+pub(crate) fn classify_call_with_symbols(
+    designator: Value,
+    nargs: u16,
+    env: &CallEnv,
+    arena: &FrameArena,
+    lookup_symbol: impl FnOnce(SymId) -> SymbolCallLookup,
+) -> CallClass {
+    // §4 item 7: check `debug-on-next-call` first, before resolving.
+    if env.debug_on_next_call {
+        return CallClass::Escape(CallEscape::DebugOnNextCall);
+    }
+    let callee = if designator.is_bytecode() {
+        // S3: direct bytecode designators need no compiler_overrides or
+        // function_epoch gate.
+        designator
+    } else if let Some(sym_id) = designator.as_bare_symbol_id() {
+        if env.compiler_overrides {
+            return CallClass::Escape(CallEscape::CompilerOverrides);
+        }
+        match lookup_symbol(sym_id) {
+            SymbolCallLookup::EpochChanged => return CallClass::Escape(CallEscape::FunctionEpoch),
+            SymbolCallLookup::Unbound => return CallClass::Escape(CallEscape::NotByteCode),
+            SymbolCallLookup::Bound(val) if val.is_bytecode() => val,
+            SymbolCallLookup::Bound(_) => return CallClass::Escape(CallEscape::NotByteCode),
+        }
+    } else {
+        return CallClass::Escape(CallEscape::NotByteCode);
+    };
+    let Some(bc) = callee.bytecode_data_if_materialized() else {
+        return CallClass::Escape(CallEscape::NotMaterialized);
+    };
+    classify_bytecode_function(callee, bc, nargs, env, arena)
+}
+
+/// Default [`VmCode`] adapter used by [`VmExec::run`] for a single entry
+/// [`VmProgram`] plus direct bytecode callees (no bare-symbol cell table).
+struct EntryCode<'a> {
+    entry: VmProgram<'a>,
+}
+
+impl<'a> VmCode for EntryCode<'a> {
+    fn program(&self, code: Value) -> Result<VmProgram<'_>, CodeRefusal> {
+        if code == self.entry.code {
+            return Ok(self.entry);
+        }
+        program_from_bytecode(code)
+    }
+
+    fn classify_call(
+        &self,
+        designator: Value,
+        nargs: u16,
+        env: &CallEnv,
+        arena: &FrameArena,
+    ) -> CallClass {
+        classify_call_with_symbols(designator, nargs, env, arena, |_| SymbolCallLookup::Unbound)
+    }
 }
 
 /// Where one run is. `Idle` is the only state in which [`VmExec::run`]
@@ -394,6 +881,15 @@ pub(crate) enum VmOutcome {
 
 enum Step {
     Continue,
+    /// A child frame was pushed or popped: re-resolve top frame and program
+    /// in the outer `'frame` loop (V7 C2, Q1).
+    Frame,
+    /// The op is un-executed at its instruction boundary, pc and operands
+    /// unchanged, because the port's reserve for `class` is exhausted
+    /// (V5). The driver refills through [`VmPoll::vm_refill`] - publish,
+    /// the stopped grant, restore, reacquire - and the same pc
+    /// re-dispatches.
+    Refill(NumericClass),
     Stop(VmOutcome),
 }
 
@@ -407,8 +903,23 @@ pub(crate) struct VmExec<'era, E, S, A, V, P> {
     arith: A,
     plain: V,
     poll: P,
-    frame: Option<FrameId>,
     state: RunState,
+    /// Whether this executor is actively stepping bytecode (`Running`) or
+    /// stopped (`Stopped`: idle, parked at any [`VmPoll`] edge, or parked in
+    /// an escape).
+    stop_state: OwnerStopState,
+    /// The exit flags the next run's bottom frame carries (V4). The
+    /// harness arms them; V6's backtrace adapter sets a stopped owner's.
+    entry_exit_flags: ExitFlags,
+    /// Owner-private snapshot of call-admission environment (V7 §4).
+    call_env: CallEnv,
+    /// Recorded [`CallEscape`] reasons during the most recent run (V7 §4).
+    call_escapes: Vec<CallEscape>,
+    /// Maximum `FrameArena::depth()` observed during the most recent run (V7).
+    max_depth: u32,
+    /// Count of calls served directly by Tier-1 bounded leaf `nmjit` entries
+    /// during the most recent run (E7-P.1).
+    tier1_leaf_hits: u64,
     /// The Plain keys this stepper admitted, one per symbol (V2; N1 picks
     /// the production structure). A key survives runs; its validity is
     /// checked at use against the port's generation.
@@ -454,19 +965,54 @@ where
     P: VmPoll,
 {
     /// `era` is the borrow the admitted keys live in (see the field).
+    /// Add `flags` to the exit flags the next run's bottom frame carries
+    /// (V4 rows; V6's adapter sets a stopped owner's frame instead). Armed
+    /// for ONE run: GNU's flag is per backtrace frame, so it is cleared when
+    /// that frame is pushed.
+    pub(crate) fn set_entry_exit_flags(&mut self, flags: ExitFlags) {
+        self.entry_exit_flags = self.entry_exit_flags.set(flags);
+    }
+
     pub(crate) fn new(era: &'era (), escape: E, sealed: S, arith: A, plain: V, poll: P) -> Self {
+        let call_env = CallEnv::default();
         Self {
-            arena: FrameArena::new(FRAME_DEPTH_LIMIT),
+            arena: FrameArena::new(call_env.depth_limit),
             escape,
             sealed,
             arith,
             plain,
             poll,
-            frame: None,
             state: RunState::Idle,
+            stop_state: OwnerStopState::Stopped,
+            entry_exit_flags: ExitFlags::EMPTY,
+            call_env,
+            call_escapes: Vec::new(),
+            max_depth: 0,
+            tier1_leaf_hits: 0,
             keys: Vec::new(),
             era,
         }
+    }
+
+    pub(crate) fn set_call_env(&mut self, env: CallEnv) {
+        self.call_env = env;
+        self.arena.set_depth_limit(env.depth_limit);
+    }
+
+    pub(crate) fn call_env(&self) -> CallEnv {
+        self.call_env
+    }
+
+    pub(crate) fn call_escapes(&self) -> &[CallEscape] {
+        &self.call_escapes
+    }
+
+    pub(crate) fn max_depth(&self) -> u32 {
+        self.max_depth
+    }
+
+    pub(crate) fn tier1_leaf_hits(&self) -> u64 {
+        self.tier1_leaf_hits
     }
 
     pub(crate) fn escape_handler(&self) -> &E {
@@ -489,6 +1035,12 @@ where
         &self.poll
     }
 
+    /// Release the poll capability. An owner-backed impl returns its
+    /// [`Mutator`](neovm_value::tagged::gc::Mutator) so the caller retires it.
+    pub(crate) fn into_poll(self) -> P {
+        self.poll
+    }
+
     pub(crate) fn arena(&self) -> &FrameArena {
         &self.arena
     }
@@ -501,13 +1053,35 @@ where
         self.arena.root_len()
     }
 
-    /// The frame the current run pushed, while it is pushed.
+    /// The active top frame, while one is pushed (V7 Q2: single source of
+    /// truth in `FrameArena::top_vm_id`).
     pub(crate) fn frame_id(&self) -> Option<FrameId> {
-        self.frame
+        self.arena.top_vm_id()
     }
 
     pub(crate) fn is_idle(&self) -> bool {
         matches!(self.state, RunState::Idle)
+    }
+
+    pub(crate) fn stop_state(&self) -> OwnerStopState {
+        self.stop_state
+    }
+
+    /// Capture an owned, read-only [`OwnerBacktraceView`] of this executor's
+    /// published frames. Holds no borrow of `self` or `FrameArena`.
+    pub(crate) fn backtrace_view(&self) -> OwnerBacktraceView {
+        OwnerBacktraceView::from_arena(&self.arena)
+    }
+
+    /// Set or clear `ExitFlags::DEBUG_ON_EXIT` on a live `VmFrame` via the
+    /// stopped-owner backtrace adapter. Refused if the owner is running.
+    pub(crate) fn set_debug_on_exit(
+        &mut self,
+        frame_id: FrameId,
+        enabled: bool,
+    ) -> Result<bool, BacktraceDebugError> {
+        let mut stopped = StoppedOwnerBacktrace::try_from_state(&mut self.arena, self.stop_state)?;
+        Ok(stopped.set_debug_on_exit(frame_id, enabled))
     }
 
     pub(crate) fn lookup_root(&mut self, handle: RootHandle) -> Option<Value> {
@@ -533,30 +1107,90 @@ where
     /// One poll budget of one is copied into the frame; V1 polls at every
     /// named edge and does not consume it.
     pub(crate) fn run(&mut self, ctx: &mut Context, program: VmProgram<'_>) -> VmOutcome {
+        let code = EntryCode { entry: program };
+        let entry = VmEntry {
+            function: program.function,
+            code: program.code,
+            frame_bytes: 0,
+        };
+        self.run_with_code(ctx, &code, entry)
+    }
+
+    /// Run `entry` through the [`VmCode`] port using the iterative `'frame`
+    /// loop (V7 C2/C3, §5).
+    pub(crate) fn run_with_code<C: VmCode>(
+        &mut self,
+        ctx: &mut Context,
+        code: &C,
+        entry: VmEntry,
+    ) -> VmOutcome {
         if matches!(self.state, RunState::Poisoned) {
             return VmOutcome::Fault(EngineFault::Poisoned);
         }
         if !matches!(self.state, RunState::Idle) {
             return VmOutcome::Fault(EngineFault::Busy);
         }
+        if let Some(env) = self.escape.refresh_call_env() {
+            self.set_call_env(env);
+        } else {
+            self.arena.set_depth_limit(self.call_env.depth_limit);
+        }
+        self.call_escapes.clear();
+        self.max_depth = 0;
+        self.tier1_leaf_hits = 0;
+        self.arena.reset_bc_position();
+        let entry_exit_flags = std::mem::take(&mut self.entry_exit_flags);
         let frame = VmFrame::new(
-            program.function,
-            program.code,
+            entry.function,
+            entry.code,
             Pc::new(0),
             OperandCursor::new(0, 0),
             OwnerRecordMark::EMPTY,
             HandlerMark::EMPTY,
             PollBudget::new(NonZeroU32::MIN),
-        );
-        let id = match self.arena.push_vm(frame) {
-            Ok(id) => id,
-            Err(error) => return VmOutcome::Fault(EngineFault::Frame(error)),
-        };
-        self.frame = Some(id);
-        loop {
-            match self.step(ctx, program) {
-                Step::Continue => {}
-                Step::Stop(outcome) => return self.settle(outcome),
+        )
+        .with_exit_flags(entry_exit_flags)
+        .with_return_to(ReturnTo::Owner)
+        .with_frame_bytes(entry.frame_bytes);
+        if let Err(error) = self.arena.push_vm(frame) {
+            return VmOutcome::Fault(EngineFault::Frame(error));
+        }
+        self.arena.charge_bc_position(entry.frame_bytes);
+        self.max_depth = self.arena.depth();
+        self.stop_state = OwnerStopState::Running;
+        'frame: loop {
+            let Some(top) = self.arena.top_vm_id() else {
+                return self.settle(VmOutcome::Fault(EngineFault::NoFrame));
+            };
+            let Some(frame_code) = self.arena.vm(top).map(|vm| vm.code) else {
+                return self.settle(VmOutcome::Fault(EngineFault::StaleFrame));
+            };
+            let program = match code.program(frame_code) {
+                Ok(program) => program,
+                Err(_) => {
+                    return self
+                        .settle(VmOutcome::Fault(EngineFault::DispatchContract(Op::Return)));
+                }
+            };
+            loop {
+                match self.step(ctx, code, top, program) {
+                    Step::Continue => {}
+                    Step::Frame => continue 'frame,
+                    Step::Refill(class) => {
+                        // The poll is the V5 publish/stop/restore body; it must
+                        // not be assumed to make progress (a poisoned or
+                        // empty-handed resume refuses again, and that refusal
+                        // is the poll fault here, never a silent loop: the
+                        // production poll blocks until granted or errors).
+                        self.stop_state = OwnerStopState::Stopped;
+                        let result = self.poll.vm_refill(&self.arena, class);
+                        if let Err(error) = result {
+                            return self.settle(VmOutcome::Fault(EngineFault::Poll(error)));
+                        }
+                        self.stop_state = OwnerStopState::Running;
+                    }
+                    Step::Stop(outcome) => return self.settle(outcome),
+                }
             }
         }
     }
@@ -568,6 +1202,7 @@ where
     /// further work. It is a defect on one side of the escape, not a Lisp
     /// outcome.
     fn settle(&mut self, outcome: VmOutcome) -> VmOutcome {
+        self.stop_state = OwnerStopState::Stopped;
         match &outcome {
             VmOutcome::Done { pending } => self.state = RunState::Finished { handle: *pending },
             VmOutcome::Fault(EngineFault::Busy | EngineFault::Poisoned) => {}
@@ -592,16 +1227,67 @@ where
     /// Drop the frame, its operands, every record and every root this run
     /// pushed. A refused pop or truncate sets `Poisoned` and leaves the
     /// leftover in place. `Idle` is set only after every step succeeded.
+    ///
+    /// N-v2-idle-slab-undo: an owner binding record names a slab record that
+    /// roots its value, so dropping the entry alone leaks it (GNU `unbind_to`
+    /// undoes each record as it leaves, eval.c:3940-3954). Each is undone
+    /// innermost first through the unbind-time re-validation. A serial marker
+    /// is the serial side's, whose own records a signal's unwind already
+    /// removed (the `Flow` arm applied no deltas): the marker is dropped. A
+    /// record the re-validation refuses needs the serial side, which the
+    /// idle unwind cannot reach (V8 runs it with Lisp): `Poisoned`. What
+    /// stays then: the binding LIFO, the slab and the roots - the frame and
+    /// its handlers are already gone when the record loop runs.
+    ///
+    /// V8 L7 / E5 contract: an unhandled `Flow` means the signal escaped past
+    /// every owner handler (no `Caught` landing pad matched). E5's thread-entry
+    /// boundary unwinds serial records (and any watched/redirected owner
+    /// bindings requiring Lisp) before returning `Flow`; `unwind_to_idle` then
+    /// restores remaining untrapped owner Plain bindings inline and fails
+    /// closed (`Poisoned`) if any watched/redirected owner record was left
+    /// behind.
     fn unwind_to_idle(&mut self) -> Result<(), EngineFault> {
-        if let Some(id) = self.frame.take() {
-            let _ = self.arena.vm_truncate_operands(id, 0);
-            if self.arena.pop(id).is_none() {
+        while let Some(top) = self.arena.top_vm_id() {
+            if self.arena.vm_truncate_operands(top, 0).is_none() || self.arena.pop(top).is_none() {
                 self.state = RunState::Poisoned;
                 return Err(EngineFault::StaleFrame);
             }
         }
+        self.arena.reset_bc_position();
         // truncate(EMPTY) is correct only because VmExec owns its FrameArena exclusively.
         self.arena.handlers_mut().truncate(HandlerMark::EMPTY);
+        while let Some(top) = self.arena.bindings().above(OwnerRecordMark::EMPTY).last() {
+            match top {
+                OwnerRecord::Plain(record) => {
+                    match effective_plain_unbind_checked(&mut self.plain, record) {
+                        Ok(PlainUnbind::Done) => {
+                            self.arena.bindings_mut().pop();
+                        }
+                        Ok(PlainUnbind::NeedsSerial { .. })
+                        | Err(PlainUnbindError::RecordMismatch) => {
+                            tracing::error!(
+                                record = ?record,
+                                "the idle unwind met an owner record the serial side must undo"
+                            );
+                            self.state = RunState::Poisoned;
+                            return Err(EngineFault::EscapeRecordContract(RecordStack::Bindings));
+                        }
+                        Err(PlainUnbindError::Access(error)) => {
+                            tracing::error!(
+                                record = ?record,
+                                error = ?error,
+                                "the idle unwind hit a canonical Plain authority failure"
+                            );
+                            self.state = RunState::Poisoned;
+                            return Err(EngineFault::PlainAccess(error));
+                        }
+                    }
+                }
+                OwnerRecord::Serial(_) => {
+                    self.arena.bindings_mut().pop();
+                }
+            }
+        }
         self.arena.bindings_mut().truncate(OwnerRecordMark::EMPTY);
         if let Err(error) = self.arena.roots_mut().truncate(0) {
             self.state = RunState::Poisoned;
@@ -611,10 +1297,13 @@ where
         Ok(())
     }
 
-    fn step(&mut self, ctx: &mut Context, program: VmProgram<'_>) -> Step {
-        let Some(frame) = self.frame else {
-            return Step::Stop(VmOutcome::Fault(EngineFault::NoFrame));
-        };
+    fn step<C: VmCode>(
+        &mut self,
+        ctx: &mut Context,
+        code: &C,
+        frame: FrameId,
+        program: VmProgram<'_>,
+    ) -> Step {
         let Some(vm) = self.arena.vm(frame) else {
             return Step::Stop(VmOutcome::Fault(EngineFault::StaleFrame));
         };
@@ -638,6 +1327,12 @@ where
             }
             ParallelArm::World(WorldSplit::PlainVar(access)) => {
                 self.step_plain(access, op, frame, operands, branch_pc, program)
+            }
+            ParallelArm::World(WorldSplit::Return(_)) => {
+                self.step_return(op, frame, operands, branch_pc, program)
+            }
+            ParallelArm::World(WorldSplit::Escape) if matches!(op, Op::Call(_)) => {
+                self.step_call(op, code, frame, operands, branch_pc, program)
             }
             ParallelArm::World(split) => self.escape(
                 op,
@@ -711,9 +1406,12 @@ where
             return Step::Stop(VmOutcome::Fault(fault));
         }
         if target <= branch_pc {
-            if let Err(error) = self.poll.vm_back_edge(&self.arena) {
+            self.stop_state = OwnerStopState::Stopped;
+            let poll = self.poll.vm_back_edge(&self.arena);
+            if let Err(error) = poll {
                 return Step::Stop(VmOutcome::Fault(EngineFault::Poll(error)));
             }
+            self.stop_state = OwnerStopState::Running;
         }
         Step::Continue
     }
@@ -926,6 +1624,12 @@ where
         let args = &self.arena.operand_segment(operands)[len - consumed..];
         match self.arith.arith(kind, args) {
             Ok(value) => Self::stop(self.store(frame, branch_pc, len - consumed, &[value])),
+            // Nothing was consumed: `args` borrows the segment and the
+            // store never ran, so pc, operands and frame are as they were.
+            Err(ArithRefusal::Exhausted(class)) => Step::Refill(class),
+            Err(ArithRefusal::Fault(error)) => {
+                Step::Stop(VmOutcome::Fault(EngineFault::Poll(error.into())))
+            }
             Err(ArithRefusal::Flow(flow)) => Step::Stop(VmOutcome::Signaled(flow)),
             Err(ArithRefusal::MarkerInvolved) => self.escape(
                 op,
@@ -960,7 +1664,7 @@ where
             Op::VarSet(_) | Op::VarBind(_) => {
                 self.step_var_write(access, op, frame, operands, branch_pc, program)
             }
-            Op::Unbind(_) => self.step_unbind(op, frame, operands, branch_pc, program),
+            Op::Unbind(_) => self.step_unbind(op, frame, branch_pc),
             _ => Step::Stop(VmOutcome::Fault(EngineFault::DispatchContract(op))),
         }
     }
@@ -1041,7 +1745,10 @@ where
             }
         };
         let len = operands.len();
-        let read = effective_plain_read(&self.plain, &key);
+        let read = match effective_plain_read(&mut self.plain, &key) {
+            Ok(read) => read,
+            Err(error) => return Step::Stop(VmOutcome::Fault(EngineFault::PlainAccess(error))),
+        };
         let Some(value) = read.value().filter(|value| !value.is_unbound()) else {
             return Self::void_variable(sym);
         };
@@ -1096,8 +1803,8 @@ where
         if matches!(op, Op::VarBind(_)) {
             let record = effective_plain_bind(&mut self.plain, &key, value);
             self.arena.bindings_mut().push(record);
-        } else {
-            effective_plain_write(&mut self.plain, &key, value);
+        } else if let Err(error) = effective_plain_write(&mut self.plain, &key, value) {
+            return Step::Stop(VmOutcome::Fault(EngineFault::PlainAccess(error)));
         }
         Self::stop(self.store(frame, branch_pc, len - 1, &[]))
     }
@@ -1115,25 +1822,26 @@ where
     /// n-th saved (bytecode/vm.rs:5734-5742, frame_bindings.rs:95-113): zero
     /// is a no-op, more than the frame holds is `Invalid byte-code` and
     /// unwinds nothing. R1b: an owner binding record is undone on the owner
-    /// slab with no escape; each maximal run of consecutive serial records
-    /// is ONE escape whose request names exactly those tokens, innermost
-    /// first, and whose completion must have removed them: the escape's R1
-    /// mirror checks the completion's popped run against the LIFO, and the
-    /// walk then checks that none of the named tokens is left above the
-    /// frame's base. A record the completion pushes lands above the walk
-    /// and is walked next, as GNU's loop.
-    fn step_unbind(
-        &mut self,
-        op: Op,
-        frame: FrameId,
-        operands: OperandCursor,
-        branch_pc: usize,
-        program: VmProgram<'_>,
-    ) -> Step {
+    /// slab with no escape when the unbind-time re-validation admits it
+    /// (N-v2-unbind-revalidate); one it refuses is ONE `PlainUnbind` escape
+    /// naming the symbol and the record, served by the serial unbind's slow
+    /// path, the entry leaving before the escape (GNU's order) and the walk
+    /// checking the record is gone after. Each maximal run of consecutive
+    /// serial records is ONE escape whose request names exactly those
+    /// tokens, innermost first, and whose completion must pop exactly them
+    /// (R1 checks the popped run against the request): the walk then checks
+    /// that none of the named tokens is left above the frame's base. A
+    /// record a completion pushes lands above the walk and is walked next,
+    /// in addition to n, as GNU's loop to a fixed depth.
+    fn step_unbind(&mut self, op: Op, frame: FrameId, branch_pc: usize) -> Step {
         let Op::Unbind(count) = op else {
             return Step::Stop(VmOutcome::Fault(EngineFault::DispatchContract(op)));
         };
-        let Some(bind_base) = self.arena.vm(frame).map(|vm| vm.bind_base) else {
+        let Some((bind_base, handler_base)) = self
+            .arena
+            .vm(frame)
+            .map(|vm| (vm.bind_base, vm.handler_base))
+        else {
             return Step::Stop(VmOutcome::Fault(EngineFault::StaleFrame));
         };
         let count = usize::from(count);
@@ -1149,16 +1857,65 @@ where
             };
             match top {
                 OwnerRecord::Plain(record) => {
-                    // C2: the slab record this entry names is taken from the
-                    // top of the slab's LIFO and undone; only then does the
-                    // entry leave. The entry's id is not the slab's top: the
-                    // record-contract fault, nothing taken, the scene kept.
-                    if effective_plain_unbind(&mut self.plain, record).is_err() {
-                        return Self::record_contract_fault();
+                    // N-v2-unbind-revalidate: re-validate the symbol before
+                    // anything is taken. GNU's `do_one_unbind` for a LET
+                    // re-reads it as the binding leaves (eval.c:3848-3870); a
+                    // watcher added while the binding was live, a retired
+                    // projection or a dead channel all take the serial
+                    // unbind's slow path.
+                    let symbol = record.symbol;
+                    match effective_plain_unbind_checked(&mut self.plain, record) {
+                        Ok(PlainUnbind::Done) => {
+                            // C2: the slab record this entry names is taken
+                            // from the top of the slab's LIFO and undone;
+                            // only then does the entry leave.
+                            self.arena.bindings_mut().pop();
+                            remaining -= 1;
+                        }
+                        Ok(PlainUnbind::NeedsSerial { .. }) => {
+                            // The record handed off is the slab's top (C2);
+                            // checked before anything is touched.
+                            if self.plain.top_record() != Some(record.record) {
+                                tracing::error!(
+                                    op = ?op,
+                                    "a Plain binding entry does not name the slab's top record"
+                                );
+                                return Self::record_contract_fault();
+                            }
+                            // GNU's `unbind_to` (eval.c:3940-3954) decrements
+                            // `specpdl_ptr` BEFORE `do_one_unbind`: an error
+                            // in a watcher never unbinds the entry twice.
+                            self.arena.bindings_mut().pop();
+                            let len_before = self.arena.bindings().above(bind_base).count();
+                            match self.unwind_plain_escape(symbol, record.record, &op, branch_pc) {
+                                Ok(UnwindEscapeOutcome::Done) => {}
+                                Ok(UnwindEscapeOutcome::Restart { target, value }) => {
+                                    return self.unwind_to_handler(target, value, op, branch_pc);
+                                }
+                                Ok(UnwindEscapeOutcome::Flow(flow)) => {
+                                    return Step::Stop(VmOutcome::Signaled(flow));
+                                }
+                                Err(fault) => return Step::Stop(VmOutcome::Fault(fault)),
+                            }
+                            remaining -= 1;
+                            let pushed = self.arena.bindings().above(bind_base).count() as isize
+                                - len_before as isize;
+                            if pushed < 0 {
+                                tracing::error!(
+                                    op = ?op,
+                                    "a PlainUnbind escape left fewer records than it found"
+                                );
+                                return Self::record_contract_fault();
+                            }
+                            remaining += pushed as usize;
+                        }
+                        Err(PlainUnbindError::RecordMismatch) => {
+                            return Self::record_contract_fault();
+                        }
+                        Err(PlainUnbindError::Access(error)) => {
+                            return Step::Stop(VmOutcome::Fault(EngineFault::PlainAccess(error)));
+                        }
                     }
-                    // Nothing touched the LIFO between the peek and this pop.
-                    self.arena.bindings_mut().pop();
-                    remaining -= 1;
                 }
                 OwnerRecord::Serial(innermost) => {
                     // The maximal run from the top, at most `remaining` long.
@@ -1178,26 +1935,26 @@ where
                     }
                     let run = records.len();
                     let named = records.clone();
-                    if let Step::Stop(outcome) = self.escape(
-                        op.clone(),
-                        EscapeWhy::SerialUnbind { records },
-                        frame,
-                        operands,
-                        branch_pc,
-                        program,
-                    ) {
-                        return Step::Stop(outcome);
+                    let len_before = self.arena.bindings().above(bind_base).count();
+                    let unwind = SerialUnwind {
+                        pop_handlers: Vec::new(),
+                        unbind: records,
+                    };
+                    match self.unwind_serial_escape(unwind, bind_base, handler_base, &op, branch_pc)
+                    {
+                        Ok(UnwindEscapeOutcome::Done) => {}
+                        Ok(UnwindEscapeOutcome::Restart { target, value }) => {
+                            // HIGH-1: `unwind_serial_escape` already popped
+                            // the non-empty prefix of `unwind.unbind` removed
+                            // before the cleanup signaled (GNU `eval.c:3955`),
+                            // so `unwind_to_handler` never unbinds it twice.
+                            return self.unwind_to_handler(target, value, op, branch_pc);
+                        }
+                        Ok(UnwindEscapeOutcome::Flow(flow)) => {
+                            return Step::Stop(VmOutcome::Signaled(flow));
+                        }
+                        Err(fault) => return Step::Stop(VmOutcome::Fault(fault)),
                     }
-                    // The escape's store advanced the pc; the walk is still
-                    // at this opcode.
-                    if let Err(fault) = self.set_pc(frame, branch_pc) {
-                        return Step::Stop(VmOutcome::Fault(fault));
-                    }
-                    // The walk's own check: none of the tokens the request
-                    // named is above the frame's base any more. A serial
-                    // record the count cut the run short of stays, on top,
-                    // and is the next run; a record the completion pushed
-                    // is walked next too.
                     let still_named = self
                         .arena
                         .bindings()
@@ -1212,10 +1969,137 @@ where
                         return Self::record_contract_fault();
                     }
                     remaining -= run;
+                    let pushed = self.arena.bindings().above(bind_base).count() as isize
+                        - len_before as isize
+                        + run as isize;
+                    if pushed < 0 {
+                        tracing::error!(
+                            op = ?op,
+                            "an unbind escape left fewer records than it found"
+                        );
+                        return Self::record_contract_fault();
+                    }
+                    remaining += pushed as usize;
                 }
             }
         }
         Self::stop(self.next_pc(frame, branch_pc))
+    }
+
+    /// Owner-local bytecode->bytecode `Call(n)` (V7 §6, C4/C5/C7):
+    /// 1. Underflow check before any poll.
+    /// 2. `poll_vm_call` once (GNU `Bcall` `maybe_quit`, `bytecode.c:781`).
+    /// 3. Read-only `VmCode::classify_call` before any mutation.
+    /// 4. On `Escape(reason)`: record `reason` and take the ONE escape stub
+    ///    without repeating `vm_call` (caller untouched).
+    /// 5. On `OwnerLocal { code, nonrest, frame_bytes }`: commit child `VmFrame`
+    ///    (`function = designator`, `code = resolved closure`,
+    ///    `return_to = Caller { consumed: n + 1 }`), copy `n` args + nil-pad
+    ///    optionals, charge `bc_position`, and return `Step::Frame`.
+    fn step_call<C: VmCode>(
+        &mut self,
+        op: Op,
+        code: &C,
+        frame: FrameId,
+        operands: OperandCursor,
+        branch_pc: usize,
+        program: VmProgram<'_>,
+    ) -> Step {
+        let Op::Call(n) = op else {
+            return Step::Stop(VmOutcome::Fault(EngineFault::DispatchContract(op)));
+        };
+        let nargs = usize::from(n);
+        let consumed = nargs + 1;
+        if operands.len() < consumed {
+            return invalid();
+        }
+        self.stop_state = OwnerStopState::Stopped;
+        let call_poll = self.poll.vm_call(&self.arena);
+        if let Err(error) = call_poll {
+            return Step::Stop(VmOutcome::Fault(EngineFault::Poll(error)));
+        }
+        self.stop_state = OwnerStopState::Running;
+
+        let segment = self.arena.operand_segment(operands);
+        let func_slot = segment.len() - consumed;
+        let designator = segment[func_slot];
+        let (callee_code, nonrest, frame_bytes) =
+            match code.classify_call(designator, n, &self.call_env, &self.arena) {
+                CallClass::OwnerLocal {
+                    code,
+                    nonrest,
+                    frame_bytes,
+                } => (code, usize::from(nonrest), frame_bytes),
+                CallClass::Escape(reason) => {
+                    self.call_escapes.push(reason);
+                    return self.escape_inner(
+                        op,
+                        EscapeWhy::World(WorldSplit::Escape),
+                        frame,
+                        operands,
+                        branch_pc,
+                        program,
+                        true,
+                    );
+                }
+            };
+
+        // E7-P.1: after `vm_call` poll and `classify_call` admitted `OwnerLocal`,
+        // try the optional bounded Tier-1 straight-line leaf `nmjit` entry.
+        // Any miss, retirement, non-immediate argument, or backend absence
+        // returns `None` and falls through seamlessly to the child frame.
+        let leaf_result = {
+            let segment = self.arena.operand_segment(operands);
+            code.try_tier1_leaf(callee_code, &segment[func_slot + 1..])
+        };
+        if let Some(imm) = leaf_result {
+            self.tier1_leaf_hits = self.tier1_leaf_hits.saturating_add(1);
+            // SAFETY: `ImmediateResult::word()` is guaranteed by construction
+            // to encode a validated immediate (`nil`, `t`, or fixnum).
+            let result = unsafe { Value::from_bits(imm.word()) };
+            return Self::stop(self.store(frame, branch_pc, func_slot, &[result]));
+        }
+
+        let args_src_start = operands.base() + func_slot + 1;
+        let child_base = self.arena.operand_len();
+        let child_frame = VmFrame::new(
+            designator,
+            callee_code,
+            Pc::new(0),
+            OperandCursor::new(child_base, 0),
+            self.arena.bindings().mark(),
+            self.arena.handlers().mark(),
+            PollBudget::new(NonZeroU32::MIN),
+        )
+        .with_return_to(ReturnTo::Caller {
+            consumed: u32::from(n) + 1,
+        })
+        .with_frame_bytes(frame_bytes);
+        // Advance the caller's saved pc to the instruction after `Call(n)`
+        // before pushing the child frame (`with_vm` requires `frame` on top).
+        if let Err(fault) = self.next_pc(frame, branch_pc) {
+            return Step::Stop(VmOutcome::Fault(fault));
+        }
+        let child_id = match self.arena.push_vm(child_frame) {
+            Ok(id) => id,
+            Err(_) => {
+                // §6 step 4.3: a refusal from `push` cannot happen after a
+                // successful classification; if it does, it is a contract
+                // fault, not an escape.
+                let _ = self.set_pc(frame, branch_pc);
+                return Step::Stop(VmOutcome::Fault(EngineFault::DispatchContract(op)));
+            }
+        };
+        if self
+            .arena
+            .vm_copy_args_and_pad(child_id, args_src_start, nargs, nonrest)
+            .is_none()
+        {
+            return Step::Stop(VmOutcome::Fault(EngineFault::DispatchContract(op)));
+        }
+        self.arena.charge_bc_position(frame_bytes);
+        self.max_depth = self.max_depth.max(self.arena.depth());
+        Step::Frame
     }
 
     /// The ONE escape stub (r1 §4.2), in order: the call poll, the
@@ -1231,6 +2115,20 @@ where
         branch_pc: usize,
         program: VmProgram<'_>,
     ) -> Step {
+        self.escape_inner(op, why, frame, operands, branch_pc, program, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn escape_inner(
+        &mut self,
+        op: Op,
+        why: EscapeWhy,
+        frame: FrameId,
+        operands: OperandCursor,
+        branch_pc: usize,
+        program: VmProgram<'_>,
+        call_already_polled: bool,
+    ) -> Step {
         let effect = static_stack_effect(&op);
         // Malformed code: an opcode reached without the operands its static
         // effect consumes is the Scalar and Sealed arms' `Invalid byte-code`,
@@ -1239,10 +2137,15 @@ where
         if operands.len() < usize::from(effect.consumed) {
             return invalid();
         }
-        if matches!(
-            op,
-            Op::Call(_) | Op::Apply(_) | Op::CallBuiltin(..) | Op::CallBuiltinSym(..)
-        ) && let Err(error) = self.poll.vm_call(&self.arena)
+        // The owner is now stopped across the call/serial-request polls and
+        // the escape park until checked deltas/debug-on-exit updates apply.
+        self.stop_state = OwnerStopState::Stopped;
+        if !call_already_polled
+            && matches!(
+                op,
+                Op::Call(_) | Op::Apply(_) | Op::CallBuiltin(..) | Op::CallBuiltinSym(..)
+            )
+            && let Err(error) = self.poll.vm_call(&self.arena)
         {
             return Step::Stop(VmOutcome::Fault(EngineFault::Poll(error)));
         }
@@ -1251,6 +2154,9 @@ where
         if let Err(error) = self.poll.serial_request(&self.arena) {
             return Step::Stop(VmOutcome::Fault(EngineFault::Poll(error)));
         }
+        // The request's `why` names what the serial side may pop; the
+        // completion is checked against it below, before anything is applied.
+        let named = why.clone();
         let request = VmEscapeRequest {
             op: op.clone(),
             why,
@@ -1258,14 +2164,138 @@ where
             frame,
             operands,
         };
-        let completion = self.escape.escape(request, &self.arena);
-        let (consumed, produced, jump) = match completion.stack {
-            EscapeStack::Flow(flow) => return Step::Stop(VmOutcome::Signaled(flow)),
-            EscapeStack::Completed {
+        let completion = self.escape.escape(request, &self.arena, &mut self.plain);
+        let debug_updates = self.escape.take_debug_on_exit_updates();
+        let (consumed, produced, jump, records, handlers) = match completion {
+            EscapeCompletion::Flow(flow) => return Step::Stop(VmOutcome::Signaled(flow)),
+            EscapeCompletion::Caught { handler, value } => {
+                // V8 L2: `EscapeCompletion::Caught` structurally carries zero
+                // record or handler deltas.
+                if !debug_updates.is_empty() {
+                    let mut stopped = StoppedOwnerBacktrace::from_escape_park(&mut self.arena);
+                    for update in debug_updates {
+                        let _ = stopped.set_debug_on_exit(update.frame, update.debug_on_exit);
+                    }
+                }
+                if let Some(env) = self.escape.refresh_call_env() {
+                    self.set_call_env(env);
+                }
+                self.stop_state = OwnerStopState::Running;
+                return self.unwind_to_handler(handler, value, op, branch_pc);
+            }
+            EscapeCompletion::CleanupCaught {
+                handler,
+                value,
+                popped_records,
+                popped_handlers,
+            } => {
+                // HIGH-1: `CleanupCaught` is valid ONLY for
+                // `Return(NeedsSerialCleanup)` when the returning frame's
+                // serial cleanup or `debug-on-exit` signals into a caller's
+                // owner handler.
+                if !matches!(
+                    named,
+                    EscapeWhy::World(WorldSplit::Return(ReturnDisposition::NeedsSerialCleanup))
+                ) {
+                    tracing::error!(
+                        op = ?op,
+                        "CleanupCaught is only permitted for Return(NeedsSerialCleanup)"
+                    );
+                    return Step::Stop(VmOutcome::Fault(EngineFault::DispatchContract(op)));
+                }
+                let Some((bind_base, handler_base)) = self
+                    .arena
+                    .vm(frame)
+                    .map(|vm| (vm.bind_base, vm.handler_base))
+                else {
+                    return Step::Stop(VmOutcome::Fault(EngineFault::StaleFrame));
+                };
+                // V8 r2 LOW-1: read-only check-before-mutate LIFO walk from the
+                // top above `bind_base` (GNU `src/eval.c:3946-3958`). Each top
+                // entry must match either a dead `Plain` record already taken
+                // by the serial Return cleanup (`!plain.record_live`) or the
+                // next expected token in `popped_records`. Every token in
+                // `popped_records` must be consumed and zero dead `Plain`
+                // entries may remain below the prefix before EITHER LIFO is
+                // mutated.
+                if !self
+                    .arena
+                    .handlers()
+                    .serial_run_matches_above(handler_base, &popped_handlers)
+                {
+                    return Step::Stop(VmOutcome::Fault(EngineFault::EscapeRecordContract(
+                        RecordStack::Handlers,
+                    )));
+                }
+                let total_above = self.arena.bindings().above(bind_base).count();
+                let mut popped_idx = 0usize;
+                let mut remove_count = 0usize;
+                for entry in self.arena.bindings().above(bind_base).rev() {
+                    match entry {
+                        OwnerRecord::Plain(slot) if !self.plain.record_live(slot.record) => {
+                            remove_count += 1;
+                        }
+                        OwnerRecord::Serial(tok)
+                            if popped_records.get(popped_idx) == Some(&tok) =>
+                        {
+                            popped_idx += 1;
+                            remove_count += 1;
+                        }
+                        _ => break,
+                    }
+                }
+                if popped_idx != popped_records.len() {
+                    return Step::Stop(VmOutcome::Fault(EngineFault::EscapeRecordContract(
+                        RecordStack::Bindings,
+                    )));
+                }
+                let remaining_above = total_above - remove_count;
+                if self
+                    .arena
+                    .bindings()
+                    .above(bind_base)
+                    .take(remaining_above)
+                    .any(|record| {
+                        matches!(record, OwnerRecord::Plain(slot) if !self.plain.record_live(slot.record))
+                    })
+                {
+                    return Step::Stop(VmOutcome::Fault(EngineFault::EscapeRecordContract(
+                        RecordStack::Bindings,
+                    )));
+                }
+                // All checks passed: apply handler and binding pops atomically.
+                if self
+                    .arena
+                    .handlers_mut()
+                    .pop_serial_run_above(handler_base, &popped_handlers)
+                    .is_err()
+                {
+                    return Step::Stop(VmOutcome::Fault(EngineFault::EscapeRecordContract(
+                        RecordStack::Handlers,
+                    )));
+                }
+                for _ in 0..remove_count {
+                    self.arena.bindings_mut().pop();
+                }
+                if !debug_updates.is_empty() {
+                    let mut stopped = StoppedOwnerBacktrace::from_escape_park(&mut self.arena);
+                    for update in debug_updates {
+                        let _ = stopped.set_debug_on_exit(update.frame, update.debug_on_exit);
+                    }
+                }
+                if let Some(env) = self.escape.refresh_call_env() {
+                    self.set_call_env(env);
+                }
+                self.stop_state = OwnerStopState::Running;
+                return self.unwind_to_handler(handler, value, op, branch_pc);
+            }
+            EscapeCompletion::Completed {
                 consumed,
                 produced,
                 jump,
-            } => (consumed, produced, jump),
+                records,
+                handlers,
+            } => (consumed, produced, jump, records, handlers),
         };
         // R3: the typed effect, before anything is applied.
         let got_produced = u16::try_from(produced.len()).unwrap_or(u16::MAX);
@@ -1301,12 +2331,13 @@ where
             }
             jump => jump,
         };
-        let Some(available) = self
-            .arena
-            .vm(frame)
-            .map(|vm| u16::try_from(vm.operands.len()).ok())
-            .flatten()
-        else {
+        let Some((available, bind_base, handler_base)) = self.arena.vm(frame).and_then(|vm| {
+            Some((
+                u16::try_from(vm.operands.len()).ok()?,
+                vm.bind_base,
+                vm.handler_base,
+            ))
+        }) else {
             return Step::Stop(VmOutcome::Fault(EngineFault::StaleFrame));
         };
         if consumed > available {
@@ -1322,17 +2353,43 @@ where
                 available,
             }));
         }
+        let handler_dest = match &op {
+            Op::PushCatch(dest) | Op::PushConditionCase(dest) | Op::PushConditionCaseRaw(dest) => {
+                Some(*dest)
+            }
+            _ => None,
+        };
         // R1: both LIFOs are checked before either is touched.
+        let (records_popped_ok, handlers_popped_ok) = if handler_dest.is_some() {
+            // V8 r2 LOW-2a: GNU `push_handler_nosignal` (`src/eval.c:1840-1867`)
+            // installs one handler and never pops existing specpdl records or
+            // handlers.
+            (records.popped.is_empty(), handlers.popped.is_empty())
+        } else {
+            match &named {
+                // A refused Plain access pushes (a refused bind) or reads; it
+                // never pops a record. A sealed cons op pops none.
+                EscapeWhy::PlainRefused { .. } | EscapeWhy::UnimplementedSealed(_) => {
+                    (records.popped.is_empty(), handlers.popped.is_empty())
+                }
+                // A World escape names no token: `WorldSplit::Escape` is one
+                // variant for every World op, so its pop is checked as the top
+                // run strictly above `bind_base`/`handler_base` (V7 F6).
+                _ => (true, true),
+            }
+        };
         let contract = if !self
             .arena
             .bindings()
-            .serial_run_matches(&completion.records.popped)
+            .serial_run_matches_above(bind_base, &records.popped)
+            || !records_popped_ok
         {
             Some(RecordStack::Bindings)
         } else if !self
             .arena
             .handlers()
-            .serial_run_matches(&completion.handlers.popped)
+            .serial_run_matches_above(handler_base, &handlers.popped)
+            || !handlers_popped_ok
         {
             Some(RecordStack::Handlers)
         } else {
@@ -1342,24 +2399,94 @@ where
             tracing::error!(
                 op = ?op,
                 stack = ?stack,
-                "escape completion pops serial tokens that are not the top run"
+                named = ?named,
+                "escape completion pops serial tokens that are not the top run, or not the ones the request named"
             );
             return Step::Stop(VmOutcome::Fault(EngineFault::EscapeRecordContract(stack)));
         }
-        let _ = self
+        // V8 L1 (MEDIUM-1.2): ONLY `PushCatch`, `PushConditionCase`, and
+        // `PushConditionCaseRaw` may push a serial handler token, and they
+        // must push EXACTLY ONE token (structural via `Option`) with ZERO
+        // specpdl records pushed (GNU `push_handler_nosignal`,
+        // `src/eval.c:1840-1867`).
+        let pushed_handler = match (handler_dest, handlers.pushed) {
+            (Some(dest), Some(token)) => {
+                if !records.pushed.is_empty() {
+                    tracing::error!(
+                        op = ?op,
+                        "handler-push opcode cannot push specpdl binding records"
+                    );
+                    return Step::Stop(VmOutcome::Fault(EngineFault::EscapeRecordContract(
+                        RecordStack::Bindings,
+                    )));
+                }
+                Some((dest, token))
+            }
+            (Some(_), None) => {
+                tracing::error!(
+                    op = ?op,
+                    "handler-push opcode must push exactly one serial handler token"
+                );
+                return Step::Stop(VmOutcome::Fault(EngineFault::DispatchContract(op)));
+            }
+            (None, Some(_)) => {
+                tracing::error!(
+                    op = ?op,
+                    "only handler-push opcodes may leave a surviving serial handler token"
+                );
+                return Step::Stop(VmOutcome::Fault(EngineFault::DispatchContract(op)));
+            }
+            (None, None) => None,
+        };
+        if self
             .arena
             .bindings_mut()
-            .pop_serial_run(&completion.records.popped);
-        let _ = self
+            .pop_serial_run_above(bind_base, &records.popped)
+            .is_err()
+        {
+            return Step::Stop(VmOutcome::Fault(EngineFault::EscapeRecordContract(
+                RecordStack::Bindings,
+            )));
+        }
+        if self
             .arena
             .handlers_mut()
-            .pop_serial_run(&completion.handlers.popped);
-        for token in &completion.records.pushed {
+            .pop_serial_run_above(handler_base, &handlers.popped)
+            .is_err()
+        {
+            return Step::Stop(VmOutcome::Fault(EngineFault::EscapeRecordContract(
+                RecordStack::Handlers,
+            )));
+        }
+        for token in &records.pushed {
             self.arena.bindings_mut().push(*token);
         }
-        for token in &completion.handlers.pushed {
-            self.arena.handlers_mut().push(*token);
+        if let Some((dest, token)) = pushed_handler {
+            // V8 L1 & S2: GNU `Bpushcatch`/`Bpushconditioncase` (`src/bytecode.c:974-976`)
+            // computes `c->bytecode_top = top` AFTER `POP` of the tag/handlers operand,
+            // and `push_handler_nosignal` (`src/eval.c:1857-1859`) records
+            // `f_lisp_eval_depth`, `pdlcount`, and `act_rec`.
+            let pad = LandingPad {
+                frame,
+                dest,
+                operand_len: available as usize - consumed as usize,
+                bind_mark: self.arena.bindings().mark(),
+                depth: self.arena.depth(),
+            };
+            self.arena
+                .handlers_mut()
+                .push(OwnerHandler::Serial { token, pad });
         }
+        if !debug_updates.is_empty() {
+            let mut stopped = StoppedOwnerBacktrace::from_escape_park(&mut self.arena);
+            for update in debug_updates {
+                let _ = stopped.set_debug_on_exit(update.frame, update.debug_on_exit);
+            }
+        }
+        if let Some(env) = self.escape.refresh_call_env() {
+            self.set_call_env(env);
+        }
+        self.stop_state = OwnerStopState::Running;
         if matches!(op, Op::Return) {
             return self.return_from_frame(frame, produced);
         }
@@ -1377,20 +2504,859 @@ where
         }
     }
 
-    /// The `Return` escape completed (r1 §5, V1 stand-in): pop the frame and
-    /// publish its value. V4 replaces this with the typed disposition.
+    /// The disposition of a `Return` in `frame` (design §5): the serial
+    /// cleanup when GNU would run it, else the owner-local unwind. GNU's
+    /// `Breturn` (bytecode.c:892-926) runs the debugger when the frame's
+    /// backtrace entry wants debug-on-exit (:900-901), and assumes the
+    /// frame's dynamic state is already gone: a frame that still owns a
+    /// serial record (R1c) or handler (R1d) must run it on return, through
+    /// the serial slow arm (E4-DESIGN :226-228). An owner binding whose
+    /// unbind-time re-validation refuses it needs the serial side too
+    /// (N-v2-unbind-revalidate). `None` for a stale frame.
+    fn return_disposition(&self, frame: FrameId) -> Option<ReturnDisposition> {
+        let vm = self.arena.vm(frame)?;
+        let needs_serial = vm.exit_flags.contains(ExitFlags::DEBUG_ON_EXIT)
+            || self.arena.bindings().has_serial_above(vm.bind_base)
+            || self.arena.handlers().has_serial_above(vm.handler_base)
+            || self.arena.bindings().above(vm.bind_base).any(|record| {
+                matches!(record, OwnerRecord::Plain(entry)
+                    if self.plain.unbind_needs_serial(entry.symbol))
+            });
+        Some(if needs_serial {
+            ReturnDisposition::NeedsSerialCleanup
+        } else {
+            ReturnDisposition::OwnerLocal
+        })
+    }
+
+    /// `Return` (V4): `val` is the frame's top operand (GNU `Breturn`,
+    /// bytecode.c:897); a frame with none is malformed code. The disposition
+    /// decides the arm.
+    fn step_return(
+        &mut self,
+        op: Op,
+        frame: FrameId,
+        operands: OperandCursor,
+        branch_pc: usize,
+        program: VmProgram<'_>,
+    ) -> Step {
+        let Some(value) = self.arena.operand_segment(operands).last().copied() else {
+            return invalid();
+        };
+        match self.return_disposition(frame) {
+            None => Step::Stop(VmOutcome::Fault(EngineFault::StaleFrame)),
+            Some(ReturnDisposition::OwnerLocal) => self.return_owner_local(frame, value),
+            Some(ReturnDisposition::NeedsSerialCleanup) => {
+                // Before the escape, every owner entry above the base names
+                // a live record (C2's pairing). A record a previous exchange
+                // took under the stepper is the contract fault here, where it
+                // is still distinguishable from one the cleanup takes.
+                let bind_base = self.arena.vm(frame).map(|vm| vm.bind_base);
+                let Some(bind_base) = bind_base else {
+                    return Step::Stop(VmOutcome::Fault(EngineFault::StaleFrame));
+                };
+                if self.arena.bindings().above(bind_base).any(|record| {
+                    matches!(record, OwnerRecord::Plain(entry) if !self.plain.record_live(entry.record))
+                }) {
+                    tracing::error!(
+                        op = ?op,
+                        "a Return found an owner entry whose record the slab no longer holds"
+                    );
+                    return Step::Stop(VmOutcome::Fault(EngineFault::EscapeRecordContract(
+                        RecordStack::Bindings,
+                    )));
+                }
+                self.escape(
+                    op,
+                    EscapeWhy::World(WorldSplit::Return(ReturnDisposition::NeedsSerialCleanup)),
+                    frame,
+                    operands,
+                    branch_pc,
+                    program,
+                )
+            }
+        }
+    }
+
+    /// The owner-local `Return` (design §5): the frame's owner arena state
+    /// goes with it - handlers to `handler_base`, the owner binding records
+    /// undone innermost-first through the unbind-time re-validation, the
+    /// operand segment dropped, the frame popped (`CallDepth::leave`) - and
+    /// the value goes to the owner entry: the bottom frame's `exit`
+    /// (bytecode.c:925-926). On compiled code every truncation is a no-op;
+    /// on malformed code it is the leak guard.
+    fn return_owner_local(&mut self, frame: FrameId, value: Value) -> Step {
+        let Some((bind_base, handler_base)) = self
+            .arena
+            .vm(frame)
+            .map(|vm| (vm.bind_base, vm.handler_base))
+        else {
+            return Step::Stop(VmOutcome::Fault(EngineFault::StaleFrame));
+        };
+        // Records first, then handlers: a fault in the record unwind keeps
+        // the scene whole, handlers included.
+        if let Err(fault) = self.unwind_owner_records_above(bind_base, false) {
+            return Step::Stop(VmOutcome::Fault(fault));
+        }
+        self.arena.handlers_mut().truncate(handler_base);
+        self.exit_frame_with(frame, value)
+    }
+
+    /// Undo every owner binding record above `bind_base`, innermost first,
+    /// through the unbind-time re-validation (GNU `unbind_to`,
+    /// eval.c:3940-3954: each record undone as it leaves). A serial record
+    /// above the base is not the owner's to touch: a caller that finds one
+    /// mis-decided its disposition. A record the re-validation refuses needs
+    /// the serial side, which a `Return` unwind reaches only through the
+    /// disposition that sent it there. Both are the record-contract fault,
+    /// the scene kept.
+    ///
+    /// After the serial cleanup (`serial_cleanup_ran`) the serial side's
+    /// `unbind_to` has already undone the frame's owner records - that is
+    /// why the disposition sent the Return there - so an entry whose record
+    /// is gone from the slab is dropped, not restored again. Before any
+    /// escape a missing record is the broken pairing (C2): the fault.
+    fn unwind_owner_records_above(
+        &mut self,
+        bind_base: OwnerRecordMark,
+        serial_cleanup_ran: bool,
+    ) -> Result<(), EngineFault> {
+        while let Some(top) = self.arena.bindings().above(bind_base).last() {
+            match top {
+                OwnerRecord::Plain(record)
+                    if serial_cleanup_ran && !self.plain.record_live(record.record) =>
+                {
+                    self.arena.bindings_mut().pop();
+                }
+                OwnerRecord::Plain(record) => {
+                    match effective_plain_unbind_checked(&mut self.plain, record) {
+                        Ok(PlainUnbind::Done) => {
+                            self.arena.bindings_mut().pop();
+                        }
+                        Ok(PlainUnbind::NeedsSerial { .. })
+                        | Err(PlainUnbindError::RecordMismatch) => {
+                            tracing::error!(
+                                record = ?record,
+                                "a Return unwind met an owner record the serial side must undo"
+                            );
+                            return Err(EngineFault::EscapeRecordContract(RecordStack::Bindings));
+                        }
+                        Err(PlainUnbindError::Access(error)) => {
+                            tracing::error!(
+                                record = ?record,
+                                error = ?error,
+                                "a Return unwind hit a canonical Plain authority failure"
+                            );
+                            return Err(EngineFault::PlainAccess(error));
+                        }
+                    }
+                }
+                OwnerRecord::Serial(token) => {
+                    tracing::error!(
+                        token = token.0,
+                        "a Return unwind met a serial record above the frame's base"
+                    );
+                    return Err(EngineFault::EscapeRecordContract(RecordStack::Bindings));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The `Return` escape completed (§5, the `NeedsSerialCleanup` arm): the
+    /// serial turn ran the slow arm and its deltas removed the frame's serial
+    /// records and handlers; the value the completion carries is the frame's
+    /// result (the debugger may have replaced it, bytecode.c:900-901). The
+    /// owner's own records above `bind_base` are still ours to undo; then the
+    /// frame leaves as in the owner-local arm.
     fn return_from_frame(&mut self, frame: FrameId, produced: Vec<Value>) -> Step {
         let Some(value) = produced.first().copied() else {
             return Step::Stop(VmOutcome::Fault(EngineFault::DispatchContract(Op::Return)));
         };
-        let _ = self.arena.vm_truncate_operands(frame, 0);
-        if self.arena.pop(frame).is_none() {
+        let Some((bind_base, handler_base)) = self
+            .arena
+            .vm(frame)
+            .map(|vm| (vm.bind_base, vm.handler_base))
+        else {
+            return Step::Stop(VmOutcome::Fault(EngineFault::StaleFrame));
+        };
+        // R1d: an owner truncation never touches a serial handler. A marker
+        // the cleanup left above `handler_base` is its contract failure,
+        // the fault before anything is truncated (as a leftover record
+        // marker faults in the unwind below).
+        if self.arena.handlers().has_serial_above(handler_base) {
+            tracing::error!(
+                frame = ?frame,
+                "a Return cleanup left a serial handler marker above the frame's base"
+            );
+            return Step::Stop(VmOutcome::Fault(EngineFault::EscapeRecordContract(
+                RecordStack::Handlers,
+            )));
+        }
+        // Records first, then handlers, as in the owner-local arm.
+        if let Err(fault) = self.unwind_owner_records_above(bind_base, true) {
+            return Step::Stop(VmOutcome::Fault(fault));
+        }
+        self.arena.handlers_mut().truncate(handler_base);
+        self.exit_frame_with(frame, value)
+    }
+
+    /// The frame leaves with `value`: drop its operand segment, pop the frame,
+    /// refund its `bc_position`, and dispatch on [`ReturnTo`] (V7 C6, §7):
+    /// `Caller { consumed }` delivers `value` into the caller's consumed
+    /// designator slot and returns `Step::Frame`; `Owner` publishes the bottom
+    /// frame's `Done` root.
+    fn exit_frame_with(&mut self, frame: FrameId, value: Value) -> Step {
+        let Some((return_to, frame_bytes)) = self
+            .arena
+            .vm(frame)
+            .map(|vm| (vm.return_to, vm.frame_bytes))
+        else {
+            return Step::Stop(VmOutcome::Fault(EngineFault::StaleFrame));
+        };
+        if self.arena.vm_truncate_operands(frame, 0).is_none() || self.arena.pop(frame).is_none() {
             return Step::Stop(VmOutcome::Fault(EngineFault::StaleFrame));
         }
-        self.frame = None;
-        match self.arena.roots_mut().push(RootGroup::VmFrames, value) {
-            Ok(pending) => Step::Stop(VmOutcome::Done { pending }),
-            Err(error) => Step::Stop(VmOutcome::Fault(EngineFault::Root(error))),
+        self.arena.refund_bc_position(frame_bytes);
+        match return_to {
+            ReturnTo::Caller { consumed } => {
+                let Some(caller) = self.arena.top_vm_id() else {
+                    return Step::Stop(VmOutcome::Fault(EngineFault::NoFrame));
+                };
+                let Some(caller_len) = self.arena.vm(caller).map(|vm| vm.operands.len()) else {
+                    return Step::Stop(VmOutcome::Fault(EngineFault::StaleFrame));
+                };
+                let Some(keep) = caller_len.checked_sub(consumed as usize) else {
+                    return Step::Stop(VmOutcome::Fault(EngineFault::DispatchContract(Op::Return)));
+                };
+                if self.arena.vm_truncate_operands(caller, keep).is_none() {
+                    return Step::Stop(VmOutcome::Fault(EngineFault::StaleFrame));
+                }
+                if self.arena.vm_push(caller, value).is_none() {
+                    return Step::Stop(VmOutcome::Fault(EngineFault::StaleFrame));
+                }
+                Step::Frame
+            }
+            ReturnTo::Owner => match self.arena.roots_mut().push(RootGroup::VmFrames, value) {
+                Ok(pending) => Step::Stop(VmOutcome::Done { pending }),
+                Err(error) => Step::Stop(VmOutcome::Fault(EngineFault::Root(error))),
+            },
         }
+    }
+
+    /// V8 L3–L7, S1–S3: unwind frames, owner Plain bindings, serial records,
+    /// and intermediate handlers in GNU `unwind_to_catch` / `unbind_to` order
+    /// (`src/eval.c:1445-1461`, `src/eval.c:3946-3958`, `src/eval.c:3848-3870`),
+    /// then land on `target`'s [`LandingPad`] (`src/bytecode.c:983-1003`) with
+    /// no poll at landing.
+    fn unwind_to_handler(
+        &mut self,
+        mut target: SerialHandlerToken,
+        initial_value: Value,
+        origin_op: Op,
+        origin_pc: usize,
+    ) -> Step {
+        let mut value_root = match self
+            .arena
+            .roots_mut()
+            .push(RootGroup::Handlers, initial_value)
+        {
+            Ok(handle) => handle,
+            Err(error) => return Step::Stop(VmOutcome::Fault(EngineFault::Root(error))),
+        };
+
+        'restart: loop {
+            let Some(target_pad) = self.arena.handlers().find_serial(target) else {
+                tracing::error!(
+                    target = target.0,
+                    "Caught named a serial handler token absent from HandlerStack"
+                );
+                return Step::Stop(VmOutcome::Fault(EngineFault::EscapeRecordContract(
+                    RecordStack::Handlers,
+                )));
+            };
+            if !self.arena.contains_vm_frame(target_pad.frame) {
+                tracing::error!(
+                    target = target.0,
+                    frame = ?target_pad.frame,
+                    "Caught target handler's frame is no longer live in FrameArena"
+                );
+                return Step::Stop(VmOutcome::Fault(EngineFault::EscapeRecordContract(
+                    RecordStack::Handlers,
+                )));
+            }
+            let Some(chain) = self.arena.handlers().serial_above_inclusive(target) else {
+                return Step::Stop(VmOutcome::Fault(EngineFault::EscapeRecordContract(
+                    RecordStack::Handlers,
+                )));
+            };
+
+            let mut pending_handlers: Vec<SerialHandlerToken> = Vec::new();
+            for (h_token, h_pad) in chain {
+                loop {
+                    // L4 / S1: pop any drained callee frames strictly above
+                    // this handler's frame before unwinding further.
+                    if let Err(fault) = self.pop_drained_frames_above(h_pad.frame) {
+                        return Step::Stop(VmOutcome::Fault(fault));
+                    }
+                    let Some(top_record) = self.arena.bindings().above(h_pad.bind_mark).last()
+                    else {
+                        break;
+                    };
+                    match top_record {
+                        OwnerRecord::Plain(record) => {
+                            // N-v2-unbind-revalidate (GNU `do_one_unbind` for
+                            // `SPECPDL_LET`, `src/eval.c:3848-3870`): re-check
+                            // whether the symbol gained a watcher or redirect.
+                            match effective_plain_unbind_checked(&mut self.plain, record) {
+                                Ok(PlainUnbind::Done) => {
+                                    self.arena.bindings_mut().pop();
+                                }
+                                Ok(PlainUnbind::NeedsSerial { symbol }) => {
+                                    if self.plain.top_record() != Some(record.record) {
+                                        tracing::error!(
+                                            record = ?record,
+                                            "L3 unwind Plain binding does not name slab top"
+                                        );
+                                        return Self::record_contract_fault();
+                                    }
+                                    // Flush any intermediate handlers that left
+                                    // above this outer binding before running
+                                    // its watcher (GNU `src/eval.c:1449-1454`).
+                                    if !pending_handlers.is_empty() {
+                                        let flush = SerialUnwind {
+                                            pop_handlers: std::mem::take(&mut pending_handlers),
+                                            unbind: Vec::new(),
+                                        };
+                                        match self.unwind_serial_escape(
+                                            flush,
+                                            OwnerRecordMark::EMPTY,
+                                            HandlerMark::EMPTY,
+                                            &origin_op,
+                                            origin_pc,
+                                        ) {
+                                            Ok(UnwindEscapeOutcome::Done) => {}
+                                            Ok(UnwindEscapeOutcome::Restart { .. })
+                                            | Ok(UnwindEscapeOutcome::Flow(_)) => {
+                                                return Step::Stop(VmOutcome::Fault(
+                                                    EngineFault::DispatchContract(Op::PopHandler),
+                                                ));
+                                            }
+                                            Err(fault) => {
+                                                return Step::Stop(VmOutcome::Fault(fault));
+                                            }
+                                        }
+                                    }
+                                    // GNU `unbind_to` (`src/eval.c:3948-3957`):
+                                    // decrement before running the unbind so a
+                                    // signaling watcher never unbinds it twice.
+                                    self.arena.bindings_mut().pop();
+                                    match self.unwind_plain_escape(
+                                        symbol,
+                                        record.record,
+                                        &origin_op,
+                                        origin_pc,
+                                    ) {
+                                        Ok(UnwindEscapeOutcome::Done) => {}
+                                        Ok(UnwindEscapeOutcome::Restart {
+                                            target: new_target,
+                                            value: new_value,
+                                        }) => {
+                                            if let Err(error) =
+                                                self.arena.roots_mut().pop(value_root)
+                                            {
+                                                return Step::Stop(VmOutcome::Fault(
+                                                    root_revoke_fault(error),
+                                                ));
+                                            }
+                                            value_root = match self
+                                                .arena
+                                                .roots_mut()
+                                                .push(RootGroup::Handlers, new_value)
+                                            {
+                                                Ok(handle) => handle,
+                                                Err(error) => {
+                                                    return Step::Stop(VmOutcome::Fault(
+                                                        EngineFault::Root(error),
+                                                    ));
+                                                }
+                                            };
+                                            target = new_target;
+                                            continue 'restart;
+                                        }
+                                        Ok(UnwindEscapeOutcome::Flow(flow)) => {
+                                            return Step::Stop(VmOutcome::Signaled(flow));
+                                        }
+                                        Err(fault) => {
+                                            return Step::Stop(VmOutcome::Fault(fault));
+                                        }
+                                    }
+                                }
+                                Err(PlainUnbindError::RecordMismatch) => {
+                                    return Self::record_contract_fault();
+                                }
+                                Err(PlainUnbindError::Access(error)) => {
+                                    return Step::Stop(VmOutcome::Fault(EngineFault::PlainAccess(
+                                        error,
+                                    )));
+                                }
+                            }
+                        }
+                        OwnerRecord::Serial(innermost) => {
+                            // HIGH-2 / V8 L4 (GNU `src/eval.c:3946-3958`):
+                            // cap the batched serial run at the current top
+                            // callee frame's `bind_base` whenever a callee
+                            // frame sits above `h_pad.frame`, so the callee
+                            // pops before outer cleanups execute and outer
+                            // cleanups see the exact live backtrace.
+                            let stop_mark = self
+                                .arena
+                                .top_vm_id()
+                                .filter(|top| *top != h_pad.frame)
+                                .and_then(|top| self.arena.vm(top).map(|vm| vm.bind_base))
+                                .map_or(h_pad.bind_mark, |base| base.max(h_pad.bind_mark));
+                            let mut run = vec![innermost];
+                            for entry in self.arena.bindings().above(stop_mark).rev().skip(1) {
+                                match entry {
+                                    OwnerRecord::Serial(next) => run.push(next),
+                                    OwnerRecord::Plain(_) => break,
+                                }
+                            }
+                            let unwind = SerialUnwind {
+                                pop_handlers: std::mem::take(&mut pending_handlers),
+                                unbind: run,
+                            };
+                            match self.unwind_serial_escape(
+                                unwind,
+                                OwnerRecordMark::EMPTY,
+                                HandlerMark::EMPTY,
+                                &origin_op,
+                                origin_pc,
+                            ) {
+                                Ok(UnwindEscapeOutcome::Done) => {}
+                                Ok(UnwindEscapeOutcome::Restart {
+                                    target: new_target,
+                                    value: new_value,
+                                }) => {
+                                    if let Err(error) = self.arena.roots_mut().pop(value_root) {
+                                        return Step::Stop(VmOutcome::Fault(root_revoke_fault(
+                                            error,
+                                        )));
+                                    }
+                                    value_root = match self
+                                        .arena
+                                        .roots_mut()
+                                        .push(RootGroup::Handlers, new_value)
+                                    {
+                                        Ok(handle) => handle,
+                                        Err(error) => {
+                                            return Step::Stop(VmOutcome::Fault(
+                                                EngineFault::Root(error),
+                                            ));
+                                        }
+                                    };
+                                    target = new_target;
+                                    continue 'restart;
+                                }
+                                Ok(UnwindEscapeOutcome::Flow(flow)) => {
+                                    return Step::Stop(VmOutcome::Signaled(flow));
+                                }
+                                Err(fault) => return Step::Stop(VmOutcome::Fault(fault)),
+                            }
+                        }
+                    }
+                }
+                if h_token != target {
+                    // GNU `src/eval.c:1451-1452`: intermediate handler leaves
+                    // AFTER all records above `h_pad.bind_mark` have unwound.
+                    pending_handlers.push(h_token);
+                }
+            }
+
+            // Drain any remaining callee frames above `target_pad.frame`.
+            if let Err(fault) = self.pop_drained_frames_above(target_pad.frame) {
+                return Step::Stop(VmOutcome::Fault(fault));
+            }
+            if self.arena.top_vm_id() != Some(target_pad.frame)
+                || self.arena.depth() != target_pad.depth
+            {
+                tracing::error!(
+                    expected_frame = ?target_pad.frame,
+                    top_frame = ?self.arena.top_vm_id(),
+                    expected_depth = target_pad.depth,
+                    got_depth = self.arena.depth(),
+                    "unwind reached target handler with mismatched frame or depth"
+                );
+                return Step::Stop(VmOutcome::Fault(EngineFault::EscapeRecordContract(
+                    RecordStack::Handlers,
+                )));
+            }
+
+            // Final Lisp-free request: pop remaining intermediate handlers +
+            // `target` (`unbind: []`). Neither `Flow` nor `Caught` is legal
+            // here (§10 rows 10 & 11).
+            pending_handlers.push(target);
+            let final_unwind = SerialUnwind {
+                pop_handlers: pending_handlers,
+                unbind: Vec::new(),
+            };
+            match self.unwind_serial_escape(
+                final_unwind,
+                OwnerRecordMark::EMPTY,
+                HandlerMark::EMPTY,
+                &origin_op,
+                origin_pc,
+            ) {
+                Ok(UnwindEscapeOutcome::Done) => {}
+                Ok(UnwindEscapeOutcome::Restart { .. }) | Ok(UnwindEscapeOutcome::Flow(_)) => {
+                    return Step::Stop(VmOutcome::Fault(EngineFault::DispatchContract(
+                        Op::PopHandler,
+                    )));
+                }
+                Err(fault) => return Step::Stop(VmOutcome::Fault(fault)),
+            }
+
+            // Land (V8 L6, S2, S3; GNU `src/bytecode.c:983-1003`):
+            // restore `operand_len`, push caught `value`, branch to `dest`,
+            // with NO poll at landing.
+            let value = match self.arena.roots_mut().pop(value_root) {
+                Ok(value) => value,
+                Err(error) => return Step::Stop(VmOutcome::Fault(root_revoke_fault(error))),
+            };
+            if self
+                .arena
+                .vm_truncate_operands(target_pad.frame, target_pad.operand_len)
+                .is_none()
+            {
+                return Step::Stop(VmOutcome::Fault(EngineFault::EscapeRecordContract(
+                    RecordStack::Handlers,
+                )));
+            }
+            if self.arena.vm_push(target_pad.frame, value).is_none() {
+                return Step::Stop(VmOutcome::Fault(EngineFault::StaleFrame));
+            }
+            if let Err(fault) = self.set_pc(target_pad.frame, target_pad.dest as usize) {
+                return Step::Stop(VmOutcome::Fault(fault));
+            }
+            return Step::Frame;
+        }
+    }
+
+    /// Pop any callee `VmFrame` strictly above `stop_frame` whose dynamic
+    /// bindings have all been unwound (V8 L4 / S1). Refunds `CallDepth` and
+    /// `bc_position`; never fires `debug-on-exit` (GNU `src/bytecode.c:900`).
+    fn pop_drained_frames_above(&mut self, stop_frame: FrameId) -> Result<(), EngineFault> {
+        while let Some(top) = self.arena.top_vm_id() {
+            if top == stop_frame {
+                break;
+            }
+            let Some((bind_base, frame_bytes)) =
+                self.arena.vm(top).map(|vm| (vm.bind_base, vm.frame_bytes))
+            else {
+                return Err(EngineFault::StaleFrame);
+            };
+            if self.arena.bindings().above(bind_base).next().is_some() {
+                break;
+            }
+            if self.arena.vm_truncate_operands(top, 0).is_none() || self.arena.pop(top).is_none() {
+                return Err(EngineFault::StaleFrame);
+            }
+            self.arena.refund_bc_position(frame_bytes);
+        }
+        Ok(())
+    }
+
+    /// Issue one `EscapeWhy::SerialUnwind` request (shared by `Op::Unbind(n)`
+    /// and `unwind_to_handler`, HIGH-1 / V8 L3 / L5 / §10).
+    ///
+    /// Enforces §10 rows 10 & 11 (`Flow`/`Caught` forbidden when `unbind` is
+    /// empty), MEDIUM-1.3 (non-empty prefix on `Caught`, preventing
+    /// zero-progress restart loops), structural L2 (no pushed records/handlers
+    /// on `Caught`), and exact handler/record token contracts above
+    /// `bind_floor`/`handler_floor` before mutating LIFOs.
+    fn unwind_serial_escape(
+        &mut self,
+        unwind: SerialUnwind,
+        bind_floor: OwnerRecordMark,
+        handler_floor: HandlerMark,
+        origin_op: &Op,
+        origin_pc: usize,
+    ) -> Result<UnwindEscapeOutcome, EngineFault> {
+        let runs_lisp = !unwind.unbind.is_empty();
+        let top = self.arena.top_vm_id().ok_or(EngineFault::NoFrame)?;
+        let operands = self
+            .arena
+            .vm(top)
+            .map(|vm| vm.operands)
+            .ok_or(EngineFault::StaleFrame)?;
+        self.stop_state = OwnerStopState::Stopped;
+        if let Err(error) = self.poll.serial_request(&self.arena) {
+            return Err(EngineFault::Poll(error));
+        }
+        let request = VmEscapeRequest {
+            op: origin_op.clone(),
+            why: EscapeWhy::SerialUnwind(unwind.clone()),
+            pc: Pc::new(origin_pc),
+            frame: top,
+            operands,
+        };
+        let completion = self.escape.unwind(request, &self.arena, &mut self.plain);
+        let debug_updates = self.escape.take_debug_on_exit_updates();
+        match completion {
+            UnwindCompletion::Flow(flow) => {
+                if !runs_lisp {
+                    tracing::error!(
+                        op = ?origin_op,
+                        "Lisp-free SerialUnwind(unbind=[]) illegally delivered Flow"
+                    );
+                    return Err(EngineFault::DispatchContract(Op::PopHandler));
+                }
+                Ok(UnwindEscapeOutcome::Flow(flow))
+            }
+            UnwindCompletion::Caught {
+                handler: new_target,
+                value: new_value,
+                popped_handlers,
+                popped_records,
+            } => {
+                if !runs_lisp {
+                    tracing::error!(
+                        op = ?origin_op,
+                        "Lisp-free SerialUnwind(unbind=[]) illegally restarted with Caught"
+                    );
+                    return Err(EngineFault::DispatchContract(Op::PopHandler));
+                }
+                if popped_handlers != unwind.pop_handlers
+                    || !self
+                        .arena
+                        .handlers()
+                        .serial_run_matches_above(handler_floor, &popped_handlers)
+                {
+                    return Err(EngineFault::EscapeRecordContract(RecordStack::Handlers));
+                }
+                // MEDIUM-1.3 & GNU `src/eval.c:3955`: a cleanup that ran Lisp
+                // and signaled must have popped at least `unwind.unbind[0]`
+                // before signaling; an empty prefix would cause a zero-progress
+                // restart loop.
+                if popped_records.is_empty()
+                    || !unwind.unbind.starts_with(&popped_records)
+                    || !self
+                        .arena
+                        .bindings()
+                        .serial_run_matches_above(bind_floor, &popped_records)
+                {
+                    return Err(EngineFault::EscapeRecordContract(RecordStack::Bindings));
+                }
+                self.arena
+                    .handlers_mut()
+                    .pop_serial_run_above(handler_floor, &popped_handlers)
+                    .map_err(|()| EngineFault::EscapeRecordContract(RecordStack::Handlers))?;
+                self.arena
+                    .bindings_mut()
+                    .pop_serial_run_above(bind_floor, &popped_records)
+                    .map_err(|()| EngineFault::EscapeRecordContract(RecordStack::Bindings))?;
+                if !debug_updates.is_empty() {
+                    let mut stopped = StoppedOwnerBacktrace::from_escape_park(&mut self.arena);
+                    for update in debug_updates {
+                        let _ = stopped.set_debug_on_exit(update.frame, update.debug_on_exit);
+                    }
+                }
+                if let Some(env) = self.escape.refresh_call_env() {
+                    self.set_call_env(env);
+                }
+                self.stop_state = OwnerStopState::Running;
+                Ok(UnwindEscapeOutcome::Restart {
+                    target: new_target,
+                    value: new_value,
+                })
+            }
+            UnwindCompletion::Completed {
+                popped_handlers,
+                popped_records,
+                pushed_records,
+            } => {
+                if !runs_lisp && !pushed_records.is_empty() {
+                    tracing::error!(
+                        op = ?origin_op,
+                        "Lisp-free SerialUnwind(unbind=[]) illegally pushed binding records"
+                    );
+                    return Err(EngineFault::EscapeRecordContract(RecordStack::Bindings));
+                }
+                if popped_handlers != unwind.pop_handlers
+                    || !self
+                        .arena
+                        .handlers()
+                        .serial_run_matches_above(handler_floor, &popped_handlers)
+                {
+                    return Err(EngineFault::EscapeRecordContract(RecordStack::Handlers));
+                }
+                if popped_records != unwind.unbind
+                    || !self
+                        .arena
+                        .bindings()
+                        .serial_run_matches_above(bind_floor, &popped_records)
+                {
+                    return Err(EngineFault::EscapeRecordContract(RecordStack::Bindings));
+                }
+                self.arena
+                    .handlers_mut()
+                    .pop_serial_run_above(handler_floor, &popped_handlers)
+                    .map_err(|()| EngineFault::EscapeRecordContract(RecordStack::Handlers))?;
+                self.arena
+                    .bindings_mut()
+                    .pop_serial_run_above(bind_floor, &popped_records)
+                    .map_err(|()| EngineFault::EscapeRecordContract(RecordStack::Bindings))?;
+                for token in &pushed_records {
+                    self.arena.bindings_mut().push(*token);
+                }
+                if !debug_updates.is_empty() {
+                    let mut stopped = StoppedOwnerBacktrace::from_escape_park(&mut self.arena);
+                    for update in debug_updates {
+                        let _ = stopped.set_debug_on_exit(update.frame, update.debug_on_exit);
+                    }
+                }
+                if let Some(env) = self.escape.refresh_call_env() {
+                    self.set_call_env(env);
+                }
+                self.stop_state = OwnerStopState::Running;
+                Ok(UnwindEscapeOutcome::Done)
+            }
+        }
+    }
+
+    /// Issue one `EscapeWhy::PlainUnbind` hand-off (shared by `Op::Unbind(n)`
+    /// and `unwind_to_handler`) for a Plain binding whose symbol gained a
+    /// watcher or redirect (V8 §10 row 12; GNU `src/eval.c:3848-3870`).
+    ///
+    /// MEDIUM-1.5: checks `!self.plain.record_live(record)` on BOTH `Completed`
+    /// and `Caught` so a signaling watcher cannot orphan the slab record.
+    fn unwind_plain_escape(
+        &mut self,
+        symbol: SymId,
+        record: OwnerRecordId,
+        origin_op: &Op,
+        origin_pc: usize,
+    ) -> Result<UnwindEscapeOutcome, EngineFault> {
+        let top = self.arena.top_vm_id().ok_or(EngineFault::NoFrame)?;
+        let operands = self
+            .arena
+            .vm(top)
+            .map(|vm| vm.operands)
+            .ok_or(EngineFault::StaleFrame)?;
+        self.stop_state = OwnerStopState::Stopped;
+        if let Err(error) = self.poll.serial_request(&self.arena) {
+            return Err(EngineFault::Poll(error));
+        }
+        let request = VmEscapeRequest {
+            op: origin_op.clone(),
+            why: EscapeWhy::PlainUnbind { symbol, record },
+            pc: Pc::new(origin_pc),
+            frame: top,
+            operands,
+        };
+        let completion = self.escape.unwind(request, &self.arena, &mut self.plain);
+        let debug_updates = self.escape.take_debug_on_exit_updates();
+        match completion {
+            UnwindCompletion::Flow(flow) => {
+                // V8 r2 LOW-2b: the executor already popped the `Plain` entry
+                // before the escape (GNU `src/eval.c:3948-3957`), so
+                // `unwind_to_idle` would not see an untaken slab record on
+                // `Flow`. Enforce `!record_live` uniformly across `Completed`,
+                // `Caught`, and `Flow`.
+                if self.plain.record_live(record) {
+                    tracing::error!(
+                        op = ?origin_op,
+                        "PlainUnbind Flow left the owner slab record live"
+                    );
+                    return Err(EngineFault::EscapeRecordContract(RecordStack::Bindings));
+                }
+                Ok(UnwindEscapeOutcome::Flow(flow))
+            }
+            UnwindCompletion::Caught {
+                handler: new_target,
+                value: new_value,
+                popped_handlers,
+                popped_records,
+            } => {
+                if !popped_handlers.is_empty() {
+                    return Err(EngineFault::EscapeRecordContract(RecordStack::Handlers));
+                }
+                if !popped_records.is_empty() {
+                    return Err(EngineFault::EscapeRecordContract(RecordStack::Bindings));
+                }
+                if self.plain.record_live(record) {
+                    tracing::error!(
+                        op = ?origin_op,
+                        "PlainUnbind Caught left the owner slab record live"
+                    );
+                    return Err(EngineFault::EscapeRecordContract(RecordStack::Bindings));
+                }
+                if !debug_updates.is_empty() {
+                    let mut stopped = StoppedOwnerBacktrace::from_escape_park(&mut self.arena);
+                    for update in debug_updates {
+                        let _ = stopped.set_debug_on_exit(update.frame, update.debug_on_exit);
+                    }
+                }
+                if let Some(env) = self.escape.refresh_call_env() {
+                    self.set_call_env(env);
+                }
+                self.stop_state = OwnerStopState::Running;
+                Ok(UnwindEscapeOutcome::Restart {
+                    target: new_target,
+                    value: new_value,
+                })
+            }
+            UnwindCompletion::Completed {
+                popped_handlers,
+                popped_records,
+                pushed_records,
+            } => {
+                if !popped_handlers.is_empty() {
+                    return Err(EngineFault::EscapeRecordContract(RecordStack::Handlers));
+                }
+                if !popped_records.is_empty() {
+                    return Err(EngineFault::EscapeRecordContract(RecordStack::Bindings));
+                }
+                if self.plain.record_live(record) {
+                    tracing::error!(
+                        op = ?origin_op,
+                        "PlainUnbind escape left the owner record it was asked to undo"
+                    );
+                    return Err(EngineFault::EscapeRecordContract(RecordStack::Bindings));
+                }
+                for token in &pushed_records {
+                    self.arena.bindings_mut().push(*token);
+                }
+                if !debug_updates.is_empty() {
+                    let mut stopped = StoppedOwnerBacktrace::from_escape_park(&mut self.arena);
+                    for update in debug_updates {
+                        let _ = stopped.set_debug_on_exit(update.frame, update.debug_on_exit);
+                    }
+                }
+                if let Some(env) = self.escape.refresh_call_env() {
+                    self.set_call_env(env);
+                }
+                self.stop_state = OwnerStopState::Running;
+                Ok(UnwindEscapeOutcome::Done)
+            }
+        }
+    }
+}
+
+enum UnwindEscapeOutcome {
+    Done,
+    Restart {
+        target: SerialHandlerToken,
+        value: Value,
+    },
+    Flow(Flow),
+}
+
+fn root_revoke_fault(error: RootRevokeError) -> EngineFault {
+    match error {
+        RootRevokeError::GenerationExhausted => {
+            EngineFault::Root(RootPublishError::GenerationExhausted)
+        }
+        RootRevokeError::Stale => EngineFault::DispatchContract(Op::PopHandler),
     }
 }

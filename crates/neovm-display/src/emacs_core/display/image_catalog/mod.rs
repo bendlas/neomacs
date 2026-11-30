@@ -11,10 +11,10 @@ pub use neomacs_display_protocol::image::EncodedBytes;
 pub use neomacs_display_protocol::image_diagnostic::ImageLoadIdentity;
 pub use neomacs_display_protocol::image_diagnostic::{ImageDiagnosticSubject, ImageFormatName};
 pub use neomacs_display_protocol::{
-    AxisSize, ImageColorContext, ImageEmbeddedMetadata, ImageFrameDelay, ImageFrameIndex,
-    ImageHeuristicMask, ImageId, ImageLayoutExtent, ImageLoadAttempt, ImageLoadToken,
-    ImageMaskKind, ImageMaskPolicy, ImageNativeExtent, ImageReportedExtent, ImageRotation,
-    ImageSizeLimit, ImageSizeSpec, ImageStateEvent, OversizedImage,
+    AxisSize, ImageColorContext, ImageColorSymbols, ImageEmbeddedMetadata, ImageFrameDelay,
+    ImageFrameIndex, ImageHeuristicMask, ImageId, ImageLayoutExtent, ImageLoadAttempt,
+    ImageLoadToken, ImageMaskKind, ImageMaskPolicy, ImageNativeExtent, ImageReportedExtent,
+    ImageRotation, ImageSizeLimit, ImageSizeSpec, ImageStateEvent, OversizedImage,
 };
 use neovm_value::intern::{SymId, WellKnown};
 use neovm_value::value::Value;
@@ -292,10 +292,12 @@ pub fn numeric_image_scale(value: Value) -> Option<ImageScaleFactor> {
         .flatten()
 }
 
+pub use neomacs_display_protocol::{FailedImageExtent, ImageGlyphPresentation};
 pub use neovm_eval::emacs_core::eval::protocol::image_catalog::{
     FailedImage, ImageAnimationInvalidation, ImageBaseUri, ImageCatalog, ImageDataSource,
     ImageFileName, ImageInvalidation, ImageInvalidationResult, ImageLookup, ImagePlacement,
-    ImageResolveRequest, ImageResolveSource, PendingImage, ReadyImage, ResolvedImageMetadata,
+    ImageResolveRequest, ImageResolveSource, ImageSyncResolution, PendingImage, ReadyImage,
+    ResolvedImageMetadata,
 };
 pub use neovm_value::image_identity::ImageSpecIdentity;
 

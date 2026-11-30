@@ -221,6 +221,12 @@ pub trait EditHost {
     /// error — that is the safety property the API exists for. M3b.
     fn expect_lisp_string<'a>(&'a self, value: Value) -> Result<&'a LispString, Flow>;
 
+    /// Mint a shared heap capability token tied to `&self` (Phase 1c).
+    fn heap_ref(&self) -> neovm_value::tagged::gc::HeapRef<'_>;
+
+    /// Mint an exclusive heap capability token tied to `&mut self` (Phase 1c).
+    fn heap_mut(&mut self) -> neovm_value::tagged::gc::HeapMut<'_>;
+
     /// GNU's native error template path: doprnt translation with
     /// `text-quoting-style` applied (eval.c:2285-2287 through
     /// doprnt.c:493-499), returning the signalled `Flow`. The
@@ -392,6 +398,13 @@ pub trait EditHost {
     /// DISJOINT field borrows. Open in the narrowest scope the body
     /// allows.
     fn edit_and_vars(&mut self) -> (&mut EditRuntime, Self::Vars<'_>);
+
+    /// Non-swappable edit-phase capability: an [`EditRuntimeMut`] view and
+    /// its variable-read view, from DISJOINT field borrows.
+    fn edit_view_and_vars(&mut self) -> (crate::buffer::EditRuntimeMut<'_>, Self::Vars<'_>) {
+        let (edit, vars) = self.edit_and_vars();
+        (crate::buffer::EditRuntimeMut::new(edit), vars)
+    }
 
     // -------------------------------------------------------------------------
     // display/system queries (stage-3 display-seam lane: C4b, C5, C15)

@@ -7,7 +7,7 @@ use crate::host_effect::contracts::{
 };
 use crate::host_effect::owner_step::{OwnerStepResult, PendingOwnerStep};
 
-fn publish(baton: &Baton, heap: &TaggedHeap) -> RootBatchLease {
+fn publish(baton: &TurnRight, heap: &TaggedHeap) -> RootBatchLease {
     let prepared = baton.prepare_parked_batch(heap, 0).unwrap();
     // SAFETY: this fixture holds its original heap's Baton; the empty root
     // slice stays live with no GC, callback or handoff through publication.
@@ -19,7 +19,7 @@ fn publish(baton: &Baton, heap: &TaggedHeap) -> RootBatchLease {
 
 fn register<K: RegisteredRecord>(
     registry: &mut HostRegistry,
-    baton: &Baton,
+    baton: &TurnRight,
     heap: &TaggedHeap,
     parent: HostRequestKey,
     roots: &[Value],
@@ -37,16 +37,16 @@ pub(in crate::emacs_core::eval::green::host_service) enum FixtureStepStage {
 }
 
 pub(in crate::emacs_core::eval::green::host_service) fn pending_fixture()
--> (Context, Baton, StepKey) {
+-> (Context, TurnRight, StepKey) {
     step_fixture(FixtureStepStage::Published)
 }
 
 pub(in crate::emacs_core::eval::green::host_service) fn step_fixture(
     stage: FixtureStepStage,
-) -> (Context, Baton, StepKey) {
+) -> (Context, TurnRight, StepKey) {
     let mut owner =
         Context::new_with_threading(ThreadingMode::Green, crate::test_utils::unit_runtime());
-    let baton = owner.start_green_runtime().unwrap();
+    let baton = TurnRight::from(owner.start_green_runtime().unwrap());
     let input = Value::list(vec![Value::string("step-root-only"), Value::fixnum(73)]);
     let key = owner.with_green_runtime(|runtime| {
         let mut roots = runtime.parked.borrow_mut();
@@ -107,7 +107,7 @@ pub(in crate::emacs_core::eval::green::host_service) fn step_fixture(
     (owner, baton, key)
 }
 
-fn restored<'a>(owner: &'a Context, baton: &'a Baton) -> RestoredHostOwner<'a> {
+fn restored<'a>(owner: &'a Context, baton: &'a TurnRight) -> RestoredHostOwner<'a> {
     // Registry-only controls deliberately construct the same-heap authority;
     // materialization below separately exercises the actual seated constructor.
     RestoredHostOwner {
@@ -120,7 +120,7 @@ fn restored<'a>(owner: &'a Context, baton: &'a Baton) -> RestoredHostOwner<'a> {
 fn successor_pending(
     registry: &mut HostRegistry,
     owner: &Context,
-    baton: &Baton,
+    baton: &TurnRight,
     access: &ContinuationAccess,
     next: StepKey,
 ) -> PendingStep {
@@ -154,7 +154,7 @@ fn successor_pending(
 fn callback_completion(
     registry: &mut HostRegistry,
     owner: &Context,
-    baton: &Baton,
+    baton: &TurnRight,
     access: &ContinuationAccess,
     claim: StepClaim,
 ) -> StepCompletion {
@@ -270,7 +270,7 @@ fn closing_allows_only_claimed_continuation_results() {
             )
             .unwrap();
         registry.take_owner_completion(&baton, key).unwrap();
-        registry.settle(key.parent()).unwrap();
+        let _ = registry.settle(key.parent()).unwrap();
     });
 }
 
@@ -374,7 +374,7 @@ fn two_and_three_consecutive_steps_keep_parent_published_until_last_completion()
                     }
                 }
             }
-            registry.settle(first.parent()).unwrap();
+            let _ = registry.settle(first.parent()).unwrap();
         });
     }
 }
@@ -578,7 +578,7 @@ fn closing_allows_one_admitted_cleanup_successor_and_its_completion() {
             registry.take_owner_completion(&baton, next).unwrap().next,
             OwnerNextStep::Absent
         );
-        registry.settle(current.parent()).unwrap();
+        let _ = registry.settle(current.parent()).unwrap();
     });
 }
 
@@ -741,7 +741,7 @@ fn ended_owner_revocation_retains_completed_result_and_prepared_successor_until_
             root_count,
             "native cleanup does not retire Lisp roots"
         );
-        registry.settle(current.parent()).unwrap();
+        let _ = registry.settle(current.parent()).unwrap();
     });
 }
 
@@ -778,7 +778,7 @@ fn ended_owner_revocation_refuses_idle_and_terminal_records() {
             registry.records[&current.parent()].steps.state,
             OwnerStepState::Idle
         ));
-        registry.settle(current.parent()).unwrap();
+        let _ = registry.settle(current.parent()).unwrap();
         assert!(matches!(
             registry.revoke_owner_step(&baton, &ended, current),
             Err(OwnerStepError::WrongStage)
@@ -857,7 +857,7 @@ fn interruption_latches_before_claim_and_survives_successor_completion() {
             first,
             "Published+Idle still retains its parent cancellation intent"
         );
-        registry.settle(current.parent()).unwrap();
+        let _ = registry.settle(current.parent()).unwrap();
         assert!(matches!(
             registry.request_owner_interruption(
                 &baton,

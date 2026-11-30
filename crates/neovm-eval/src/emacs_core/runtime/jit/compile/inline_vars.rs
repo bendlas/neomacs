@@ -135,10 +135,13 @@ static_assertions::assert_not_impl_any!(CompileEnvScope: Send, Sync);
 
 impl CompileEnvScope {
     /// Enter CTX's environment (nothing when CTX is null).
-    /// CTX must stay alive and its obarray and mask unmoved while the scope
-    /// lives: the dormant seam-provided context of a compile.
+    ///
+    /// # Safety
+    /// `ctx` must be null or point to a live, dormant owner-thread [`Context`]
+    /// whose obarray and runtime projection mask stay alive and unmoved for the
+    /// lifetime of the returned [`CompileEnvScope`].
     #[doc(hidden)]
-    pub fn enter(ctx: *const Context) -> Self {
+    pub unsafe fn enter(ctx: *const Context) -> Self {
         let state = if ctx.is_null() {
             CompileEnvState::Absent
         } else {
@@ -313,14 +316,16 @@ fn with_remembered_defcell(mut site: VarSite) -> VarSite {
     } = site.shape
     {
         // SAFETY: a live BLV record (see `classify`).
-        let defcell = unsafe {
-            (*(blv as *const neovm_value::symbol::LispBufferLocalValue))
-                .defcell
-                .get()
+        let defcell =
+            unsafe { (*(blv as *const neovm_value::symbol::LispBufferLocalValue)).defcell() };
+        // SAFETY: records a mapped cons in the remembered-set table ahead of
+        // compiled stores; never collects, re-enters `with_tagged_heap`, mints
+        // capability tokens, or mutates Lisp object payloads.
+        let remembered = unsafe {
+            neovm_value::tagged::gc::with_tagged_heap(|heap| {
+                heap.remember_mapped_cons_ahead_of_writes(defcell)
+            })
         };
-        let remembered = neovm_value::tagged::gc::with_tagged_heap(|heap| {
-            heap.remember_mapped_cons_ahead_of_writes(defcell)
-        });
         *remembered_defcell = remembered.then_some(defcell.bits());
     }
     site
@@ -730,7 +735,8 @@ pub(crate) fn reset_inline_var_sites() {
 /// cache.
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) fn with_compile_env_for_test<R>(ctx: &Context, f: impl FnOnce() -> R) -> R {
-    let _scope = CompileEnvScope::enter(ctx);
+    // SAFETY: `ctx` is the live `Context` for the duration of this test closure and `_scope` drops before return.
+    let _scope = unsafe { CompileEnvScope::enter(ctx) };
     f()
 }
 

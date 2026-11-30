@@ -47,6 +47,21 @@ impl super::GreenRuntime {
                 panic!("terminated Green root batch cannot finish: {error}");
             }
         }
+        while let Some(id) = parked.first_serial_key() {
+            let publication = parked.remove_serial(id).expect("existing serial park key");
+            if let Err(failure) = finish(publication) {
+                let (publication, error) = failure.into_parts();
+                parked.insert_serial(id, publication);
+                panic!("terminated serial-turn Green root batch cannot finish: {error}");
+            }
+        }
+        while let Some(publication) = parked.pop_retained() {
+            if let Err(failure) = finish(publication) {
+                let (publication, error) = failure.into_parts();
+                parked.push_retained(publication);
+                panic!("terminated retained Green root batch cannot finish: {error}");
+            }
+        }
     }
 }
 
@@ -79,5 +94,24 @@ impl super::Context {
             })?;
         self.with_green_runtime(|runtime| runtime.finish_terminated_roots(&collector));
         Ok(())
+    }
+}
+
+/// Retire the `RootBatchLease` returned by `recover_transferred_source` once
+/// Main has restored `TurnRight::Solo(Baton)` and reattached its Context (`E6-P.4`).
+pub(crate) fn retire_transfer_publication_on_main(
+    ctx: &mut super::Context,
+    publication: RootBatchLease,
+) -> Result<(), neovm_value::error::Flow> {
+    ctx.prepare_parked_root_retirement()?;
+    match finish(publication) {
+        Ok(()) => Ok(()),
+        Err(failure) => {
+            let (publication, _error) = failure.into_parts();
+            ctx.with_green_runtime(|runtime| {
+                runtime.parked.borrow_mut().push_retained(publication);
+            });
+            Ok(())
+        }
     }
 }

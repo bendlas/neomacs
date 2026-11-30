@@ -12,6 +12,7 @@ use neovm_core::buffer::LispCharPos1;
 pub(crate) struct PreparedBody {
     pub glyph_rows: Vec<GlyphRow>,
     pub geometry: PreparedWindowRows,
+    pub display_string_glyphs: Vec<neovm_core::window::PresentedDisplayStringGlyph>,
 }
 
 /// All origins are in frame pixels, except returned row Y, which is relative
@@ -38,6 +39,7 @@ pub(crate) fn position_buffer_rows(
         geometry.test_posn_object_extent_mode = Some(mode);
     }
     let mut glyph_rows = Vec::with_capacity(computed.len());
+    let mut display_string_glyphs = Vec::new();
     let mut y = body_y;
     for (index, mut computed) in computed.into_iter().enumerate() {
         let (
@@ -55,7 +57,9 @@ pub(crate) fn position_buffer_rows(
         else {
             return Err(RowProgramError::Unsupported);
         };
-        if buffer_id != end_buffer || end <= start {
+        let allow_zero_buffer_advance =
+            matches!(computed.end_kind, ComputedRowEnd::OverlayContinuation(_));
+        if buffer_id != end_buffer || end < start || (end == start && !allow_zero_buffer_advance) {
             return Err(RowProgramError::Unsupported);
         }
         let row_index = (text_row_base + index) as i64;
@@ -87,8 +91,9 @@ pub(crate) fn position_buffer_rows(
             if slot_buffer != *buffer_id {
                 return Err(RowProgramError::Unsupported);
             }
+            let buffer_pos = LispCharPos1::from_one_based_usize(char_pos.get() + 1);
             geometry.push_text_display_point(
-                LispCharPos1::from_one_based_usize(char_pos.get() + 1),
+                buffer_pos,
                 text_x + slot.x_px(),
                 y,
                 slot.width_px(),
@@ -96,6 +101,18 @@ pub(crate) fn position_buffer_rows(
                 index,
                 slot.col(),
             );
+            if let Some((source_id, charpos)) = slot.display_string_origin()
+                && let Some(string_index) = source_id.checked_sub(1)
+            {
+                display_string_glyphs.push(neovm_core::window::PresentedDisplayStringGlyph {
+                    row: row_index,
+                    x: slot.x_px().round() as i64,
+                    col: slot.col() as i64,
+                    buffer_pos,
+                    string_index,
+                    charpos,
+                });
+            }
         }
         geometry.update_current_row_progress(
             row_index,
@@ -104,14 +121,27 @@ pub(crate) fn position_buffer_rows(
             computed.end.x_px().round() as i64,
         );
         // A complete physical line's last consumed character is its newline.
-        if computed.end_kind == ComputedRowEnd::Newline {
-            geometry.note_row_terminator(DisplayRowTerminator::new(
-                LispCharPos1::from_one_based_usize(end.get()),
-                DisplayRowTerminatorCell::new(
-                    computed.terminator_width,
-                    computed.terminator_height,
-                ),
-            ));
+        match computed.end_kind {
+            ComputedRowEnd::Newline => {
+                geometry.note_row_terminator(DisplayRowTerminator::new(
+                    LispCharPos1::from_one_based_usize(end.get()),
+                    DisplayRowTerminatorCell::new(
+                        computed.terminator_width,
+                        computed.terminator_height,
+                    )
+                    .with_ascent(computed.terminator_ascent),
+                ));
+            }
+            ComputedRowEnd::Continuation => {}
+            ComputedRowEnd::OverlayContinuation(kind) => {
+                geometry.note_overlay_string_row_end(
+                    LispCharPos1::from_one_based_usize(end.get() + 1),
+                    kind,
+                );
+            }
+            ComputedRowEnd::Truncated { .. } => {
+                geometry.note_truncated_end(LispCharPos1::from_one_based_usize(end.get()));
+            }
         }
         geometry.push_text_row(DisplayTextRowMetrics {
             y,
@@ -121,8 +151,11 @@ pub(crate) fn position_buffer_rows(
         });
         computed.row.pixel_y = y - window_top;
         computed.row.start_charpos = start.get();
-        computed.row.end_charpos =
-            end.get() - usize::from(computed.end_kind == ComputedRowEnd::Newline);
+        computed.row.end_charpos = match computed.end_kind {
+            ComputedRowEnd::Newline => end.get() - 1,
+            ComputedRowEnd::Continuation | ComputedRowEnd::OverlayContinuation(_) => end.get(),
+            ComputedRowEnd::Truncated { visible_end } => visible_end,
+        };
         crate::display_row::finalizer::GlyphRowFinalizationContext::new(
             window_id,
             text_row_base + index,
@@ -135,8 +168,12 @@ pub(crate) fn position_buffer_rows(
         if let Some(fringe) = &computed.fringe {
             fringe.decorate_row(
                 &mut computed.row,
-                computed.end_kind == ComputedRowEnd::Continuation,
+                matches!(
+                    computed.end_kind,
+                    ComputedRowEnd::Continuation | ComputedRowEnd::OverlayContinuation(_)
+                ),
                 computed.continuation,
+                matches!(computed.end_kind, ComputedRowEnd::Truncated { .. }),
             );
         }
         computed.row.hash = computed.row.compute_hash();
@@ -146,5 +183,6 @@ pub(crate) fn position_buffer_rows(
     Ok(PreparedBody {
         glyph_rows,
         geometry: geometry.finish((body_y - window_top).round() as i64),
+        display_string_glyphs,
     })
 }

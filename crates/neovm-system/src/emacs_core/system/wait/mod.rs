@@ -996,6 +996,10 @@ impl WaitServiceOutcome {
 #[cfg_attr(feature = "test-support", visibility::make(pub))]
 enum WaitProcessService {
     Poll,
+    /// Post-select fallback when the shared OS poller was leased by another
+    /// owner (`IdleScheduler`/`NativeMain`) so `wait_for_backend_events`
+    /// returned `None` instead of decoding OS readiness directly.
+    PollContended,
     Ready(ProcessWaitEvents),
 }
 
@@ -1012,6 +1016,14 @@ impl WaitBlockActivity {
         Self {
             notification_wakeup: false,
             process_service: WaitProcessService::Poll,
+        }
+    }
+
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    fn poll_contended() -> Self {
+        Self {
+            notification_wakeup: false,
+            process_service: WaitProcessService::PollContended,
         }
     }
 
@@ -1105,11 +1117,14 @@ pub trait WaitContextExt {
 
     fn service_input_pending_without_timers(&mut self) -> Result<(), Flow>;
 
-    fn service_input_pending_with_timers(&mut self) -> Result<(), Flow>;
+    fn service_input_pending_with_timers(
+        &mut self,
+    ) -> Result<neovm_eval::emacs_core::eval::GuiBoundaryServiceActivity, Flow>;
 
     fn service_read_char_preliminary_redisplay(
         &mut self,
         idle_policy: neovm_eval::emacs_core::eval::keyboard::IdleTransitionPolicy,
+        redisplay_phase: neovm_eval::emacs_core::eval::keyboard::ReadCharRedisplayPhase,
     ) -> Result<(), Flow>;
 
     #[allow(dead_code)] // grandfathered when dead_code lint was enabled; delete or wire up
@@ -1228,6 +1243,22 @@ pub trait WaitContextExt {
     fn wait_block(&self, request: &WaitRequest, wait_time: Duration) -> WaitBlock;
 }
 
+/// After-select notification owns its redraw before a bounded wait can
+/// return DeadlineElapsed. Folding the activity into completion afterward
+/// cannot repair a callback's display debt (GNU process.c:5554-5555, 5854-5855).
+/// Keep the sealed notification-site token required by the underlying call.
+fn record_notify_and_redisplay_status_changes(
+    context: &mut neovm_eval::emacs_core::eval::Context,
+    request: &WaitRequest,
+    site: WaitStatusNotifySite,
+) -> Result<ProcessOutputServiceOutcome, Flow> {
+    let notified = context.record_and_notify_status_changes(request, site)?;
+    if request.redisplay && notified.has_serviced_activity() {
+        context.redisplay()?;
+    }
+    Ok(notified)
+}
+
 impl WaitContextExt for neovm_eval::emacs_core::eval::Context {
     fn service_wait_request_once(&mut self, request: &WaitRequest) -> Result<(), Flow> {
         let _ = self.service_wait_request_once_outcome(request)?;
@@ -1238,8 +1269,25 @@ impl WaitContextExt for neovm_eval::emacs_core::eval::Context {
         self.service_wait_request_once(&WaitRequest::input_pending_without_timers())
     }
 
-    fn service_input_pending_with_timers(&mut self) -> Result<(), Flow> {
-        self.service_wait_request_once(&WaitRequest::input_pending_with_timers())
+    fn service_input_pending_with_timers(
+        &mut self,
+    ) -> Result<neovm_eval::emacs_core::eval::GuiBoundaryServiceActivity, Flow> {
+        use neovm_eval::emacs_core::eval::GuiBoundaryServiceActivity;
+        // timer_check also drains safe callbacks. Preserve their display
+        // opportunity without branding them as fired timers for wait completion.
+        let safe_callbacks_pending = self.has_pending_safe_funcalls();
+        let outcome =
+            self.service_wait_request_once_outcome(&WaitRequest::input_pending_with_timers())?;
+        Ok(
+            if safe_callbacks_pending
+                || outcome.has_timer_activity()
+                || outcome.ran_process_callbacks()
+            {
+                GuiBoundaryServiceActivity::CallbacksRan
+            } else {
+                GuiBoundaryServiceActivity::Idle
+            },
+        )
     }
 
     /// GNU read_char checks for pending input with timer service before its
@@ -1249,12 +1297,21 @@ impl WaitContextExt for neovm_eval::emacs_core::eval::Context {
     fn service_read_char_preliminary_redisplay(
         &mut self,
         idle_policy: neovm_eval::emacs_core::eval::keyboard::IdleTransitionPolicy,
+        redisplay_phase: neovm_eval::emacs_core::eval::keyboard::ReadCharRedisplayPhase,
     ) -> Result<(), Flow> {
         // GNU's initial-frame and inhibit guards are inside redisplay, not
         // around timer-aware detection (xdisp.c:17369-17387). Neither guard
         // suppresses this timer-only pass; it preserves the current idle epoch.
-        self.service_timers_without_redisplay()?;
-        self.redisplay_for_input_wait()?;
+        let timers = self.service_wait_request_once_outcome(&WaitRequest::timer_service(false))?;
+        // A native maintenance deadline resumes this read; it is not GNU's
+        // next read_char entry. Actual timer callbacks still own a redisplay.
+        // The caller retains the preliminary phase for deferred safe Lisp.
+        if redisplay_phase
+            == neovm_eval::emacs_core::eval::keyboard::ReadCharRedisplayPhase::Preliminary
+            || timers.has_timer_activity()
+        {
+            self.redisplay_for_input_wait()?;
+        }
 
         // Initial batch frames suppress display, including redisplay caused
         // by service, while retaining the input/process service pass.
@@ -1339,6 +1396,11 @@ impl WaitContextExt for neovm_eval::emacs_core::eval::Context {
                 events.ready_processes_ref().contains(&id)
                     || events.writable_processes_ref().contains(&id)
             }
+            // When the shared OS poller was leased by `IdleScheduler`/`NativeMain`
+            // so `wait_for_backend_events` returned `PollContended`, allow the TLS
+            // handshake loop to attempt one nonblocking `advance_handshake()` turn
+            // rather than stalling in the wait loop.
+            (ProcessWaitPolicy::TlsHandshake(_), WaitProcessService::PollContended) => true,
             _ => false,
         };
         let mut outcome = self.service_wait_request_processes(
@@ -1365,7 +1427,7 @@ impl WaitContextExt for neovm_eval::emacs_core::eval::Context {
         // sleeping to its deadline.
         self.stage_pending_thread_events()?;
         let mut outcome = WaitServiceOutcome::default();
-        let special_input = if request.services_special_input() {
+        let mut special_input = if request.services_special_input() {
             self.service_wait_request_special_input_events_with_idle_policy(request.idle_policy)?
         } else {
             SpecialInputServiceOutcome::default()
@@ -1388,7 +1450,15 @@ impl WaitContextExt for neovm_eval::emacs_core::eval::Context {
             // catches `error` signals only).  `?` returns the throw up through
             // `accept-process-output` to the VM `catch`, e.g. the
             // `jsonrpc-request` catch tag completed by a zero-delay timer.
+            // timer_check also drains deferred frame/terminal hooks before
+            // checking timers (GNU keyboard.c:4763-4769). Those callbacks
+            // can mutate displayed buffers without firing a timer. Retain
+            // their display debt without changing wait completion activity.
+            let safe_callbacks_pending = self.has_pending_safe_funcalls();
             outcome.record_timer_activity(self.service_pending_timers_with_wait_policy(false)?);
+            if safe_callbacks_pending {
+                special_input = special_input.after_callback();
+            }
         }
 
         // A timer may request quit while inhibit-quit is temporarily bound.
@@ -1429,6 +1499,9 @@ impl WaitContextExt for neovm_eval::emacs_core::eval::Context {
         let process_outcome = match process_service {
             WaitProcessService::Poll => {
                 self.poll_process_output_for_service_request(&process_request)?
+            }
+            WaitProcessService::PollContended => {
+                self.poll_process_output_with_writable_for_service_request(&process_request)?
             }
             WaitProcessService::Ready(events) => {
                 self.poll_ready_process_output_for_service_request(events, &process_request)?
@@ -1480,21 +1553,28 @@ impl WaitContextExt for neovm_eval::emacs_core::eval::Context {
         // are that pair: a child that exits after writing its last bytes is
         // notified inside the same wait instead of at the caller's next
         // observation.
-        let notified = self
-            .record_and_notify_status_changes(request, WaitStatusNotifySite::after_the_block())?;
+        let notified = record_notify_and_redisplay_status_changes(
+            self,
+            request,
+            WaitStatusNotifySite::after_the_block(),
+        )?;
         let activity = if self.processes().has_wait_notification_backend() {
-            let events = self
-                .processes()
+            self.processes()
                 .wait_for_backend_events(Duration::ZERO, ProcessWaitBackendInterest::ProcessesOnly)
-                .unwrap_or_default();
-            WaitBlockActivity::from_source_events(events)
+                .map_or_else(
+                    WaitBlockActivity::poll_contended,
+                    WaitBlockActivity::from_source_events,
+                )
         } else {
             WaitBlockActivity::poll()
         };
         let mut serviced = self.service_wait_request_block_activity(request, activity, true)?;
         serviced.absorb_process_activity(notified);
-        let late = self
-            .record_and_notify_status_changes(request, WaitStatusNotifySite::after_the_block())?;
+        let late = record_notify_and_redisplay_status_changes(
+            self,
+            request,
+            WaitStatusNotifySite::after_the_block(),
+        )?;
         serviced.absorb_process_activity(late);
         Ok(serviced)
     }
@@ -1750,7 +1830,8 @@ impl WaitContextExt for neovm_eval::emacs_core::eval::Context {
             // SIGCHLD recorded is not necessarily in it -- GNU's
             // `status_notify` walks the whole alist and has no such
             // restriction.
-            let notified = self.record_and_notify_status_changes(
+            let notified = record_notify_and_redisplay_status_changes(
+                self,
                 &request,
                 WaitStatusNotifySite::after_the_block(),
             )?;
@@ -1770,7 +1851,8 @@ impl WaitContextExt for neovm_eval::emacs_core::eval::Context {
                 // Do it unconditionally: a status change recorded by the
                 // walk just above must not be left to the caller's next
                 // observation.
-                let late = self.record_and_notify_status_changes(
+                let late = record_notify_and_redisplay_status_changes(
+                    self,
                     &request,
                     WaitStatusNotifySite::after_the_block(),
                 )?;
@@ -1778,7 +1860,8 @@ impl WaitContextExt for neovm_eval::emacs_core::eval::Context {
                 return Ok(completion);
             }
             if self.wait_request_target_terminated(&request) {
-                let late = self.record_and_notify_status_changes(
+                let late = record_notify_and_redisplay_status_changes(
+                    self,
                     &request,
                     WaitStatusNotifySite::after_the_block(),
                 )?;
@@ -1864,7 +1947,10 @@ impl WaitContextExt for neovm_eval::emacs_core::eval::Context {
         // must not occupy the one OS thread. The caller that released the
         // global lock continues. `thread-signal` does not wake the park
         // (src/thread.c:974-982). A poll or a forever wait stays here.
-        if self.threads().current_thread_id() != 0 && !self.green_threads_running() {
+        if self.threads().current_thread_id() != 0
+            && !self.green_threads_running()
+            && !self.green_runtime_started()
+        {
             if let Some(remaining) = request.deadline.remaining(Instant::now()) {
                 if !remaining.is_zero() {
                     return Err(neovm_value::error::Flow::thread_blocked(
@@ -1879,8 +1965,10 @@ impl WaitContextExt for neovm_eval::emacs_core::eval::Context {
         // The simulated backend has one OS thread, so the release
         // `thread_select` performs (src/thread.c:613-643) is its only
         // chance to run created workers and resume unblocked waiters.
-        // Green and no-thread cases are a single flag test inside.
-        self.sim_release_point(neovm_eval::emacs_core::threads::SimReleasePoint::Select)?;
+        // Green (Baton and parallel owners) and no-thread cases skip this.
+        if !self.green_runtime_started() {
+            self.sim_release_point(neovm_eval::emacs_core::threads::SimReleasePoint::Select)?;
+        }
         // GNU FD_CLRs skipping channels for this one select and bounds that
         // select by the minimum `read_output_delay` (src/process.c:5684-5709).
         // `next_wait_request_timeout` already applied the minimum. A
@@ -1903,12 +1991,15 @@ impl WaitContextExt for neovm_eval::emacs_core::eval::Context {
                 // sets this itself (see `wait_for_next_host_input_event`); the
                 // poller path must set it explicitly around the block.
                 let restore = self.begin_waiting_for_user_input_if_requested(request);
-                let events = self
+                let activity = self
                     .processes()
                     .wait_for_backend_events(wait_time, interest)
-                    .unwrap_or_default();
+                    .map_or_else(
+                        WaitBlockActivity::poll_contended,
+                        WaitBlockActivity::from_source_events,
+                    );
                 self.end_waiting_for_user_input(restore);
-                Ok(WaitBlockActivity::from_source_events(events))
+                Ok(activity)
             }
             WaitBlock::HostInputChannel => self
                 .wait_for_next_host_input_event(wait_time, request.sets_waiting_for_user_input())
@@ -1944,7 +2035,7 @@ impl WaitContextExt for neovm_eval::emacs_core::eval::Context {
                 ProcessWaitBackendInterest::NotificationsAndProcesses,
             )
             .map_or_else(
-                WaitBlockActivity::poll,
+                WaitBlockActivity::poll_contended,
                 WaitBlockActivity::from_source_events,
             )
     }

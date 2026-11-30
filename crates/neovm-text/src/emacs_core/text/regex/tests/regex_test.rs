@@ -1680,6 +1680,305 @@ fn regexp_search_reads_both_gap_halves_without_moving_the_gap() {
     assert_eq!(buf.gap_position_lisp(), gap);
 }
 
+/// A complete search window in one gap half must use contiguous engine
+/// storage. Counters cover actual segmented engine entries, while captures
+/// and a straddling control prevent a vacuous fast path or a moved gap.
+#[test]
+fn regexp_one_half_context_uses_contiguous_engine_storage() {
+    crate::test_utils::init_test_tracing();
+    let mut buf = literal_gap_test_buffer("xaabY__xaabY");
+    park_gap_at_keeping_point(&mut buf, 6);
+    let gap = buf.gap_position_lisp();
+    let pattern = regex_emacs::regex_compile(r"\(aa\)b", false, false).unwrap();
+    let accessible = buf.accessible_emacs_byte_region().range();
+    let mut segmented = 0;
+    for (start, limit, forward, expected) in [
+        (1, 4, true, (1, 4)),
+        (4, 1, false, (1, 4)),
+        (8, 11, true, (8, 11)),
+        (11, 8, false, (8, 11)),
+    ] {
+        let before = regex_emacs::segment_engine_entry_count();
+        let (origin, registers) = super::re_search_buffer_regexp(
+            &buf,
+            &pattern,
+            accessible,
+            EmacsBytePos::new(start),
+            EmacsBytePos::new(limit),
+            forward,
+            |_| DefaultSyntaxLookup,
+        )
+        .expect("the one-half regexp matches");
+        segmented += regex_emacs::segment_engine_entry_count() - before;
+        assert_eq!(
+            (
+                origin.get() + registers.start[0] as usize,
+                origin.get() + registers.end[0] as usize
+            ),
+            expected
+        );
+        assert_eq!(
+            (
+                origin.get() + registers.start[1] as usize,
+                origin.get() + registers.end[1] as usize
+            ),
+            (expected.0, expected.0 + 2)
+        );
+        assert_eq!(buf.gap_position_lisp(), gap);
+    }
+    let before = regex_emacs::segment_engine_entry_count();
+    let (origin, registers) =
+        super::re_match_buffer_regexp(&buf, &pattern, accessible, EmacsBytePos::new(8), |_| {
+            DefaultSyntaxLookup
+        })
+        .expect("looking-at uses the right half through the actual buffer end");
+    segmented += regex_emacs::segment_engine_entry_count() - before;
+    assert_eq!(
+        (
+            origin.get() + registers.start[0] as usize,
+            origin.get() + registers.end[0] as usize
+        ),
+        (8, 11)
+    );
+    assert_eq!(buf.gap_position_lisp(), gap);
+
+    let before = regex_emacs::segment_engine_entry_count();
+    let crossing = regex_emacs::regex_compile(r"Y_+x", false, false).unwrap();
+    let (origin, registers) = super::re_search_buffer_regexp(
+        &buf,
+        &crossing,
+        accessible,
+        EmacsBytePos::ZERO,
+        buf.total_emacs_byte_end_pos(),
+        true,
+        |_| DefaultSyntaxLookup,
+    )
+    .expect("the control match crosses the gap");
+    assert_eq!(
+        (
+            origin.get() + registers.start[0] as usize,
+            origin.get() + registers.end[0] as usize
+        ),
+        (4, 8)
+    );
+    assert!(
+        regex_emacs::segment_engine_entry_count() > before,
+        "the straddling control must exercise the real segmented engine"
+    );
+    assert_eq!(buf.gap_position_lisp(), gap);
+    assert_eq!(segmented, 0, "one-half windows paid segmented engine setup");
+}
+
+/// The typed slice entry must perform cached-prefix work without preparing
+/// generic prefix batches. The crossing control keeps those probes live.
+#[test]
+fn regexp_one_half_dense_scan_enters_contiguous_engine_without_batch_setup() {
+    crate::test_utils::init_test_tracing();
+    use regex_emacs::dfa;
+
+    dfa::with_first_step(true, || {
+        dfa::with_cold_path(false, || {
+            dfa::with_dfa_mode(dfa::DfaMode::On, || {
+                let miss = "abcdefx ".repeat(256);
+                let winner = miss.len();
+                let positive = format!("{miss}qa{}Z{}", "b".repeat(32), " ".repeat(64));
+                let crossing =
+                    regex_emacs::regex_compile(r"\([a-z]a\)\([bcdef]*\)Z", false, false).unwrap();
+                assert!(crossing.literal_prefilter().is_none());
+                for _ in 0..2 {
+                    assert!(
+                        regex_emacs::re_search(
+                            &crossing,
+                            miss.as_bytes(),
+                            0,
+                            miss.len() as isize,
+                            &DefaultSyntaxLookup,
+                            0,
+                        )
+                        .is_none()
+                    );
+                }
+                let mut control = literal_gap_test_buffer(&positive);
+                park_gap_at_keeping_point(&mut control, winner + 10);
+                let parked = control.gap_position_lisp();
+                let before = regex_emacs::prefix_storage_probe();
+                let segments_before = regex_emacs::segment_engine_entry_count();
+                let (origin, registers) = super::re_search_buffer_regexp(
+                    &control,
+                    &crossing,
+                    control.accessible_emacs_byte_region().range(),
+                    EmacsBytePos::ZERO,
+                    control.total_emacs_byte_end_pos(),
+                    true,
+                    |_| DefaultSyntaxLookup,
+                )
+                .expect("the control match consumes across the real gap");
+                let work = regex_emacs::prefix_storage_probe().since(before);
+                assert_eq!(
+                    (
+                        origin.get() + registers.start[0] as usize,
+                        origin.get() + registers.end[0] as usize
+                    ),
+                    (winner, winner + 35),
+                );
+                assert_eq!(
+                    (
+                        origin.get() + registers.start[1] as usize,
+                        origin.get() + registers.end[1] as usize
+                    ),
+                    (winner, winner + 2),
+                );
+                assert_eq!(
+                    (
+                        origin.get() + registers.start[2] as usize,
+                        origin.get() + registers.end[2] as usize
+                    ),
+                    (winner + 2, winner + 34),
+                );
+                assert!(regex_emacs::segment_engine_entry_count() > segments_before);
+                assert_eq!(work.contiguous_search_entries, 0, "{work:?}");
+                assert!(
+                    work.calls > 0 && work.batch_prepares > 0 && work.batch_checks > 0,
+                    "crossing must exercise the real generic preparation and probes: {work:?}"
+                );
+                let crossing_skip_with = work.skip_with_entries;
+                let crossing_with_readers = work.with_readers_entries;
+                let crossing_prefix_slice = work.prefix_slice_cache_entries;
+                assert_eq!(control.gap_position_lisp(), parked);
+
+                let text = format!("{miss} ## {miss}");
+                let mut buf = literal_gap_test_buffer(&text);
+                park_gap_at_keeping_point(&mut buf, miss.len() + 2);
+                let parked = buf.gap_position_lisp();
+                let accessible = buf.accessible_emacs_byte_region().range();
+                let pattern = regex_emacs::regex_compile("[a-z][bcdef]*Z", false, false).unwrap();
+                assert!(pattern.literal_prefilter().is_none());
+                assert!(
+                    pattern.fastmap.iter().filter(|&&set| set).count() > 3,
+                    "the fixture must use dense candidate scanning"
+                );
+                for (low, high) in [(8, miss.len() - 8), (miss.len() + 12, text.len() - 8)] {
+                    for forward in [true, false] {
+                        let (start, limit) = if forward { (low, high) } else { (high, low) };
+                        let search = || {
+                            super::re_search_buffer_regexp(
+                                &buf,
+                                &pattern,
+                                accessible,
+                                EmacsBytePos::new(start),
+                                EmacsBytePos::new(limit),
+                                forward,
+                                |_| DefaultSyntaxLookup,
+                            )
+                        };
+                        for _ in 0..2 {
+                            assert!(search().is_none());
+                        }
+                        assert!(matches!(*pattern.dfa.slot(), dfa::DfaSlot::Live(_)));
+                        let before = regex_emacs::prefix_storage_probe();
+                        let segments_before = regex_emacs::segment_engine_entry_count();
+                        assert!(search().is_none());
+                        let work = regex_emacs::prefix_storage_probe().since(before);
+                        assert_eq!(buf.gap_position_lisp(), parked);
+                        assert_eq!(work.contiguous_search_entries, 1, "{work:?}");
+                        assert_eq!(regex_emacs::segment_engine_entry_count(), segments_before);
+                        assert!(
+                            work.contiguous_cache_entries >= 256,
+                            "one-half candidates must hit the contiguous cache: {work:?}"
+                        );
+                        assert_eq!(
+                            work.skip_with_entries, 0,
+                            "a one-half window must not enter skip_with: {work:?}"
+                        );
+                        assert_eq!(
+                            work.with_readers_entries, 0,
+                            "a one-half window must stay on the contiguous cache: {work:?}"
+                        );
+                        assert_eq!(
+                            work.prefix_slice_cache_entries, 0,
+                            "a one-half window must not enter the PrefixSlice cache: {work:?}"
+                        );
+                        assert!(
+                            work.calls >= 256 && work.rejected >= 256,
+                            "the slice must execute warmed prefix rejections: {work:?}"
+                        );
+                        eprintln!("bounded one-half start={start} limit={limit} work={work:?}");
+                        assert_eq!(
+                            (work.batch_prepares, work.batch_checks),
+                            (0, 0),
+                            "a contiguous slice search must not set up generic batches: {work:?}"
+                        );
+                    }
+                }
+                assert_eq!(
+                    crossing_skip_with, 0,
+                    "a real split must reach the haystack without the skip_with closure: {crossing_skip_with}"
+                );
+                assert_eq!(
+                    crossing_with_readers, 0,
+                    "a real split must reach the haystack without the reader closure: {crossing_with_readers}"
+                );
+                assert!(
+                    crossing_prefix_slice > 0,
+                    "a real split must enter the PrefixSlice cache: {crossing_prefix_slice}"
+                );
+            })
+        })
+    });
+}
+
+#[test]
+fn regexp_one_half_context_preserves_gap_edge_assertions() {
+    crate::test_utils::init_test_tracing();
+    for (text, start, bound, line_start, gaps) in [
+        ("xaY", 1, 2, false, vec![0, 1, 2, 3]),
+        ("\naY", 1, 2, true, vec![0, 1, 2, 3]),
+        ("éaY", 2, 3, false, vec![0, 2, 3, 4]),
+    ] {
+        for gap in gaps {
+            let mut buf = literal_gap_test_buffer(text);
+            park_gap_at_keeping_point(&mut buf, gap);
+            let parked = buf.gap_position_lisp();
+            let accessible = buf.accessible_emacs_byte_region().range();
+            for (expression, matches) in [
+                (r"\(a\)\B", true),
+                (r"a\b", false),
+                (r"a\'", false),
+                (r"a$", false),
+                (r"\`a", false),
+                (r"^a", line_start),
+                (r"\=a", true),
+            ] {
+                let pattern = regex_emacs::regex_compile(expression, false, false).unwrap();
+                let found = super::re_search_buffer_regexp(
+                    &buf,
+                    &pattern,
+                    accessible,
+                    EmacsBytePos::new(start),
+                    EmacsBytePos::new(bound),
+                    true,
+                    |_| DefaultSyntaxLookup,
+                );
+                assert_eq!(found.is_some(), matches, "{text:?} {expression} gap={gap}");
+                if let Some((origin, registers)) = found {
+                    assert_eq!(
+                        (
+                            origin.get() + registers.start[0] as usize,
+                            origin.get() + registers.end[0] as usize
+                        ),
+                        (start, bound)
+                    );
+                }
+                assert_eq!(
+                    buf.gap_position_lisp(),
+                    parked,
+                    "{text:?} {expression} gap={gap}"
+                );
+            }
+        }
+    }
+}
+
 /// Font-lock shape: edit, search from before the edit so the gap lies inside
 /// the span, repeat. The literal and engine paths must both read the two gap
 /// halves in place: no bytes copied and the gap stays at the edit.

@@ -6,11 +6,11 @@ use crate::value::{HashTableTest, LispHashTable};
 
 fn full(heap: &mut TaggedHeap, roots: &[TaggedValue]) {
     heap.request_gc_object_counts();
-    heap.begin_stw_collection();
+    heap.begin_stw_collection_for_test();
     for &root in roots {
         heap.seed_root(root);
     }
-    heap.complete_collection();
+    heap.complete_collection_for_test();
     heap.publish_gc_object_counts_if_requested(0);
 }
 
@@ -18,7 +18,7 @@ fn full(heap: &mut TaggedHeap, roots: &[TaggedValue]) {
 fn string_gc_pacing_counts_collectible_survivors_not_image_residents() {
     for generational in [false, true] {
         for deferred_first in [false, true] {
-            let mut heap = TaggedHeap::new();
+            let mut heap = Box::new(TaggedHeap::new());
             // SAFETY: this fixture owns the only heap view before publication.
             unsafe { heap.set_generational_enabled(generational) };
             set_tagged_heap(&mut heap);
@@ -68,9 +68,9 @@ fn string_gc_pacing_counts_collectible_survivors_not_image_residents() {
                     heap.seed_root(root);
                 }
                 heap.incremental_drain_all();
-                heap.incremental_finish(heap.live_bytes(), std::time::Instant::now());
-                heap.finish_incremental_sweep_now();
-                heap.finish_first_partition_cycle();
+                heap.incremental_finish_for_test(heap.live_bytes(), std::time::Instant::now());
+                heap.finish_incremental_sweep_now_for_test();
+                heap.finish_first_partition_cycle_for_test();
                 heap.publish_gc_object_counts_if_requested(0);
             } else {
                 full(&mut heap, &roots);
@@ -89,12 +89,12 @@ fn string_gc_pacing_counts_collectible_survivors_not_image_residents() {
             full(&mut heap, &roots);
             assert_eq!(heap.live_bytes(), expected, "ordinary-old full census");
             if generational {
-                heap.begin_minor_collection().unwrap();
+                heap.begin_minor_collection_for_test().unwrap();
                 for &root in &roots {
                     heap.seed_root(root);
                 }
-                heap.complete_minor_collection();
-                heap.finish_incremental_sweep_now();
+                heap.complete_minor_collection_for_test();
+                heap.finish_incremental_sweep_now_for_test();
                 assert_eq!(heap.live_bytes(), expected, "ordinary-old minor census");
             }
             assert_eq!(heap.memory_use_counts_snapshot(), allocation_counts);
@@ -277,7 +277,9 @@ fn string_gc_typed_byte_edits_charge_only_materialization_and_restore_shape() {
             assert_eq!(heap.bytes_since_gc_exact() - before, allocated);
             let charged = heap.bytes_since_gc_exact();
             with_string_bytes_mut(value, |bytes| bytes.fill(b'a')).unwrap();
-            assert!(clear_string_intervals(value));
+            // No intervals: GNU `set_text_properties` returns nil and does not
+            // touch the string. The charge check below is the pacing claim.
+            assert!(!clear_string_intervals(value));
             assert!(pin_string_immovable(value));
             assert_eq!(heap.bytes_since_gc_exact(), charged);
             assert!(value.as_lisp_string().unwrap().is_immovable());

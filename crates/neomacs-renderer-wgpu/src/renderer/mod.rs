@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use neomacs_display_protocol::face::BoxVerticalEdges;
-use neomacs_display_protocol::frame_glyphs::{FringeBitmapData, StipplePattern};
+use neomacs_display_protocol::frame_glyphs::StipplePattern;
 use neomacs_display_protocol::scene::{Scene, SceneCursorStyle};
 use neomacs_display_protocol::types::Color;
 
@@ -31,11 +31,13 @@ mod target;
 pub use target::{NativeContentPlacement, NativePlacementError, RenderTarget, SnapshotRegion};
 mod effect_common;
 mod effects_state;
-mod frame_pass;
+pub(crate) mod frame_pass;
+mod fringe_paint;
 mod full_frame_texture;
 pub use full_frame_texture::FullFrameTexture;
 mod fx_state;
 mod glyphs;
+pub use glyphs::RetainedCursorCellDraw;
 mod gpu_budget;
 pub use gpu_budget::{BudgetExceeded, GpuBudget, GpuBudgetOwner, UnpooledTexture};
 mod layer_backgrounds;
@@ -116,14 +118,15 @@ fn create_bi_planar_video_pipeline(
 }
 
 #[cfg(feature = "video")]
-fn create_bi_planar_video_copy_pipeline(
+fn create_video_copy_pipeline(
     device: &wgpu::Device,
     shader: &wgpu::ShaderModule,
     layout: &wgpu::PipelineLayout,
     target_format: wgpu::TextureFormat,
+    label: &str,
 ) -> wgpu::RenderPipeline {
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("Bi-planar Video Shader-channel Copy Pipeline"),
+        label: Some(label),
         layout: Some(layout),
         vertex: wgpu::VertexState {
             module: shader,
@@ -246,6 +249,8 @@ pub struct WgpuRenderer {
     /// different seed and the same entity a different seed each frame, and
     /// unlike the clock it replays identically.
     pub(super) frame_seq: u64,
+    /// Monotonic count of `wgpu::Queue::submit` calls issued by this renderer.
+    pub(super) queue_submits: std::sync::atomic::AtomicU64,
 }
 
 impl WgpuRenderer {
@@ -377,6 +382,18 @@ impl WgpuRenderer {
     /// identities for the replacement renderer.
     pub fn into_image_decoder(self) -> crate::ImageDecoder {
         self.caches.image.into_decoder()
+    }
+
+    /// Leak this renderer and return the CPU image decoder.
+    ///
+    /// Device-loss recovery must not drop wgpu objects into a wedged driver.
+    pub fn abandon_keeping_decoder(self) -> crate::ImageDecoder {
+        let this = std::mem::ManuallyDrop::new(self);
+        // SAFETY: the renderer is leaked, so its wgpu fields are not dropped.
+        // The image cache is read out once. `take_decoder_and_leak_gpu` moves
+        // the decoder and leaks that cache's GPU objects. The bitwise copy
+        // left inside the leaked renderer is never dropped.
+        unsafe { std::ptr::read(&this.caches.image) }.take_decoder_and_leak_gpu()
     }
 
     /// Internal helper that creates the renderer with the given device/queue.
@@ -882,11 +899,20 @@ impl WgpuRenderer {
             "Bi-planar Video Pipeline",
         );
         #[cfg(feature = "video")]
-        let bi_planar_video_copy_pipeline = create_bi_planar_video_copy_pipeline(
+        let packed_video_copy_pipeline = create_video_copy_pipeline(
+            &device,
+            &image_shader,
+            &image_pipeline_layout,
+            crate::video_cache::VIDEO_CHANNEL_FORMAT,
+            "Packed Video Shader-channel Copy Pipeline",
+        );
+        #[cfg(feature = "video")]
+        let bi_planar_video_copy_pipeline = create_video_copy_pipeline(
             &device,
             &bi_planar_video_shader,
             &bi_planar_video_pipeline_layout,
             crate::video_cache::VIDEO_CHANNEL_FORMAT,
+            "Bi-planar Video Shader-channel Copy Pipeline",
         );
 
         // Opaque image pipeline — for XRGB/BGRX DMA-BUF textures where alpha=0x00.
@@ -1224,6 +1250,8 @@ impl WgpuRenderer {
                 #[cfg(feature = "video")]
                 bi_planar_video: bi_planar_video_pipeline,
                 #[cfg(feature = "video")]
+                packed_video_copy: packed_video_copy_pipeline,
+                #[cfg(feature = "video")]
                 bi_planar_video_copy: bi_planar_video_copy_pipeline,
                 opaque_image: opaque_image_pipeline,
                 stencil_background_rect: stencil_background_rect_pipeline,
@@ -1267,6 +1295,7 @@ impl WgpuRenderer {
             row_reuse: row_reuse::RowReuseCache::default(),
             glyph_stats: GlyphRenderStats::new(),
             frame_seq: 0,
+            queue_submits: std::sync::atomic::AtomicU64::new(0),
             frame_sample: neomacs_display_protocol::frame_time::FrameSample::new(
                 neomacs_display_protocol::frame_time::observe_platform_now(),
                 std::time::Duration::from_millis(16),
@@ -1645,7 +1674,28 @@ impl WgpuRenderer {
             render_pass.draw(0..vertices.len() as u32, 0..1);
         }
 
-        self.queue.submit(std::iter::once(encoder.finish()));
+        self.submit_command_buffers(std::iter::once(encoder.finish()));
+    }
+
+    /// Monotonic count of `wgpu::Queue::submit` calls issued by this renderer.
+    ///
+    /// Production-safe relaxed atomic read: performs no GPU fence, flush, or
+    /// device synchronization. Read by `retained_static::draw` to record
+    /// `RETAINED_COMPOSITE_QUEUE_SUBMITS` and by render-pass regression tests.
+    pub fn queue_submit_count(&self) -> u64 {
+        self.queue_submits
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Submit command buffers to the renderer's GPU queue and record the
+    /// submission count for render-pass diagnostics (#607 Stage 2B).
+    pub(super) fn submit_command_buffers<I: IntoIterator<Item = wgpu::CommandBuffer>>(
+        &self,
+        command_buffers: I,
+    ) -> wgpu::SubmissionIndex {
+        self.queue_submits
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.queue.submit(command_buffers)
     }
 
     /// Add a rectangle to the vertex list (6 vertices = 2 triangles).
@@ -1707,173 +1757,28 @@ impl WgpuRenderer {
         fg: &Color,
         pattern: &StipplePattern,
     ) {
-        if pattern.width == 0 || pattern.height == 0 {
-            return;
-        }
-        let bytes_per_row = pattern.width.div_ceil(8) as usize;
-        // Round the fractional cell size UP so the tiled fill covers the whole
-        // domain: with a proportional font the per-glyph cell width is
-        // fractional (e.g. 16.25px), and truncating left a ~1px unfilled column
-        // at every glyph boundary. Any overdraw past the domain is clipped by
-        // the paint clip and overpainted by the next glyph's own fill.
-        let w_pixels = width.ceil() as u32;
-        let h_pixels = height.ceil() as u32;
-
-        // Tile the pattern over the area, merging horizontal runs
-        for py in 0..h_pixels {
-            let pat_y = py % pattern.height;
-            let mut px = 0u32;
-            while px < w_pixels {
-                let pat_x = px % pattern.width;
-                let byte_idx = pat_y as usize * bytes_per_row + (pat_x / 8) as usize;
-                let bit_idx = pat_x % 8;
-                let bit_set =
-                    byte_idx < pattern.bits.len() && (pattern.bits[byte_idx] >> bit_idx) & 1 != 0;
-                if !bit_set {
-                    px += 1;
-                    continue;
-                }
-                // Start of a run — find how far it extends
-                let run_start = px;
-                px += 1;
-                while px < w_pixels {
-                    let pat_x2 = px % pattern.width;
-                    let bi2 = pat_y as usize * bytes_per_row + (pat_x2 / 8) as usize;
-                    let bit2 = pat_x2 % 8;
-                    let set2 = bi2 < pattern.bits.len() && (pattern.bits[bi2] >> bit2) & 1 != 0;
-                    if !set2 {
-                        break;
-                    }
-                    px += 1;
-                }
-                let run_len = px - run_start;
-                self.add_rect(
-                    vertices,
-                    x + run_start as f32,
-                    y + py as f32,
-                    run_len as f32,
-                    1.0,
-                    fg,
-                );
-            }
+        for (qx, qy, qw, qh) in pattern.covered_runs(x, y, width, height) {
+            self.add_rect(vertices, qx, qy, qw, qh, fg);
         }
     }
 
-    /// Render a monochrome fringe bitmap into a window's fringe column.
-    ///
-    /// Reuses the stipple bits-to-quads technique (no texture/atlas): each set
-    /// bit becomes a `scale`-sized foreground quad, with horizontal runs merged.
-    /// `scale` is one logical pixel (`1.0`); the logical→physical projection in
-    /// the rect pipeline then scales it by the device pixel ratio, so arrows are
-    /// full-size on hidpi without any per-bit `* scale_factor`.
-    ///
-    /// Bits are MSB-aligned `u16` (column `b` of row `r` is set when
-    /// `(bits[r] >> (15 - b)) & 1 == 1`). `column_x`/`row_y` are the fringe
-    /// column's top-left in logical (offset-applied) frame coordinates; the
-    /// bitmap is centered horizontally and aligned vertically per `align`
-    /// (0 = center, 1 = top, 2 = bottom).
-    #[allow(clippy::too_many_arguments)]
+    /// Paint a fringe bitmap into a window's fringe column the way GNU's
+    /// `draw_fringe_bitmap_1` and `x_draw_fringe_bitmap` do: the rectangles of
+    /// [`fringe_bitmap_rects`] as quads (no texture or atlas; horizontal runs
+    /// of set bits are merged). `scale` is one logical pixel (`1.0`); the
+    /// logical→physical projection in the rect pipeline then scales each quad
+    /// by the device pixel ratio, so bitmaps are full-size on hidpi without any
+    /// per-bit `* scale_factor`.
     fn render_fringe_bitmap(
         &self,
         vertices: &mut Vec<RectVertex>,
-        column_x: f32,
-        row_y: f32,
-        column_width: f32,
-        row_height: f32,
-        fg: &Color,
-        bitmap: &FringeBitmapData,
+        place: fringe_paint::FringeBitmapPlace<'_>,
+        foreground: Color,
+        background: Color,
     ) {
-        if bitmap.width == 0 || bitmap.height == 0 || bitmap.bits.is_empty() {
-            return;
-        }
-        let scale = 1.0_f32;
-        let bmp_w = bitmap.width as f32 * scale;
-        let period = bitmap.period as usize;
-        // A periodic bitmap (e.g. `empty-line`, period 3) tiles its `period`-row
-        // motif down the FULL row height — GNU `draw_fringe_bitmap_1` keys the
-        // start row off the row's frame y (`p.dh = p.y % period`) so the dashed
-        // pattern stays on a single global grid across every empty row, then
-        // draws `height - dh` rows clipped to the row.  A non-periodic bitmap is
-        // a fixed-height glyph aligned within the row.
-        let bmp_h = if period > 0 {
-            row_height
-        } else {
-            bitmap.height as f32 * scale
-        };
-
-        // Horizontal: center the bitmap in the fringe column (GNU left-justifies
-        // standard bitmaps, but centering reads well for magit's narrow arrows
-        // and never clips when width <= column_width).
-        let x_off = ((column_width - bmp_w) * 0.5).max(0.0);
-        // Vertical alignment within the row. Periodic bitmaps always tile from
-        // the row top (GNU stores them ALIGN_BITMAP_TOP); the phase below keeps
-        // them aligned to the global grid.
-        let y_off = if period > 0 {
-            0.0
-        } else {
-            match bitmap.align {
-                1 => 0.0,                                   // TOP
-                2 => (row_height - bmp_h).max(0.0),         // BOTTOM
-                _ => ((row_height - bmp_h) * 0.5).max(0.0), // CENTER
-            }
-        };
-        let origin_x = column_x + x_off;
-        let origin_y = row_y + y_off;
-
-        // GNU's per-row phase: `dh = y % period`. We key off the row's logical
-        // frame y so consecutive empty rows continue the same dotted grid.
-        let phase = if period > 0 {
-            (row_y.max(0.0).round() as i64).rem_euclid(period as i64) as usize
-        } else {
-            0
-        };
-
-        let width_bits = bitmap.width.min(16) as u32;
-        let bitmap_rows = bitmap.bits.len();
-        // Number of device rows to draw: clipped to the row height, and never
-        // past the stored bitmap (a non-periodic bitmap draws its own height).
-        let device_rows = if period > 0 {
-            bmp_h.max(0.0).round() as usize
-        } else {
-            bitmap_rows
-        };
-        for dr in 0..device_rows {
-            let py = origin_y + dr as f32 * scale;
-            if py >= row_y + row_height {
-                break;
-            }
-            // Which stored bitmap row to sample. Periodic bitmaps wrap modulo
-            // `period`, phase-shifted so the grid is continuous across rows; a
-            // non-periodic bitmap maps device row -> bitmap row 1:1.
-            let bitmap_row = if period > 0 {
-                (phase + dr) % period
-            } else {
-                dr
-            };
-            let Some(&row_bits) = bitmap.bits.get(bitmap_row) else {
-                continue;
-            };
-            let mut b = 0u32;
-            while b < width_bits {
-                let set = (row_bits >> (15 - b)) & 1 != 0;
-                if !set {
-                    b += 1;
-                    continue;
-                }
-                let run_start = b;
-                b += 1;
-                while b < width_bits && (row_bits >> (15 - b)) & 1 != 0 {
-                    b += 1;
-                }
-                let run_len = (b - run_start) as f32;
-                self.add_rect(
-                    vertices,
-                    origin_x + run_start as f32 * scale,
-                    py,
-                    run_len * scale,
-                    scale,
-                    fg,
-                );
+        for rect in fringe_paint::fringe_bitmap_rects(place) {
+            if let Some(color) = fringe_paint::fringe_ink_color(rect.ink, foreground, background) {
+                self.add_rect(vertices, rect.x, rect.y, rect.width, rect.height, &color);
             }
         }
     }

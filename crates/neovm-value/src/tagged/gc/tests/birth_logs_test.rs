@@ -49,13 +49,15 @@ impl<'a> BirthPhase<'a> {
     fn new(heap: &'a mut TaggedHeap, concurrent: bool) -> Self {
         heap.concurrent_begin();
         heap.generational.major_in_progress = heap.generational.enabled;
-        heap.concurrent_mark_running = concurrent;
+        // SAFETY: synthetic serial fixture, no live worker.
+        unsafe { heap.concurrent_mark_running.set(concurrent) };
         Self(heap)
     }
 
     fn stop(&mut self) {
         self.0.close_alloc_regions();
-        self.0.concurrent_mark_running = false;
+        // SAFETY: synthetic serial fixture cleanup.
+        unsafe { self.0.concurrent_mark_running.set(false) };
     }
 }
 
@@ -101,7 +103,7 @@ fn float_births(heap: &TaggedHeap) -> Vec<usize> {
 
 fn bytecode() -> ByteCodeFunction {
     let mut function = ByteCodeFunction::new(LambdaParams::simple(vec![]));
-    function.ops = vec![Op::Nil];
+    function.set_ops(vec![Op::Nil]);
     function
 }
 
@@ -249,7 +251,8 @@ fn partial_regions_log_only_used_cells_and_float_headers() {
         "floats log by region"
     );
     assert_eq!(
-        phase.float_arena.pages[0].allocated, 3,
+        phase.float_arena.pages[0].allocated(),
+        3,
         "unused tail refunded"
     );
 }
@@ -321,7 +324,12 @@ fn born_black_children_trace_without_consuming_promotion_logs() {
     phase.stop();
     let headers_before = phase.current_mutator_gc().black_born.clone();
     let regions_before = phase.current_mutator_gc().black_born_regions.len();
-    phase.trace_black_born_children_world_stopped();
+    // SAFETY: serial fixture; the stimulus is the helper alone, as before.
+    unsafe {
+        StoppedWorldProof::with_stopped_world(&mut phase, |heap, stopped| {
+            heap.trace_black_born_children_world_stopped(stopped)
+        })
+    };
     phase.incremental_drain_all();
     assert!(phase.is_value_marked(cons_child));
     assert!(phase.is_value_marked(vector_child));
@@ -331,7 +339,12 @@ fn born_black_children_trace_without_consuming_promotion_logs() {
         regions_before
     );
     assert_eq!(cons_births(&phase), [born_cons]);
-    phase.trace_black_born_children_world_stopped();
+    // SAFETY: serial fixture; the stimulus is the helper alone, as before.
+    unsafe {
+        StoppedWorldProof::with_stopped_world(&mut phase, |heap, stopped| {
+            heap.trace_black_born_children_world_stopped(stopped)
+        })
+    };
     phase.incremental_drain_all();
     assert_eq!(phase.current_mutator_gc().black_born, headers_before);
     assert_eq!(
@@ -361,7 +374,12 @@ fn born_black_weak_table_registers_before_weak_decisions() {
     table.insert(key.to_hash_key(&HashTableTest::Eq), key, value);
     let owner = roots.keep(phase.alloc_hash_table(table));
     phase.stop();
-    phase.trace_black_born_children_world_stopped();
+    // SAFETY: serial fixture; the stimulus is the helper alone, as before.
+    unsafe {
+        StoppedWorldProof::with_stopped_world(&mut phase, |heap, stopped| {
+            heap.trace_black_born_children_world_stopped(stopped)
+        })
+    };
     phase.incremental_drain_all();
     assert!(
         phase

@@ -32,7 +32,7 @@ use neovm_core::emacs_core::image_catalog::{
     FailedImage, ImageAnimationInvalidation, ImageCatalog, ImageFileName, ImageId,
     ImageInvalidation, ImageInvalidationResult, ImageLayoutExtent, ImageLoadAttempt,
     ImageLoadToken, ImageLookup, ImagePlacement, ImageResolveRequest, ImageResolveSource,
-    ImageSizeLimit, ImageStateEvent, PendingImage, ReadyImage,
+    ImageSizeLimit, ImageStateEvent, ImageSyncResolution, PendingImage, ReadyImage,
 };
 use neovm_core::emacs_core::image_path::ImageFileRequest;
 use neovm_core::emacs_core::load::image_data_directory;
@@ -344,7 +344,11 @@ impl AsyncImageCatalog {
                         %error,
                         "failed to re-queue image decode after display reset"
                     );
-                    CatalogEntry::Failed(pending.failed(ImageDiagnostic::NotDrawable))
+                    CatalogEntry::Failed(pending.failed_with(
+                        ImageDiagnostic::NotDrawable,
+                        request.failed_extent,
+                        neomacs_display_protocol::ImageEmbeddedMetadata::EMPTY,
+                    ))
                 }
             };
         }
@@ -354,16 +358,18 @@ impl AsyncImageCatalog {
         &self,
         request: ImageResolveRequest,
         limit: ImageSizeLimit,
-    ) -> Result<Option<ReadyImage>, String> {
+    ) -> ImageSyncResolution {
+        let failed_extent = request.failed_extent;
+        let lookup_key = request.clone();
         let pending = match self.lookup_inner(request, limit) {
-            ImageLookup::Ready(image) => return Ok(Some(image)),
+            ImageLookup::Ready(image) => return ImageSyncResolution::Ready(image),
             ImageLookup::Pending(image) => image,
             ImageLookup::Failed(failed) => {
-                // `image-size` asks about one image and GNU logs every time it
-                // is asked, so this path reports even a failure the display
-                // side has already reported.
+                // Synchronous queries (`image-size`, `image-mask-p`,
+                // `image-metadata`) invoke `lookup_image` in GNU, which logs
+                // on every query even if the display path already reported it.
                 self.record_failure_always(&failed);
-                return Err(failed.error.message());
+                return ImageSyncResolution::LoadFailed(failed);
             }
         };
         let placement = pending.placement();
@@ -372,18 +378,19 @@ impl AsyncImageCatalog {
             .image_decode_client
             .wait_for_terminal(pending.load(), Duration::from_secs(1))
         else {
-            // Bounded wait: do not invent dimensions. Callers (image-size, etc.)
-            // surface this as a failed resolve rather than a wrong pixel size.
-            return Err(format!(
-                "Timed out waiting for image decode (id {})",
-                placement.image_id()
-            ));
+            // Bounded wait: do not invent dimensions. Callers surface a typed
+            // timeout rather than fabricating a placeholder size.
+            return ImageSyncResolution::TimedOut {
+                image_id: placement.image_id(),
+            };
         };
         // CPU decoding answers Lisp metadata queries independently of texture
-        // upload. Leave the catalog's residency pending until the renderer's
-        // normal completion event reconciles it.
+        // upload. Leave Ready residency pending until the renderer's normal
+        // completion event reconciles it; a Failed load will never gain a GPU
+        // texture, so publish Failed immediately so redisplay and measurement
+        // observe GNU's failed geometry right away.
         match terminal {
-            Ok(metadata) => Ok(Some(ReadyImage {
+            Ok(metadata) => ImageSyncResolution::Ready(ReadyImage {
                 load: pending.load(),
                 metadata: neovm_core::emacs_core::image_catalog::ResolvedImageMetadata {
                     layout: metadata.layout,
@@ -393,8 +400,19 @@ impl AsyncImageCatalog {
                     mask: metadata.mask,
                     embedded: metadata.embedded,
                 },
-            })),
-            Err(error) => Err(error.message()),
+            }),
+            Err(failure) => {
+                let failed =
+                    pending.failed_with(failure.diagnostic, failed_extent, failure.embedded);
+                let (classified_key, _) = self.classify_request(lookup_key);
+                if let Some(entry) = self.entries.borrow_mut().get_mut(&classified_key)
+                    && matches!(entry, CatalogEntry::Pending(current) if current.load() == failed.load())
+                {
+                    *entry = CatalogEntry::Failed(failed.clone());
+                }
+                self.record_failure_always(&failed);
+                ImageSyncResolution::LoadFailed(failed)
+            }
         }
     }
 }
@@ -833,7 +851,13 @@ impl ImageCatalog for AsyncImageCatalog {
         };
         // Snapshot the in-flight load tokens before the entries are removed:
         // their late terminals describe images this clear frees.
-        let pre_clear_loads: Vec<ImageLoadToken> = if matches!(&target, ImageInvalidation::All) {
+        let cleared_after_presentation = match &target {
+            ImageInvalidation::All {
+                cleared_after_presentation,
+            } => Some(*cleared_after_presentation),
+            _ => None,
+        };
+        let pre_clear_loads: Vec<ImageLoadToken> = if cleared_after_presentation.is_some() {
             self.entries
                 .borrow()
                 .values()
@@ -852,7 +876,7 @@ impl ImageCatalog for AsyncImageCatalog {
                 .filter(|request| match &target {
                     ImageInvalidation::Spec { spec } => request.spec == *spec,
                     ImageInvalidation::Dependency(source) => request.source == *source,
-                    ImageInvalidation::All => true,
+                    ImageInvalidation::All { .. } => true,
                 })
                 .cloned()
                 .collect::<Vec<_>>();
@@ -883,7 +907,7 @@ impl ImageCatalog for AsyncImageCatalog {
             geometry.retain(|request, _| match &target {
                 ImageInvalidation::Spec { spec } => request.spec != *spec,
                 ImageInvalidation::Dependency(source) => request.source != *source,
-                ImageInvalidation::All => false,
+                ImageInvalidation::All { .. } => false,
             });
         }
 
@@ -900,13 +924,16 @@ impl ImageCatalog for AsyncImageCatalog {
         // the frame cache holds chrome icons as well as editor images.  The
         // wholesale command therefore runs even when the catalog itself had no
         // matching entry; the published total changes either way.
-        let clears_everything = matches!(&target, ImageInvalidation::All);
-        if clears_everything {
+        let clears_everything = cleared_after_presentation.is_some();
+        if let Some(cleared_after_presentation) = cleared_after_presentation {
             // Free only what existed when the clear was issued: an eager CPU
             // decode submitted after this ticket belongs to a later load and
             // must not be retired by this physical clear.
             let through = self.image_decode_client.admission_ticket();
-            let command = RenderCommand::Asset(AssetCommand::ClearImageCache { through });
+            let command = RenderCommand::Asset(AssetCommand::ClearImageCache {
+                through,
+                cleared_after_presentation,
+            });
             let _delivery = self.send_ordered_cache_command(command, ordered_deadline);
         }
         if clears_everything || matches!(result, ImageInvalidationResult::Changed) {
@@ -1025,7 +1052,8 @@ impl ImageCatalog for AsyncImageCatalog {
                     return;
                 };
                 self.note_terminal_after_clear(load, &terminal);
-                let resolved = image_lookup_from_terminal(pending.clone(), terminal);
+                let resolved =
+                    image_lookup_from_terminal(pending.clone(), request.failed_extent, terminal);
                 self.report_header_disagreement(request, &resolved);
                 *state = CatalogEntry::from_lookup(resolved);
             }
@@ -1112,7 +1140,11 @@ impl AsyncImageCatalog {
                     // handed the job at all. GNU has no sentence for this,
                     // because it has no second thread to lose.
                     tracing::warn!(%error, "image load command could not be scheduled");
-                    CatalogEntry::Failed(pending.failed(ImageDiagnostic::NotDrawable))
+                    CatalogEntry::Failed(pending.failed_with(
+                        ImageDiagnostic::NotDrawable,
+                        request.failed_extent,
+                        neomacs_display_protocol::ImageEmbeddedMetadata::EMPTY,
+                    ))
                 }
             };
             entries.insert(request.clone(), state);
@@ -1136,7 +1168,11 @@ impl AsyncImageCatalog {
                     // handed the job at all. GNU has no sentence for this,
                     // because it has no second thread to lose.
                     tracing::warn!(%error, "image load command could not be scheduled");
-                    CatalogEntry::Failed(pending.failed(ImageDiagnostic::NotDrawable))
+                    CatalogEntry::Failed(pending.failed_with(
+                        ImageDiagnostic::NotDrawable,
+                        request.failed_extent,
+                        neomacs_display_protocol::ImageEmbeddedMetadata::EMPTY,
+                    ))
                 }
             };
             self.schedule_header_probe(&request, resolution.as_ref(), load);
@@ -1175,7 +1211,7 @@ impl AsyncImageCatalog {
             return state.as_lookup().expect("pending state is observable");
         };
         self.note_terminal_after_clear(load, &terminal);
-        let resolved = image_lookup_from_terminal(pending.clone(), terminal);
+        let resolved = image_lookup_from_terminal(pending.clone(), request.failed_extent, terminal);
         self.report_header_disagreement(&request, &resolved);
         *state = CatalogEntry::from_lookup(resolved);
         state
@@ -1350,14 +1386,22 @@ impl AsyncImageCatalog {
     }
 }
 
-fn image_lookup_from_terminal(pending: PendingImage, terminal: ImageDecodeTerminal) -> ImageLookup {
+fn image_lookup_from_terminal(
+    pending: PendingImage,
+    failed_extent: neomacs_display_protocol::FailedImageExtent,
+    terminal: ImageDecodeTerminal,
+) -> ImageLookup {
     let load = pending.load();
     match terminal {
         // Intermediate: the decode is still running, so the slot keeps the
         // geometry the header gave it and stays pending until `Ready` lands.
         ImageDecodeTerminal::Band(_) => ImageLookup::Pending(pending),
         ImageDecodeTerminal::Ready(metadata) => ImageLookup::Ready(ReadyImage { load, metadata }),
-        ImageDecodeTerminal::Failed(error) => ImageLookup::Failed(pending.failed(error)),
+        ImageDecodeTerminal::Failed(failure) => ImageLookup::Failed(pending.failed_with(
+            failure.diagnostic,
+            failed_extent,
+            failure.embedded,
+        )),
     }
 }
 
@@ -1553,6 +1597,7 @@ fn submit_image_decode(decoder: &ImageDecodeClient, command: &RenderCommand) {
             rotation,
             realization,
             colors,
+            color_symbols,
             mask,
             animation,
             frame,
@@ -1566,6 +1611,7 @@ fn submit_image_decode(decoder: &ImageDecodeClient, command: &RenderCommand) {
             *rotation,
             *realization,
             *colors,
+            color_symbols.clone(),
             *mask,
             *animation,
             *frame,
@@ -1580,6 +1626,7 @@ fn submit_image_decode(decoder: &ImageDecodeClient, command: &RenderCommand) {
             rotation,
             realization,
             colors,
+            color_symbols,
             mask,
             animation,
             frame,
@@ -1608,6 +1655,7 @@ fn submit_image_decode(decoder: &ImageDecodeClient, command: &RenderCommand) {
                 *rotation,
                 *realization,
                 *colors,
+                color_symbols.clone(),
                 *mask,
                 *animation,
                 *frame,
@@ -1665,6 +1713,7 @@ fn image_load_command(
             rotation: request.rotation,
             realization: request.realization,
             colors: request.colors,
+            color_symbols: request.color_symbols.clone(),
             mask: request.mask,
             animation: request.animation,
             frame: request.frame,
@@ -1679,6 +1728,7 @@ fn image_load_command(
             rotation: request.rotation,
             realization: request.realization,
             colors: request.colors,
+            color_symbols: request.color_symbols.clone(),
             mask: request.mask,
             animation: request.animation,
             frame: request.frame,

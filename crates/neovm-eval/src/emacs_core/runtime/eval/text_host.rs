@@ -34,8 +34,8 @@ impl TextHost for Context {
     }
 
     #[inline(always)]
-    fn buffers_mut(&mut self) -> &mut BufferManager {
-        &mut self.edit.buffers
+    fn buffers_view_mut(&mut self) -> neovm_edit::buffer::BufferManagerMut<'_> {
+        neovm_edit::buffer::BufferManagerMut::new(&mut self.edit.buffers)
     }
 
     fn font_glyph_text_metrics(
@@ -43,8 +43,9 @@ impl TextHost for Context {
         font: Value,
         ch: u32,
     ) -> Option<neovm_value::display_vocab::GlyphTextMetrics> {
-        let driver = self.font_glyph_metrics_fn.as_mut()?;
-        driver(font, ch)
+        // The driver lives on this Context; take it out first so its closure
+        // can read the World display authority without aliasing the Context.
+        self.with_font_driver(|eval, driver| driver.glyph_text_metrics(eval, font, ch))?
     }
 
     fn composition_gstring_cache_lookup(&mut self, header: Value) -> Option<Value> {
@@ -67,11 +68,13 @@ impl TextHost for Context {
             let font_of = gstring
                 .as_vector_data()
                 .and_then(|slots| slots.first())
-                .and_then(|header| header.as_vector_data())
-                .and_then(|header| header.first())
-                .copied();
+                .and_then(|header| header.as_vector_data()?.first());
             !font_of.is_some_and(|cached| neovm_value::value::eq_value(&cached, &font))
         });
+    }
+
+    fn composition_font_or_frame_at(&mut self, pos: i64, string: Value) -> Option<Value> {
+        super::display_query_hooks::composition_font_or_frame_at(self, pos, string)
     }
 
     fn eval_sub(&mut self, form: Value) -> EvalResult {

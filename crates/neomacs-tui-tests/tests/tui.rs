@@ -28,6 +28,7 @@ mod pixel_measurement;
 mod process_plist_isolation;
 mod process_send_encoding;
 mod stalled_tls;
+mod tty_emergency_escape;
 
 #[cfg(test)]
 #[path = "mode_line_min_width_boundary_oracle.rs"]
@@ -111,6 +112,8 @@ mod issue_656_kill_minibuffer;
 mod issue_658_eval_buffer_shorthands;
 #[path = "issue_660_mouse_position_in_root_frame.rs"]
 mod issue_660_mouse_position_in_root_frame;
+#[path = "issue_898_scroll_margin_eob.rs"]
+mod issue_898_scroll_margin_eob;
 #[path = "mark_region_fill.rs"]
 mod mark_region_fill;
 #[path = "menu_bar.rs"]
@@ -159,6 +162,9 @@ mod redisplay_hook_order_oracle;
 #[cfg(test)]
 #[path = "redisplay_hook_transfer_oracle.rs"]
 mod redisplay_hook_transfer_oracle;
+#[cfg(test)]
+#[path = "redisplay_retry_tty_oracle.rs"]
+mod redisplay_retry_tty_oracle;
 #[path = "registers_bookmarks.rs"]
 mod registers_bookmarks;
 #[path = "replace_sort.rs"]
@@ -188,6 +194,8 @@ mod tty_color_index;
 mod tty_input;
 #[path = "tty_menu_grid_oracle.rs"]
 mod tty_menu_grid_oracle;
+#[path = "tty_mode_strings.rs"]
+mod tty_mode_strings;
 
 // N1 (peer 6385): the probe row after an overlay tick makes a window
 // outdated for GNU's matrix-reuse predicate.
@@ -196,6 +204,8 @@ mod p640n1_probe_row_oracle;
 #[cfg(test)]
 #[path = "tty_relay.rs"]
 mod tty_relay;
+#[path = "tty_tab_bar_face.rs"]
+mod tty_tab_bar_face;
 #[path = "window_divider_overlay_arrow.rs"]
 mod window_divider_overlay_arrow;
 #[path = "window_end_oracle.rs"]
@@ -221,3 +231,11 @@ mod mode_line_element_attribution_oracle;
 
 #[path = "r2_real_cn_intervals_oracle.rs"]
 mod r2_real_cn_intervals_oracle;
+
+#[path = "issue_702_collapsed_newline_parity.rs"]
+mod issue_702_collapsed_newline_parity;
+#[path = "issue_702_truncated_margin_parity.rs"]
+mod issue_702_truncated_margin_parity;
+
+#[path = "issue_860_display_table_newline_parity.rs"]
+mod issue_860_display_table_newline_parity;

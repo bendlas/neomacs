@@ -80,6 +80,7 @@ use neovm_core::window::{
     FrameFullscreen, FrameId, FrameParam, FrameVisibility, GuiFrameGeometryHints, WindowId,
     default_gui_tool_bar_line_height,
 };
+use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
@@ -184,10 +185,9 @@ fn initialized_redisplay_test_frame(
         .current_buffer()
         .expect("current buffer")
         .id();
-    eval.buffer_manager_mut()
-        .get_mut(buffer_id)
-        .expect("buffer")
-        .insert(&line.repeat(line_count));
+    eval.buffer_manager_view_mut()
+        .insert_into_buffer(buffer_id, &line.repeat(line_count))
+        .expect("buffer");
     let frame_id = eval
         .frame_manager_mut()
         .create_frame(frame_name, width, height, buffer_id);
@@ -760,6 +760,35 @@ fn status_line_layout_mutation_rejects_rows_built_from_the_old_geometry() {
     let _ = redisplay.discard(&mut eval);
 }
 
+fn window_mode_line_text(
+    state: &neomacs_display_protocol::glyph_matrix::FrameDisplayState,
+    window_id: WindowId,
+) -> String {
+    use neomacs_display_protocol::frame_glyphs::GlyphRowRole;
+    use neomacs_display_protocol::glyph_matrix::{GlyphArea, GlyphType};
+    let entry = state
+        .window_matrices
+        .iter()
+        .find(|entry| entry.window_id.get() == window_id.0 as i64)
+        .expect("window matrix entry");
+    let mut out = String::new();
+    for row in entry
+        .matrix
+        .rows
+        .iter()
+        .filter(|row| row.enabled && row.role == GlyphRowRole::ModeLine)
+    {
+        for glyph in &row.glyphs[GlyphArea::Text.index()] {
+            match &glyph.glyph_type {
+                GlyphType::Char { ch } => out.push(*ch),
+                GlyphType::Composite { text } => out.push_str(text),
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
 #[test]
 fn rejected_chrome_convergence_restores_the_last_accepted_window_end() {
     let (mut eval, _buffer_id, frame_id, window_id) = initialized_redisplay_test_frame(
@@ -781,11 +810,15 @@ fn rejected_chrome_convergence_restores_the_last_accepted_window_end() {
     eval.eval_str(
         "(progn
            (setq neomacs-rejected-end-attempt 0)
+           (setq neomacs-rejected-end-seen nil)
            (set (make-local-variable 'mode-line-format)
                 '((:eval
                    (progn
                      (setq neomacs-rejected-end-attempt
                            (1+ neomacs-rejected-end-attempt))
+                     (setq neomacs-rejected-end-seen
+                           (cons (window-end (selected-window) nil)
+                                 neomacs-rejected-end-seen))
                      (set-window-margins
                       (selected-window) neomacs-rejected-end-attempt 0)
                      \"RETRY\"))))
@@ -793,17 +826,41 @@ fn rejected_chrome_convergence_restores_the_last_accepted_window_end() {
     )
     .expect("install non-converging status line");
 
+    // 1. Strict non-fallback layout (`Snapshot`) rejects at exhaustion and
+    //    rolls back every rejected attempt's provisional window-end.
     let rejected = super::super::frame_layout::layout_frame_display_state(
         &mut eval,
         frame_id,
-        super::super::frame_layout::FrameLayoutPurpose::Redisplay,
+        super::super::frame_layout::FrameLayoutPurpose::Snapshot,
     );
     let rejected_attempts = eval
         .eval_str("neomacs-rejected-end-attempt")
         .expect("rejected attempt count");
     assert!(
         rejected.is_none(),
-        "continuously changing layout inputs must exhaust the bounded coordinator; attempts={rejected_attempts}"
+        "strict snapshot must exhaust the bounded coordinator without publishing; attempts={rejected_attempts}"
+    );
+    assert_eq!(
+        rejected_attempts.as_fixnum(),
+        Some(2),
+        "strict snapshot must exhaust repeating window-chrome input invalidation after 2 attempts"
+    );
+    assert_eq!(
+        super::super::frame_layout::last_layout_stats_for_test(&eval).exhaustion_snapshot_passes,
+        0,
+        "strict snapshot must not enter ExhaustionSnapshot"
+    );
+    let seen_provisional_ends = list_to_vec(
+        &eval
+            .eval_str("neomacs-rejected-end-seen")
+            .expect("provisional ends observed by chrome"),
+    )
+    .expect("provisional end list");
+    assert!(
+        seen_provisional_ends
+            .iter()
+            .any(|end| end.as_fixnum().is_some_and(|pos| pos != accepted_end)),
+        "chrome must observe the speculative body's provisional end before rejection: {seen_provisional_ends:?}"
     );
     let after = eval
         .eval_form(Value::list(vec![
@@ -817,6 +874,83 @@ fn rejected_chrome_convergence_restores_the_last_accepted_window_end() {
     assert_eq!(
         after, accepted_end,
         "a rejected body's provisional end is visible to its chrome, but must never become previous accepted viewport evidence"
+    );
+
+    // 2. Live `Redisplay` exhausts the same 2 converging attempts, rolls back
+    //    those rejected attempts, then publishes one callback-inhibited
+    //    ExhaustionSnapshot (GNU safety net) with reused chrome and live margins.
+    eval.eval_str(
+        "(progn
+           (setq neomacs-rejected-end-attempt 0)
+           (set-window-margins (selected-window) 0 0))",
+    )
+    .expect("reset counter and margins for live redisplay");
+    let published = super::super::frame_layout::layout_frame_display_state(
+        &mut eval,
+        frame_id,
+        super::super::frame_layout::FrameLayoutPurpose::Redisplay,
+    )
+    .expect("live redisplay must publish callback-inhibited ExhaustionSnapshot at exhaustion");
+    assert_eq!(
+        eval.eval_str("neomacs-rejected-end-attempt")
+            .expect("redisplay attempt count")
+            .as_fixnum(),
+        Some(2),
+        "ExhaustionSnapshot must inhibit mode-line :eval after repeating window-chrome input invalidation (2 attempts)"
+    );
+    assert_eq!(
+        super::super::frame_layout::last_layout_stats_for_test(&eval).exhaustion_snapshot_passes,
+        1,
+        "exactly one ExhaustionSnapshot pass must publish"
+    );
+    let info = published
+        .window_infos
+        .iter()
+        .find(|info| info.window_id.get() == window_id.0 as i64)
+        .expect("published window info");
+    let neomacs_display_protocol::frame_glyphs::PresentedWindowGeometry::Complete {
+        regions, ..
+    } = info.geometry
+    else {
+        panic!("published ExhaustionSnapshot window must have complete geometry")
+    };
+    assert_eq!(
+        (regions.left_margin_columns, regions.right_margin_columns),
+        (2, 0),
+        "ExhaustionSnapshot must reflect the final post-exhaustion live margins, not an earlier rejected attempt"
+    );
+    let ml_text = window_mode_line_text(&published, window_id);
+    assert!(
+        ml_text.contains("RETRY"),
+        "ExhaustionSnapshot must reuse the last captured mode-line string: {ml_text:?}"
+    );
+    let _ = published.discard(&mut eval);
+
+    let after_publish_cached = eval
+        .eval_form(Value::list(vec![
+            Value::symbol("window-end"),
+            Value::make_window(window_id.0),
+            Value::NIL,
+        ]))
+        .expect("cached window-end after ExhaustionSnapshot")
+        .as_fixnum()
+        .expect("cached end position");
+    let after_publish_update = eval
+        .eval_form(Value::list(vec![
+            Value::symbol("window-end"),
+            Value::make_window(window_id.0),
+            Value::T,
+        ]))
+        .expect("updated window-end after ExhaustionSnapshot")
+        .as_fixnum()
+        .expect("updated end position");
+    assert_ne!(
+        after_publish_cached, accepted_end,
+        "published ExhaustionSnapshot at window-start 300 must advance accepted viewport end"
+    );
+    assert_eq!(
+        after_publish_cached, after_publish_update,
+        "cached window-end after ExhaustionSnapshot must match the published viewport (GNU parity)"
     );
 }
 
@@ -878,14 +1012,28 @@ fn later_sibling_failure_restores_every_earlier_provisional_window_end() {
     )
     .expect("install later-sibling convergence failure");
 
+    // 1. Strict non-fallback layout (`Snapshot`) rejects the whole frame at
+    //    exhaustion and rolls back the earlier sibling's provisional end.
     assert!(
         super::super::frame_layout::layout_frame_display_state(
             &mut eval,
             frame_id,
-            super::super::frame_layout::FrameLayoutPurpose::Redisplay,
+            super::super::frame_layout::FrameLayoutPurpose::Snapshot,
         )
         .is_none(),
-        "the later sibling must exhaust the bounded frame coordinator"
+        "the later sibling must exhaust the strict bounded frame coordinator"
+    );
+    assert_eq!(
+        eval.eval_str("neomacs-later-sibling-attempt")
+            .expect("later sibling attempt count")
+            .as_fixnum(),
+        Some(2),
+        "strict snapshot must exhaust repeating window-chrome input invalidation after 2 attempts"
+    );
+    assert_eq!(
+        super::super::frame_layout::last_layout_stats_for_test(&eval).exhaustion_snapshot_passes,
+        0,
+        "strict snapshot must not enter ExhaustionSnapshot"
     );
     assert_eq!(
         eval.eval_form(Value::list(vec![
@@ -897,6 +1045,83 @@ fn later_sibling_failure_restores_every_earlier_provisional_window_end() {
         .as_fixnum(),
         Some(accepted_earlier_end),
         "leaf window ends become accepted evidence only when the entire frame converges"
+    );
+
+    // 2. Live `Redisplay` exhausts the bounded coordinator on the later sibling
+    //    and publishes both siblings cleanly in one callback-inhibited
+    //    ExhaustionSnapshot pass.
+    eval.eval_str(
+        "(progn
+           (setq neomacs-later-sibling-attempt 0)
+           (set-window-margins neomacs-failing-later-window 0 0))",
+    )
+    .expect("reset later sibling counter and margins");
+    let published = super::super::frame_layout::layout_frame_display_state(
+        &mut eval,
+        frame_id,
+        super::super::frame_layout::FrameLayoutPurpose::Redisplay,
+    )
+    .expect("live redisplay must publish ExhaustionSnapshot when later sibling exhausts");
+    assert_eq!(
+        eval.eval_str("neomacs-later-sibling-attempt")
+            .expect("later sibling redisplay attempt count")
+            .as_fixnum(),
+        Some(2),
+        "ExhaustionSnapshot must inhibit later sibling mode-line :eval after 2 attempts"
+    );
+    assert_eq!(
+        super::super::frame_layout::last_layout_stats_for_test(&eval).exhaustion_snapshot_passes,
+        1,
+        "exactly one ExhaustionSnapshot pass must publish"
+    );
+    let later_info = published
+        .window_infos
+        .iter()
+        .find(|info| info.window_id.get() == later_window.0 as i64)
+        .expect("published later sibling info");
+    let neomacs_display_protocol::frame_glyphs::PresentedWindowGeometry::Complete {
+        regions, ..
+    } = later_info.geometry
+    else {
+        panic!("published later sibling must have complete geometry")
+    };
+    assert_eq!(
+        (regions.left_margin_columns, regions.right_margin_columns),
+        (2, 0),
+        "later sibling must publish with post-exhaustion live margins"
+    );
+    let later_ml = window_mode_line_text(&published, later_window);
+    assert!(
+        later_ml.contains("RETRY"),
+        "later sibling must reuse captured mode-line string: {later_ml:?}"
+    );
+    let _ = published.discard(&mut eval);
+
+    let earlier_after_publish = eval
+        .eval_form(Value::list(vec![
+            Value::symbol("window-end"),
+            Value::make_window(earlier_window.0),
+            Value::NIL,
+        ]))
+        .expect("earlier cached window-end after ExhaustionSnapshot")
+        .as_fixnum()
+        .expect("earlier cached end");
+    let earlier_after_update = eval
+        .eval_form(Value::list(vec![
+            Value::symbol("window-end"),
+            Value::make_window(earlier_window.0),
+            Value::T,
+        ]))
+        .expect("earlier updated window-end after ExhaustionSnapshot")
+        .as_fixnum()
+        .expect("earlier updated end");
+    assert_ne!(
+        earlier_after_publish, accepted_earlier_end,
+        "published ExhaustionSnapshot must advance earlier sibling's accepted viewport end"
+    );
+    assert_eq!(
+        earlier_after_publish, earlier_after_update,
+        "earlier sibling's cached window-end must match its published ExhaustionSnapshot viewport"
     );
 }
 
@@ -1474,7 +1699,7 @@ fn inactive_echo_layout_preserves_live_minibuffer_positions_and_query_source() {
     // minibuffer buffer; reproduce that ownership boundary here so the local
     // hook below cannot be observed by the ordinary root window.
     let minibuffer_buffer = eval
-        .buffer_manager_mut()
+        .buffer_manager_view_mut()
         .create_buffer(" *inactive echo live minibuffer*");
     eval.eval_form(Value::list(vec![
         Value::symbol("set-window-buffer"),
@@ -1482,10 +1707,9 @@ fn inactive_echo_layout_preserves_live_minibuffer_positions_and_query_source() {
         Value::make_buffer(minibuffer_buffer),
     ]))
     .expect("install distinct live minibuffer buffer");
-    eval.buffer_manager_mut()
-        .get_mut(minibuffer_buffer)
-        .expect("live minibuffer buffer")
-        .insert(&"live minibuffer text\n".repeat(20));
+    eval.buffer_manager_view_mut()
+        .insert_into_buffer(minibuffer_buffer, &"live minibuffer text\n".repeat(20))
+        .expect("live minibuffer buffer");
     eval.set_current_message(Some(neovm_core::heap_types::LispString::from_utf8("x\n")));
     assert!(
         eval.has_current_message(),
@@ -1624,6 +1848,82 @@ fn synchronous_window_end_uses_the_final_source_buffer_identity() {
             .as_fixnum()
             .is_some_and(|count| count >= 2),
         "the query must reject the old source and rerun against the replacement"
+    );
+}
+
+/// R2 bounce B2: a Lisp callback that re-enters redisplay while an idle
+/// synchronous layout query holds the presentation engine must not panic. The
+/// query (`window-end` UPDATE) runs fontification with the engine slot
+/// borrowed; `(redisplay t)` / `(redisplay)` from that callback reach
+/// `take_engine` and `redisplaying_p`, which must treat a borrowed slot as
+/// "redisplaying" (GNU's nested redisplay is a no-op), not hit a RefCell
+/// borrow panic.
+#[test]
+fn redisplay_from_a_fontifier_inside_a_window_end_query_does_not_panic() {
+    let _policy = neovm_core::emacs_core::eval::RedisplayHookPolicyGuard::gnu();
+    let (mut eval, _buffer_id, frame_id, window_id) = initialized_redisplay_test_frame(
+        "query-reentrant-redisplay",
+        800,
+        320,
+        "query reentrant redisplay fixture\n",
+        80,
+    );
+    {
+        let frame = eval.frame_manager_mut().get_mut(frame_id).expect("frame");
+        frame.set_window_system(Some(Value::symbol("neo")));
+        frame.visibility = FrameVisibility::Visible;
+    }
+    super::super::frame_layout::install_frame_snapshot_fn(&mut eval);
+    eval.redisplay_fn = Some(Box::new(move |eval| {
+        if let Some(prepared) = super::super::frame_layout::layout_frame_display_state(
+            eval,
+            frame_id,
+            super::super::frame_layout::FrameLayoutPurpose::Redisplay,
+        ) {
+            let _ = prepared
+                .activate(eval)
+                .expect("activate frontend redisplay");
+        }
+    }));
+    eval.eval_str("(setq inhibit-redisplay nil)")
+        .expect("permit redisplay");
+    eval.eval_str("(redisplay t)")
+        .expect("warm the real frontend presentation");
+    eval.eval_str(
+        r#"(progn
+             (setq rr-once nil rr-result 'not-called)
+             (set (make-local-variable 'fontification-functions)
+                  (list (lambda (_start)
+                          (if rr-once nil
+                            (setq rr-once t)
+                            (put-text-property (point-min) (point-max) 'fontified t)
+                            (let ((inhibit-redisplay nil))
+                              (setq rr-result
+                                    (condition-case err
+                                        (list 'ok (redisplay t) (redisplay))
+                                      (error (list 'error (error-message-string err))))))))))
+             (goto-char (point-max))
+             (insert "stale query\n")
+             (goto-char (point-min))
+             (put-text-property (point-min) (point-max) 'fontified nil))"#,
+    )
+    .expect("arm a once-only re-entrant redisplay from a fontification callback");
+    eval.frame_manager_mut()
+        .get_mut(frame_id)
+        .and_then(|frame| frame.find_window_mut(window_id))
+        .expect("query window")
+        .invalidate_window_end();
+    let witness = eval
+        .eval_str(
+            r#"(progn
+                 (setq rr-end (condition-case nil (window-end nil t) (error nil)))
+                 (list rr-once rr-result (integerp rr-end)))"#,
+        )
+        .expect("the query and its re-entrant redisplay complete without a panic");
+    let witness = print_value_with_eval(&eval, &witness);
+    assert!(
+        witness.starts_with("(t (ok "),
+        "the fontifier ran and both nested redisplays returned: {witness}"
     );
 }
 
@@ -1854,7 +2154,9 @@ fn clear_image_cache_usage_read_stays_post_clear_with_a_full_command_channel() {
         }
     });
 
-    let _ = catalog.invalidate(ImageInvalidation::All);
+    let _ = catalog.invalidate(ImageInvalidation::All {
+        cleared_after_presentation: 0,
+    });
     assert_eq!(
         catalog.cached_size_bytes(),
         0,
@@ -1914,7 +2216,9 @@ fn clear_image_cache_read_waits_out_a_stalled_render_thread() {
         }
     });
 
-    let _ = catalog.invalidate(ImageInvalidation::All);
+    let _ = catalog.invalidate(ImageInvalidation::All {
+        cleared_after_presentation: 0,
+    });
     assert_eq!(
         catalog.cached_size_bytes(),
         0,
@@ -1949,7 +2253,9 @@ fn clear_image_cache_read_before_gpu_startup_does_not_wait_for_the_renderer() {
     let sender_for_catalog = cmd_tx.clone();
     let reader = std::thread::spawn(move || {
         let catalog = test_image_catalog(&sender_for_catalog, state_for_catalog);
-        let _ = catalog.invalidate(ImageInvalidation::All);
+        let _ = catalog.invalidate(ImageInvalidation::All {
+            cleared_after_presentation: 0,
+        });
         let _ = done_tx.send(catalog.cached_size_bytes());
     });
     // Nobody drains `cmd_rx`: before the GPU exists the read must not wait on
@@ -1989,7 +2295,9 @@ fn clear_image_cache_read_stops_when_the_renderer_exits_with_the_ack_queued() {
     let sender_for_catalog = cmd_tx.clone();
     let reader = std::thread::spawn(move || {
         let catalog = test_image_catalog(&sender_for_catalog, state_for_catalog);
-        let _ = catalog.invalidate(ImageInvalidation::All);
+        let _ = catalog.invalidate(ImageInvalidation::All {
+            cleared_after_presentation: 0,
+        });
         let _ = done_tx.send(catalog.cached_size_bytes());
     });
     // Wait until the read has queued the clear and its publish.
@@ -2052,10 +2360,12 @@ fn partial_invalidation_read_on_renderer_exit_is_a_named_invariant_7_exception()
             size: ImageSizeSpec::new(AxisSize::AtMost(50), AxisSize::AtMost(50)),
             rotation: ImageRotation::None,
             colors: ImageColorContext::default(),
+            color_symbols: Default::default(),
             mask: Default::default(),
             frame: ImageFrameIndex::new(3),
             animation: ImageAnimationPolicy::disabled(),
             realization: Default::default(),
+            failed_extent: Default::default(),
         };
         let _ = unbounded_lookup(&catalog, request);
         let _ = catalog.invalidate_animation(ImageAnimationInvalidation::All);
@@ -2102,7 +2412,9 @@ fn clear_then_failed_load_then_renderer_exit_is_zero() {
     let sender_for_catalog = cmd_tx.clone();
     let reader = std::thread::spawn(move || {
         let catalog = test_image_catalog(&sender_for_catalog, state_for_catalog);
-        let _ = catalog.invalidate(ImageInvalidation::All);
+        let _ = catalog.invalidate(ImageInvalidation::All {
+            cleared_after_presentation: 0,
+        });
         let request = ImageResolveRequest {
             spec: test_image_spec_identity("after-clear-load"),
             source: ImageResolveSource::Data(ImageDataSource::Isolated(EncodedBytes::new(
@@ -2112,10 +2424,12 @@ fn clear_then_failed_load_then_renderer_exit_is_zero() {
             size: ImageSizeSpec::new(AxisSize::AtMost(50), AxisSize::AtMost(50)),
             rotation: ImageRotation::None,
             colors: ImageColorContext::default(),
+            color_symbols: Default::default(),
             mask: Default::default(),
             frame: ImageFrameIndex::new(3),
             animation: ImageAnimationPolicy::disabled(),
             realization: Default::default(),
+            failed_extent: Default::default(),
         };
         let _ = unbounded_lookup(&catalog, request);
         let _ = queued_tx.send(());
@@ -2155,7 +2469,9 @@ fn clear_after_renderer_exit_reports_the_known_post_clear_zero() {
     image_state.mark_renderer_exited();
     drop(cmd_rx);
 
-    let _ = catalog.invalidate(ImageInvalidation::All);
+    let _ = catalog.invalidate(ImageInvalidation::All {
+        cleared_after_presentation: 0,
+    });
     assert_eq!(
         catalog.cached_size_bytes(),
         0,
@@ -2183,7 +2499,9 @@ fn post_clear_ready_load_invalidates_the_known_zero() {
         image_state.mark_renderer_ready();
         image_state.publish_cache_usage(ImageCacheUsage::new(4_096, 0));
         let catalog = test_image_catalog(&cmd_tx, Arc::clone(&image_state));
-        let _ = catalog.invalidate(ImageInvalidation::All);
+        let _ = catalog.invalidate(ImageInvalidation::All {
+            cleared_after_presentation: 0,
+        });
         image_state.mark_renderer_exited();
         drop(cmd_rx);
         assert_eq!(
@@ -2200,7 +2518,9 @@ fn post_clear_ready_load_invalidates_the_known_zero() {
     image_state.publish_cache_usage(ImageCacheUsage::new(4_096, 0));
     let catalog = test_image_catalog(&cmd_tx, Arc::clone(&image_state));
 
-    let _ = catalog.invalidate(ImageInvalidation::All);
+    let _ = catalog.invalidate(ImageInvalidation::All {
+        cleared_after_presentation: 0,
+    });
     let request = ImageResolveRequest {
         spec: test_image_spec_identity("after-clear-ready"),
         source: ImageResolveSource::Data(ImageDataSource::Isolated(EncodedBytes::new(
@@ -2210,10 +2530,12 @@ fn post_clear_ready_load_invalidates_the_known_zero() {
         size: ImageSizeSpec::new(AxisSize::AtMost(50), AxisSize::AtMost(50)),
         rotation: ImageRotation::None,
         colors: ImageColorContext::default(),
+        color_symbols: Default::default(),
         mask: Default::default(),
         frame: ImageFrameIndex::new(3),
         animation: ImageAnimationPolicy::disabled(),
         realization: Default::default(),
+        failed_extent: Default::default(),
     };
     let ImageLookup::Pending(pending) = unbounded_lookup(&catalog, request.clone()) else {
         panic!("headerless source lookup should be pending");
@@ -3031,6 +3353,24 @@ impl DisplayHost for StartupGuiDisplayHost {
     }
 }
 
+/// Records `resize_gui_frame` so a test can see an explicit size.
+#[cfg(target_os = "linux")]
+struct RecordingResizeHost {
+    requests: Rc<RefCell<Vec<GuiFrameHostRequest>>>,
+}
+
+#[cfg(target_os = "linux")]
+impl DisplayHost for RecordingResizeHost {
+    fn realize_gui_frame(&mut self, _request: GuiFrameHostRequest) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn resize_gui_frame(&mut self, request: GuiFrameHostRequest) -> Result<(), String> {
+        self.requests.borrow_mut().push(request);
+        Ok(())
+    }
+}
+
 /// Give a GUI startup fixture the display connection its bootstrap declares.
 fn install_synthetic_startup_display(eval: &mut Context) {
     let identity = gui_display_identity();
@@ -3173,6 +3513,7 @@ fn opening_gui_frame_adoption_does_not_push_stale_window_size() {
          native_window_ids: Default::default(),
          x11_backend: false,
         last_window_titles: Mutex::new(std::collections::HashMap::new()),
+        last_geometry_hints: Mutex::new(std::collections::HashMap::new()),
         display_identity: None,
         font_metrics: None,
         primary_window_size: shared_primary_window_size(1600, 1800),
@@ -3260,6 +3601,7 @@ fn opening_gui_frame_adoption_applies_fullscreen_mode() {
          native_window_ids: Default::default(),
          x11_backend: false,
         last_window_titles: Mutex::new(std::collections::HashMap::new()),
+        last_geometry_hints: Mutex::new(std::collections::HashMap::new()),
         display_identity: None,
         font_metrics: None,
         primary_window_size: shared_primary_window_size(1600, 1800),
@@ -3328,6 +3670,7 @@ fn primary_display_host_destroy_gui_frame_routes_primary_and_secondary_windows()
             (FrameId(0x100000001), LispString::from_utf8("primary")),
             (FrameId(0x100000002), LispString::from_utf8("secondary")),
         ])),
+        last_geometry_hints: Mutex::new(std::collections::HashMap::new()),
         display_identity: None,
         font_metrics: None,
         primary_window_size: shared_primary_window_size(1600, 1800),
@@ -3383,6 +3726,7 @@ fn primary_display_host_popup_menu_routes_primary_and_secondary_frames() {
          native_window_ids: Default::default(),
          x11_backend: false,
         last_window_titles: Mutex::new(std::collections::HashMap::new()),
+        last_geometry_hints: Mutex::new(std::collections::HashMap::new()),
         display_identity: None,
         font_metrics: None,
         primary_window_size: shared_primary_window_size(1600, 1800),
@@ -3472,6 +3816,7 @@ fn primary_image_catalog_lookup_returns_pending_without_waiting_for_render_threa
          native_window_ids: Default::default(),
          x11_backend: false,
         last_window_titles: Mutex::new(std::collections::HashMap::new()),
+        last_geometry_hints: Mutex::new(std::collections::HashMap::new()),
         display_identity: None,
         font_metrics: None,
         primary_window_size: shared_primary_window_size(1600, 1800),
@@ -3496,10 +3841,12 @@ fn primary_image_catalog_lookup_returns_pending_without_waiting_for_render_threa
         size: ImageSizeSpec::new(AxisSize::AtMost(50), AxisSize::AtMost(50)),
         rotation: ImageRotation::None,
         colors: ImageColorContext::default(),
+        color_symbols: Default::default(),
         mask: Default::default(),
         frame: ImageFrameIndex::new(3),
         animation: ImageAnimationPolicy::disabled(),
         realization: Default::default(),
+        failed_extent: Default::default(),
     };
 
     let started = Instant::now();
@@ -3560,10 +3907,12 @@ fn primary_image_catalog_pending_layout_updates_when_the_decode_completes() {
         size: ImageSizeSpec::new(AxisSize::AtMost(50), AxisSize::AtMost(50)),
         rotation: ImageRotation::None,
         colors: ImageColorContext::default(),
+        color_symbols: Default::default(),
         mask: Default::default(),
         frame: ImageFrameIndex::new(3),
         animation: ImageAnimationPolicy::disabled(),
         realization: Default::default(),
+        failed_extent: Default::default(),
     };
 
     let lookup = unbounded_lookup(&catalog, request.clone());
@@ -3625,10 +3974,12 @@ fn animation_frames_share_sequence_identity_and_retirement_advances_generation()
         size: ImageSizeSpec::default(),
         rotation: ImageRotation::None,
         colors: ImageColorContext::default(),
+        color_symbols: Default::default(),
         mask: Default::default(),
         frame: ImageFrameIndex::new(0),
         animation: ImageAnimationPolicy::disabled(),
         realization: Default::default(),
+        failed_extent: Default::default(),
     };
 
     unbounded_lookup(&catalog, request.clone());
@@ -3678,10 +4029,12 @@ fn primary_image_catalog_does_not_block_on_render_command_backpressure() {
         size: ImageSizeSpec::new(AxisSize::AtMost(24), AxisSize::AtMost(24)),
         rotation: ImageRotation::None,
         colors: ImageColorContext::default(),
+        color_symbols: Default::default(),
         mask: Default::default(),
         animation: ImageAnimationPolicy::disabled(),
         frame: Default::default(),
         realization: Default::default(),
+        failed_extent: Default::default(),
     };
     let (done_tx, done_rx) = crossbeam_channel::bounded(1);
     let worker_cmd_tx = cmd_tx.clone();
@@ -3700,6 +4053,7 @@ fn primary_image_catalog_does_not_block_on_render_command_backpressure() {
              native_window_ids: Default::default(),
              x11_backend: false,
             last_window_titles: Mutex::new(std::collections::HashMap::new()),
+            last_geometry_hints: Mutex::new(std::collections::HashMap::new()),
             display_identity: None,
             font_metrics: None,
             primary_window_size: shared_primary_window_size(1600, 1800),
@@ -3767,6 +4121,7 @@ fn primary_image_catalog_does_not_wait_for_renderer_metadata_lock() {
          native_window_ids: Default::default(),
          x11_backend: false,
         last_window_titles: Mutex::new(std::collections::HashMap::new()),
+        last_geometry_hints: Mutex::new(std::collections::HashMap::new()),
         display_identity: None,
         font_metrics: None,
         primary_window_size: shared_primary_window_size(1600, 1800),
@@ -3789,10 +4144,12 @@ fn primary_image_catalog_does_not_wait_for_renderer_metadata_lock() {
         size: ImageSizeSpec::new(AxisSize::AtMost(18), AxisSize::AtMost(18)),
         rotation: ImageRotation::None,
         colors: ImageColorContext::default(),
+        color_symbols: Default::default(),
         mask: Default::default(),
         animation: ImageAnimationPolicy::disabled(),
         frame: Default::default(),
         realization: Default::default(),
+        failed_extent: Default::default(),
     };
     let ImageLookup::Pending(expected) = unbounded_lookup(&host.image_catalog, request.clone())
     else {
@@ -3839,6 +4196,7 @@ fn primary_display_host_expands_tilde_in_image_file_before_render_command() {
          native_window_ids: Default::default(),
          x11_backend: false,
         last_window_titles: Mutex::new(std::collections::HashMap::new()),
+        last_geometry_hints: Mutex::new(std::collections::HashMap::new()),
         display_identity: None,
         font_metrics: None,
         primary_window_size: shared_primary_window_size(1600, 1800),
@@ -3859,10 +4217,12 @@ fn primary_display_host_expands_tilde_in_image_file_before_render_command() {
         size: ImageSizeSpec::new(AxisSize::AtMost(0), AxisSize::AtMost(24)),
         rotation: ImageRotation::None,
         colors: ImageColorContext::default(),
+        color_symbols: Default::default(),
         mask: Default::default(),
         animation: ImageAnimationPolicy::disabled(),
         frame: Default::default(),
         realization: Default::default(),
+        failed_extent: Default::default(),
     };
 
     assert!(matches!(
@@ -3891,14 +4251,22 @@ fn failed_image_decode_wakes_waiter_and_is_negative_cached() {
         std::thread::sleep(Duration::from_millis(10));
         publisher.publish_terminal(
             load,
-            ImageDecodeTerminal::Failed(ImageDiagnostic::InvalidSize),
+            ImageDecodeTerminal::Failed(
+                neomacs_display_protocol::image_diagnostic::ImageDecodeFailure::new(
+                    ImageDiagnostic::InvalidSize,
+                ),
+            ),
         );
     });
 
     let started = Instant::now();
     assert_eq!(
         wait_for_image_metadata(&shared, load, Duration::from_secs(1)),
-        Some(ImageDecodeTerminal::Failed(ImageDiagnostic::InvalidSize))
+        Some(ImageDecodeTerminal::Failed(
+            neomacs_display_protocol::image_diagnostic::ImageDecodeFailure::new(
+                ImageDiagnostic::InvalidSize,
+            ),
+        ))
     );
     assert!(
         started.elapsed() < Duration::from_millis(250),
@@ -3909,7 +4277,11 @@ fn failed_image_decode_wakes_waiter_and_is_negative_cached() {
     let cached = Instant::now();
     assert_eq!(
         wait_for_image_metadata(&shared, load, Duration::from_secs(1)),
-        Some(ImageDecodeTerminal::Failed(ImageDiagnostic::InvalidSize))
+        Some(ImageDecodeTerminal::Failed(
+            neomacs_display_protocol::image_diagnostic::ImageDecodeFailure::new(
+                ImageDiagnostic::InvalidSize,
+            ),
+        ))
     );
     assert!(
         cached.elapsed() < Duration::from_millis(250),
@@ -3935,6 +4307,7 @@ fn primary_display_host_resolve_image_sync_returns_cached_decode_failure_promptl
          native_window_ids: Default::default(),
          x11_backend: false,
         last_window_titles: Mutex::new(std::collections::HashMap::new()),
+        last_geometry_hints: Mutex::new(std::collections::HashMap::new()),
         display_identity: None,
         font_metrics: None,
         primary_window_size: shared_primary_window_size(1600, 1800),
@@ -3957,20 +4330,26 @@ fn primary_display_host_resolve_image_sync_returns_cached_decode_failure_promptl
         size: ImageSizeSpec::new(AxisSize::AtMost(0), AxisSize::AtMost(0)),
         rotation: ImageRotation::None,
         colors: ImageColorContext::default(),
+        color_symbols: Default::default(),
         mask: Default::default(),
         animation: ImageAnimationPolicy::disabled(),
         frame: Default::default(),
         realization: Default::default(),
+        failed_extent: Default::default(),
     };
     let ImageLookup::Pending(image) = unbounded_lookup(&host.image_catalog, request.clone()) else {
         panic!("new image should be pending");
     };
     image_metadata.publish_terminal(
         image.load(),
-        ImageDecodeTerminal::Failed(ImageDiagnostic::FormatError {
-            format: ImageFormatName::Png,
-            detail: "Read error".to_owned(),
-        }),
+        ImageDecodeTerminal::Failed(
+            neomacs_display_protocol::image_diagnostic::ImageDecodeFailure::new(
+                ImageDiagnostic::FormatError {
+                    format: ImageFormatName::Png,
+                    detail: "Read error".to_owned(),
+                },
+            ),
+        ),
     );
 
     let mut reported = Vec::new();
@@ -3980,7 +4359,8 @@ fn primary_display_host_resolve_image_sync_returns_cached_decode_failure_promptl
         else {
             panic!("failed decode should be negative-cached");
         };
-        assert_eq!(failed.placement(), image.placement());
+        assert_eq!(failed.placement().image_id(), image.placement().image_id());
+        assert_eq!(failed.placement().dimensions(), (30, 30));
         assert_eq!(failed.error.message(), "PNG error: Read error");
         reported.push(host.image_catalog.take_pending_diagnostics());
         assert!(
@@ -4001,13 +4381,30 @@ fn primary_display_host_resolve_image_sync_returns_cached_decode_failure_promptl
 
     for _ in 0..2 {
         let started = Instant::now();
-        assert_eq!(
+        let neovm_core::emacs_core::image_catalog::ImageSyncResolution::LoadFailed(failed) =
             neovm_core::emacs_core::DisplayHost::resolve_image_sync(
                 &host,
                 request.clone(),
                 ImageSizeLimit::UNLIMITED,
-            ),
-            Err("PNG error: Read error".to_owned()) // GNU's own words for the same bytes, not a generic failure string.
+            )
+        else {
+            panic!("cached decode failure must return LoadFailed");
+        };
+        assert_eq!(
+            failed.error,
+            ImageDiagnostic::FormatError {
+                format: ImageFormatName::Png,
+                detail: "Read error".to_owned(),
+            }
+        );
+        assert_eq!(
+            failed.failed_extent(),
+            neomacs_display_protocol::FailedImageExtent::default()
+        );
+        assert_eq!(
+            host.image_catalog.take_pending_diagnostics(),
+            vec!["PNG error: Read error".to_owned()],
+            "every synchronous query on a failed image logs its diagnostic like GNU lookup_image"
         );
         assert!(
             started.elapsed() < Duration::from_millis(250),
@@ -4033,6 +4430,7 @@ fn primary_display_host_request_video_reuses_supported_handle_or_reports_unavail
          native_window_ids: Default::default(),
          x11_backend: false,
         last_window_titles: Mutex::new(std::collections::HashMap::new()),
+        last_geometry_hints: Mutex::new(std::collections::HashMap::new()),
         display_identity: None,
         font_metrics: None,
         primary_window_size: shared_primary_window_size(1600, 1800),
@@ -4134,6 +4532,7 @@ fn primary_display_host_request_video_uri_preserves_supported_source_or_reports_
          native_window_ids: Default::default(),
          x11_backend: false,
         last_window_titles: Mutex::new(std::collections::HashMap::new()),
+        last_geometry_hints: Mutex::new(std::collections::HashMap::new()),
         display_identity: None,
         font_metrics: None,
         primary_window_size: shared_primary_window_size(1600, 1800),
@@ -4198,6 +4597,7 @@ fn primary_display_host_video_session_lifecycle_respects_compiled_capability() {
          native_window_ids: Default::default(),
          x11_backend: false,
         last_window_titles: Mutex::new(std::collections::HashMap::new()),
+        last_geometry_hints: Mutex::new(std::collections::HashMap::new()),
         display_identity: None,
         font_metrics: None,
         primary_window_size: shared_primary_window_size(1600, 1800),
@@ -4295,6 +4695,7 @@ fn primary_display_host_request_webkit_queues_create_and_load_once_with_stable_i
          native_window_ids: Default::default(),
          x11_backend: false,
         last_window_titles: Mutex::new(std::collections::HashMap::new()),
+        last_geometry_hints: Mutex::new(std::collections::HashMap::new()),
         display_identity: None,
         font_metrics: None,
         primary_window_size: shared_primary_window_size(1600, 1800),
@@ -4354,6 +4755,7 @@ fn primary_display_host_preserves_file_navigation_as_a_typed_path() {
          native_window_ids: Default::default(),
          x11_backend: false,
         last_window_titles: Mutex::new(std::collections::HashMap::new()),
+        last_geometry_hints: Mutex::new(std::collections::HashMap::new()),
         display_identity: None,
         font_metrics: None,
         primary_window_size: shared_primary_window_size(1600, 1800),
@@ -4403,6 +4805,7 @@ fn primary_display_host_xwidget_lifecycle_uses_explicit_xwidget_id() {
          native_window_ids: Default::default(),
          x11_backend: false,
         last_window_titles: Mutex::new(std::collections::HashMap::new()),
+        last_geometry_hints: Mutex::new(std::collections::HashMap::new()),
         display_identity: None,
         font_metrics: None,
         primary_window_size: shared_primary_window_size(1600, 1800),
@@ -4482,6 +4885,7 @@ fn bootstrap_gui_frame_adoption_routes_future_resizes_to_primary_window() {
          native_window_ids: Default::default(),
          x11_backend: false,
         last_window_titles: Mutex::new(std::collections::HashMap::new()),
+        last_geometry_hints: Mutex::new(std::collections::HashMap::new()),
         display_identity: None,
         font_metrics: None,
         primary_window_size: shared_primary_window_size(843, 489),
@@ -4555,6 +4959,7 @@ fn primary_window_resize_does_not_wait_for_host_acknowledgement() {
          native_window_ids: Default::default(),
          x11_backend: false,
         last_window_titles: Mutex::new(std::collections::HashMap::new()),
+        last_geometry_hints: Mutex::new(std::collections::HashMap::new()),
         display_identity: None,
         font_metrics: None,
         primary_window_size: Arc::clone(&shared),
@@ -4631,6 +5036,7 @@ fn primary_window_display_host_forwards_visual_config_to_renderer() {
          native_window_ids: Default::default(),
          x11_backend: false,
         last_window_titles: Mutex::new(std::collections::HashMap::new()),
+        last_geometry_hints: Mutex::new(std::collections::HashMap::new()),
         display_identity: None,
         font_metrics: None,
         primary_window_size: shared_primary_window_size(843, 489),
@@ -4676,6 +5082,7 @@ fn primary_window_display_host_forwards_chrome_controls_to_renderer() {
         primary_frame: PrimaryFrame::Adopted(FrameId(0x100000001)),
         gui_startup: None,
         last_window_titles: Mutex::new(std::collections::HashMap::new()),
+        last_geometry_hints: Mutex::new(std::collections::HashMap::new()),
         display_identity: None,
         font_metrics: None,
         primary_window_size: shared_primary_window_size(843, 489),
@@ -4759,6 +5166,7 @@ fn primary_window_display_host_round_trips_clipboard_requests_through_renderer()
          native_window_ids: Default::default(),
          x11_backend: false,
         last_window_titles: Mutex::new(std::collections::HashMap::new()),
+        last_geometry_hints: Mutex::new(std::collections::HashMap::new()),
         display_identity: None,
         font_metrics: None,
         primary_window_size: shared_primary_window_size(843, 489),
@@ -4836,6 +5244,7 @@ fn redisplay_title_sync_formats_frame_title_format_for_primary_window() {
          native_window_ids: Default::default(),
          x11_backend: false,
         last_window_titles: Mutex::new(std::collections::HashMap::new()),
+        last_geometry_hints: Mutex::new(std::collections::HashMap::new()),
         display_identity: None,
         font_metrics: None,
         primary_window_size: shared_primary_window_size(843, 489),
@@ -4890,6 +5299,7 @@ fn frame_host_title_formats_the_restored_runtime_system_name() {
          native_window_ids: Default::default(),
          x11_backend: false,
         last_window_titles: Mutex::new(std::collections::HashMap::new()),
+        last_geometry_hints: Mutex::new(std::collections::HashMap::new()),
         display_identity: None,
         font_metrics: None,
         primary_window_size: shared_primary_window_size(843, 489),
@@ -4938,7 +5348,7 @@ fn tty_terminal_host_delete_terminal_sends_shutdown() {
     let (cmd_tx, cmd_rx) = neomacs_display_runtime::thread_comm::RenderCommandSender::unbounded();
     let mut host = TtyTerminalHost::new(cmd_tx);
 
-    host.delete_terminal()
+    host.delete_terminal(&[])
         .expect("delete terminal should succeed");
 
     match cmd_rx
@@ -4953,8 +5363,8 @@ fn tty_terminal_host_delete_terminal_sends_shutdown() {
 #[test]
 fn current_layout_frame_follows_selected_frame() {
     let mut eval = neovm_core::emacs_core::eval_hook_installers::new_context();
-    let b1 = eval.buffer_manager_mut().create_buffer("*one*");
-    let b2 = eval.buffer_manager_mut().create_buffer("*two*");
+    let b1 = eval.buffer_manager_view_mut().create_buffer("*one*");
+    let b2 = eval.buffer_manager_view_mut().create_buffer("*two*");
     let f1 = eval.frame_manager_mut().create_frame("F1", 80, 24, b1);
     let f2 = eval.frame_manager_mut().create_frame("F2", 80, 24, b2);
 
@@ -4966,8 +5376,8 @@ fn current_layout_frame_follows_selected_frame() {
 #[test]
 fn current_layout_frame_tracks_surrogate_after_bootstrap_frame_deletion() {
     let mut eval = neovm_core::emacs_core::eval_hook_installers::new_context();
-    let b1 = eval.buffer_manager_mut().create_buffer("*one*");
-    let b2 = eval.buffer_manager_mut().create_buffer("*two*");
+    let b1 = eval.buffer_manager_view_mut().create_buffer("*one*");
+    let b2 = eval.buffer_manager_view_mut().create_buffer("*two*");
     let f1 = eval.frame_manager_mut().create_frame("F1", 80, 24, b1);
     let f2 = eval.frame_manager_mut().create_frame("F2", 80, 24, b2);
 
@@ -4988,7 +5398,7 @@ fn publish_gui_frame_sends_opening_frame_before_startup_lisp() {
         .id;
     configure_gnu_startup_state(&mut eval, frame_id, &gui_startup());
 
-    super::super::frame_layout::enable_cosmic_metrics_for_test();
+    super::super::frame_layout::enable_cosmic_metrics_for_test(&eval);
     let comms = neomacs_display_runtime::thread_comm::ThreadComms::new();
     let (frame_tx, frame_rx) = (comms.frame_tx, comms.frame_rx);
     let active_before = eval
@@ -5028,7 +5438,9 @@ fn publish_gui_frame_sends_every_visible_top_level_frame_tree() {
         .id;
     configure_gnu_startup_state(&mut eval, selected, &gui_startup());
 
-    let second_buffer = eval.buffer_manager_mut().create_buffer("*second-frame*");
+    let second_buffer = eval
+        .buffer_manager_view_mut()
+        .create_buffer("*second-frame*");
     let second = eval
         .frame_manager_mut()
         .create_frame("second", 960, 640, second_buffer);
@@ -5042,7 +5454,7 @@ fn publish_gui_frame_sends_every_visible_top_level_frame_tree() {
         "creating another top-level frame must not make it selected"
     );
 
-    super::super::frame_layout::enable_cosmic_metrics_for_test();
+    super::super::frame_layout::enable_cosmic_metrics_for_test(&eval);
     let comms = neomacs_display_runtime::thread_comm::ThreadComms::new();
     let (frame_tx, frame_rx) = (comms.frame_tx, comms.frame_rx);
 
@@ -5054,6 +5466,246 @@ fn publish_gui_frame_sends_every_visible_top_level_frame_tree() {
         .collect::<Vec<_>>();
     published.sort_by_key(|frame_id| frame_id.0);
     assert_eq!(published, vec![selected, second]);
+}
+
+/// One dirty redisplay evaluates a tool-bar item `:filter` once.
+///
+/// `note_redisplayed_linux_tool_bar` used to collect before layout while the
+/// selected window was still chrome-dirty, so the filter ran again. Layout
+/// is the collection GNU's `update_tool_bar` corresponds to. An allocated
+/// bar must not add another pass.
+#[cfg(target_os = "linux")]
+#[test]
+fn allocated_tool_bar_redisplay_evaluates_item_filter_once() {
+    let mut eval = create_bootstrap_evaluator_cached_with_features(&["neomacs"])
+        .expect("cached bootstrap evaluator");
+    let _bootstrap = bootstrap_buffers(&mut eval, 960, 640, gui_display());
+    let frame_id = eval
+        .frame_manager()
+        .selected_frame()
+        .expect("selected frame after bootstrap")
+        .id;
+    configure_gnu_startup_state(&mut eval, frame_id, &gui_startup());
+    eval.set_variable("n827-filter-count", Value::fixnum(0));
+    eval.eval_str(
+        r#"(setq tool-bar-map
+             (let ((map (make-sparse-keymap)))
+               (define-key map [n827]
+                 '(menu-item "N827" ignore
+                    :filter (lambda (cmd)
+                              (setq n827-filter-count (1+ n827-filter-count))
+                              cmd)))
+               map))"#,
+    )
+    .expect("install a counting tool-bar filter");
+    {
+        let frame = eval.frame_manager_mut().get_mut(frame_id).unwrap();
+        assert!(frame.tool_bar_height > 0);
+        frame.toolkit_tool_bar = neovm_core::window::ToolkitToolBar::Allocated;
+    }
+    let window = eval
+        .frame_manager()
+        .get(frame_id)
+        .expect("frame")
+        .selected_window;
+    eval.mark_chrome_dirty_window(window);
+
+    super::super::frame_layout::enable_cosmic_metrics_for_test(&eval);
+    let comms = neomacs_display_runtime::thread_comm::ThreadComms::new();
+    publish_gui_frame(&mut eval, &comms.frame_tx, None);
+    assert!(
+        comms.frame_rx.try_recv().is_ok(),
+        "the dirty redisplay publishes the frame"
+    );
+
+    let count = |eval: &Context| {
+        eval.default_value_only_by_name("n827-filter-count")
+            .expect("filter counter")
+    };
+    assert_eq!(
+        count(&eval),
+        Value::fixnum(1),
+        "an allocated dirty redisplay runs the tool-bar :filter once"
+    );
+
+    eval.frame_manager_mut()
+        .get_mut(frame_id)
+        .unwrap()
+        .toolkit_tool_bar = neovm_core::window::ToolkitToolBar::Unallocated {
+        explicit_size_omitted: false,
+    };
+    eval.mark_chrome_dirty_window(window);
+    publish_gui_frame(&mut eval, &comms.frame_tx, None);
+    let _ = comms.frame_rx.try_recv();
+    assert!(
+        count(&eval).as_int().unwrap() > 2,
+        "the unallocated redisplay still collects before layout, got {}",
+        count(&eval).as_int().unwrap()
+    );
+}
+
+/// A non-selected frame allocates its tool bar on its own redisplay.
+///
+/// GNU `prepare_menu_bars` calls `update_tool_bar` for every frame when
+/// `all_windows` is set (`xdisp.c:14328-14350`). `update_tool_bar` selects
+/// that frame only while it builds items (`xdisp.c:15698-15709`). An explicit
+/// size taken before that redisplay still omits `FRAME_TOOLBAR_HEIGHT`
+/// (`gtkutil.c:1181-1182`).
+#[cfg(target_os = "linux")]
+#[test]
+fn second_unselected_frame_allocates_its_tool_bar_on_its_own_redisplay() {
+    let mut eval = create_bootstrap_evaluator_cached_with_features(&["neomacs"])
+        .expect("cached bootstrap evaluator");
+    let _bootstrap = bootstrap_buffers(&mut eval, 960, 640, gui_display());
+    let selected = eval
+        .frame_manager()
+        .selected_frame()
+        .expect("selected frame after bootstrap")
+        .id;
+    configure_gnu_startup_state(&mut eval, selected, &gui_startup());
+
+    let second_buffer = eval
+        .buffer_manager_view_mut()
+        .create_buffer("*second-frame*");
+    let second = eval
+        .frame_manager_mut()
+        .create_frame("second", 960, 640, second_buffer);
+    {
+        let frame = eval
+            .frame_manager_mut()
+            .get_mut(second)
+            .expect("second frame");
+        frame.set_window_system(Some(Value::symbol("neo")));
+        frame.displays_chrome = true;
+        frame.char_width = 8.0;
+        frame.char_height = 16.0;
+        frame.font_pixel_size = 14.0;
+        for (key, value) in [
+            ("vertical-scroll-bars", Value::NIL),
+            ("horizontal-scroll-bars", Value::NIL),
+            ("left-fringe", Value::fixnum(0)),
+            ("right-fringe", Value::fixnum(0)),
+            ("internal-border-width", Value::fixnum(0)),
+            ("menu-bar-lines", Value::fixnum(1)),
+            ("tool-bar-lines", Value::fixnum(1)),
+            ("tab-bar-lines", Value::fixnum(0)),
+            ("min-width", Value::fixnum(10)),
+            ("min-height", Value::fixnum(5)),
+        ] {
+            frame.set_parameter(Value::symbol(key), value);
+        }
+        frame.sync_bar_heights_from_parameters();
+    }
+    let (menu_height, tool_height) = {
+        let frame = eval.frame_manager().get(second).expect("second frame");
+        assert!(
+            frame.tool_bar_height > 0,
+            "frame 2 projects a tool-bar band"
+        );
+        assert_eq!(
+            frame.toolkit_tool_bar,
+            neovm_core::window::ToolkitToolBar::Unallocated {
+                explicit_size_omitted: false
+            }
+        );
+        (frame.menu_bar_height, frame.tool_bar_height)
+    };
+    assert_eq!(
+        eval.frame_manager().selected_frame().map(|frame| frame.id),
+        Some(selected),
+        "creating another top-level frame must not make it selected"
+    );
+
+    let requests = Rc::new(RefCell::new(Vec::new()));
+    eval.set_display_host(Box::new(RecordingResizeHost {
+        requests: Rc::clone(&requests),
+    }));
+    eval.set_variable("n827-other", Value::make_frame(second.0));
+    eval.eval_str(
+        r#"(progn
+            (setq frame-inhibit-implied-resize t)
+            (setq-default tool-bar-map
+              (let ((map (make-sparse-keymap)))
+                (define-key map [n827] '(menu-item "N827" ignore))
+                map))
+            (setq tool-bar-map (default-value 'tool-bar-map))
+            (with-current-buffer "*second-frame*"
+              (setq tool-bar-map (default-value 'tool-bar-map)))
+            (set-frame-size n827-other 90 40))"#,
+    )
+    .expect("explicit size on the unselected frame");
+
+    let request = {
+        let recorded = requests.borrow();
+        assert_eq!(
+            recorded.len(),
+            1,
+            "the unselected frame sends one explicit size"
+        );
+        assert_eq!(recorded[0].frame_id, second);
+        recorded[0].clone()
+    };
+    assert_eq!(
+        (request.width, request.height),
+        (720, 640 + menu_height),
+        "frame 2's explicit size omits its {tool_height}px tool bar"
+    );
+    assert_eq!(
+        eval.frame_manager().get(second).unwrap().toolkit_tool_bar,
+        neovm_core::window::ToolkitToolBar::Unallocated {
+            explicit_size_omitted: true
+        }
+    );
+    eval.apply_resize_input_event(request.width, request.height, 1.0, second.0, false)
+        .expect("host applies the omitted size");
+    assert_eq!(
+        eval.frame_manager().get(second).unwrap().toolkit_tool_bar,
+        neovm_core::window::ToolkitToolBar::Unallocated {
+            explicit_size_omitted: true
+        },
+        "applying the size keeps the bar omitted until this frame redisplays"
+    );
+    assert_eq!(
+        eval.frame_manager().selected_frame().map(|frame| frame.id),
+        Some(selected)
+    );
+
+    super::super::frame_layout::enable_cosmic_metrics_for_test(&eval);
+    let comms = neomacs_display_runtime::thread_comm::ThreadComms::new();
+    publish_gui_frame(&mut eval, &comms.frame_tx, None);
+
+    let mut published = comms
+        .frame_rx
+        .try_iter()
+        .map(|state| FrameId(state.frame_placement.frame().get()))
+        .collect::<Vec<_>>();
+    published.sort_by_key(|frame_id| frame_id.0);
+    assert_eq!(published, vec![selected, second]);
+    assert_eq!(
+        eval.frame_manager().get(selected).unwrap().toolkit_tool_bar,
+        neovm_core::window::ToolkitToolBar::Allocated,
+        "the selected frame allocates on this redisplay"
+    );
+    assert_eq!(
+        eval.frame_manager().get(second).unwrap().toolkit_tool_bar,
+        neovm_core::window::ToolkitToolBar::Allocated,
+        "the unselected frame allocates on its own redisplay"
+    );
+    assert_eq!(
+        requests.borrow().len(),
+        1,
+        "inhibit t reflows the omitted frame inside the explicit outer size"
+    );
+    assert_eq!(
+        eval.frame_manager().get(second).unwrap().height,
+        request.height,
+        "the second frame's outer pixels stay the size that omitted the bar"
+    );
+    assert_eq!(
+        eval.frame_manager().selected_frame().map(|frame| frame.id),
+        Some(selected),
+        "publishing the second frame must not select it"
+    );
 }
 
 #[test]
@@ -5068,7 +5720,7 @@ fn rejected_gui_frame_is_discarded_instead_of_becoming_active() {
         .id;
     configure_gnu_startup_state(&mut eval, frame_id, &gui_startup());
 
-    super::super::frame_layout::enable_cosmic_metrics_for_test();
+    super::super::frame_layout::enable_cosmic_metrics_for_test(&eval);
     let comms = neomacs_display_runtime::thread_comm::ThreadComms::new();
     let (frame_tx, frame_rx) = (comms.frame_tx, comms.frame_rx);
     drop(frame_rx);
@@ -5243,6 +5895,7 @@ fn batch_tty_mode_leaves_redisplay_callback_unset() {
         eval.redisplay_fn.is_none(),
         "batch tty should not install a live redisplay callback"
     );
+    drop(eval);
 
     let interactive = StartupOptions {
         frontend: FrontendKind::Tty,
@@ -5332,7 +5985,7 @@ fn configure_gnu_startup_state_defers_current_window_system_until_gui_creation()
 #[test]
 fn gui_startup_terminal_frame_uses_separate_terminal_owner() {
     let mut eval = neovm_core::emacs_core::eval_hook_installers::new_context();
-    let buffer_id = eval.buffer_manager_mut().create_buffer("*scratch*");
+    let buffer_id = eval.buffer_manager_view_mut().create_buffer("*scratch*");
     let gui_frame_id = eval
         .frame_manager_mut()
         .create_frame("F1", 960, 640, buffer_id);
@@ -5419,6 +6072,7 @@ fn gui_startup_ediff_window_parameters_use_live_display_pixels() {
             y: 0,
             width: 1280,
             height: 800,
+            workarea: None,
             scale: 1.0,
             width_mm: 0,
             height_mm: 0,
@@ -5450,6 +6104,136 @@ fn gui_startup_ediff_window_parameters_use_live_display_pixels() {
 }
 
 #[test]
+fn frame_monitor_workarea_selects_monitor_containing_frame() {
+    // Issue #904 / GNU src/xfns.c:6124-6210 (x_get_monitor_for_frame /
+    // x_make_monitor_attribute_list) & lisp/frame.el:2417-2503:
+    // display-monitor-attributes-list must assign each frame to the monitor
+    // with the largest intersection area (or nearest monitor if off-screen),
+    // not unconditionally monitor 0.
+    let mut eval = create_bootstrap_evaluator_cached_with_features(BOOTSTRAP_CORE_FEATURES)
+        .expect("cached bootstrap evaluator");
+    let _frame_id = bootstrap_runtime_gui_startup(&mut eval);
+    neovm_core::emacs_core::builtins::set_neomacs_monitor_info(vec![
+        neovm_core::emacs_core::builtins::NeomacsMonitorInfo {
+            x: 0,
+            y: 0,
+            width: 1440,
+            height: 900,
+            workarea: None,
+            scale: 1.0,
+            width_mm: 300,
+            height_mm: 190,
+            name: Some("Built-in".into()),
+        },
+        neovm_core::emacs_core::builtins::NeomacsMonitorInfo {
+            x: 1440,
+            y: 0,
+            width: 2560,
+            height: 1440,
+            workarea: None,
+            scale: 1.0,
+            width_mm: 600,
+            height_mm: 340,
+            name: Some("External".into()),
+        },
+    ]);
+
+    let result = eval
+        .eval_str(
+            r#"
+        (let* ((f1 (selected-frame))
+               (buf (current-buffer)))
+          (set-frame-size f1 600 400 t)
+          (set-frame-position f1 100 100)
+          (let ((on-mon0-work (frame-monitor-workarea f1))
+                (on-mon0-name (alist-get 'name (frame-monitor-attributes f1))))
+            ;; Move frame fully onto monitor 1.
+            (set-frame-position f1 1600 120)
+            (let ((on-mon1-work (frame-monitor-workarea f1))
+                  (on-mon1-name (alist-get 'name (frame-monitor-attributes f1))))
+              ;; Straddle boundary: 100px on mon0 (1340..1440), 500px on mon1 (1440..1940).
+              (set-frame-position f1 1340 120)
+              (let ((straddle-mon1-name (alist-get 'name (frame-monitor-attributes f1))))
+                ;; Straddle boundary: 500px on mon0 (940..1440), 100px on mon1 (1440..1540).
+                (set-frame-position f1 940 120)
+                (let ((straddle-mon0-name (alist-get 'name (frame-monitor-attributes f1))))
+                  ;; Completely off-screen to the right of monitor 1: closest is monitor 1.
+                  (set-frame-position f1 5000 100)
+                  (let ((offscreen-mon1-name (alist-get 'name (frame-monitor-attributes f1))))
+                    (list on-mon0-work
+                          on-mon0-name
+                          on-mon1-work
+                          on-mon1-name
+                          straddle-mon1-name
+                          straddle-mon0-name
+                          offscreen-mon1-name)))))))
+        "#,
+        )
+        .expect("multi-monitor workarea probe should evaluate");
+
+    assert_eq!(
+        print_value_with_eval(&eval, &result),
+        "((0 0 1440 900) \"Built-in\" (1440 0 2560 1440) \"External\" \"External\" \"Built-in\" \"External\")",
+        "frame-monitor-workarea and frame-monitor-attributes must track the monitor dominating the frame",
+    );
+}
+
+#[test]
+fn published_monitor_list_reaches_monitor_attributes_workarea_mm_and_display_pixels() {
+    // Issue #904 r3: a published monitor snapshot with explicit workarea and
+    // mm-size must flow through one shared source into
+    // `display-monitor-attributes-list`, `frame-monitor-workarea`,
+    // `frame-monitor-attribute` (`mm-size`, `source`, `name`),
+    // `display-pixel-width`/`height`, and `display-mm-width`/`height`.
+    let mut eval = create_bootstrap_evaluator_cached_with_features(BOOTSTRAP_CORE_FEATURES)
+        .expect("cached bootstrap evaluator");
+    let _frame_id = bootstrap_runtime_gui_startup(&mut eval);
+    neovm_core::emacs_core::builtins::set_neomacs_monitor_info(vec![
+        neovm_core::emacs_core::builtins::NeomacsMonitorInfo {
+            x: 0,
+            y: 0,
+            width: 3840,
+            height: 2160,
+            workarea: Some([0, 60, 3840, 1920]),
+            scale: 2.0,
+            width_mm: 598,
+            height_mm: 340,
+            name: Some("U2790R3B".into()),
+        },
+    ]);
+
+    let result = eval
+        .eval_str(
+            r#"
+        (let* ((dmal (display-monitor-attributes-list))
+               (mon (car dmal)))
+          (list
+           (length dmal)
+           (alist-get 'name mon)
+           (alist-get 'geometry mon)
+           (alist-get 'workarea mon)
+           (frame-monitor-workarea)
+           (alist-get 'mm-size mon)
+           (frame-monitor-attribute 'mm-size)
+           (alist-get 'source mon)
+           (display-pixel-width)
+           (display-pixel-height)
+           (display-mm-width)
+           (display-mm-height)))
+        "#,
+        )
+        .expect("monitor publication probe should evaluate without error");
+
+    let expected = if cfg!(target_os = "macos") {
+        "(1 \"U2790R3B\" (0 0 1920 1080) (0 30 1920 960) (0 30 1920 960) (598 340) (598 340) \"NS\" 1920 1080 598 340)"
+    } else {
+        "(1 \"U2790R3B\" (0 0 3840 2160) (0 60 3840 1920) (0 60 3840 1920) (598 340) (598 340) \"Neomacs\" 3840 2160 598 340)"
+    };
+    assert_eq!(print_value_with_eval(&eval, &result), expected);
+    neovm_core::emacs_core::builtins::set_neomacs_monitor_info(vec![]);
+}
+
+#[test]
 fn gui_startup_display_mm_width_accepts_selected_frame() {
     let mut eval = create_bootstrap_evaluator_cached_with_features(BOOTSTRAP_CORE_FEATURES)
         .expect("cached bootstrap evaluator");
@@ -5462,6 +6246,93 @@ fn gui_startup_display_mm_width_accepts_selected_frame() {
     assert!(
         result.is_nil() || result.as_fixnum().is_some(),
         "GNU returns either the display width in millimeters or nil when it is unknown"
+    );
+}
+
+#[test]
+fn gui_startup_display_queries_and_tetris_use_monitor_mm_dimensions() {
+    let mut eval = create_bootstrap_evaluator_cached_with_features(BOOTSTRAP_CORE_FEATURES)
+        .expect("cached bootstrap evaluator");
+    let _frame_id = bootstrap_runtime_gui_startup(&mut eval);
+    neovm_core::emacs_core::builtins::set_neomacs_monitor_info(vec![
+        neovm_core::emacs_core::builtins::NeomacsMonitorInfo {
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 800,
+            workarea: None,
+            scale: 1.0,
+            width_mm: 325,
+            height_mm: 203,
+            name: Some("Startup test display".into()),
+        },
+    ]);
+
+    let result = eval
+        .eval_str(
+            r#"
+        (unwind-protect
+            (list
+             (display-mm-width)
+             (display-mm-height)
+             (display-pixel-width)
+             (display-pixel-height)
+             (display-screens)
+             (display-color-cells)
+             (display-planes)
+             (display-visual-class)
+             (display-grayscale-p)
+             (display-backing-store)
+             (display-save-under)
+             (let ((display-mm-dimensions-alist '((t . (400 . 250)))))
+               (list (display-mm-width) (display-mm-height)))
+             (progn
+               (require 'tetris)
+               ;; Force the `(< max-height 1)' branch in `gamegrid-setup-default-font'
+               ;; deterministically so `(/ (display-pixel-height) (/ (display-mm-height) 25.4))'
+               ;; always runs regardless of system fonts.
+               (let ((orig-image-size (symbol-function 'image-size)))
+                 (unwind-protect
+                     (progn
+                       (fset 'image-size
+                             (lambda (spec &optional pixels frame)
+                               (if pixels
+                                   (funcall orig-image-size spec pixels frame)
+                                 '(0.8 . 0.8))))
+                       (let ((orig-display-type (symbol-function 'gamegrid-display-type)))
+                         (unwind-protect
+                             (progn
+                               (fset 'gamegrid-display-type (lambda () 'glyph))
+                               (call-interactively #'tetris)
+                               (with-current-buffer "*Tetris*"
+                                 (list (eq major-mode 'tetris-mode)
+                                       (timerp gamegrid-timer)
+                                       (not (null (memq gamegrid-timer timer-list))))))
+                           (fset 'gamegrid-display-type orig-display-type))))
+                   (fset 'image-size orig-image-size)))))
+          (when (get-buffer "*Tetris*")
+            (with-current-buffer "*Tetris*"
+              (when (and (boundp 'gamegrid-timer) (timerp gamegrid-timer))
+                (cancel-timer gamegrid-timer)))
+            (kill-buffer "*Tetris*")))
+        "#,
+        )
+        .expect("GUI display queries and M-x tetris should succeed");
+    neovm_core::emacs_core::builtins::set_neomacs_monitor_info(vec![]);
+
+    let expected_backing_store = if cfg!(target_os = "macos") {
+        "buffered"
+    } else if cfg!(target_os = "linux") {
+        "when-mapped"
+    } else {
+        "nil"
+    };
+    assert_eq!(
+        print_value_with_eval(&eval, &result),
+        format!(
+            "(325 203 1280 800 1 16777216 24 true-color t {expected_backing_store} nil (400 250) (t t t))"
+        ),
+        "GUI display-* queries must return real monitor mm/screens and M-x tetris must start its game timer"
     );
 }
 
@@ -5584,6 +6455,792 @@ fn neo_preload_ns_power_off_is_non_key_and_independent_of_super_q() {
         .unwrap_or_else(|err| format!("{err:?}"));
 
     assert_eq!(rendered, "(t t t t)");
+}
+
+#[test]
+fn neo_win_installs_gnu_31_1_super_bindings_only_on_darwin() {
+    // Issue #903 / GNU 31.1 lisp/term/ns-win.el:100-158:
+    // On macOS (system-type 'darwin), Nextstep-like Cmd (super) shortcuts
+    // must be bound in global-map, esc-map, minibuffer-local-isearch-map,
+    // and isearch-mode-map; on non-darwin (Linux/Windows), they must stay
+    // unbound so key-binding matches GNU GTK/X11.
+    let mut eval = create_bootstrap_evaluator_cached_with_features(&["neomacs"])
+        .expect("cached bootstrap evaluator");
+
+    // 0. Native bootstrap state matches host system-type before loading term/neo-win.el.
+    let native_preload = eval
+        .eval_str(
+            r#"(list (key-binding [?\s-p])
+                     (key-binding [?\s-h])
+                     (key-binding [?\s-H])
+                     (key-binding [?\M-\s-h])
+                     (key-binding [?\s-o])
+                     (key-binding [?\s-S])
+                     (key-binding [?\s-C])
+                     (key-binding [?\C-\s- ])
+                     (key-binding [?\s-c])
+                     (key-binding [?\s-y])
+                     (fboundp 'ns-print-buffer)
+                     (fboundp 'ns-do-hide-emacs)
+                     (fboundp 'ns-do-hide-others)
+                     (fboundp 'ns-hide-emacs)
+                     (fboundp 'ns-hide-others)
+                     (fboundp 'ns-read-file-name)
+                     (fboundp 'ns-open-file-using-panel)
+                     (fboundp 'ns-write-file-using-panel)
+                     (fboundp 'ns-popup-color-panel)
+                     (fboundp 'ns-show-character-palette)
+                     (fboundp 'ns-do-show-character-palette)
+                     (fboundp 'ns-copy-including-secondary)
+                     (fboundp 'ns-paste-secondary)
+                     (boundp 'ns-input-file)
+                     (boundp 'ns-pop-up-frames))"#,
+        )
+        .map(|value| print_value_with_eval(&eval, &value))
+        .unwrap_or_else(|err| format!("{err:?}"));
+    #[cfg(target_os = "macos")]
+    assert_eq!(
+        native_preload,
+        "(ns-print-buffer ns-do-hide-emacs ns-do-hide-others ns-do-hide-others ns-open-file-using-panel ns-write-file-using-panel ns-popup-color-panel ns-do-show-character-palette ns-copy-including-secondary ns-paste-secondary t t t t t t t t t t t t t t t)",
+        "darwin bootstrap must preload all NS commands, subrs, vars, and bindings",
+    );
+    #[cfg(not(target_os = "macos"))]
+    assert_eq!(
+        native_preload,
+        "(nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil)",
+        "non-darwin bootstrap must leave NS commands, subrs, vars, and bindings unbound",
+    );
+
+    // 1. Non-darwin (gnu/linux and windows-nt): loading term/neo-win.el into
+    // fresh keymaps must leave every super shortcut and NS command unbound,
+    // even when running on a macOS host whose bootstrap preloaded darwin maps.
+    let non_darwin = eval
+        .eval_str(
+            r#"
+        (let ((results nil)
+              (orig-global (current-global-map))
+              (orig-ns-prev (and (fboundp 'ns-prev-frame) (symbol-function 'ns-prev-frame)))
+              (orig-ns-print (and (fboundp 'ns-print-buffer) (symbol-function 'ns-print-buffer)))
+              (orig-ns-do-hide (and (fboundp 'ns-do-hide-emacs) (symbol-function 'ns-do-hide-emacs)))
+              (orig-ns-do-others (and (fboundp 'ns-do-hide-others) (symbol-function 'ns-do-hide-others)))
+              (orig-ns-open (and (fboundp 'ns-open-file-using-panel) (symbol-function 'ns-open-file-using-panel)))
+              (orig-ns-write (and (fboundp 'ns-write-file-using-panel) (symbol-function 'ns-write-file-using-panel)))
+              (orig-ns-char (and (fboundp 'ns-do-show-character-palette) (symbol-function 'ns-do-show-character-palette)))
+              (orig-ns-copy (and (fboundp 'ns-copy-including-secondary) (symbol-function 'ns-copy-including-secondary)))
+              (orig-ns-paste (and (fboundp 'ns-paste-secondary) (symbol-function 'ns-paste-secondary))))
+          (unwind-protect
+              (dolist (sys '(gnu/linux windows-nt))
+                (let ((system-type sys)
+                      (global-map (make-sparse-keymap))
+                      (esc-map (make-sparse-keymap))
+                      (isearch-mode-map (make-sparse-keymap))
+                      (minibuffer-local-isearch-map (make-sparse-keymap))
+                      (neomacs--darwin-super-bindings-installed nil))
+                  (use-global-map global-map)
+                  (fmakunbound 'ns-prev-frame)
+                  (fmakunbound 'ns-print-buffer)
+                  (fmakunbound 'ns-do-hide-emacs)
+                  (fmakunbound 'ns-do-hide-others)
+                  (fmakunbound 'ns-open-file-using-panel)
+                  (fmakunbound 'ns-write-file-using-panel)
+                  (fmakunbound 'ns-do-show-character-palette)
+                  (fmakunbound 'ns-copy-including-secondary)
+                  (fmakunbound 'ns-paste-secondary)
+                  (load "term/neo-win.el" nil t)
+                  (push (list sys
+                              (key-binding (kbd "s-v"))
+                              (key-binding (kbd "s-c"))
+                              (key-binding (kbd "s-x"))
+                              (key-binding (kbd "s-y"))
+                              (key-binding (kbd "s-z"))
+                              (key-binding (kbd "s-s"))
+                              (key-binding (kbd "s-S"))
+                              (key-binding (kbd "s-o"))
+                              (key-binding (kbd "s-C"))
+                              (key-binding [?\C-\s- ])
+                              (key-binding (kbd "s-f"))
+                              (key-binding (kbd "s-g"))
+                              (key-binding (kbd "s-h"))
+                              (key-binding (kbd "s-H"))
+                              (key-binding (kbd "M-s-h"))
+                              (key-binding (kbd "s-a"))
+                              (key-binding (kbd "s-w"))
+                              (key-binding (kbd "s-p"))
+                              (key-binding (kbd "s-q"))
+                              (key-binding (kbd "s-="))
+                              (key-binding (kbd "s-+"))
+                              (key-binding (kbd "s--"))
+                              (key-binding (kbd "s-0"))
+                              (lookup-key isearch-mode-map [?\s-f])
+                              (lookup-key isearch-mode-map [?\s-F])
+                              (lookup-key minibuffer-local-isearch-map [?\s-f])
+                              (lookup-key esc-map [?\s-f])
+                              (fboundp 'ns-prev-frame)
+                              (fboundp 'ns-print-buffer)
+                              (fboundp 'ns-do-hide-emacs)
+                              (fboundp 'ns-do-hide-others)
+                              (fboundp 'ns-open-file-using-panel)
+                              (fboundp 'ns-write-file-using-panel)
+                              (fboundp 'ns-do-show-character-palette)
+                              (fboundp 'ns-copy-including-secondary)
+                              (fboundp 'ns-paste-secondary))
+                        results)))
+            (use-global-map orig-global)
+            (when orig-ns-prev (fset 'ns-prev-frame orig-ns-prev))
+            (when orig-ns-print (fset 'ns-print-buffer orig-ns-print))
+            (when orig-ns-do-hide (fset 'ns-do-hide-emacs orig-ns-do-hide))
+            (when orig-ns-do-others (fset 'ns-do-hide-others orig-ns-do-others))
+            (when orig-ns-open (fset 'ns-open-file-using-panel orig-ns-open))
+            (when orig-ns-write (fset 'ns-write-file-using-panel orig-ns-write))
+            (when orig-ns-char (fset 'ns-do-show-character-palette orig-ns-char))
+            (when orig-ns-copy (fset 'ns-copy-including-secondary orig-ns-copy))
+            (when orig-ns-paste (fset 'ns-paste-secondary orig-ns-paste)))
+          (nreverse results))
+        "#,
+        )
+        .map(|value| print_value_with_eval(&eval, &value))
+        .unwrap_or_else(|err| format!("{err:?}"));
+
+    assert_eq!(
+        non_darwin,
+        "((gnu/linux nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil) (windows-nt nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil))",
+        "super bindings must stay unbound on non-darwin platforms",
+    );
+
+    // 2. Darwin: loading term/neo-win.el under system-type 'darwin installs
+    // the full GNU 31.1 ns-win.el:101-158 command-key set, and reloading
+    // term/neo-win.el afterwards preserves user init.el overrides.
+    let darwin = eval
+        .eval_str(
+            r#"
+        (let ((system-type 'darwin)
+              (orig-global (current-global-map))
+              (global-map (make-sparse-keymap))
+              (esc-map (make-sparse-keymap))
+              (isearch-mode-map (make-sparse-keymap))
+              (minibuffer-local-isearch-map (make-sparse-keymap))
+              (neomacs--darwin-super-bindings-installed nil))
+          (unwind-protect
+              (progn
+                (use-global-map global-map)
+                (fmakunbound 'ns-prev-frame)
+                (fmakunbound 'ns-print-buffer)
+                (fmakunbound 'ns-do-hide-emacs)
+                (fmakunbound 'ns-do-hide-others)
+                (fmakunbound 'ns-open-file-using-panel)
+                (fmakunbound 'ns-write-file-using-panel)
+                (fmakunbound 'ns-do-show-character-palette)
+                (fmakunbound 'ns-copy-including-secondary)
+                (fmakunbound 'ns-paste-secondary)
+                (load "term/neo-win.el" nil t)
+                (let ((core-bindings
+                       (list
+                        (key-binding (kbd "s-,"))
+                        (key-binding (kbd "s-'"))
+                        (key-binding (kbd "s-`"))
+                        (key-binding (kbd "s-~"))
+                        (key-binding (kbd "s-:"))
+                        (key-binding (kbd "s-?"))
+                        (key-binding (kbd "s-^"))
+                        (key-binding (kbd "s-&"))
+                        (key-binding (kbd "s-C"))
+                        (key-binding (kbd "s-D"))
+                        (key-binding (kbd "s-E"))
+                        (key-binding (kbd "s-L"))
+                        (key-binding (kbd "s-M"))
+                        (key-binding (kbd "s-S"))
+                        (key-binding (kbd "s-a"))
+                        (key-binding (kbd "s-c"))
+                        (key-binding (kbd "s-d"))
+                        (key-binding (kbd "s-e"))
+                        (key-binding (kbd "s-f"))
+                        (key-binding (kbd "s-F"))
+                        (key-binding (kbd "s-g"))
+                        (key-binding (kbd "s-h"))
+                        (key-binding (kbd "s-H"))
+                        (key-binding (kbd "M-s-h"))
+                        (key-binding (kbd "s-j"))
+                        (key-binding (kbd "s-k"))
+                        (key-binding (kbd "s-l"))
+                        (key-binding (kbd "s-m"))
+                        (key-binding (kbd "s-n"))
+                        (key-binding (kbd "s-o"))
+                        (key-binding (kbd "s-p"))
+                        (key-binding (kbd "s-q"))
+                        (key-binding (kbd "s-s"))
+                        (key-binding (kbd "s-t"))
+                        (key-binding (kbd "s-u"))
+                        (key-binding (kbd "s-v"))
+                        (key-binding (kbd "s-w"))
+                        (key-binding (kbd "s-x"))
+                        (key-binding (kbd "s-y"))
+                        (key-binding (kbd "s-z"))
+                        (key-binding (kbd "s-+"))
+                        (key-binding (kbd "s-="))
+                        (key-binding (kbd "s--"))
+                        (key-binding (kbd "s-0"))
+                        (key-binding (kbd "s-|"))
+                        (key-binding [s-kp-bar])
+                        (key-binding [?\C-\s- ])
+                        (key-binding [s-right])
+                        (key-binding [s-left])))
+                      (isearch-bindings
+                       (list
+                        (lookup-key esc-map [?\s-f])
+                        (lookup-key minibuffer-local-isearch-map [?\s-f])
+                        (lookup-key isearch-mode-map [?\s-f])
+                        (lookup-key esc-map [?\s-F])
+                        (lookup-key minibuffer-local-isearch-map [?\s-F])
+                        (lookup-key isearch-mode-map [?\s-F])))
+                      (ns-prev-ok (commandp 'ns-prev-frame))
+                      (ns-print-ok (commandp 'ns-print-buffer))
+                      (ns-hide-ok (and (commandp 'ns-do-hide-emacs)
+                                       (commandp 'ns-do-hide-others)
+                                       (null (documentation 'ns-do-hide-emacs t))
+                                       (null (documentation 'ns-do-hide-others t))))
+                      (ns-panels-ok (and (commandp 'ns-open-file-using-panel)
+                                         (commandp 'ns-write-file-using-panel)
+                                         (commandp 'ns-find-file)
+                                         (commandp 'ns-do-show-character-palette)
+                                         (commandp 'ns-copy-including-secondary)
+                                         (commandp 'ns-paste-secondary)
+                                         (eq ns-pop-up-frames 'fresh))))
+                  ;; Simulate user init.el overriding s-s, then reloading term/neo-win.el.
+                  (global-set-key [?\s-s] #'ignore)
+                  (load "term/neo-win.el" nil t)
+                  (list core-bindings
+                        isearch-bindings
+                        ns-prev-ok
+                        ns-print-ok
+                        ns-hide-ok
+                        ns-panels-ok
+                        (eq (key-binding [?\s-s]) #'ignore))))
+            (use-global-map orig-global)))
+        "#,
+        )
+        .map(|value| print_value_with_eval(&eval, &value))
+        .unwrap_or_else(|err| format!("{err:?}"));
+
+    assert_eq!(
+        darwin,
+        "((customize next-window-any-frame other-frame ns-prev-frame ispell info kill-some-buffers kill-current-buffer ns-popup-color-panel dired edit-abbrevs shell-command manual-entry ns-write-file-using-panel mark-whole-buffer ns-copy-including-secondary isearch-repeat-backward isearch-yank-kill isearch-forward isearch-backward isearch-repeat-forward ns-do-hide-emacs ns-do-hide-others ns-do-hide-others exchange-point-and-mark kill-current-buffer goto-line iconify-frame make-frame ns-open-file-using-panel ns-print-buffer save-buffers-kill-emacs save-buffer menu-set-font revert-buffer yank delete-frame kill-region ns-paste-secondary undo text-scale-adjust text-scale-adjust text-scale-adjust text-scale-adjust shell-command-on-region shell-command-on-region ns-do-show-character-palette move-end-of-line move-beginning-of-line) (isearch-forward-regexp isearch-forward-exit-minibuffer isearch-repeat-forward isearch-backward-regexp isearch-reverse-exit-minibuffer isearch-repeat-backward) t t t t t)",
+        "darwin neo-win setup must install exact GNU 31.1 super bindings and preserve user overrides on reload",
+    );
+}
+
+#[test]
+fn darwin_ns_do_hide_commands_delegate_to_ns_hide_primitives() {
+    // Issue #903 follow-up Step 2 / GNU 31.1 lisp/term/ns-win.el:131-133, 570-578:
+    // `ns-do-hide-emacs' calls `(ns-hide-emacs t)' and `ns-do-hide-others' calls
+    // `(ns-hide-others)'.
+    let mut eval = create_bootstrap_evaluator_cached_with_features(&["neomacs"])
+        .expect("cached bootstrap evaluator");
+
+    let rendered = eval
+        .eval_str(
+            r#"
+        (let ((system-type 'darwin)
+              (calls nil))
+          (load "term/neo-win.el" nil t)
+          (cl-letf (((symbol-function 'ns-hide-emacs)
+                     (lambda (on) (push (list 'hide-emacs on) calls) nil))
+                    ((symbol-function 'ns-hide-others)
+                     (lambda () (push '(hide-others) calls) nil)))
+            (call-interactively 'ns-do-hide-emacs)
+            (call-interactively 'ns-do-hide-others))
+          (nreverse calls))
+        "#,
+        )
+        .map(|value| print_value_with_eval(&eval, &value))
+        .unwrap_or_else(|err| format!("{err:?}"));
+
+    assert_eq!(rendered, "((hide-emacs t) (hide-others))");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_ns_hide_primitives_check_window_system_and_dispatch_actions() {
+    use neomacs_display_protocol::NsApplicationHideAction;
+
+    struct RecordingHideHost {
+        actions: std::sync::Arc<std::sync::Mutex<Vec<NsApplicationHideAction>>>,
+    }
+
+    impl DisplayHost for RecordingHideHost {
+        fn realize_gui_frame(&mut self, _request: GuiFrameHostRequest) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn resize_gui_frame(&mut self, _request: GuiFrameHostRequest) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn ns_hide_application(&mut self, action: NsApplicationHideAction) {
+            self.actions.lock().unwrap().push(action);
+        }
+    }
+
+    let mut eval = create_bootstrap_evaluator_cached_with_features(&["neomacs"])
+        .expect("cached bootstrap evaluator");
+
+    // 1. Surface + non-GUI check_window_system(NULL) error parity with GNU nsfns.m:2161-2201.
+    eval.set_variable("initial-window-system", Value::NIL);
+    eval.set_variable("window-system", Value::NIL);
+    let batch_surface = eval
+        .eval_str(
+            r#"
+        (list
+         (subrp (symbol-function 'ns-hide-emacs))
+         (subrp (symbol-function 'ns-hide-others))
+         (func-arity 'ns-hide-emacs)
+         (func-arity 'ns-hide-others)
+         (commandp 'ns-hide-emacs)
+         (commandp 'ns-hide-others)
+         (condition-case e (ns-hide-emacs t) (error e))
+         (condition-case e (ns-hide-others) (error e)))
+        "#,
+        )
+        .map(|value| print_value_with_eval(&eval, &value))
+        .unwrap_or_else(|err| format!("{err:?}"));
+
+    assert_eq!(
+        batch_surface,
+        "(t t (1 . 1) (0 . 0) nil nil (error \"Window system is not in use or not initialized\") (error \"Window system is not in use or not initialized\"))",
+    );
+
+    // 2. With an active graphical window system, every GNU arm dispatches the exact action.
+    let actions = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    eval.set_display_host(Box::new(RecordingHideHost {
+        actions: std::sync::Arc::clone(&actions),
+    }));
+    eval.set_variable("window-system", Value::symbol("neo"));
+
+    let gui_results = eval
+        .eval_str(
+            r#"
+        (list
+         (ns-hide-emacs t)
+         (ns-hide-emacs 'anything-else)
+         (ns-hide-emacs nil)
+         (ns-hide-emacs 'activate)
+         (ns-hide-emacs 'activate-front)
+         (ns-hide-others)
+         (call-interactively 'ns-do-hide-emacs)
+         (call-interactively 'ns-do-hide-others))
+        "#,
+        )
+        .map(|value| print_value_with_eval(&eval, &value))
+        .unwrap_or_else(|err| format!("{err:?}"));
+
+    assert_eq!(gui_results, "(nil nil nil nil nil nil nil nil)");
+    assert_eq!(
+        *actions.lock().unwrap(),
+        vec![
+            NsApplicationHideAction::Hide,
+            NsApplicationHideAction::Hide,
+            NsApplicationHideAction::Unhide,
+            NsApplicationHideAction::Activate,
+            NsApplicationHideAction::ActivateFront,
+            NsApplicationHideAction::HideOthers,
+            NsApplicationHideAction::Hide,
+            NsApplicationHideAction::HideOthers,
+        ]
+    );
+}
+
+#[test]
+fn darwin_ns_panel_and_secondary_commands_match_gnu_semantics() {
+    let mut eval = create_bootstrap_evaluator_cached_with_features(&["neomacs"])
+        .expect("cached bootstrap evaluator");
+
+    let rendered = eval
+        .eval_str(
+            r#"
+        (let ((system-type 'darwin)
+              (read-calls nil)
+              (char-calls 0)
+              (sec-val nil)
+              (sec-sets nil))
+          (load "term/neo-win.el" nil t)
+          (let* ((tmp-open (make-temp-file "ns-open-test-"))
+                 (tmp-save (concat tmp-open "-saved")))
+            (unwind-protect
+                (progn
+                  (with-temp-file tmp-open (insert "hello-from-open\n"))
+                  (cl-letf (((symbol-function 'ns-read-file-name)
+                             (lambda (&rest args)
+                               (push args read-calls)
+                               (cond
+                                ((equal (car args) "Select File to Load")
+                                 (if (eq (length read-calls) 1) tmp-open nil))
+                                ((equal (car args) "Save As")
+                                 (if (eq (length read-calls) 3) tmp-save nil))
+                                (t nil))))
+                            ((symbol-function 'ns-show-character-palette)
+                             (lambda () (setq char-calls (1+ char-calls)) nil))
+                            ((symbol-function 'gui-set-selection)
+                             (lambda (sel val)
+                               (when (eq sel 'SECONDARY)
+                                 (push val sec-sets)
+                                 (setq sec-val val))
+                               nil))
+                            ((symbol-function 'gui-get-selection)
+                             (lambda (&optional sel _data-type)
+                               (when (eq sel 'SECONDARY) sec-val))))
+                    ;; 1. ns-open-file-using-panel: accepted path opens file, nil cancels cleanly.
+                    (let ((ns-pop-up-frames nil))
+                      (call-interactively 'ns-open-file-using-panel)
+                      (let ((opened-text (buffer-string)))
+                        (call-interactively 'ns-open-file-using-panel)
+                        ;; 2. ns-write-file-using-panel: accepted path writes buffer, nil cancels cleanly.
+                        (with-temp-buffer
+                          (insert "saved-via-panel\n")
+                          (call-interactively 'ns-write-file-using-panel)
+                          (call-interactively 'ns-write-file-using-panel))
+                        (let ((saved-text (with-temp-buffer
+                                            (insert-file-contents tmp-save)
+                                            (buffer-string))))
+                          ;; 3. ns-do-show-character-palette delegates to ns-show-character-palette.
+                          (call-interactively 'ns-do-show-character-palette)
+                          ;; 4. ns-copy-including-secondary + ns-paste-secondary (both nil and populated).
+                          (let ((paste-nil-err
+                                 (with-temp-buffer
+                                   (condition-case e
+                                       (progn (call-interactively 'ns-paste-secondary) 'ok)
+                                     (error e))))
+                                (copy-and-paste
+                                 (with-temp-buffer
+                                   (insert "alpha beta")
+                                   (goto-char 1)
+                                   (push-mark 6 t t)
+                                   (call-interactively 'ns-copy-including-secondary)
+                                   (goto-char (point-max))
+                                   (insert ":")
+                                   (call-interactively 'ns-paste-secondary)
+                                   (list (car kill-ring) (buffer-string)))))
+                            (list opened-text
+                                  saved-text
+                                  char-calls
+                                  (nreverse read-calls)
+                                  paste-nil-err
+                                  copy-and-paste
+                                  (nreverse sec-sets))))))))
+              (when (get-file-buffer tmp-open) (kill-buffer (get-file-buffer tmp-open)))
+              (when (get-file-buffer tmp-save) (kill-buffer (get-file-buffer tmp-save)))
+              (when (file-exists-p tmp-open) (delete-file tmp-open))
+              (when (file-exists-p tmp-save) (delete-file tmp-save)))))
+        "#,
+        )
+        .map(|value| print_value_with_eval(&eval, &value))
+        .unwrap_or_else(|err| format!("{err:?}"));
+
+    assert_eq!(
+        rendered,
+        concat!(
+            "(",
+            "\"hello-from-open\n\" ",
+            "\"saved-via-panel\n\" ",
+            "1 ",
+            "((\"Select File to Load\" nil t nil) (\"Select File to Load\" nil t nil) (\"Save As\" nil nil nil) (\"Save As\" nil nil nil)) ",
+            "(wrong-type-argument char-or-string-p nil) ",
+            "(\"alpha\" \"alpha beta:alpha\") ",
+            "(\"alpha\")",
+            ")",
+        ),
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_ns_panel_primitives_and_display_host_dispatch() {
+    use neomacs_display_protocol::{NsFilePanelKind, NsFilePanelRequest, NsPanelKind};
+
+    struct RecordingPanelHost {
+        file_requests: std::sync::Arc<std::sync::Mutex<Vec<NsFilePanelRequest>>>,
+        file_replies: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<Option<String>>>>,
+        panels: std::sync::Arc<std::sync::Mutex<Vec<NsPanelKind>>>,
+    }
+
+    impl DisplayHost for RecordingPanelHost {
+        fn realize_gui_frame(&mut self, _request: GuiFrameHostRequest) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn resize_gui_frame(&mut self, _request: GuiFrameHostRequest) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn ns_read_file_name(
+            &mut self,
+            request: &NsFilePanelRequest,
+        ) -> Result<Option<String>, String> {
+            self.file_requests.lock().unwrap().push(request.clone());
+            Ok(self.file_replies.lock().unwrap().pop_front().flatten())
+        }
+
+        fn ns_show_panel(&mut self, panel: NsPanelKind) {
+            self.panels.lock().unwrap().push(panel);
+        }
+    }
+
+    let mut eval = create_bootstrap_evaluator_cached_with_features(&["neomacs"])
+        .expect("cached bootstrap evaluator");
+
+    // 1. Batch surface + check_window_system(NULL) error parity.
+    eval.set_variable("initial-window-system", Value::NIL);
+    eval.set_variable("window-system", Value::NIL);
+    let batch_surface = eval
+        .eval_str(
+            r#"
+        (list
+         (subrp (symbol-function 'ns-read-file-name))
+         (subrp (symbol-function 'ns-popup-color-panel))
+         (subrp (symbol-function 'ns-show-character-palette))
+         (func-arity 'ns-read-file-name)
+         (func-arity 'ns-popup-color-panel)
+         (func-arity 'ns-show-character-palette)
+         (commandp 'ns-read-file-name)
+         (commandp 'ns-popup-color-panel)
+         (interactive-form 'ns-popup-color-panel)
+         (commandp 'ns-show-character-palette)
+         (condition-case e (ns-read-file-name "P") (error e))
+         (condition-case e (ns-popup-color-panel) (error e))
+         (condition-case e (ns-show-character-palette) (error e)))
+        "#,
+        )
+        .map(|value| print_value_with_eval(&eval, &value))
+        .unwrap_or_else(|err| format!("{err:?}"));
+
+    assert_eq!(
+        batch_surface,
+        "(t t t (1 . 5) (0 . 1) (0 . 0) nil t (interactive \"\") nil (error \"Window system is not in use or not initialized\") (error \"Window system is not in use or not initialized\") (error \"Window system is not in use or not initialized\"))",
+    );
+
+    // 2. Active GUI window system -> DisplayHost dispatch and result mapping back to Lisp.
+    let file_requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let file_replies =
+        std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from([
+            Some("/tmp/opened.el".to_owned()),
+            None,
+            Some("/tmp/chosen-dir".to_owned()),
+        ])));
+    let panels = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    eval.set_display_host(Box::new(RecordingPanelHost {
+        file_requests: std::sync::Arc::clone(&file_requests),
+        file_replies: std::sync::Arc::clone(&file_replies),
+        panels: std::sync::Arc::clone(&panels),
+    }));
+    eval.set_variable("window-system", Value::symbol("neo"));
+
+    let gui_results = eval
+        .eval_str(
+            r#"
+        (let ((default-directory "/tmp"))
+          (list
+           (ns-read-file-name "Open" nil t "init.el" nil)
+           (ns-read-file-name "Save As" "/var" nil "out.txt" nil)
+           (ns-read-file-name "Dir" "/tmp" nil nil t)
+           (call-interactively 'ns-popup-color-panel)
+           (ns-popup-color-panel nil)
+           (call-interactively 'ns-do-show-character-palette)))
+        "#,
+        )
+        .map(|value| print_value_with_eval(&eval, &value))
+        .unwrap_or_else(|err| format!("{err:?}"));
+
+    assert_eq!(
+        gui_results,
+        "(\"/tmp/opened.el\" nil \"/tmp/chosen-dir\" nil nil nil)",
+    );
+    assert_eq!(
+        *file_requests.lock().unwrap(),
+        vec![
+            NsFilePanelRequest {
+                kind: NsFilePanelKind::OpenFile,
+                prompt: Some("Open".to_owned()),
+                directory: Some("/tmp".to_owned()),
+                initial_name: Some("init.el".to_owned()),
+            },
+            NsFilePanelRequest {
+                kind: NsFilePanelKind::Save,
+                prompt: Some("Save As".to_owned()),
+                directory: Some("/var".to_owned()),
+                initial_name: Some("out.txt".to_owned()),
+            },
+            NsFilePanelRequest {
+                kind: NsFilePanelKind::OpenDirectory,
+                prompt: Some("Dir".to_owned()),
+                directory: Some("/tmp".to_owned()),
+                initial_name: None,
+            },
+        ]
+    );
+    assert_eq!(
+        *panels.lock().unwrap(),
+        vec![
+            NsPanelKind::ColorPanel,
+            NsPanelKind::ColorPanel,
+            NsPanelKind::CharacterPalette,
+        ]
+    );
+
+    // 3. Real PrimaryWindowDisplayHost -> RenderCommand::Window -> reply channel round-trip.
+    let (cmd_tx, cmd_rx) = neomacs_display_runtime::thread_comm::RenderCommandSender::unbounded();
+    let mut host = PrimaryWindowDisplayHost {
+        frame_opacity: Default::default(),
+        resources: Default::default(),
+        system_fonts: Default::default(),
+        font_entities: Default::default(),
+        tooltip_client: Default::default(),
+        cmd_tx: cmd_tx.clone(),
+        render_waker: None,
+        font_sizing: FontSizing::gnu_x11_fallback(),
+        primary_frame: PrimaryFrame::Awaiting,
+        gui_startup: None,
+        last_window_titles: Mutex::new(std::collections::HashMap::new()),
+        last_geometry_hints: Mutex::new(std::collections::HashMap::new()),
+        display_identity: None,
+        font_metrics: None,
+        primary_window_size: shared_primary_window_size(1600, 1800),
+        image_catalog: test_image_catalog(&cmd_tx, Arc::new(ImageRenderState::default())),
+        #[cfg(feature = "video")]
+        resolved_videos: Mutex::new(super::super::ResolvedVideoRegistry::default()),
+        resolved_webkits: Mutex::new(std::collections::HashMap::new()),
+        resolved_surfaces: Mutex::new(super::super::ResolvedSurfaceMemo::default()),
+        render_capabilities: Arc::new(SharedRenderCapabilities::default()),
+        requested_frame_shader: Mutex::new(None),
+        #[cfg(feature = "neo-term")]
+        terminal_state: super::super::TerminalHostState::new(new_shared_terminals()),
+    };
+    let expected_req = NsFilePanelRequest {
+        kind: NsFilePanelKind::Save,
+        prompt: Some("Save As".to_owned()),
+        directory: Some("/tmp".to_owned()),
+        initial_name: Some("roundtrip.txt".to_owned()),
+    };
+    let req_clone = expected_req.clone();
+    let responder = std::thread::spawn(move || {
+        match cmd_rx.recv().expect("NsRunFilePanel") {
+            RenderCommand::Window(WindowCommand::NsRunFilePanel { request, reply }) => {
+                assert_eq!(request, req_clone);
+                reply.send(Some("/tmp/roundtrip.txt".to_owned())).unwrap();
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        match cmd_rx.recv().expect("NsShowPanel") {
+            RenderCommand::Window(WindowCommand::NsShowPanel { panel }) => {
+                assert_eq!(panel, NsPanelKind::ColorPanel);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    });
+
+    let picked = DisplayHost::ns_read_file_name(&mut host, &expected_req)
+        .expect("ns_read_file_name round-trip");
+    assert_eq!(picked.as_deref(), Some("/tmp/roundtrip.txt"));
+    DisplayHost::ns_show_panel(&mut host, NsPanelKind::ColorPanel);
+    responder.join().expect("responder thread");
+}
+
+#[test]
+fn darwin_ns_print_buffer_prompts_and_honors_confirmation() {
+    // Issue #903 follow-up / GNU 31.1 lisp/term/ns-win.el:625-640:
+    // `ns-print-buffer' asks for confirmation via `y-or-n-p' (with a list
+    // `last-nonmenu-event' so dialog-box prompts work) when called
+    // interactively via a super key or mouse/menu event, signals
+    // `(error "Canceled")' when declined, and delegates directly to
+    // `print-buffer' on non-super interactive or non-interactive calls.
+    let mut eval = create_bootstrap_evaluator_cached_with_features(&["neomacs"])
+        .expect("cached bootstrap evaluator");
+
+    let rendered = eval
+        .eval_str(
+            r#"
+        (let ((system-type 'darwin))
+          (load "term/neo-win.el" nil t)
+          (with-temp-buffer
+            (rename-buffer "*ns-print-test*" t)
+            (let ((print-count 0)
+                  (prompts nil)
+                  (answer nil)
+                  (noninteractive nil)
+                  (executing-kbd-macro nil))
+              (cl-letf (((symbol-function 'print-buffer)
+                         (lambda () (setq print-count (1+ print-count)) 'printed))
+                        ((symbol-function 'y-or-n-p)
+                         (lambda (prompt)
+                           (push (list prompt last-nonmenu-event) prompts)
+                           answer)))
+                ;; 1. Interactive s-p + No -> signals (error "Canceled"), does not print,
+                ;;    fakes list last-nonmenu-event for dialog-box confirmation.
+                (setq answer nil print-count 0 prompts nil)
+                (let ((case1-err
+                       (condition-case err
+                           (let ((last-command-event ?\s-p)
+                                 (last-nonmenu-event ?\s-p))
+                             (call-interactively 'ns-print-buffer)
+                             'no-error)
+                         (error err)))
+                      (case1-prints print-count)
+                      (case1-prompts (nreverse prompts)))
+                  ;; 2. Interactive s-p + Yes -> calls print-buffer.
+                  (setq answer t print-count 0 prompts nil)
+                  (let ((case2-res
+                         (let ((last-command-event ?\s-p)
+                               (last-nonmenu-event ?\s-p))
+                           (call-interactively 'ns-print-buffer)))
+                        (case2-prints print-count)
+                        (case2-prompts (nreverse prompts)))
+                    ;; 3. Interactive mouse/menu event + No -> preserves list last-nonmenu-event.
+                    (setq answer nil print-count 0 prompts nil)
+                    (let ((case3-err
+                           (condition-case err
+                               (let ((last-command-event 'menu-bar)
+                                     (last-nonmenu-event '(mouse-1 (pos) 1)))
+                                 (call-interactively 'ns-print-buffer)
+                                 'no-error)
+                             (error err)))
+                          (case3-prints print-count)
+                          (case3-prompts (nreverse prompts)))
+                      ;; 4. Interactive non-super keyboard event (e.g. M-x) -> prints without prompt.
+                      (setq answer nil print-count 0 prompts nil)
+                      (let ((case4-res
+                             (let ((last-command-event ?\r)
+                                   (last-nonmenu-event ?\r))
+                               (call-interactively 'ns-print-buffer)))
+                            (case4-prints print-count)
+                            (case4-prompts (nreverse prompts)))
+                        ;; 5. Non-interactive call -> prints without prompt even if last-command-event is s-p.
+                        (setq answer nil print-count 0 prompts nil)
+                        (let ((case5-res
+                               (let ((last-command-event ?\s-p)
+                                     (last-nonmenu-event ?\s-p))
+                                 (ns-print-buffer)))
+                              (case5-prints print-count)
+                              (case5-prompts (nreverse prompts)))
+                          (list
+                           (list case1-err case1-prints case1-prompts)
+                           (list case2-res case2-prints case2-prompts)
+                           (list case3-err case3-prints case3-prompts)
+                           (list case4-res case4-prints case4-prompts)
+                           (list case5-res case5-prints case5-prompts)))))))))))
+        "#,
+        )
+        .map(|value| print_value_with_eval(&eval, &value))
+        .unwrap_or_else(|err| format!("{err:?}"));
+
+    assert_eq!(
+        rendered,
+        concat!(
+            "(",
+            "((error \"Canceled\") 0 ((\"Print buffer *ns-print-test*? \" (mouse-1 POSITION 1)))) ",
+            "(printed 1 ((\"Print buffer *ns-print-test*? \" (mouse-1 POSITION 1)))) ",
+            "((error \"Canceled\") 0 ((\"Print buffer *ns-print-test*? \" (mouse-1 (pos) 1)))) ",
+            "(printed 1 nil) ",
+            "(printed 1 nil)",
+            ")",
+        ),
+    );
 }
 
 #[test]
@@ -5750,7 +7407,7 @@ fn neo_selection_backend_treats_an_owned_empty_primary_as_existing() {
 #[test]
 fn configure_gnu_startup_state_clears_window_system_for_tty_boots() {
     let mut eval = neovm_core::emacs_core::eval_hook_installers::new_context();
-    let scratch = eval.buffer_manager_mut().create_buffer("*scratch*");
+    let scratch = eval.buffer_manager_view_mut().create_buffer("*scratch*");
     let frame_id = eval.frame_manager_mut().create_frame("F1", 80, 25, scratch);
     let startup = StartupOptions {
         frontend: FrontendKind::Tty,
@@ -6034,11 +7691,12 @@ fn bootstrap_buffers_seed_frame_with_renderer_metrics() {
 fn startup_dimensions_gui_matches_gnu_default_text_grid() {
     let metrics = bootstrap_frame_metrics();
     let (width, height) = startup_dimensions(FrontendKind::Gui, metrics, false, false);
-    // GNU's default GUI frame is 80 text columns wide and 35 counted text rows
-    // tall (its frame-height is deterministically one less than the nominal 36-row
-    // geometry). The requested window reserves the scroll bar + both 8px fringes on
-    // the sides and the menu + tool bars on top, so the text grid lands on 80x35
-    // instead of the chrome eating into it (78x33).
+    // GNU's default GUI frame is an 80x36 text grid, minibuffer included
+    // (frame.c gui_figure_window_size). The requested window reserves the
+    // scroll bar + both 8px fringes on the sides and the menu + tool bars on
+    // top, so the text grid lands on 80x36 instead of the chrome eating into
+    // it. The GUI oracle row frame_text_height_matches_gnu_* checks the
+    // realized frame against GNU.
     // GNU xfns.c:x_set_scroll_bar_default_width uses the toolkit's pixel
     // band, not a font cell; startup and layout share that default.
     let side_chrome = neovm_core::window::GUI_SCROLL_BAR_DEFAULT_WIDTH_PX as f32 + 2.0 * 8.0;
@@ -6050,7 +7708,7 @@ fn startup_dimensions_gui_matches_gnu_default_text_grid() {
     );
     assert_eq!(
         height,
-        (35.0 * metrics.char_height + top_chrome).round() as u32
+        (36.0 * metrics.char_height + top_chrome).round() as u32
     );
 }
 
@@ -6179,7 +7837,7 @@ fn bootstrap_default_font_name_uses_pixel_size_field() {
 fn bootstrap_buffers_reuses_selected_startup_frame_when_one_already_exists() {
     let mut eval = create_bootstrap_evaluator_cached_with_features(BOOTSTRAP_CORE_FEATURES)
         .expect("cached bootstrap evaluator");
-    let old_buffer = eval.buffer_manager_mut().create_buffer("*old*");
+    let old_buffer = eval.buffer_manager_view_mut().create_buffer("*old*");
     let old_frame = eval
         .frame_manager_mut()
         .create_frame("old", 320, 200, old_buffer);
@@ -6221,7 +7879,7 @@ fn bootstrap_buffers_reuses_selected_startup_frame_when_one_already_exists() {
 fn bootstrap_buffers_reuses_cached_surrogate_frame_when_it_is_the_only_selected_frame() {
     let mut eval = create_bootstrap_evaluator_cached_with_features(BOOTSTRAP_CORE_FEATURES)
         .expect("cached bootstrap evaluator");
-    let old_buffer = eval.buffer_manager_mut().create_buffer("*old*");
+    let old_buffer = eval.buffer_manager_view_mut().create_buffer("*old*");
     let surrogate = eval
         .frame_manager_mut()
         .create_frame("F1", 80, 25, old_buffer);
@@ -6251,7 +7909,7 @@ fn bootstrap_buffers_reuses_cached_surrogate_frame_when_it_is_the_only_selected_
 fn bootstrap_buffers_names_reused_initial_tty_frame_f1_after_surrogate_allocation() {
     let mut eval = create_bootstrap_evaluator_cached_with_features(BOOTSTRAP_CORE_FEATURES)
         .expect("cached bootstrap evaluator");
-    let old_buffer = eval.buffer_manager_mut().create_buffer("*old*");
+    let old_buffer = eval.buffer_manager_view_mut().create_buffer("*old*");
     let dump_only = eval
         .frame_manager_mut()
         .create_frame("dump-only", 80, 25, old_buffer);
@@ -6314,13 +7972,13 @@ fn bootstrap_buffers_clears_predump_messages_buffer_contents() {
         .find_buffer_by_name("*Messages*")
         .expect("bootstrap messages");
     {
-        let messages = eval
-            .buffer_manager_mut()
-            .get_mut(messages_id)
+        let mut buffers = eval.buffer_manager_view_mut();
+        buffers
+            .widen_and_goto_end(messages_id)
             .expect("live messages buffer");
-        messages.widen();
-        messages.goto_emacs_byte_pos(messages.point_max_emacs_byte_pos());
-        messages.insert("stale predump log\n");
+        buffers
+            .insert_into_buffer(messages_id, "stale predump log\n")
+            .expect("live messages buffer");
     }
 
     let _bootstrap = bootstrap_buffers(&mut eval, 960, 640, gui_display());
@@ -6848,6 +8506,65 @@ fn sync_selected_gui_chrome_state_uses_compact_bar_as_separate_gui_chrome() {
     assert_eq!(
         frame.compact_bar_height,
         default_gui_tool_bar_line_height(frame.font_pixel_size)
+    );
+}
+
+/// R2 bounce B1: the GUI publish path's `update_tool_bar` must reuse the
+/// World's retained items. Two publishes of an unchanged frame run a tool-bar
+/// item's `:filter` exactly once; the second is a cache hit. Before the fix the
+/// publish-path collector built a fresh empty cache on every call, so every
+/// published frame re-ran item Lisp (GNU retains `f->tool_bar_items` until
+/// `update_tool_bar`'s rebuild predicate crosses).
+#[test]
+fn gui_publish_path_reuses_retained_tool_bar_items_across_publishes() {
+    let mut eval = create_bootstrap_evaluator_cached_with_features(&["neomacs"])
+        .expect("cached bootstrap evaluator");
+    let _bootstrap = bootstrap_buffers(&mut eval, 960, 640, gui_display());
+    let frame_id = eval
+        .frame_manager()
+        .selected_frame()
+        .expect("selected frame after bootstrap")
+        .id;
+    configure_gnu_startup_state(&mut eval, frame_id, &gui_startup());
+    eval.set_variable("compact-bar-mode", Value::T);
+    eval.set_variable("b1-filter-count", Value::fixnum(0));
+    eval.eval_str(
+        r#"(setq tool-bar-map
+             (let ((map (make-sparse-keymap)))
+               (define-key map [b1]
+                 '(menu-item "B1" ignore
+                    :filter (lambda (cmd)
+                              (setq b1-filter-count (1+ b1-filter-count))
+                              cmd)))
+               map))"#,
+    )
+    .expect("install a counting tool-bar filter");
+    let window = eval
+        .frame_manager()
+        .get(frame_id)
+        .expect("frame")
+        .selected_window;
+    // Acknowledge the window's chrome the way a redisplay pass does, so only
+    // GNU's rebuild predicate (not `w->update_mode_line`) decides.
+    eval.note_chrome_generated(window);
+    let count = |eval: &Context| {
+        eval.default_value_only_by_name("b1-filter-count")
+            .expect("filter counter")
+    };
+
+    sync_selected_gui_chrome_state(&mut eval);
+    let first = count(&eval);
+    assert_eq!(
+        first,
+        Value::fixnum(1),
+        "the first publish builds the tool bar"
+    );
+
+    sync_selected_gui_chrome_state(&mut eval);
+    assert_eq!(
+        count(&eval),
+        first,
+        "an unchanged second publish reuses the retained items"
     );
 }
 
@@ -7464,6 +9181,7 @@ fn gnu_startup_next_line_moves_point_on_live_gui_frame() {
         primary_frame: PrimaryFrame::Adopted(frame_id),
         gui_startup: None,
         last_window_titles: Mutex::new(std::collections::HashMap::new()),
+        last_geometry_hints: Mutex::new(std::collections::HashMap::new()),
         display_identity: None,
         font_metrics: None,
         primary_window_size: shared_primary_window_size(960, 640),
@@ -8015,7 +9733,7 @@ fn frame_snapshot_subr_end_to_end_json_and_text() {
         .expect("selected frame after bootstrap")
         .id;
     configure_gnu_startup_state(&mut eval, frame_id, &gui_startup());
-    super::super::frame_layout::enable_cosmic_metrics_for_test();
+    super::super::frame_layout::enable_cosmic_metrics_for_test(&eval);
     super::super::frame_layout::install_frame_snapshot_fn(&mut eval);
 
     let json_value = eval
@@ -8097,6 +9815,7 @@ fn primary_display_host_reports_quality_policy_frame_shader_suppression() {
          native_window_ids: Default::default(),
          x11_backend: false,
         last_window_titles: Mutex::new(std::collections::HashMap::new()),
+        last_geometry_hints: Mutex::new(std::collections::HashMap::new()),
         display_identity: None,
         font_metrics: None,
         primary_window_size: shared_primary_window_size(1600, 900),
@@ -8183,6 +9902,7 @@ fn primary_display_host_routes_typed_terminal_requests_to_the_renderer() {
          native_window_ids: Default::default(),
          x11_backend: false,
         last_window_titles: Mutex::new(std::collections::HashMap::new()),
+        last_geometry_hints: Mutex::new(std::collections::HashMap::new()),
         display_identity: None,
         font_metrics: None,
         primary_window_size: shared_primary_window_size(1600, 900),
@@ -8371,7 +10091,7 @@ fn superseded_gui_publications_retire_evaluator_records_without_input_roundtrip(
     let _bootstrap = bootstrap_buffers(&mut eval, 960, 640, gui_display());
     let frame_id = eval.frame_manager().selected_frame().unwrap().id;
     configure_gnu_startup_state(&mut eval, frame_id, &gui_startup());
-    super::super::frame_layout::enable_cosmic_metrics_for_test();
+    super::super::frame_layout::enable_cosmic_metrics_for_test(&eval);
     let comms = neomacs_display_runtime::thread_comm::ThreadComms::new();
     assert!(
         !eval
@@ -8472,4 +10192,202 @@ fn graphical_startup_exposes_only_initial_terminal_before_lisp_frame_creation() 
         print_value_with_eval(&eval, &state),
         "(nil nil neo t t nil nil (t))"
     );
+}
+
+#[test]
+fn webview_pre_thread_configuration_is_gated_to_gui_and_daemon_startup() {
+    use super::super::should_configure_webview_before_threads;
+
+    let parse = |args: &[&str]| {
+        parse_startup_options(args.iter().map(|arg| (*arg).to_owned())).expect("startup options")
+    };
+
+    assert!(
+        should_configure_webview_before_threads(RuntimeMode::FinalRun, &parse(&["neomacs"])),
+        "GUI startup must configure WPE DRM env before threads start"
+    );
+    assert!(
+        should_configure_webview_before_threads(
+            RuntimeMode::FinalRun,
+            &parse(&["neomacs", "--daemon"])
+        ),
+        "background daemon startup may host GUI frames later"
+    );
+    assert!(
+        should_configure_webview_before_threads(
+            RuntimeMode::FinalRun,
+            &parse(&["neomacs", "--fg-daemon=work"])
+        ),
+        "foreground daemon startup may host GUI frames later"
+    );
+    assert!(
+        !should_configure_webview_before_threads(
+            RuntimeMode::FinalRun,
+            &parse(&["neomacs", "--batch"])
+        ),
+        "--batch must not scan DRM devices or export WPE_DRM_* into Lisp getenv"
+    );
+    assert!(
+        !should_configure_webview_before_threads(
+            RuntimeMode::FinalRun,
+            &parse(&["neomacs", "-nw"])
+        ),
+        "TTY (-nw) startup must not export WPE_DRM_*"
+    );
+    assert!(
+        !should_configure_webview_before_threads(
+            RuntimeMode::FinalRun,
+            &parse(&["neomacs", "--batch", "--daemon"])
+        ),
+        "noninteractive startup must not export WPE_DRM_*"
+    );
+    assert!(
+        !should_configure_webview_before_threads(RuntimeMode::Raw, &parse(&["neomacs-temacs"])),
+        "neomacs-temacs build runs must not export WPE_DRM_*"
+    );
+    assert!(
+        !should_configure_webview_before_threads(
+            RuntimeMode::BootstrapUse,
+            &parse(&["bootstrap-neomacs"])
+        ),
+        "bootstrap-neomacs build runs must not export WPE_DRM_*"
+    );
+}
+
+#[test]
+fn set_gui_frame_geometry_hints_deduplicates_unchanged_hints_and_clears_on_destroy() {
+    let (cmd_tx, cmd_rx) = neomacs_display_runtime::thread_comm::RenderCommandSender::unbounded();
+    let mut host = PrimaryWindowDisplayHost {
+        frame_opacity: Default::default(),
+        resources: Default::default(),
+        system_fonts: Default::default(),
+        font_entities: Default::default(),
+        tooltip_client: Default::default(),
+        cmd_tx: cmd_tx.clone(),
+        render_waker: None,
+        font_sizing: FontSizing::gnu_x11_fallback(),
+        primary_frame: PrimaryFrame::Awaiting,
+        gui_startup: None,
+        last_window_titles: Mutex::new(std::collections::HashMap::new()),
+        last_geometry_hints: Mutex::new(std::collections::HashMap::new()),
+        display_identity: None,
+        font_metrics: None,
+        primary_window_size: shared_primary_window_size(1600, 1800),
+        image_catalog: test_image_catalog(&cmd_tx, Arc::new(ImageRenderState::default())),
+        #[cfg(feature = "video")]
+        resolved_videos: Mutex::new(super::super::ResolvedVideoRegistry::default()),
+        resolved_webkits: Mutex::new(std::collections::HashMap::new()),
+        resolved_surfaces: Mutex::new(super::super::ResolvedSurfaceMemo::default()),
+        render_capabilities: Arc::new(SharedRenderCapabilities::default()),
+        requested_frame_shader: Mutex::new(None),
+        #[cfg(feature = "neo-term")]
+        terminal_state: super::super::TerminalHostState::new(new_shared_terminals()),
+    };
+    let frame_id = FrameId(0x100000001);
+    let hints_a = GuiFrameGeometryHints {
+        base_width: 42,
+        base_height: 83,
+        min_width: 42,
+        min_height: 83,
+        width_inc: 10,
+        height_inc: 21,
+    };
+    let hints_b = GuiFrameGeometryHints {
+        base_width: 42,
+        base_height: 104,
+        min_width: 42,
+        min_height: 104,
+        width_inc: 10,
+        height_inc: 21,
+    };
+    let hints_c = GuiFrameGeometryHints {
+        base_width: 42,
+        base_height: 120,
+        min_width: 42,
+        min_height: 120,
+        width_inc: 11,
+        height_inc: 22,
+    };
+
+    neovm_core::emacs_core::DisplayHost::realize_gui_frame(
+        &mut host,
+        GuiFrameHostRequest {
+            resize_request_id: None,
+            frame_id,
+            width: 960,
+            height: 640,
+            title: LispString::from_utf8("Neomacs"),
+            visibility: FrameVisibility::Visible,
+            decorated: true,
+            geometry_hints: hints_a,
+            fullscreen: None,
+        },
+    )
+    .expect("realize primary frame");
+    let _ = cmd_rx.try_iter().collect::<Vec<_>>();
+
+    // Repeated redisplays with identical geometry hints must not emit
+    // SetFrameGeometryHints (on Wayland each set_min_surface_size triggers a
+    // platform RedrawRequested and a full stale-frame repaint).
+    for _ in 0..3 {
+        neovm_core::emacs_core::DisplayHost::set_gui_frame_geometry_hints(
+            &mut host, frame_id, hints_a,
+        )
+        .expect("deduplicated geometry hints");
+    }
+    let unchanged: Vec<_> = cmd_rx.try_iter().collect();
+    assert_eq!(
+        unchanged.len(),
+        0,
+        "unchanged geometry hints must emit 0 SetFrameGeometryHints commands, got {unchanged:?}"
+    );
+
+    // A genuine geometry-hint change must still reach the render thread once.
+    neovm_core::emacs_core::DisplayHost::set_gui_frame_geometry_hints(&mut host, frame_id, hints_b)
+        .expect("changed geometry hints");
+    neovm_core::emacs_core::DisplayHost::set_gui_frame_geometry_hints(&mut host, frame_id, hints_b)
+        .expect("second unchanged hints_b");
+    let changed: Vec<_> = cmd_rx.try_iter().collect();
+    assert_eq!(
+        changed.len(),
+        1,
+        "expected exactly 1 SetFrameGeometryHints for hints_b, got {changed:?}"
+    );
+    assert!(matches!(
+        changed[0],
+        RenderCommand::Window(WindowCommand::SetFrameGeometryHints {
+            frame: FrameRef::Primary,
+            geometry_hints,
+        }) if geometry_hints == hints_b
+    ));
+
+    // resize_gui_frame carries geometry hints in ResizeWindow, so a follow-up
+    // redisplay with those same hints must also deduplicate.
+    neovm_core::emacs_core::DisplayHost::resize_gui_frame(
+        &mut host,
+        GuiFrameHostRequest {
+            resize_request_id: None,
+            frame_id,
+            width: 1000,
+            height: 700,
+            title: LispString::from_utf8("Neomacs"),
+            visibility: FrameVisibility::Visible,
+            decorated: true,
+            geometry_hints: hints_c,
+            fullscreen: None,
+        },
+    )
+    .expect("resize frame");
+    let _ = cmd_rx.try_iter().collect::<Vec<_>>();
+    neovm_core::emacs_core::DisplayHost::set_gui_frame_geometry_hints(&mut host, frame_id, hints_c)
+        .expect("post-resize unchanged hints");
+    assert_eq!(cmd_rx.try_iter().count(), 0);
+
+    // Destroying the frame drops its cached hints.
+    neovm_core::emacs_core::DisplayHost::destroy_gui_frame(&mut host, frame_id)
+        .expect("destroy frame");
+    let _ = cmd_rx.try_iter().collect::<Vec<_>>();
+    neovm_core::emacs_core::DisplayHost::set_gui_frame_geometry_hints(&mut host, frame_id, hints_c)
+        .expect("hints after destroy");
+    assert_eq!(cmd_rx.try_iter().count(), 1);
 }

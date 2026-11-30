@@ -2,6 +2,7 @@
 #[path = "../../../neovm-eval/src/emacs_core/runtime/eval/parallel_entry/serial_turn.rs"]
 mod serial_turn;
 use serial_turn::*;
+include!("support/plain_host.rs");
 
 struct Ticket;
 impl TicketOwner for Ticket {
@@ -16,7 +17,7 @@ fn after_park(mut state: OwnerSerialState<i32, Ticket>) {
         Ok(turn) => turn,
         Err(_) => return,
     };
-    let (_parked, _ticket) = turn.park("mutex");
+    let _parked = turn.park("mutex");
     turn.with_world(|world| *world += 1);
 }
 fn main() {}

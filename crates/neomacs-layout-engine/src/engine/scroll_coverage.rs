@@ -72,6 +72,7 @@ impl ScrollCoverageProgress {
 
 struct Admission {
     roots: Vec<neovm_core::emacs_core::owned_roots::OwnedRoots>,
+    display_strings: Vec<neovm_core::tagged::transport::SharedRoot>,
     reads: CollectionReads,
     frame: FrameId,
     window: DisplayWindowId,
@@ -84,6 +85,7 @@ struct Admission {
 
 struct Capture {
     roots: Vec<neovm_core::emacs_core::owned_roots::OwnedRoots>,
+    display_strings: Vec<neovm_core::tagged::transport::SharedRoot>,
     reads: Option<CollectionReads>,
     frame: FrameId,
     window: WindowId,
@@ -103,9 +105,9 @@ struct Capture {
     fringe: Option<crate::buffer_source::fringe_arrows::TruncationContinuationFringeRequest>,
 }
 
-struct WindowCoverage {
+pub(super) struct WindowCoverage {
     key: RetainedWindowKey,
-    targets: Vec<CharPos0>,
+    pub(super) targets: Vec<CharPos0>,
     // Remember pixel motion between source-row transitions and worker wakes.
     moving_backward: bool,
     // Source edge used to plan this queue, including after its bridge is popped.
@@ -123,15 +125,26 @@ pub(super) struct ScrollCoverage {
     // One paused acquisition, with the same per-page limits and root leases.
     // Urgent bridges share the existing worker; no unbounded producer queue.
     deferred: Option<Capture>,
-    frame: Option<FrameId>,
+    pub(super) frame: Option<FrameId>,
     // At most three targets per retained live window. Glyph storage remains
     // subject to PreparedViewports' global byte/row limits.
-    windows: rustc_hash::FxHashMap<DisplayWindowId, WindowCoverage>,
+    pub(super) windows: rustc_hash::FxHashMap<DisplayWindowId, WindowCoverage>,
     last_window: Option<DisplayWindowId>,
-    publication_pending: bool,
+    pub(super) publication_pending: bool,
+    pub(super) publication_serial: u64,
+    pub(super) refused_publication: Option<super::auxiliary_coverage::RefusedAuxiliaryKey>,
 }
 
 impl ScrollCoverage {
+    pub(super) fn note_publication_pending(&mut self) {
+        self.publication_pending = true;
+        self.publication_serial = self.publication_serial.wrapping_add(1);
+    }
+
+    pub(super) fn clear_publication_pending(&mut self) {
+        self.publication_pending = false;
+        self.refused_publication = None;
+    }
     #[cfg(test)]
     pub(super) fn fairness_owner_for_test(&self) -> Option<DisplayWindowId> {
         self.last_window
@@ -195,9 +208,10 @@ impl ScrollCoverage {
         self.frame = None;
         self.windows.clear();
         self.last_window = None;
+        self.clear_publication_pending();
     }
 
-    fn cancel_active(&mut self) {
+    pub(super) fn cancel_active(&mut self) {
         self.worker.cancel();
         self.admission = None;
         self.capture = None;
@@ -259,14 +273,7 @@ impl ScrollCoverage {
                 return Ok(false);
             };
             rows.truncate(last + 1);
-            let capacity = admission
-                .retained
-                .matrix
-                .rows
-                .iter()
-                .skip(admission.row_base)
-                .filter(|row| !RetainedWindowMatrix::is_chrome_role(row.role))
-                .count();
+            let capacity = crate::row_layout::worker::MAX_ROWS;
             let mut height = 0.0;
             let keep = rows
                 .iter()
@@ -288,16 +295,10 @@ impl ScrollCoverage {
             };
             admission.retained.key.window_start = char_pos.get() as i64;
         }
-        // Small-font rows can reach the matrix's row limit before its pixel
-        // bottom. Match both bounds of the canonical viewport walk.
-        let capacity = admission
-            .retained
-            .matrix
-            .rows
-            .iter()
-            .skip(admission.row_base)
-            .filter(|row| !RetainedWindowMatrix::is_chrome_role(row.role))
-            .count();
+        // Shorter faces can fit more rows into the text body than the default
+        // frame-font line height implies. Allow up to the worker's row cap so
+        // prepared viewports fill the same pixel height as canonical layout.
+        let capacity = crate::row_layout::worker::MAX_ROWS;
         let mut height = 0.0;
         let visible = rows
             .iter()
@@ -313,9 +314,25 @@ impl ScrollCoverage {
         let fills_viewport = height >= regions.text_body.height;
         // A suffix can start in a visual continuation: it certifies scroll
         // coverage, not a fresh viewport starting at that buffer character.
-        let complete_viewport = !bridge && (fills_viewport || visible == capacity);
+        // Only pixel coverage of the text body certifies a complete viewport;
+        // clamping at MAX_ROWS must not falsely mark a short-face page complete.
+        let complete_viewport = !bridge && fills_viewport;
         if !bridge {
             rows.truncate(visible);
+        }
+        let needed_matrix_rows = admission.row_base + rows.len();
+        if admission.retained.matrix.rows.len() < needed_matrix_rows {
+            admission
+                .retained
+                .matrix
+                .rows
+                .resize_with(needed_matrix_rows, || {
+                    let mut row = neomacs_display_protocol::glyph_matrix::GlyphRow::new(
+                        neomacs_display_protocol::frame_glyphs::GlyphRowRole::Text,
+                    );
+                    row.enabled = false;
+                    neomacs_display_protocol::glyph_matrix::MatrixRow::new(row)
+                });
         }
         let body = position_buffer_rows(
             rows,
@@ -355,6 +372,10 @@ impl ScrollCoverage {
         snapshot.point_rows = body.geometry.point_rows;
         snapshot.rows = body.geometry.rows;
         snapshot.body_rows = body.geometry.body_rows;
+        snapshot.display_strings = neovm_core::window::PresentedWindowDisplayStrings::new(
+            admission.display_strings,
+            body.display_string_glyphs,
+        );
         snapshot.logical_cursor = None;
         snapshot.logical_cursor_dimensions = None;
         snapshot.phys_cursor = None;
@@ -389,7 +410,9 @@ impl ScrollCoverage {
             complete_viewport,
             query_freshness,
         );
-        self.publication_pending |= changed;
+        if changed {
+            self.note_publication_pending();
+        }
         tracing::debug!(target: "neomacs_layout_engine::scroll_coverage",
             window = admission.window.get(), changed,
             "worker coverage retention decision");
@@ -411,17 +434,55 @@ impl LayoutEngine {
             .retain_live_frames(|frame| evaluator.frame_manager().get(frame).is_some());
         self.retained_by_frame
             .retain(|frame, _| evaluator.frame_manager().get(*frame).is_some());
+        // Five cache retains and the global order lock run only after a
+        // frame that owns fontset state has actually disappeared. A live
+        // redisplay pays for a small frame-id set, not the CJK caches.
+        let mut watched = crate::font::fallback_order::fallback_order_frames();
+        if let Some(service) = self.font_metrics.as_ref() {
+            watched.extend(service.keyed_fontset_frames());
+        }
+        let frame_died = watched.into_iter().any(|frame| {
+            evaluator
+                .frame_manager()
+                .get(neovm_core::window::FrameId(frame))
+                .is_none()
+        });
+        if frame_died {
+            if let Some(service) = self.font_metrics.as_mut() {
+                service.prune_dead_frame_fontsets(|frame| {
+                    evaluator
+                        .frame_manager()
+                        .get(neovm_core::window::FrameId(frame))
+                        .is_some()
+                });
+            } else {
+                crate::font::fallback_order::prune_fallback_orders(
+                    &|fontset: &crate::font::fallback_order::FaceFontsetId| {
+                        fontset.frame != 0
+                            && evaluator
+                                .frame_manager()
+                                .get(neovm_core::window::FrameId(fontset.frame))
+                                .is_none()
+                    },
+                );
+            }
+        }
         if self
             .retained_frame
             .is_some_and(|frame| evaluator.frame_manager().get(frame).is_none())
         {
             self.scroll_preview_coverage.clear();
+            self.auxiliary_base = None;
         }
     }
 
     /// A completed idle page needs one fresh immutable transport publication.
     pub fn take_scroll_coverage_publication(&mut self) -> bool {
-        std::mem::take(&mut self.scroll_coverage.publication_pending)
+        let pending = std::mem::take(&mut self.scroll_coverage.publication_pending);
+        if pending {
+            self.scroll_coverage.refused_publication = None;
+        }
+        pending
     }
 
     /// Perform one bounded off-screen acquisition step during a command-loop
@@ -435,7 +496,7 @@ impl LayoutEngine {
         if !self.prepared_viewports.invalidated.is_empty() {
             // Retire the old render-thread certificate even before a new
             // worker page is ready. Cache eviction alone cannot revoke it.
-            self.scroll_coverage.publication_pending = true;
+            self.scroll_coverage.note_publication_pending();
         }
         for (_, window) in self.prepared_viewports.invalidated.drain(..) {
             self.scroll_coverage.windows.remove(&window);
@@ -551,6 +612,7 @@ impl LayoutEngine {
                 .get(&window_id)
                 .is_some_and(|observed| !observed.moving_backward);
         let start = CharPos0::new(retained.key.window_start.max(0) as usize);
+        let retained_start = start;
         let backward_start = if moving_backward {
             self.prepared_viewports
                 .backward_start(frame.id, window_id, &retained.key)
@@ -559,49 +621,48 @@ impl LayoutEngine {
             start
         };
         let extended_backward = moving_backward
+            && !moved
             && self
                 .scroll_coverage
                 .windows
                 .get(&window_id)
                 .is_some_and(|observed| backward_start < observed.backward_edge);
         let urgent_backward = moving_backward
-            && self.last_frame_display_state.as_ref().is_none_or(|state| {
-                state
-                    .scroll_coverage
-                    .iter()
-                    .find(|coverage| coverage.content.window_id == window_id)
-                    .and_then(|coverage| {
-                        coverage.content.text_clip_bounds.map(|bounds| {
-                            // The same lower offset as ScrollSurface::clamp_offset;
-                            // no glyph materialization is needed to schedule work.
-                            let headroom = coverage.viewport.y + coverage.origin - bounds.y;
-                            // Two physical lines of one short face are fewer
-                            // pixels than `2 * char_height`. The tallest body
-                            // row is that face when the page is uniform, and
-                            // stays the frame font when any row is at least
-                            // that tall. A clipped fragment must not shrink it.
-                            let line = coverage
-                                .content
-                                .matrix
-                                .rows
-                                .iter()
-                                .filter(|row| {
-                                    row.enabled
-                                        && row.height_px > 0.0
-                                        && !RetainedWindowMatrix::is_chrome_role(row.role)
-                                })
-                                .map(|row| row.height_px)
-                                .fold(0.0_f32, f32::max);
-                            let unit = if line > 0.0 && line + 1.0 < retained.key.char_height {
-                                line
-                            } else {
-                                retained.key.char_height
-                            };
-                            headroom <= unit * 2.0
-                        })
+            && self
+                .scroll_preview_coverage
+                .coverage(frame.id, window_id)
+                .and_then(|coverage| {
+                    coverage.content.text_clip_bounds.map(|bounds| {
+                        // The same lower offset as ScrollSurface::clamp_offset;
+                        // no glyph materialization is needed to schedule work.
+                        let headroom = coverage.viewport.y + coverage.origin - bounds.y;
+                        // Two physical lines of one short face are fewer
+                        // pixels than `2 * char_height`. The tallest body
+                        // row is that face when the page is uniform, and
+                        // stays the frame font when any row is at least
+                        // that tall. A clipped fragment must not shrink it.
+                        let line = coverage
+                            .content
+                            .matrix
+                            .rows
+                            .iter()
+                            .filter(|row| {
+                                row.enabled
+                                    && row.height_px > 0.0
+                                    && !RetainedWindowMatrix::is_chrome_role(row.role)
+                            })
+                            .map(|row| row.height_px)
+                            .fold(0.0_f32, f32::max);
+                        let unit = if line > 0.0 && line + 1.0 < retained.key.char_height {
+                            line
+                        } else {
+                            retained.key.char_height
+                        };
+                        headroom <= unit * 2.0
                     })
-                    .unwrap_or(true)
-            });
+                })
+                .unwrap_or(true);
+        let mut headroom = None;
         if !compatible {
             self.scroll_coverage.cancel_active();
         }
@@ -623,65 +684,107 @@ impl LayoutEngine {
                 .iter()
                 .filter(|row| row.enabled && !RetainedWindowMatrix::is_chrome_role(row.role))
                 .collect();
+            let begin = buffer.point_min_emacs_byte_pos().get();
+            let begin_char = buffer
+                .emacs_byte_pos_to_char_pos_clamped(neovm_core::buffer::EmacsBytePos::new(begin));
+            let end_char =
+                buffer.emacs_byte_pos_to_char_pos_clamped(buffer.point_max_emacs_byte_pos());
+            let body_height = retained.key.partition.text_body().height.max(1.0);
+            let measured = if compatible && let Some(arena) = self.frame_face_arenas.get(&frame.id)
+            {
+                Some(self.prepared_viewports.contiguous_headroom(
+                    frame.id, window_id, retained, arena, begin_char, end_char,
+                ))
+            } else {
+                None
+            };
+            headroom = measured;
+            let in_flight_start = |candidate: CharPos0| -> bool {
+                let expected = candidate.get() as i64;
+                self.scroll_coverage.capture.as_ref().is_some_and(|c| {
+                    c.frame == frame.id
+                        && c.window == window
+                        && c.retained.key.window_start == expected
+                }) || self.scroll_coverage.admission.as_ref().is_some_and(|a| {
+                    a.frame == frame.id
+                        && a.window == window_id
+                        && a.retained.key.window_start == expected
+                })
+            };
+            let need_backward = reversing_backward
+                || extended_backward
+                || urgent_backward
+                || measured
+                    .is_none_or(|h| !h.backward_reaches_begin && h.backward_px < body_height);
+            let need_forward =
+                measured.is_none_or(|h| !h.forward_reaches_end && h.forward_px < body_height);
+
             // Backward acquisition scans at most 8 KiB, regardless of buffer
             // length. It stops only on a complete physical-line boundary.
             // During reversal, extend the connected coverage edge. Starting
             // a whole page just behind the viewport can recapture only rows
             // already available while a gap farther above goes unprepared.
-            let start_byte = buffer
-                .char_pos_to_emacs_byte_pos_clamped(backward_start)
-                .get();
-            let begin = buffer.point_min_emacs_byte_pos().get();
-            let lower = start_byte.saturating_sub(8192).max(begin);
-            let mut position = start_byte;
-            let mut lines = 0;
-            let mut near_backward = None;
-            while position > lower {
-                position -= 1;
-                if buffer.emacs_byte_at_pos(neovm_core::buffer::EmacsBytePos::new(position))
-                    == Some(b'\n')
-                {
-                    lines += 1;
-                    if lines == 5 {
-                        near_backward = Some(position + 1);
-                    }
-                    if lines > rows.len().saturating_sub(2).max(1) {
-                        position += 1;
-                        break;
+            let mut backward_bridge = None;
+            if need_backward {
+                let start_byte = buffer
+                    .char_pos_to_emacs_byte_pos_clamped(backward_start)
+                    .get();
+                let lower = start_byte.saturating_sub(8192).max(begin);
+                let mut position = start_byte;
+                let mut lines = 0;
+                let mut near_backward = None;
+                while position > lower {
+                    position -= 1;
+                    if buffer.emacs_byte_at_pos(neovm_core::buffer::EmacsBytePos::new(position))
+                        == Some(b'\n')
+                    {
+                        lines += 1;
+                        if lines == 5 {
+                            near_backward = Some(position + 1);
+                        }
+                        if lines > rows.len().saturating_sub(2).max(1) {
+                            position += 1;
+                            break;
+                        }
                     }
                 }
-            }
-            if position < start_byte
-                && (position == begin || lines > rows.len().saturating_sub(2).max(1))
-            {
-                targets.push(buffer.emacs_byte_pos_to_char_pos_clamped(
-                    neovm_core::buffer::EmacsBytePos::new(position),
-                ));
-            }
-            // Rich physical lines may consume several source fragments or
-            // visual rows. A distant backward page can exhaust its bounded
-            // job before reaching the live viewport. Prepare a nearer bridge
-            // first; keep the farther target for idle page-up reuse.
-            let mut backward_bridge = None;
-            if let Some(byte) = near_backward {
-                let near = buffer.emacs_byte_pos_to_char_pos_clamped(
-                    neovm_core::buffer::EmacsBytePos::new(byte),
-                );
-                if !targets.contains(&near) {
-                    targets.push(near);
-                    backward_bridge = Some((near, backward_start));
+                if position < start_byte
+                    && (position == begin || lines > rows.len().saturating_sub(2).max(1))
+                {
+                    let far = buffer.emacs_byte_pos_to_char_pos_clamped(
+                        neovm_core::buffer::EmacsBytePos::new(position),
+                    );
+                    if !in_flight_start(far) {
+                        targets.push(far);
+                    }
+                }
+                // Rich physical lines may consume several source fragments or
+                // visual rows. A distant backward page can exhaust its bounded
+                // job before reaching the live viewport. Prepare a nearer bridge
+                // first; keep the farther target for idle page-up reuse.
+                if let Some(byte) = near_backward {
+                    let near = buffer.emacs_byte_pos_to_char_pos_clamped(
+                        neovm_core::buffer::EmacsBytePos::new(byte),
+                    );
+                    if !targets.contains(&near) && !in_flight_start(near) {
+                        targets.push(near);
+                        backward_bridge = Some((near, backward_start));
+                    }
                 }
             }
             let mut forward_target = None;
-            // Two-row overlap matches the usual page movement and also leaves
-            // reusable rows for smaller wheel motions into the next page.
-            if let Some(row) = rows.get(rows.len().saturating_sub(2)) {
-                let forward = CharPos0::new(row.start_charpos);
-                if forward > start {
+            // Extend from the connected forward edge when contiguous prepared
+            // coverage already reaches past the viewport; otherwise use a
+            // two-row overlap matching page movement and wheel motions.
+            if need_forward {
+                let resolve_physical_start = |candidate: CharPos0| -> Option<CharPos0> {
+                    if candidate <= start {
+                        return None;
+                    }
                     // A visual continuation is not an independent source
                     // entry point: capture must acquire its physical line so
                     // shaping, tabs and word-wrap state have their true origin.
-                    let mut byte = buffer.char_pos_to_emacs_byte_pos_clamped(forward).get();
+                    let mut byte = buffer.char_pos_to_emacs_byte_pos_clamped(candidate).get();
                     let lower = byte.saturating_sub(8192).max(begin);
                     while byte > lower
                         && buffer.emacs_byte_at_pos(neovm_core::buffer::EmacsBytePos::new(byte - 1))
@@ -693,14 +796,38 @@ impl LayoutEngine {
                         || buffer.emacs_byte_at_pos(neovm_core::buffer::EmacsBytePos::new(byte - 1))
                             == Some(b'\n')
                     {
-                        let physical_start = buffer.emacs_byte_pos_to_char_pos_clamped(
+                        Some(buffer.emacs_byte_pos_to_char_pos_clamped(
                             neovm_core::buffer::EmacsBytePos::new(byte),
-                        );
-                        if !targets.contains(&physical_start) {
-                            targets.push(physical_start);
-                            forward_target = Some(physical_start);
-                        }
+                        ))
+                    } else {
+                        None
                     }
+                };
+                // Try the connected forward edge first; if a >8 KiB physical
+                // line prevents finding its origin (or no forward rows are
+                // connected yet), fall back into the visible body. During
+                // steady backward motion, anchoring at mid-viewport bridges
+                // back into earlier forward pages and stays connected across
+                // ~half a viewport of upward scrolling instead of
+                // disconnecting every two lines.
+                let fallback_index = if moving_backward && !reversing_backward {
+                    rows.len() / 2
+                } else {
+                    rows.len().saturating_sub(2)
+                };
+                let viewport_fallback = rows
+                    .get(fallback_index)
+                    .map(|row| CharPos0::new(row.start_charpos));
+                if let Some(physical_start) =
+                    [measured.and_then(|h| h.forward_edge), viewport_fallback]
+                        .into_iter()
+                        .flatten()
+                        .find_map(resolve_physical_start)
+                    && !targets.contains(&physical_start)
+                    && !in_flight_start(physical_start)
+                {
+                    targets.push(physical_start);
+                    forward_target = Some(physical_start);
                 }
             }
             // Targets are consumed from the end. Follow the observed motion
@@ -758,12 +885,39 @@ impl LayoutEngine {
                             .emacs_byte_at_pos(neovm_core::buffer::EmacsBytePos::new(byte - 1))
                             == Some(b'\n'))
                 {
-                    let near = buffer.emacs_byte_pos_to_char_pos_clamped(
-                        neovm_core::buffer::EmacsBytePos::new(byte),
-                    );
-                    if near > bridge && near < end {
-                        observed.targets[index] = near;
-                        observed.backward_bridge = Some((near, end));
+                    // One short physical line is cheaper than the four-line
+                    // bridge. A line taller than the viewport is not a small
+                    // slice: collapsing onto it drops the connected tail.
+                    let body = retained.key.partition.text_body();
+                    let columns = (body.width / retained.key.char_width.max(1.0)) as usize;
+                    let span = end_byte.saturating_sub(byte);
+                    let visual_rows = if columns == 0 {
+                        1
+                    } else {
+                        span.div_ceil(columns).max(1)
+                    };
+                    let row_px = retained
+                        .matrix
+                        .rows
+                        .iter()
+                        .filter(|row| {
+                            row.enabled
+                                && row.height_px > 0.0
+                                && !RetainedWindowMatrix::is_chrome_role(row.role)
+                        })
+                        .map(|row| row.height_px)
+                        .fold(retained.key.char_height, f32::max)
+                        .max(1.0);
+                    let fits_in_viewport =
+                        columns == 0 || (visual_rows as f32) * row_px < body.height;
+                    if fits_in_viewport {
+                        let near = buffer.emacs_byte_pos_to_char_pos_clamped(
+                            neovm_core::buffer::EmacsBytePos::new(byte),
+                        );
+                        if near > bridge && near < end {
+                            observed.targets[index] = near;
+                            observed.backward_bridge = Some((near, end));
+                        }
                     }
                 }
             }
@@ -855,8 +1009,37 @@ impl LayoutEngine {
                 self.scroll_coverage.last_window = Some(window_id);
                 return Some(ScrollCoverageProgress::Continue);
             }
+            if compatible && headroom.is_none() {
+                if let (Some(retained), Some(arena)) = (
+                    self.retained_window_matrices.get(&window_id),
+                    self.frame_face_arenas.get(&frame.id),
+                ) && let Some(buffer) = evaluator
+                    .buffer_manager()
+                    .get(neovm_core::buffer::BufferId(retained.key.buffer_id))
+                {
+                    let begin_char = buffer
+                        .emacs_byte_pos_to_char_pos_clamped(buffer.point_min_emacs_byte_pos());
+                    let end_char = buffer
+                        .emacs_byte_pos_to_char_pos_clamped(buffer.point_max_emacs_byte_pos());
+                    headroom = Some(self.prepared_viewports.contiguous_headroom(
+                        frame.id, window_id, retained, arena, begin_char, end_char,
+                    ));
+                }
+            }
             if let Some(capture) = &mut self.scroll_coverage.capture {
-                capture.next_preview_programs = Some(4);
+                let preview_threshold = capture.retained.key.char_height.max(1.0) * 4.0;
+                let needs_early_preview = !compatible
+                    || bridge_end.is_some()
+                    || urgent_backward
+                    || headroom.is_none_or(|h| {
+                        let dir_headroom = if start.get() >= retained_start.get() {
+                            h.forward_px
+                        } else {
+                            h.backward_px
+                        };
+                        dir_headroom < preview_threshold
+                    });
+                capture.next_preview_programs = needs_early_preview.then_some(4);
                 capture.stop_at_source = bridge_end;
             }
         }
@@ -932,9 +1115,7 @@ impl LayoutEngine {
         let mut retained = RetainedWindowMatrix {
             matrix,
             key: key.clone(),
-            redisplay_optimizations: Default::default(),
-            // Synthetic fixture: no GNU prevent raise and MODIFF 0.
-            buffer_modiff: 0,
+            gnu_accuracy: None,
             validity: retained.validity,
             display_snapshot: std::sync::Arc::new(neovm_core::window::WindowDisplaySnapshot {
                 window_id: window,
@@ -962,6 +1143,7 @@ impl LayoutEngine {
         self.scroll_coverage.admission = None;
         self.scroll_coverage.capture = Some(Capture {
             roots: Vec::new(),
+            display_strings: Vec::new(),
             reads: None,
             frame,
             window,
@@ -1125,6 +1307,7 @@ impl LayoutEngine {
                     "submitting early closed prefix");
                 self.scroll_coverage.admission = Some(Admission {
                     roots: capture.roots.clone(),
+                    display_strings: capture.display_strings.clone(),
                     reads,
                     frame: capture.frame,
                     window: DisplayWindowId::new(capture.window.0 as i64),
@@ -1144,6 +1327,7 @@ impl LayoutEngine {
         let ticket = self.scroll_coverage.worker.submit(capture.programs)?;
         self.scroll_coverage.admission = Some(Admission {
             roots: capture.roots,
+            display_strings: capture.display_strings,
             reads: capture.reads.ok_or(RowProgramError::Unsupported)?,
             frame: capture.frame,
             window: DisplayWindowId::new(capture.window.0 as i64),
@@ -1179,14 +1363,28 @@ impl LayoutEngine {
             evaluator.face_table(),
             evaluator.variables(),
         );
-        let resolver = crate::neovm_bridge::FaceResolver::new_with_font_sizing(
+        let epoch = self
+            .frame_face_arenas
+            .get(&frame)
+            .map(|arena| arena.face_epoch().get())
+            .unwrap_or_else(|| evaluator.face_change_count());
+        let mut resolver = crate::neovm_bridge::FaceResolver::new_with_font_sizing_and_threshold(
             evaluator.face_table(),
             0xffffff,
             bootstrap.background,
             key.font_pixel_size,
             ws,
             self.font_sizing,
+            bootstrap.face_near_same_color_threshold,
         );
+        resolver.attach_gui_distant_cache(
+            self.committed_gui_distant_cache(frame, crate::frame_face_arena::FaceEpoch::new(epoch)),
+        );
+        if let Some(opened) =
+            crate::font::frame_metrics::GraphicFontSizePx::new(key.font_pixel_size)
+        {
+            resolver.retain_opened_default_font_size(opened);
+        }
         resolver.set_current_window_parameters(
             evaluator.frame_manager().window_parameters_pairs(window),
         );
@@ -1194,6 +1392,9 @@ impl LayoutEngine {
         let base_id = stable_face_id_for_resolved(&mut capture.attempt, resolver.default_face());
         if self.font_metrics.is_none() {
             return Err(RowProgramError::Unsupported);
+        }
+        if let Some(service) = self.font_metrics.as_mut() {
+            service.set_realized_fontset_context(frame.0, epoch);
         }
         let default_face = DisplayRowFaceRealizer::new(&mut self.font_metrics).realize_face(
             base_id,
@@ -1256,6 +1457,7 @@ impl LayoutEngine {
             LayoutVar::IndicateBufferBoundaries,
             LayoutVar::OverlayArrowPosition,
             LayoutVar::BufferDisplayTable,
+            LayoutVar::StandardDisplayTable,
         ] {
             if view
                 .layout_buffer_local_value(variable)
@@ -1274,6 +1476,7 @@ impl LayoutEngine {
             metrics,
             Default::default(),
         );
+        let display_string_source_base = capture.display_strings.len() as u64 + 1;
         let captured = capture_source_fragment(
             buffer_id,
             window.0,
@@ -1284,11 +1487,19 @@ impl LayoutEngine {
                 .programs
                 .last()
                 .is_some_and(|program| !program.is_complete()),
+            display_string_source_base,
             context,
             &mut capture.attempt,
             || false,
             StringSourceRootScope::Rooted(evaluator.owned_root_retainer()),
         )?;
+        if !captured.display_strings.is_empty() {
+            // SAFETY: captured display-string objects belong to `evaluator`'s
+            // installed mutator and remain rooted by `captured.roots`.
+            let shared = unsafe { evaluator.share_values(&captured.display_strings) }
+                .map_err(|_| RowProgramError::Unsupported)?;
+            capture.display_strings.extend(shared);
+        }
         if !captured.roots.is_empty() {
             capture
                 .roots
@@ -1312,6 +1523,19 @@ impl LayoutEngine {
                     metrics.row_height(),
                 ));
             }
+        }
+        let body_height = capture.retained.display_snapshot.regions.text_body.height;
+        if let Some(shortest) = faces
+            .iter()
+            .map(|face| face.metrics.line_height_px())
+            .filter(|height| *height >= 1.0 && *height + 1.0 <= key.char_height)
+            .reduce(f32::min)
+        {
+            let widened = (body_height / shortest).ceil() as usize;
+            if widened > crate::row_layout::worker::MAX_PROGRAMS {
+                return Err(RowProgramError::Budget);
+            }
+            capture.row_count = capture.row_count.max(widened);
         }
         for face in &faces {
             let mut rendered = face.render_face();
@@ -1418,7 +1642,8 @@ impl LayoutEngine {
         capture.programs.push(
             program
                 .with_trailing_text_continuation(captured.trailing_text_continues)
-                .with_buffer_source_start(captured.source_start),
+                .with_buffer_source_start(captured.source_start)
+                .with_overlay_string_kinds(captured.overlay_string_kinds),
         );
         Ok(())
     }

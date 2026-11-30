@@ -204,10 +204,12 @@ fn opt_report_clif_parity_keeps_native_observation_and_source_heat_unchanged() {
                     assert_eq!(stats::entry_counting_enabled(), observe.entry_count);
                     assert_eq!(stats::naming_enabled(), observe.naming);
                     assert_eq!(
-                        leaf.call(
-                            &mut context as *mut Context as *mut u8,
-                            &[Value::make_int(7)]
-                        ),
+                        unsafe {
+                            leaf.call(
+                                &mut context as *mut Context as *mut u8,
+                                &[Value::make_int(7)],
+                            )
+                        },
                         NativeRun::Ok(Value::make_int(7).bits())
                     );
                     assert_eq!(leaf.obs.entries.get(), u64::from(observe.entry_count));
@@ -262,7 +264,7 @@ fn opt_report_counts_normal_osr_refusal_and_transient_native_construction() {
     cache::clear_with_serial_receipt().expect("serial jit grace"); // Also count an OSR leaf no longer retained at exit.
     let refused = lower_leaf_full_osr_with_opt(
         oversized.executable_ops(),
-        &oversized.constants,
+        oversized.constants(),
         2,
         oversized.executable_gnu_byte_offset_map(),
         None,
@@ -309,7 +311,7 @@ fn opt_report_row_budget_preserves_all_refused_attempts() {
     for _ in 0..ROW_CAP + 3 {
         let refusal = opt_backend::lower_selected_requested(
             f.executable_ops(),
-            &f.constants,
+            f.constants(),
             0,
             None,
             None,

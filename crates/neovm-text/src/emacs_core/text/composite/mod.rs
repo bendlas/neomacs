@@ -172,15 +172,13 @@ pub fn compose_region_internal<H: TextHost>(ctx: &mut H, args: Vec<Value>) -> Ev
     }
 
     let prop = composition_property(beg, end, components, modification_func);
-    neovm_edit::emacs_core::textprop::builtin_put_text_property(
+    neovm_edit::emacs_core::textprop::builtin_put_text_property_5(
         ctx,
-        vec![
-            Value::fixnum(beg),
-            Value::fixnum(end),
-            Value::symbol("composition"),
-            prop,
-            Value::NIL,
-        ],
+        Value::fixnum(beg),
+        Value::fixnum(end),
+        Value::symbol("composition"),
+        prop,
+        Value::NIL,
     )?;
 
     Ok(Value::NIL)
@@ -387,30 +385,29 @@ fn composition_components_display_text(components: Value, relative_p: bool) -> O
             .map(|components| composition_chars_display_text(components.chars())),
         ValueKind::Cons => {
             let items = list_to_vec(&components)?;
-            composition_items_display_text(&items, relative_p)
+            composition_items_display_text(items.into_iter(), relative_p)
         }
         _ if components.is_vector() => {
             let items = components.as_vector_data()?;
-            composition_items_display_text(items, relative_p)
+            composition_items_display_text(items.iter(), relative_p)
         }
         _ => None,
     }
 }
 
-fn composition_items_display_text(items: &[Value], relative_p: bool) -> Option<String> {
-    if items.is_empty() {
+fn composition_items_display_text(
+    items: impl ExactSizeIterator<Item = Value>,
+    relative_p: bool,
+) -> Option<String> {
+    if items.len() == 0 {
         return Some(String::new());
     }
-    let glyphs: Vec<Value> = if relative_p {
-        items.to_vec()
-    } else {
-        if items.len().is_multiple_of(2) {
-            return None;
-        }
-        items.iter().step_by(2).copied().collect()
-    };
+    if !relative_p && items.len().is_multiple_of(2) {
+        return None;
+    }
     let mut text = String::new();
-    for item in glyphs {
+    let step = if relative_p { 1 } else { 2 };
+    for item in items.step_by(step) {
         let code = item.as_fixnum()?;
         CompositionDisplayComponent::from_code(code)?.append_visible_text(&mut text);
     }
@@ -684,7 +681,7 @@ fn composition_get_id_width(components: Value, key: &Value) -> Option<i64> {
     // (rule/altchars vectors and lists) requires an odd-length, all-fixnum key.
     let is_glyph_string = components
         .as_vector_data()
-        .is_some_and(|c| c.len() >= 2 && c[0].is_vector());
+        .is_some_and(|c| c.len() >= 2 && c.at(0).is_vector());
     if is_glyph_string {
         // Each composed glyph element must be a vector.
         if items.iter().skip(1).any(|v| !v.is_vector()) {
@@ -773,52 +770,6 @@ fn find_composition_in_buffer(
 
 /// How a caller bounds GNU's automatic-composition search.
 ///
-/// `find_automatic_composition' gives negative, forward, and backward limits
-/// different meanings.  Naming those states keeps the signed sentinel out of
-/// the range-selection logic below.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AutomaticCompositionQuery {
-    Covering { pos: usize },
-    Forward { pos: usize, limit: usize },
-    Backward { pos: usize, limit: usize },
-}
-
-impl AutomaticCompositionQuery {
-    fn new(pos: usize, limit: i64) -> Self {
-        if limit < 0 || limit as usize == pos {
-            Self::Covering { pos }
-        } else if limit as usize > pos {
-            Self::Forward {
-                pos,
-                limit: limit as usize,
-            }
-        } else {
-            Self::Backward {
-                pos,
-                limit: limit as usize,
-            }
-        }
-    }
-
-    #[cfg_attr(feature = "test-support", visibility::make(pub))]
-    fn accepts(self, range: CharRange) -> bool {
-        let start = range.start().get();
-        let end = range.end().get();
-        match self {
-            Self::Covering { pos } => start <= pos && pos < end,
-            Self::Forward { pos, limit } => pos < end && start < limit,
-            Self::Backward { pos, limit } => limit < end && start < pos,
-        }
-    }
-
-    fn select(self, ranges: Vec<CharRange>) -> Option<CharRange> {
-        match self {
-            Self::Backward { .. } => ranges.into_iter().rev().find(|range| self.accepts(*range)),
-            _ => ranges.into_iter().find(|range| self.accepts(*range)),
-        }
-    }
-}
-
 /// Distinguish stored `composition' properties from display-driven automatic
 /// compositions.  The former must pass Form-A/Form-B validation and may be
 /// registered; the latter already carries the glyph string returned to Lisp.
@@ -1036,7 +987,8 @@ impl AutomaticCompositionRules {
                         if fields.len() != 3 {
                             continue;
                         }
-                        let Some(lookback) = fields[1]
+                        let Some(lookback) = fields
+                            .at(1)
                             .as_fixnum()
                             .and_then(|value| usize::try_from(value).ok())
                         else {
@@ -1059,10 +1011,11 @@ impl AutomaticCompositionRules {
                         // assigns the rule function's result to *gstring even
                         // when that result is nil.
                         last = None;
-                        let match_len = if fields[0].is_nil() {
+                        let pattern_value = fields.at(0);
+                        let match_len = if pattern_value.is_nil() {
                             1
                         } else {
-                            let Some(pattern) = fields[0].as_lisp_string() else {
+                            let Some(pattern) = pattern_value.as_lisp_string() else {
                                 continue;
                             };
                             let suffix = &text[byte_offsets[start]..];
@@ -1082,7 +1035,7 @@ impl AutomaticCompositionRules {
                         // GNU passes the matched rule's FUNC to
                         // `auto-composition-function` as its first
                         // argument (`autocmp_chars`, src/composite.c).
-                        let Some(gstring) = shape(start, end, fields[2]) else {
+                        let Some(gstring) = shape(start, end, fields.at(2)) else {
                             continue;
                         };
                         last = Some((start, end, gstring));
@@ -1251,7 +1204,8 @@ fn select_automatic_composition_spans(
             if fields.len() != 3 {
                 continue;
             }
-            let Some(lookback) = fields[1]
+            let Some(lookback) = fields
+                .at(1)
                 .as_fixnum()
                 .and_then(|value| usize::try_from(value).ok())
             else {
@@ -1264,10 +1218,11 @@ fn select_automatic_composition_spans(
                 continue;
             }
 
-            let match_len = if fields[0].is_nil() {
+            let pattern_value = fields.at(0);
+            let match_len = if pattern_value.is_nil() {
                 1
             } else {
-                let Some(pattern) = fields[0].as_lisp_string() else {
+                let Some(pattern) = pattern_value.as_lisp_string() else {
                     continue;
                 };
                 let suffix = &text[byte_offsets[start]..];
@@ -1378,111 +1333,15 @@ fn char_composable_p(ch: char) -> bool {
         .is_some_and(|category| category <= UnicodeCategory::SpaceSeparator as i64)
 }
 
-fn is_unicode_combining_mark(code: u32) -> bool {
-    use neovm_value::emacs_char::UnicodeCategory;
-
-    let Some(ch) = char::from_u32(code) else {
-        return false;
-    };
-    matches!(
-        UnicodeCategory::from(unicode_general_category::get_general_category(ch)),
-        UnicodeCategory::NonspacingMark
-            | UnicodeCategory::SpacingMark
-            | UnicodeCategory::EnclosingMark
-    )
-}
-
-/// Whether the active table still contains GNU's default look-behind-one rule
-/// for graphic combining characters.
-///
-/// Consulting the table is important: users can disable or replace automatic
-/// composition per character.  This recognizes the rule installed by
-/// `lisp/composite.el`; general execution of arbitrary composition rules remains
-/// the broader `find_automatic_composition' port.
-fn has_default_combining_rule<H: TextHost>(ctx: &H, code: u32) -> bool {
-    let symbol_mode = ctx.symbol_mode();
-    let table = ctx
-        .visible_variable_value_or_nil(neovm_value::intern::intern("composition-function-table"));
-    let Ok(rules) = super::chartable::builtin_char_table_range_with_symbols(
-        vec![table, Value::fixnum(code as i64)],
-        Some(ctx.variables()),
-        symbol_mode,
-    ) else {
-        return false;
-    };
-    let Some(rules) = list_to_vec(&rules) else {
-        return false;
-    };
-
-    rules.into_iter().any(|rule| {
-        let Some(fields) = rule.as_vector_data() else {
-            return false;
-        };
-        fields.len() == 3
-            && fields[0].as_utf8_str() == Some("\\c.\\c^+")
-            && fields[1].as_fixnum() == Some(1)
-            && fields[2].is_symbol_named("compose-gstring-for-graphic", symbol_mode)
-    })
-}
-
-/// Fast path for the default base-plus-combining-marks rule installed by GNU
-/// `composite.el`.
-///
-/// This is deliberately modeled as an automatic composition, rather than as
-/// unconditional Unicode grapheme segmentation: it observes
-/// `auto-composition-mode`, multibyte-ness, and the live
-/// `composition-function-table`, matching the control points used by GNU's
-/// `find_automatic_composition`.
-fn find_default_combining_composition_in_string<H: TextHost>(
-    ctx: &H,
-    string: &neovm_value::heap_types::LispString,
-    pos: usize,
-    limit: i64,
-) -> Option<CharRange> {
-    if !string.is_multibyte()
-        || !ctx.current_buffer_is_displayed()
-        || ctx
-            .visible_variable_value_or_nil(neovm_value::intern::intern("auto-composition-mode"))
-            .is_nil()
-    {
-        return None;
-    }
-
-    let codes = neovm_value::strings_core::lisp_string_char_codes(string);
-    let query = AutomaticCompositionQuery::new(pos, limit);
-    let mut ranges = Vec::new();
-    let mut base = 0usize;
-    while base < codes.len() {
-        if is_unicode_combining_mark(codes[base]) {
-            base += 1;
-            continue;
-        }
-
-        let mut end = base + 1;
-        while end < codes.len()
-            && is_unicode_combining_mark(codes[end])
-            && has_default_combining_rule(ctx, codes[end])
-        {
-            end += 1;
-        }
-        if end > base + 1 {
-            ranges.push(CharRange::new(CharPos0::new(base), CharPos0::new(end)));
-        }
-        base = end;
-    }
-    query.select(ranges)
-}
-
 /// The shared gates of GNU `find_automatic_composition` as reached from
 /// `Ffind_composition_internal` (src/composite.c): multibyte text,
 /// `auto-composition-mode` enabled, and the current buffer displayed in some
 /// window (`Fget_buffer_window (Fcurrent_buffer (), Qnil)`).
 ///
-/// GNU's `inhibit_auto_composition` also disables composition when
-/// `auto-composition-mode` is a string equal to the selected terminal's tty
-/// type.  That case is left to the shaping gate: on a tty the evaluator below
-/// resolves no font object and the scan yields nothing, matching GNU's
-/// outcome through the window-system branch `autocmp_chars` skips.
+/// GNU's `inhibit_auto_composition` (src/composite.c:1008-1022) also disables
+/// composition when `auto-composition-mode` is a string equal to the selected
+/// terminal's `tty-type`; that check runs in
+/// `TextHost::composition_font_or_frame_at` where terminal state lives.
 fn automatic_composition_enabled<H: TextHost>(ctx: &H, multibyte: bool) -> bool {
     multibyte
         && ctx.current_buffer_is_displayed()
@@ -1492,20 +1351,17 @@ fn automatic_composition_enabled<H: TextHost>(ctx: &H, multibyte: bool) -> bool 
 }
 
 /// Build and shape the gstring of one composition as GNU's `autocmp_chars`
-/// does: `composition-get-gstring`, then the rule function — which for the
-/// shaping rules of the default table (Arabic, the Indic scripts, and the
-/// graphic default) bottoms out in `font-shape-gstring` — runs through the
-/// evaluator against the displayed window's font.
+/// does (src/composite.c:929-984): resolve `font_object` natively (the
+/// displaying window's frame on non-window/TTY frames, or the resolved font
+/// object on graphical frames — never by calling Lisp `font-at`), consult
+/// `composition-get-gstring`, and when the gstring has no cached ID call
+/// `auto-composition-function` with the matched rule's FUNC.
 ///
 /// A font or shaping failure yields `None`, matching `autocmp_chars`'s nil
 /// return that keeps GNU's scan moving to the next candidate.  One
-/// simplification against `autocmp_chars` is deliberate: the font comes from
-/// `font-at` at the composition start rather than GNU's whole-range
+/// simplification against `autocmp_chars` is deliberate: on graphical frames
+/// the font comes from the composition start rather than GNU's whole-range
 /// `font_range` walk (equivalent whenever one face covers the composition).
-/// Otherwise this mirrors `autocmp_chars`: an already-cached shaped gstring
-/// (non-nil LGSTRING_ID) is returned without running the rule, and otherwise
-/// the buffer-local `auto-composition-function` is called with the rule's
-/// FUNC (src/composite.c:941-975).
 fn shape_composition_gstring<H: TextHost>(
     ctx: &mut H,
     start: i64,
@@ -1513,16 +1369,7 @@ fn shape_composition_gstring<H: TextHost>(
     func: Value,
     string: Value,
 ) -> Option<Value> {
-    let font_at = Value::symbol(neovm_value::intern::intern("font-at"));
-    let font_form = if string.is_nil() {
-        Value::list(vec![font_at.clone(), Value::fixnum(start)])
-    } else {
-        Value::list(vec![font_at, Value::fixnum(start), Value::NIL, string])
-    };
-    let font = ctx.eval_sub(font_form).ok()?;
-    if !font.is_font_object() {
-        return None;
-    }
+    let font = ctx.composition_font_or_frame_at(start, string)?;
     let gstring = composition_get_gstring(
         ctx,
         vec![Value::fixnum(start), Value::fixnum(end), font, string],
@@ -1542,9 +1389,10 @@ fn shape_composition_gstring<H: TextHost>(
     // (`auto-compose-chars`) with the matched rule's FUNC and the metric-
     // filled gstring; that default builds/looks up the gstring and calls
     // FUNC, which decides whether to shape (compose-gstring-for-graphic's
-    // lone-mark branch only sets an adjustment).  Calling
-    // `font-shape-gstring` directly here would skip both the user's
-    // buffer-local function and the rule's non-shaping branches.
+    // lone-mark branch only sets an adjustment, and non-window frames pass
+    // `win->frame` so `auto-compose-chars` runs `compose-gstring-for-terminal`).
+    // Calling `font-shape-gstring` directly here would skip both the user's
+    // buffer-local function and the rule's non-shaping / terminal branches.
     let auto_composition =
         ctx.visible_variable_value_or_nil(neovm_value::intern::intern("auto-composition-function"));
     tracing::debug!(
@@ -1559,8 +1407,8 @@ fn shape_composition_gstring<H: TextHost>(
         return None;
     }
     // GNU `autocmp_chars` uses `safe_calln`, not `eval`: the arguments are
-    // VALUES (the rule's FUNC symbol, the font object) and must not be
-    // evaluated as variables.  Its `record_unwind_save_match_data`
+    // VALUES (the rule's FUNC symbol, the font/frame object, STRING) and must
+    // not be evaluated as variables.  Its `record_unwind_save_match_data`
     // (composite.c:941) and the point save around the call are mirrored by
     // `save-match-data` + `save-excursion`, so a rule's `string-match` cannot
     // leak out of the composition search.
@@ -1590,8 +1438,8 @@ fn shape_composition_gstring<H: TextHost>(
                 quote(func),
                 Value::fixnum(start),
                 Value::fixnum(end),
-                font,
-                string,
+                quote(font),
+                quote(string),
                 Value::NIL,
             ]),
         ]),
@@ -1600,13 +1448,10 @@ fn shape_composition_gstring<H: TextHost>(
     (!shaped.is_nil()).then_some(shaped)
 }
 
-/// Walk `spans` in the query's order and return the first accepting span
-/// whose gstring shapes; GNU's forward search treats an unshapable
-/// candidate as no composition and keeps scanning.
-/// The string-arm automatic composition search beyond the default
-/// combining-marks rule: GNU `find_automatic_composition` for
-/// `Ffind_composition_internal`'s string case.  `pos` and `limit` are in the
-/// string's 0-based coordinates, as the caller received them.
+/// The string-arm automatic composition search: GNU
+/// `find_automatic_composition` for `Ffind_composition_internal`'s string
+/// case (`src/composite.c:2071-2081`).  `pos` and `limit` are in the string's
+/// 0-based coordinates, as the caller received them.
 fn find_automatic_composition_in_string<H: TextHost>(
     ctx: &mut H,
     string: Value,
@@ -1736,11 +1581,11 @@ fn find_automatic_composition_in_buffer<H: TextHost>(
 
 /// `(find-composition-internal POS LIMIT STRING DETAIL-P)`
 ///
-/// GNU `Ffind_composition_internal` (composite.c): describe the composition at
-/// or nearest to POS. With DETAIL-P nil, returns `(FROM TO VALID-P)`; otherwise
-/// `(FROM TO COMPONENTS RELATIVE-P MOD-FUNC WIDTH)`.  The default
-/// base-plus-combining-marks automatic rule is implemented here; arbitrary
-/// font-driven rules still require the broader display shaper port.
+/// GNU `Ffind_composition_internal` (`src/composite.c:2040-2095`): describe the
+/// composition at or nearest to POS. With DETAIL-P nil, returns
+/// `(FROM TO VALID-P)` for stored compositions or `(FROM TO GSTRING)` for
+/// automatic compositions; otherwise `(FROM TO COMPONENTS RELATIVE-P MOD-FUNC
+/// WIDTH)` for stored compositions or `(FROM TO GSTRING)` for automatic ones.
 #[doc(hidden)]
 pub fn find_composition_internal<H: TextHost>(ctx: &mut H, args: Vec<Value>) -> EvalResult {
     expect_args("find-composition-internal", &args, 4)?;
@@ -1787,31 +1632,12 @@ pub fn find_composition_internal<H: TextHost>(ctx: &mut H, args: Vec<Value>) -> 
             }
         };
         // STRING positions are 0-based.  Stored composition properties take
-        // precedence over automatic composition, as in GNU composite.c.
+        // precedence over automatic composition, as in GNU `src/composite.c:2071-2081`.
         if let Some((start, end, property)) = run_at(pos) {
             Some(LocatedComposition::Stored {
                 start,
                 end,
                 property,
-            })
-        } else if let Some(range) =
-            find_default_combining_composition_in_string(ctx, text, pos as usize, limit)
-        {
-            let start = range.start().get() as i64;
-            let end = range.end().get() as i64;
-            let gstring = composition_get_gstring(
-                ctx,
-                vec![
-                    Value::fixnum(start),
-                    Value::fixnum(end),
-                    Value::NIL,
-                    args[2],
-                ],
-            )?;
-            Some(LocatedComposition::Automatic {
-                start,
-                end,
-                gstring,
             })
         } else {
             let text_str = text.as_utf8_str().map(str::to_owned).unwrap_or_default();
@@ -2120,15 +1946,17 @@ pub fn composition_gstring_p<H: TextHost>(ctx: &H, value: Value) -> bool {
     if gstring.len() < 2 {
         return false;
     }
-    let Some(header) = gstring[0].as_vector_data() else {
+    let header_value = gstring.at(0);
+    let Some(header) = header_value.as_vector_data() else {
         return false;
     };
     if header.len() < 2 {
         return false;
     }
-    let valid_header_font = header[0].is_nil()
-        || header[0].is_font_object()
-        || header[0]
+    let header_font = header.at(0);
+    let valid_header_font = header_font.is_nil()
+        || header_font.is_font_object()
+        || header_font
             .as_symbol_name(symbol_mode)
             .is_some_and(|name| ctx.coding_systems().is_known_or_derived(name));
     if !valid_header_font
@@ -2138,7 +1966,8 @@ pub fn composition_gstring_p<H: TextHost>(ctx: &H, value: Value) -> bool {
     {
         return false;
     }
-    if !(gstring[1].is_nil() || gstring[1].as_int().is_some_and(|id| id >= 0)) {
+    let gstring_id = gstring.at(1);
+    if !(gstring_id.is_nil() || gstring_id.as_int().is_some_and(|id| id >= 0)) {
         return false;
     }
     gstring[2..]

@@ -61,9 +61,10 @@ pub trait TextHost: EditHost {
     /// (T5.3).
     fn buffers(&self) -> &BufferManager;
 
-    /// Mutable buffer access for a write phase. Cannot coexist with a live
-    /// variable view (borrowck): close the view first. TEXT-HOST row.
-    fn buffers_mut(&mut self) -> &mut BufferManager;
+    /// Non-swappable mutable buffer capability for a write phase. Cannot
+    /// coexist with a live variable view (borrowck): close the view first.
+    /// TEXT-HOST row.
+    fn buffers_view_mut(&mut self) -> neovm_edit::buffer::BufferManagerMut<'_>;
 
     // -------------------------------------------------------------------------
     // Text-specific services (cired2's 09:52Z GO batch; one TEXT-HOST row
@@ -94,6 +95,16 @@ pub trait TextHost: EditHost {
     /// whose header references FONT (`close-font`).  TEXT-HOST row.
     fn composition_gstring_cache_clear_font(&mut self, font: Value) {
         let _ = font;
+    }
+
+    /// GNU `autocmp_chars`'s font/frame resolution (`src/composite.c:958-971`)
+    /// without invoking Lisp `font-at`.  Returns the displaying window's frame
+    /// on non-window (TTY/batch) frames, the resolved font object on graphical
+    /// frames, or `None` when automatic composition is inhibited or no font
+    /// object can be resolved.  TEXT-HOST row.
+    fn composition_font_or_frame_at(&mut self, pos: i64, string: Value) -> Option<Value> {
+        let _ = (pos, string);
+        None
     }
 
     /// GNU `font->driver->text_extents` for character CH of FONT-OBJECT,

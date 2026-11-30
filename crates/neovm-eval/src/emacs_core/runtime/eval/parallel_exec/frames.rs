@@ -15,8 +15,7 @@
 use super::super::owner_bindings::OwnerRecordId;
 use neovm_value::intern::SymId;
 use neovm_value::tagged::gc::{
-    Mutator, OwnerAllocRegion, OwnerEraReserve, OwnerRegionRefund, PollOutcome, Rendezvous,
-    RendezvousError, ReserveError, TaggedHeap,
+    OwnerAllocRegion, OwnerEraReserve, OwnerRegionRefund, RendezvousError, ReserveError, TaggedHeap,
 };
 use neovm_value::tagged::transport::SharedRoot;
 use neovm_value::value::Value;
@@ -439,6 +438,11 @@ impl CallDepth {
         debug_assert!(self.current > 0, "call depth underflow");
         self.current = self.current.saturating_sub(1);
     }
+
+    #[doc(hidden)]
+    pub fn set_limit(&mut self, limit: u32) {
+        self.limit = limit;
+    }
 }
 
 /// A frame's poll budget: how many operations may pass before the next
@@ -609,6 +613,21 @@ pub(crate) struct SerialRecordToken(pub(crate) u64);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct SerialHandlerToken(pub(crate) u64);
 
+/// Landing pad computed by the VM when mirroring a serial handler push
+/// (`PushCatch`, `PushConditionCase`, `PushConditionCaseRaw`; V8 L1, S2).
+///
+/// Mirrors GNU `struct handler` (`bytecode_dest`, `bytecode_top` at
+/// `src/bytecode.c:974-976`; `f_lisp_eval_depth`, `pdlcount`, `act_rec` at
+/// `src/eval.c:1857-1859`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct LandingPad {
+    pub(crate) frame: FrameId,
+    pub(crate) dest: u32,
+    pub(crate) operand_len: usize,
+    pub(crate) bind_mark: OwnerRecordMark,
+    pub(crate) depth: u32,
+}
+
 /// One entry of the owner's dynamic-record LIFO: an owner binding, or the
 /// marker of a record the serial side holds. Neither entry publishes a
 /// root: a [`SlotRecord`] only names the slab record that stores and roots
@@ -631,22 +650,19 @@ impl From<SerialRecordToken> for OwnerRecord {
     }
 }
 
-/// One entry of the owner's handler LIFO. See [`OwnerRecord`].
+/// One entry of the owner's handler LIFO (V8 L1, §4).
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum OwnerHandler {
     Owner(HandlerRecord),
-    Serial(SerialHandlerToken),
+    Serial {
+        token: SerialHandlerToken,
+        pad: LandingPad,
+    },
 }
 
 impl From<HandlerRecord> for OwnerHandler {
     fn from(record: HandlerRecord) -> Self {
         Self::Owner(record)
-    }
-}
-
-impl From<SerialHandlerToken> for OwnerHandler {
-    fn from(token: SerialHandlerToken) -> Self {
-        Self::Serial(token)
     }
 }
 
@@ -703,7 +719,34 @@ impl HandlerStack {
     #[doc(hidden)]
     pub fn has_serial_above(&self, mark: HandlerMark) -> bool {
         self.above(mark)
-            .any(|entry| matches!(entry, OwnerHandler::Serial(_)))
+            .any(|entry| matches!(entry, OwnerHandler::Serial { .. }))
+    }
+
+    /// Find the [`LandingPad`] of `target` in the live handler LIFO (V8 §5).
+    pub(crate) fn find_serial(&self, target: SerialHandlerToken) -> Option<LandingPad> {
+        self.records.iter().rev().find_map(|entry| match *entry {
+            OwnerHandler::Serial { token, pad } if token == target => Some(pad),
+            _ => None,
+        })
+    }
+
+    /// Every serial handler from the top down to `target` (inclusive),
+    /// innermost first (V8 L3, GNU `src/eval.c:1445-1454`). Returns `None`
+    /// when `target` is absent from the stack.
+    pub(crate) fn serial_above_inclusive(
+        &self,
+        target: SerialHandlerToken,
+    ) -> Option<Vec<(SerialHandlerToken, LandingPad)>> {
+        let mut chain = Vec::new();
+        for entry in self.records.iter().rev() {
+            if let OwnerHandler::Serial { token, pad } = *entry {
+                chain.push((token, pad));
+                if token == target {
+                    return Some(chain);
+                }
+            }
+        }
+        None
     }
 
     /// Whether exactly these serial markers are the top run, `tokens[0]`
@@ -711,13 +754,29 @@ impl HandlerStack {
     /// it will touch before it pops on any of them.
     #[doc(hidden)]
     pub fn serial_run_matches(&self, tokens: &[SerialHandlerToken]) -> bool {
+        self.serial_run_matches_above(HandlerMark::EMPTY, tokens)
+    }
+
+    /// Whether `tokens` (innermost first) is the top run strictly above
+    /// `mark` (V7 F6: a child frame's escape cannot pop a caller's handler
+    /// marker below its own `handler_base`).
+    #[doc(hidden)]
+    pub fn serial_run_matches_above(
+        &self,
+        mark: HandlerMark,
+        tokens: &[SerialHandlerToken],
+    ) -> bool {
+        let floor = mark.depth().min(self.records.len());
         self.records
             .len()
             .checked_sub(tokens.len())
             .is_some_and(|keep| {
-                self.records[keep..].iter().rev().zip(tokens).all(
-                    |(entry, token)| matches!(entry, OwnerHandler::Serial(seen) if *seen == *token),
-                )
+                keep >= floor
+                    && self.records[keep..].iter().rev().zip(tokens).all(
+                        |(entry, token)| {
+                            matches!(entry, OwnerHandler::Serial { token: seen, .. } if *seen == *token)
+                        },
+                    )
             })
     }
 
@@ -727,7 +786,18 @@ impl HandlerStack {
     /// changes and the caller has applied nothing.
     #[doc(hidden)]
     pub fn pop_serial_run(&mut self, tokens: &[SerialHandlerToken]) -> Result<usize, ()> {
-        if !self.serial_run_matches(tokens) {
+        self.pop_serial_run_above(HandlerMark::EMPTY, tokens)
+    }
+
+    /// Remove `tokens` (innermost first) strictly above `mark` (V7 F6).
+    /// Checks the base bound structurally at the mutation site before truncating.
+    #[doc(hidden)]
+    pub fn pop_serial_run_above(
+        &mut self,
+        mark: HandlerMark,
+        tokens: &[SerialHandlerToken],
+    ) -> Result<usize, ()> {
+        if !self.serial_run_matches_above(mark, tokens) {
             return Err(());
         }
         self.records.truncate(self.records.len() - tokens.len());
@@ -814,13 +884,27 @@ impl BindStack {
     /// [`HandlerStack::serial_run_matches`].
     #[doc(hidden)]
     pub fn serial_run_matches(&self, tokens: &[SerialRecordToken]) -> bool {
+        self.serial_run_matches_above(OwnerRecordMark::EMPTY, tokens)
+    }
+
+    /// Whether `tokens` (innermost first) is the top run strictly above
+    /// `mark` (V7 F6: a child frame's escape cannot pop a caller's binding
+    /// marker below its own `bind_base`).
+    #[doc(hidden)]
+    pub fn serial_run_matches_above(
+        &self,
+        mark: OwnerRecordMark,
+        tokens: &[SerialRecordToken],
+    ) -> bool {
+        let floor = mark.depth().min(self.records.len());
         self.records
             .len()
             .checked_sub(tokens.len())
             .is_some_and(|keep| {
-                self.records[keep..].iter().rev().zip(tokens).all(
-                    |(entry, token)| matches!(entry, OwnerRecord::Serial(seen) if *seen == *token),
-                )
+                keep >= floor
+                    && self.records[keep..].iter().rev().zip(tokens).all(
+                        |(entry, token)| matches!(entry, OwnerRecord::Serial(seen) if *seen == *token),
+                    )
             })
     }
 
@@ -829,7 +913,18 @@ impl BindStack {
     /// [`HandlerStack::pop_serial_run`].
     #[doc(hidden)]
     pub fn pop_serial_run(&mut self, tokens: &[SerialRecordToken]) -> Result<usize, ()> {
-        if !self.serial_run_matches(tokens) {
+        self.pop_serial_run_above(OwnerRecordMark::EMPTY, tokens)
+    }
+
+    /// Remove `tokens` (innermost first) strictly above `mark` (V7 F6).
+    /// Checks the base bound structurally at the mutation site before truncating.
+    #[doc(hidden)]
+    pub fn pop_serial_run_above(
+        &mut self,
+        mark: OwnerRecordMark,
+        tokens: &[SerialRecordToken],
+    ) -> Result<usize, ()> {
+        if !self.serial_run_matches_above(mark, tokens) {
             return Err(());
         }
         self.records.truncate(self.records.len() - tokens.len());
@@ -916,6 +1011,52 @@ impl FrameRoots for InterpFrame {
     }
 }
 
+/// The owner-local exit flags of a VM frame (V4). `DEBUG_ON_EXIT` is GNU's
+/// `backtrace_debug_on_exit` on the frame's backtrace entry (bytecode.c:900):
+/// set, `Breturn` runs the debugger with `(exit val)` before the frame
+/// leaves (:900-901). Owner-local state; the backtrace adapter sets it on a
+/// stopped owner (V6), the harness arms it on the entry frame.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ExitFlags(u8);
+
+impl ExitFlags {
+    pub(crate) const EMPTY: Self = Self(0);
+    pub(crate) const DEBUG_ON_EXIT: Self = Self(1 << 0);
+
+    pub(crate) const fn contains(self, flag: Self) -> bool {
+        self.0 & flag.0 != 0
+    }
+
+    pub(crate) const fn set(self, flag: Self) -> Self {
+        Self(self.0 | flag.0)
+    }
+
+    pub(crate) const fn clear(self, flag: Self) -> Self {
+        Self(self.0 & !flag.0)
+    }
+
+    pub(crate) const fn with_flag(self, flag: Self, enabled: bool) -> Self {
+        if enabled {
+            self.set(flag)
+        } else {
+            self.clear(flag)
+        }
+    }
+}
+
+/// Where a VM frame delivers its `Return` value (V7 C6).
+/// Bottom versus child is a type, not a depth test.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum ReturnTo {
+    /// Bottom frame of the run: `Return` publishes the `Done` root.
+    #[default]
+    Owner,
+    /// Child frame pushed by `Op::Call(n)`: `Return` drops `consumed`
+    /// (`n + 1`: callee designator + arguments) from the caller's segment
+    /// and pushes the returned value into the designator slot.
+    Caller { consumed: u32 },
+}
+
 /// The parallel VM's owned frame. The operand segment lives in the arena's
 /// operand stack; the arena publishes it in the same group.
 #[derive(Clone, Copy, Debug)]
@@ -927,6 +1068,9 @@ pub(crate) struct VmFrame {
     pub(crate) bind_base: OwnerRecordMark,
     pub(crate) handler_base: HandlerMark,
     pub(crate) poll_budget: PollBudget,
+    pub(crate) exit_flags: ExitFlags,
+    pub(crate) return_to: ReturnTo,
+    pub(crate) frame_bytes: usize,
 }
 
 impl VmFrame {
@@ -948,7 +1092,33 @@ impl VmFrame {
             bind_base,
             handler_base,
             poll_budget,
+            exit_flags: ExitFlags::EMPTY,
+            return_to: ReturnTo::Owner,
+            frame_bytes: 0,
         }
+    }
+
+    /// Add `flags` to the frame's exit flags (V4). A builder, so the
+    /// constructors in other lanes' files are untouched; the exhaustive
+    /// destructure below is what a missed field breaks.
+    #[doc(hidden)]
+    pub const fn with_exit_flags(mut self, flags: ExitFlags) -> Self {
+        self.exit_flags = self.exit_flags.set(flags);
+        self
+    }
+
+    /// Set the frame's return target (V7 C6).
+    #[doc(hidden)]
+    pub const fn with_return_to(mut self, return_to: ReturnTo) -> Self {
+        self.return_to = return_to;
+        self
+    }
+
+    /// Set the frame's charged bytecode stack bytes (V7 §4 item 6).
+    #[doc(hidden)]
+    pub const fn with_frame_bytes(mut self, frame_bytes: usize) -> Self {
+        self.frame_bytes = frame_bytes;
+        self
     }
 }
 
@@ -964,6 +1134,9 @@ impl FrameRoots for VmFrame {
             bind_base: _,
             handler_base: _,
             poll_budget: _,
+            exit_flags: _,
+            return_to: _,
+            frame_bytes: _,
         } = self;
         visit(RootGroup::VmFrames, *function);
         visit(RootGroup::VmFrames, *code);
@@ -1050,6 +1223,10 @@ pub(crate) struct FrameArena {
     /// `TaggedHeap`'s JIT window.
     region: OwnerAllocRegion,
     depth: CallDepth,
+    /// Charged bytecode stack bytes across live VM frames (V7 §4 item 6),
+    /// mirroring the serial driver's `bc_position` against
+    /// `charge_frame_position`.
+    bc_position: usize,
     next_generation: NonZeroU64,
     /// The next [`OwnerScanJoin::publish_scan`] fails before it reserves.
     #[cfg(test)]
@@ -1057,21 +1234,6 @@ pub(crate) struct FrameArena {
 }
 
 static_assertions::assert_not_impl_any!(FrameArena: Send, Sync);
-
-/// Owner that parks when a carve misses. Absent on the success path.
-#[doc(hidden)]
-pub struct ReserveRefill<'a, 'era> {
-    pub owner: &'a mut Mutator<'era>,
-    pub rendezvous: Rendezvous<'era>,
-}
-
-/// A carve miss that parked can fail in the rendezvous, not only the reserve.
-#[derive(Debug)]
-#[doc(hidden)]
-pub enum CarveGrantError {
-    Reserve(ReserveError),
-    Rendezvous(RendezvousError),
-}
 
 impl FrameArena {
     #[doc(hidden)]
@@ -1084,6 +1246,7 @@ impl FrameArena {
             roots: RootRegistry::new(),
             region: OwnerAllocRegion::new(),
             depth: CallDepth::new(depth_limit),
+            bc_position: 0,
             next_generation: NonZeroU64::MIN,
             #[cfg(test)]
             fail_scan_reserve: Cell::new(false),
@@ -1236,6 +1399,45 @@ impl FrameArena {
         self.depth.current()
     }
 
+    /// Update the arena's `CallDepth` limit to match a refreshed `CallEnv`
+    /// (V7 §4 item 5).
+    pub(crate) fn set_depth_limit(&mut self, limit: u32) {
+        self.depth.set_limit(limit);
+    }
+
+    /// The `FrameId` of the live top frame when it is a `VmFrame` (V7 Q2:
+    /// one source of truth instead of a cached `FrameId` mirror in `VmExec`).
+    pub(crate) fn top_vm_id(&self) -> Option<FrameId> {
+        let slot = self.frames.last()?;
+        matches!(slot.frame, OwnedFrame::Vm(_)).then(|| {
+            let depth = u32::try_from(self.frames.len())
+                .ok()
+                .and_then(NonZeroU32::new)
+                .expect("a frame arena deeper than u32");
+            FrameId {
+                depth,
+                generation: slot.generation,
+            }
+        })
+    }
+
+    /// Current charged bytecode stack bytes across live VM frames (V7 §4).
+    pub(crate) fn bc_position(&self) -> usize {
+        self.bc_position
+    }
+
+    pub(crate) fn charge_bc_position(&mut self, frame_bytes: usize) {
+        self.bc_position = self.bc_position.saturating_add(frame_bytes);
+    }
+
+    pub(crate) fn refund_bc_position(&mut self, frame_bytes: usize) {
+        self.bc_position = self.bc_position.saturating_sub(frame_bytes);
+    }
+
+    pub(crate) fn reset_bc_position(&mut self) {
+        self.bc_position = 0;
+    }
+
     /// Live published roots. Revoked slots are not counted.
     #[doc(hidden)]
     pub fn root_len(&self) -> usize {
@@ -1245,6 +1447,11 @@ impl FrameArena {
     #[doc(hidden)]
     pub fn len(&self) -> usize {
         self.frames.len()
+    }
+
+    /// Total length of the shared operand stack across all live frames.
+    pub(crate) fn operand_len(&self) -> usize {
+        self.operands.len()
     }
 
     #[doc(hidden)]
@@ -1302,6 +1509,31 @@ impl FrameArena {
         let (cursor, operands) = self.top_vm_parts(id)?;
         operands.push(value);
         *cursor = OperandCursor::new(cursor.base(), cursor.len() + 1);
+        Some(())
+    }
+
+    /// Copy `nargs` call arguments directly within `self.operands` from
+    /// `src_start..src_start + nargs` into the top child frame `id`, then pad
+    /// `nonrest - nargs` missing optionals with `Value::NIL` (V7 §6 step 4.4;
+    /// zero heap allocation per owner-local call).
+    pub(crate) fn vm_copy_args_and_pad(
+        &mut self,
+        id: FrameId,
+        src_start: usize,
+        nargs: usize,
+        nonrest: usize,
+    ) -> Option<()> {
+        if nonrest < nargs {
+            return None;
+        }
+        let src_end = src_start.checked_add(nargs)?;
+        let (cursor, operands) = self.top_vm_parts(id)?;
+        if src_end > operands.len() {
+            return None;
+        }
+        operands.extend_from_within(src_start..src_end);
+        operands.resize(operands.len() + (nonrest - nargs), Value::NIL);
+        *cursor = OperandCursor::new(cursor.base(), cursor.len() + nonrest);
         Some(())
     }
 
@@ -1385,30 +1617,10 @@ impl FrameArena {
         self.region.install_cons_block_tail(first, cells, block);
     }
 
-    /// Test seam: install a float-page bump tail into this owner's cursors.
-    #[cfg(test)]
-    #[doc(hidden)]
-    pub(crate) fn install_float_page_tail(&mut self, first: usize, slots: usize, page: usize) {
-        self.region.install_float_page_tail(first, slots, page);
-    }
-
     /// The next cons cell of this owner's run, or `None` when it is exhausted.
     #[doc(hidden)]
     pub fn take_cons_cell(&self) -> Option<usize> {
         self.region.take_cons_cell()
-    }
-
-    /// The next float slot of this owner's run, or `None` when it is exhausted.
-    #[doc(hidden)]
-    pub fn take_float_slot(&self) -> Option<usize> {
-        self.region.take_float_slot()
-    }
-
-    /// Test seam: install a float-page free-list run into this owner's cursors.
-    #[cfg(test)]
-    #[doc(hidden)]
-    pub(crate) fn install_float_page_free(&mut self, first: usize, slots: usize, page: usize) {
-        self.region.install_float_page_free(first, slots, page);
     }
 
     /// A poll that does not block. The allocation region stays as it is.
@@ -1418,7 +1630,7 @@ impl FrameArena {
         // poll that returns without a stop. The region survives on purpose.
     }
 
-    /// Refund this owner's unused tails. Only a publication that precedes a
+    /// Refund this owner's unused cons tail. Only a publication that precedes a
     /// stop calls this. The shared free list is not written.
     ///
     /// This records the decision and does not apply it. A cursor installed
@@ -1431,54 +1643,16 @@ impl FrameArena {
 
     /// Carve the next cons run of `reserve` into this arena's book.
     ///
-    /// `publish_scan` refuses the book while the run is open. The reserve
-    /// holds the blocks; this arena holds only the cursors. A [`ReserveError::ReserveMiss`]
-    /// with `refill` publishes the complete scan and parks on `poll_region_refill`,
-    /// then carves once more. Other reserve errors stay errors. `None` leaves
-    /// the miss as [`ReserveError::ReserveMiss`].
+    /// A miss returns before the caller publishes and parks. The caller can
+    /// then transfer the closed reserve by value, without retaining a mutable
+    /// borrow of the active book across the refill rendezvous.
     #[doc(hidden)]
     pub fn carve_granted_cons(
         &mut self,
         heap: &mut TaggedHeap,
         reserve: &mut OwnerEraReserve,
-        refill: Option<ReserveRefill<'_, '_>>,
-    ) -> Result<(), CarveGrantError> {
-        match reserve.carve_cons(heap, &mut self.region) {
-            Ok(()) => Ok(()),
-            Err(ReserveError::ReserveMiss) => self.refill_on_miss(heap, reserve, refill),
-            Err(error) => Err(CarveGrantError::Reserve(error)),
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn refill_on_miss(
-        &mut self,
-        heap: &mut TaggedHeap,
-        reserve: &mut OwnerEraReserve,
-        refill: Option<ReserveRefill<'_, '_>>,
-    ) -> Result<(), CarveGrantError> {
-        let Some(ReserveRefill { owner, rendezvous }) = refill else {
-            return Err(CarveGrantError::Reserve(ReserveError::ReserveMiss));
-        };
-        let outcome =
-            crate::emacs_core::eval::world::poll::poll_region_refill(owner, rendezvous, || {
-                let mut batch = Vec::new();
-                self.publish_scan(heap, &mut batch)?;
-                Ok(batch)
-            })
-            .map_err(CarveGrantError::Rendezvous)?;
-        match outcome {
-            PollOutcome::Resumed { .. } => {}
-            // The keeper does not park. A requested stop without a restore is
-            // not a refilled region.
-            PollOutcome::Continue => {
-                return Err(CarveGrantError::Rendezvous(RendezvousError::Busy));
-            }
-        }
-        reserve
-            .carve_cons(heap, &mut self.region)
-            .map_err(CarveGrantError::Reserve)
+    ) -> Result<(), ReserveError> {
+        reserve.carve_cons(heap, &mut self.region)
     }
 
     /// Close this book and apply the reserve's refund.
@@ -1490,7 +1664,7 @@ impl FrameArena {
         &mut self,
         heap: &mut TaggedHeap,
         reserve: &mut OwnerEraReserve,
-    ) -> OwnerRegionRefund {
+    ) -> Result<OwnerRegionRefund, ReserveError> {
         reserve.close_for_stop(heap, &mut self.region)
     }
 
@@ -1519,6 +1693,86 @@ impl FrameArena {
     #[doc(hidden)]
     pub fn frame_kinds(&self) -> impl Iterator<Item = FrameKind> + '_ {
         self.frames.iter().map(|slot| slot.frame.kind())
+    }
+
+    /// Walk every live frame in GNU backtrace order (innermost / newest first),
+    /// yielding its [`FrameId`], frame record, and operand segment (empty for
+    /// interpreter frames). Used by [`super::backtrace::OwnerBacktraceView`].
+    pub(crate) fn for_each_frame_innermost_first(
+        &self,
+        mut visit: impl FnMut(FrameId, &OwnedFrame, &[Value]),
+    ) {
+        for (index, slot) in self.frames.iter().enumerate().rev() {
+            let depth = u32::try_from(index + 1)
+                .ok()
+                .and_then(NonZeroU32::new)
+                .expect("a frame arena deeper than u32");
+            let id = FrameId {
+                depth,
+                generation: slot.generation,
+            };
+            let operands = match &slot.frame {
+                OwnedFrame::Vm(frame) => self.operand_segment(frame.operands),
+                OwnedFrame::Interp(_) => &[],
+            };
+            visit(id, &slot.frame, operands);
+        }
+    }
+
+    /// Whether `id` names a live `VmFrame` anywhere in the arena (top or
+    /// ancestor), verifying depth and generation (V8 §6).
+    pub(crate) fn contains_vm_frame(&self, id: FrameId) -> bool {
+        let Some(index) = usize::try_from(id.depth.get())
+            .ok()
+            .and_then(|depth| depth.checked_sub(1))
+        else {
+            return false;
+        };
+        self.frames.get(index).is_some_and(|slot| {
+            slot.generation == id.generation && matches!(slot.frame, OwnedFrame::Vm(_))
+        })
+    }
+
+    /// Read the exit flags of any live `VmFrame` named by `id` (top or
+    /// non-top), verifying depth and generation.
+    pub(crate) fn vm_exit_flags(&self, id: FrameId) -> Option<ExitFlags> {
+        let index = usize::try_from(id.depth.get()).ok()?.checked_sub(1)?;
+        let slot = self.frames.get(index)?;
+        if slot.generation != id.generation {
+            return None;
+        }
+        match &slot.frame {
+            OwnedFrame::Vm(frame) => Some(frame.exit_flags),
+            OwnedFrame::Interp(_) => None,
+        }
+    }
+
+    /// Update `ExitFlags::DEBUG_ON_EXIT` on any live `VmFrame` named by `id`
+    /// (top or non-top), verifying depth and generation. Restricted to
+    /// `parallel_exec` so callers go through
+    /// [`super::backtrace::StoppedOwnerBacktrace`].
+    pub(super) fn set_vm_debug_on_exit_raw(&mut self, id: FrameId, enabled: bool) -> bool {
+        let Some(index) = usize::try_from(id.depth.get())
+            .ok()
+            .and_then(|depth| depth.checked_sub(1))
+        else {
+            return false;
+        };
+        let Some(slot) = self.frames.get_mut(index) else {
+            return false;
+        };
+        if slot.generation != id.generation {
+            return false;
+        }
+        match &mut slot.frame {
+            OwnedFrame::Vm(frame) => {
+                frame.exit_flags = frame
+                    .exit_flags
+                    .with_flag(ExitFlags::DEBUG_ON_EXIT, enabled);
+                true
+            }
+            OwnedFrame::Interp(_) => false,
+        }
     }
 
     /// Park the frame-id counter at its last value so the next push refuses.
@@ -1554,6 +1808,7 @@ impl FrameArena {
             roots,
             region: _,
             depth: _,
+            bc_position: _,
             next_generation: _,
             #[cfg(test)]
                 fail_scan_reserve: _,

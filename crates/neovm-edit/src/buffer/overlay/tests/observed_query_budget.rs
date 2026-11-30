@@ -70,14 +70,33 @@ enum FirstQuery {
     CategoryPresence,
     NextBoundary,
     PreviousBoundary,
+    PropertySweep,
+    PropertyExtent,
+}
+
+struct DirectFaceResolver<'a> {
+    list: &'a OverlayList,
+    property: Value,
+}
+
+impl OverlayPropertyResolver for DirectFaceResolver<'_> {
+    fn value_for_overlay(&mut self, overlay: Value) -> Option<Value> {
+        self.list.overlay_get_named(overlay, self.property)
+    }
+
+    fn endpoint_filter(&self) -> OverlayPropertyFilter {
+        OverlayPropertyFilter::for_properties([self.property])
+    }
 }
 
 fn check_first_query(count: usize, query: FirstQuery) {
     crate::test_utils::init_test_tracing();
     check_observation_probe();
     let category = Value::symbol("category");
+    let face = Value::symbol("face");
     let list = unique_plist_overlays(count);
     let start = 10 + (count / 2) * 4;
+    let total_end = 10 + count * 4;
     let label = format!("first {query:?} with {count} unique plists");
     // No prior predicate or boundary query warms any derived index. This also
     // permits a design that maintains its index eagerly during attachment.
@@ -106,6 +125,49 @@ fn check_first_query(count: usize, query: FirstQuery) {
                 }),
                 Some(emacs_byte_pos(start + 2))
             );
+        }
+        FirstQuery::PropertySweep => {
+            let run = observed_query(&label, || {
+                let OverlayPropertyAtPoint::Present(resolution) = list
+                    .resolve_overlay_property_at_emacs_byte_pos(
+                        emacs_byte_pos(start),
+                        None,
+                        DirectFaceResolver {
+                            list: &list,
+                            property: face,
+                        },
+                    )
+                else {
+                    panic!("expected face overlay at {start}");
+                };
+                let mut sweep = resolution
+                    .sweep(emacs_byte_range(0, total_end))
+                    .expect("sweep covers midpoint");
+                sweep
+                    .partition_at(emacs_byte_pos(start))
+                    .expect("partition covers midpoint")
+            });
+            assert_eq!(run.range(), emacs_byte_range(start, start + 2));
+        }
+        FirstQuery::PropertyExtent => {
+            let extent = observed_query(&label, || {
+                let OverlayPropertyAtPoint::Present(resolution) = list
+                    .resolve_overlay_property_at_emacs_byte_pos(
+                        emacs_byte_pos(start),
+                        None,
+                        DirectFaceResolver {
+                            list: &list,
+                            property: face,
+                        },
+                    )
+                else {
+                    panic!("expected face overlay at {start}");
+                };
+                resolution
+                    .extent(emacs_byte_range(0, total_end))
+                    .expect("extent covers midpoint")
+            });
+            assert_eq!(extent.range(), emacs_byte_range(start, start + 2));
         }
     }
 }
@@ -163,6 +225,36 @@ first_query_case!(
     first_previous_boundary_capture_budget_64000,
     64_000,
     FirstQuery::PreviousBoundary
+);
+first_query_case!(
+    first_property_sweep_capture_budget_2000,
+    2_000,
+    FirstQuery::PropertySweep
+);
+first_query_case!(
+    first_property_sweep_capture_budget_16000,
+    16_000,
+    FirstQuery::PropertySweep
+);
+first_query_case!(
+    first_property_sweep_capture_budget_64000,
+    64_000,
+    FirstQuery::PropertySweep
+);
+first_query_case!(
+    first_property_extent_capture_budget_2000,
+    2_000,
+    FirstQuery::PropertyExtent
+);
+first_query_case!(
+    first_property_extent_capture_budget_16000,
+    16_000,
+    FirstQuery::PropertyExtent
+);
+first_query_case!(
+    first_property_extent_capture_budget_64000,
+    64_000,
+    FirstQuery::PropertyExtent
 );
 
 #[test]
@@ -394,8 +486,9 @@ fn check_single_property_write_key_index_work(published: bool, write: SingleProp
             .endpoint_records_strictly_within(bounds, OverlayPropertyFilter::unfiltered())
             .collect();
         assert_eq!(endpoints.len(), 2);
-        // A separate positive control covers the other physical plist walker.
-        assert!(property_index_plist_steps().1 > 0);
+        // Publishing endpoints must reuse cached per-overlay property masks
+        // without re-walking Lisp plists.
+        assert_eq!(property_index_plist_steps().1, 0);
     }
 
     let added = if published {
@@ -441,9 +534,13 @@ fn check_single_property_write_key_index_work(published: bool, write: SingleProp
             SinglePropertyWrite::Insert | SinglePropertyWrite::InsertNil
         )
     );
-    // Do this only after reading the work counter: an invariant check and a
-    // cold endpoint publication legitimately traverse their source plists.
+    // Do this only after reading the work counter: an invariant check
+    // legitimately traverses source plists to cross-check cached masks.
     list.assert_index_invariants_for_test();
+    assert!(
+        property_index_plist_steps().1 > 0,
+        "invariant check must exercise the independent mask-verification walker"
+    );
     let carriers: Vec<_> = list
         .index
         .endpoint_records_strictly_within(bounds, OverlayPropertyFilter::for_properties([property]))
@@ -812,5 +909,498 @@ fn single_property_write_owner_resolution_plist_visibility_control() {
         foreign.overlay_plist(overlay).unwrap().bits(),
         plist.bits(),
         "a detached overlay's plist remains observable through either list"
+    );
+}
+
+#[test]
+fn cold_endpoint_publication_performs_zero_observed_reads_and_matches_live_masks() {
+    use crate::buffer::overlay_index::{
+        property_index_plist_steps, reset_property_index_plist_steps,
+    };
+
+    crate::test_utils::init_test_tracing();
+    let face = Value::symbol("face");
+    let mouse_face = Value::symbol("mouse-face");
+    let nil_added = Value::symbol("cold-pub-nil-key");
+    let detached_only = Value::symbol("cold-pub-detached-key");
+    let evaporated_only = Value::symbol("cold-pub-evaporated-key");
+    let evaporate = Value::symbol("evaporate");
+
+    // 1. Live OverlayList mutated across every cold write path before publication.
+    let mut list = OverlayList::new();
+    let kept = overlay_with_plist(10, 20, Value::list(vec![face, Value::symbol("bold")]));
+    let moved = overlay_with_plist(30, 40, Value::NIL);
+    let detached = overlay_with_plist(
+        50,
+        60,
+        Value::list(vec![detached_only, Value::symbol("gone")]),
+    );
+    let evaporating = overlay_with_plist(
+        70,
+        75,
+        Value::list(vec![evaporate, Value::T, evaporated_only, Value::T]),
+    );
+    for ov in [kept, moved, detached, evaporating] {
+        list.insert_overlay(ov);
+    }
+    // Cold overlay_put: existing key update, new non-nil key, new explicit-nil key.
+    assert!(
+        list.overlay_put(kept, face, Value::symbol("italic"))
+            .unwrap()
+    );
+    assert!(
+        list.overlay_put(kept, mouse_face, Value::symbol("highlight"))
+            .unwrap()
+    );
+    assert!(!list.overlay_put(moved, nil_added, Value::NIL).unwrap());
+    // Cold move (EndOnly then StartChanged).
+    list.move_overlay_to_emacs_byte_range(moved, emacs_byte_range(30, 44));
+    list.move_overlay_to_emacs_byte_range(moved, emacs_byte_range(32, 46));
+    // Cold detach.
+    assert!(list.delete_overlay(detached));
+    // Cold text insert (shifts suffix) and delete (evaporates `evaporating`).
+    list.adjust_for_insert_at_emacs_byte_pos(emacs_byte_pos(5), EmacsByteLen::new(2), false);
+    // `evaporating` shifted from [70, 75] to [72, 77]; delete [72, 77] to evaporate it.
+    let _ = list.adjust_for_delete_emacs_byte_range(emacs_byte_range(72, 77));
+
+    let bounds = emacs_byte_range(0, 200);
+    reset_property_index_plist_steps();
+    let (all_endpoints, reads) = collection_reads::capture(|| {
+        list.index
+            .endpoint_records_strictly_within(bounds, OverlayPropertyFilter::unfiltered())
+            .collect::<Vec<_>>()
+    });
+    let reads = reads.expect("cold publication must yield a valid certificate");
+    assert!(
+        reads.reads_empty_for_test(),
+        "cold endpoint publication must perform zero observed Lisp reads"
+    );
+    assert_eq!(
+        property_index_plist_steps(),
+        (0, 0),
+        "cold endpoint publication must perform zero Lisp plist walks"
+    );
+    assert_eq!(
+        all_endpoints.len(),
+        4,
+        "only kept and moved remain attached"
+    );
+
+    // Filtered queries on the published tree must reflect every cold mutation
+    // (no stale masks after zero-observed-read publication).
+    let mouse_carriers: Vec<_> = list
+        .index
+        .endpoint_records_strictly_within(
+            bounds,
+            OverlayPropertyFilter::for_properties([mouse_face]),
+        )
+        .map(|ep| ep.overlay.bits())
+        .collect();
+    assert_eq!(mouse_carriers, vec![kept.bits(), kept.bits()]);
+
+    let nil_key_carriers: Vec<_> = list
+        .index
+        .endpoint_records_strictly_within(
+            bounds,
+            OverlayPropertyFilter::for_properties([nil_added]),
+        )
+        .map(|ep| ep.overlay.bits())
+        .collect();
+    assert_eq!(nil_key_carriers, vec![moved.bits(), moved.bits()]);
+
+    assert!(
+        list.index
+            .endpoint_records_strictly_within(
+                bounds,
+                OverlayPropertyFilter::for_properties([detached_only]),
+            )
+            .next()
+            .is_none(),
+        "detached overlay key must not survive in published endpoint masks"
+    );
+    assert!(
+        list.index
+            .endpoint_records_strictly_within(
+                bounds,
+                OverlayPropertyFilter::for_properties([evaporated_only]),
+            )
+            .next()
+            .is_none(),
+        "evaporated overlay key must not survive in published endpoint masks"
+    );
+    list.assert_index_invariants_for_test();
+
+    // 2. Batch-attached (from_dump) + remapped cold index must also publish
+    // with zero observed reads and up-to-date masks.
+    let batch_a = overlay_with_plist(10, 14, Value::list(vec![mouse_face, Value::T]));
+    let batch_b = overlay_with_plist(20, 24, Value::list(vec![face, Value::symbol("default")]));
+    let mut restored = OverlayList::from_dump(vec![batch_a, batch_b]);
+    restored.remap_overlay_positions(&[
+        OverlayPositionRemap {
+            overlay: batch_a,
+            old_range: emacs_byte_range(10, 14),
+            range: emacs_byte_range(110, 114),
+            old_begin: CharPos0::new(10),
+            new_begin: CharPos0::new(110),
+        },
+        OverlayPositionRemap {
+            overlay: batch_b,
+            old_range: emacs_byte_range(20, 24),
+            range: emacs_byte_range(120, 124),
+            old_begin: CharPos0::new(20),
+            new_begin: CharPos0::new(120),
+        },
+    ]);
+    reset_property_index_plist_steps();
+    let (batch_mouse, batch_reads) = collection_reads::capture(|| {
+        restored
+            .index
+            .endpoint_records_strictly_within(
+                bounds,
+                OverlayPropertyFilter::for_properties([mouse_face]),
+            )
+            .map(|ep| (ep.overlay.bits(), ep.position.get()))
+            .collect::<Vec<_>>()
+    });
+    let batch_reads = batch_reads.expect("batch cold publication certificate");
+    assert!(
+        batch_reads.reads_empty_for_test(),
+        "batch cold endpoint publication must perform zero observed Lisp reads"
+    );
+    assert_eq!(property_index_plist_steps(), (0, 0));
+    assert_eq!(
+        batch_mouse,
+        vec![(batch_a.bits(), 110), (batch_a.bits(), 114)]
+    );
+    restored.assert_index_invariants_for_test();
+}
+
+#[test]
+fn cold_live_view_endpoint_publication_performs_zero_observed_reads() {
+    use crate::buffer::overlay_index::{
+        property_index_plist_steps, reset_property_index_plist_steps,
+    };
+
+    crate::test_utils::init_test_tracing();
+    let mouse_face = Value::symbol("mouse-face");
+    let mut list = unique_plist_overlays(2_000);
+    let target_start = 10 + 1_000 * 4;
+    let target = list.overlays_at_emacs_byte_pos(emacs_byte_pos(target_start))[0];
+    assert!(
+        list.overlay_put(target, mouse_face, Value::symbol("highlight"))
+            .unwrap()
+    );
+
+    struct LivePropertyResolver<'a> {
+        view: &'a LiveOverlayView,
+        property: Value,
+    }
+    impl OverlayPropertyResolver for LivePropertyResolver<'_> {
+        fn value_for_overlay(&mut self, overlay: Value) -> Option<Value> {
+            self.view.overlay_get_named(overlay, self.property)
+        }
+
+        fn endpoint_filter(&self) -> OverlayPropertyFilter {
+            OverlayPropertyFilter::for_properties([self.property])
+        }
+    }
+
+    let live = list.live_view();
+    let total_end = 10 + 2_000 * 4;
+    reset_property_index_plist_steps();
+    let (run, reads) = collection_reads::capture(|| {
+        let OverlayPropertyAtPoint::Present(resolution) = live
+            .resolve_overlay_property_at_emacs_byte_pos(
+                emacs_byte_pos(target_start),
+                None,
+                LivePropertyResolver {
+                    view: &live,
+                    property: mouse_face,
+                },
+            )
+        else {
+            panic!("expected mouse-face overlay at {target_start}");
+        };
+        let mut sweep = resolution
+            .sweep(emacs_byte_range(0, total_end))
+            .expect("live view sweep covers target");
+        sweep
+            .partition_at(emacs_byte_pos(target_start))
+            .expect("live view partition covers target")
+    });
+    let reads = reads.expect("cold live-view sweep must produce a coherent certificate");
+    assert!(
+        owner_count(&reads) <= QUERY_OWNER_BUDGET,
+        "cold live-view publication must not enroll distant overlays; observed {}",
+        owner_count(&reads)
+    );
+    assert_eq!(
+        property_index_plist_steps(),
+        (0, 0),
+        "cold live-view endpoint publication must perform zero plist walks"
+    );
+    assert_eq!(
+        run.range(),
+        emacs_byte_range(target_start, target_start + 2)
+    );
+    assert_eq!(
+        run.winner().map(|w| w.overlay().bits()),
+        Some(target.bits())
+    );
+    assert!(!live.is_stale());
+}
+
+#[cfg(any(debug_assertions, feature = "test-support"))]
+#[test]
+fn assert_no_observed_reads_rejects_plist_walk_in_debug() {
+    crate::test_utils::init_test_tracing();
+    let plist = Value::list(vec![Value::symbol("face"), Value::symbol("bold")]);
+    let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        collection_reads::assert_no_observed_reads(|| {
+            let _ = plist.cons_car();
+        });
+    }))
+    .expect_err("assert_no_observed_reads must panic on an observed Lisp read");
+    let msg = err
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| err.downcast_ref::<&str>().copied())
+        .unwrap_or("");
+    assert!(
+        msg.contains("assert_no_observed_reads"),
+        "unexpected panic payload: {msg:?}"
+    );
+}
+
+#[test]
+fn highest_priority_overlay_property_absent_fast_path_respects_budget_and_underflow() {
+    crate::test_utils::init_test_tracing();
+    let invisible = Value::symbol("invisible");
+    let list = unique_plist_overlays(16_000);
+    // Query a position covered by an overlay whose plist carries `face` and
+    // `priority`, but NOT `invisible`.
+    let covered_pos = emacs_byte_pos(10 + 8_000 * 4);
+    reset_overlays_at_node_visit_count();
+    reset_endpoint_publication_interval_read_count();
+    let (answer, reads) = collection_reads::capture(|| {
+        list.highest_priority_overlay_property_value_at_emacs_byte_pos(covered_pos, invisible, None)
+    });
+    assert_eq!(answer, None);
+    let reads = reads.expect("absent direct-key query must have a coherent certificate");
+    assert_eq!(
+        owner_count(&reads),
+        0,
+        "absent direct-key fast path must observe zero plist owners"
+    );
+    assert_eq!(
+        overlays_at_node_visit_count(),
+        0,
+        "absent direct-key fast path must not descend the interval tree"
+    );
+    assert_eq!(
+        endpoint_publication_interval_read_count(),
+        0,
+        "absent direct-key fast path must keep endpoint index cold"
+    );
+
+    // Range-view underflow must STILL be recorded on the absent-key fast path.
+    let view = list.snapshot_in_range(emacs_byte_range(4_000, 8_000));
+    assert!(!view.overlay_view_query_underflowed());
+    assert_eq!(
+        view.highest_priority_overlay_property_value_at_emacs_byte_pos(
+            emacs_byte_pos(100),
+            invisible,
+            None,
+        ),
+        None
+    );
+    assert!(
+        view.overlay_view_query_underflowed(),
+        "absent direct-key fast path must still call note_overlay_view_query(pos)"
+    );
+}
+
+#[test]
+fn highest_priority_overlay_property_bloom_false_negative_mutation_is_caught() {
+    crate::test_utils::init_test_tracing();
+    let invisible = Value::symbol("invisible");
+    let mut list = OverlayList::new();
+    list.insert_overlay(overlay_with_plist(
+        10,
+        20,
+        Value::list(vec![invisible, Value::T]),
+    ));
+    let pos = emacs_byte_pos(12);
+    // Normal path: bloom bit is set, fast path falls through and finds `t`.
+    assert_eq!(
+        list.highest_priority_overlay_property_value_at_emacs_byte_pos(pos, invisible, None),
+        Some(Value::T)
+    );
+    list.assert_index_invariants_for_test();
+
+    // Mutation proof: clearing the bloom bit for a present property forces a
+    // false negative on the fast path, diverging immediately from the
+    // authoritative unfiltered scan and failing the index invariant check.
+    list.index
+        .clear_direct_property_key_bloom_bit_for_test(invisible);
+    let fast_path_after_mutation =
+        list.highest_priority_overlay_property_value_at_emacs_byte_pos(pos, invisible, None);
+    let authoritative = match list.resolve_overlay_property_at_emacs_byte_pos(pos, None, |ov| {
+        overlay_property_named(ov, invisible)
+    }) {
+        OverlayPropertyAtPoint::Present(res) => Some(res.value()),
+        OverlayPropertyAtPoint::Vacant(_) => None,
+    };
+    assert_eq!(authoritative, Some(Value::T));
+    assert_ne!(
+        fast_path_after_mutation, authoritative,
+        "clearing the bloom bit must expose a false negative, proving the guard is active"
+    );
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            list.assert_index_invariants_for_test();
+        }))
+        .is_err(),
+        "index invariant check must catch a missing bloom bit"
+    );
+}
+
+#[test]
+fn next_property_boundary_skips_non_carriers_without_publishing_endpoints() {
+    crate::test_utils::init_test_tracing();
+    let invisible = Value::symbol("invisible");
+    let display = Value::symbol("display");
+    let mut list = unique_plist_overlays(16_000);
+
+    // Absent properties: O(1) None, 0 observed owners, 0 endpoint publications.
+    reset_endpoint_publication_interval_read_count();
+    let (next, reads) = collection_reads::capture(|| {
+        list.next_property_boundary_after_until_emacs_byte_pos(
+            emacs_byte_pos(0),
+            emacs_byte_pos(100_000),
+            &[invisible, display],
+        )
+    });
+    assert_eq!(next, None);
+    assert_eq!(owner_count(&reads.expect("coherent certificate")), 0);
+    assert_eq!(endpoint_publication_interval_read_count(), 0);
+
+    // Insert one `invisible` overlay deep in the buffer. Cold index must STILL
+    // avoid endpoint publication; once published, OrderedFilterMask skips all
+    // 16,000 non-carrier overlays directly to the carrier's start.
+    list.insert_overlay(overlay_with_plist(
+        50_000,
+        50_020,
+        Value::list(vec![invisible, Value::T]),
+    ));
+    reset_endpoint_publication_interval_read_count();
+    let cold_next = list.next_property_boundary_after_until_emacs_byte_pos(
+        emacs_byte_pos(0),
+        emacs_byte_pos(100_000),
+        &[invisible, display],
+    );
+    assert!(cold_next.is_some());
+    assert_eq!(
+        endpoint_publication_interval_read_count(),
+        0,
+        "cold filtered boundary query must not trigger O(N) endpoint publication"
+    );
+
+    // Explicitly publish endpoints, then verify OrderedFilterMask jumps straight
+    // past all non-carrier subtrees to byte 50,000.
+    let _ = list
+        .index
+        .endpoint_records_strictly_within(
+            emacs_byte_range(0, 100_000),
+            OverlayPropertyFilter::unfiltered(),
+        )
+        .next();
+    reset_endpoint_search_node_visit_count();
+    let warm_next = list.next_property_boundary_after_until_emacs_byte_pos(
+        emacs_byte_pos(0),
+        emacs_byte_pos(100_000),
+        &[invisible, display],
+    );
+    assert_eq!(warm_next, Some(emacs_byte_pos(50_000)));
+    assert!(
+        endpoint_search_node_visit_count() < 64,
+        "warm OrderedFilterMask jump visited {} nodes (expected O(log N))",
+        endpoint_search_node_visit_count()
+    );
+
+    // P2: Range-view underflow must be recorded by
+    // `OverlayList::next_property_boundary_after_until_emacs_byte_pos` even on
+    // the absent-property fast path.
+    let underflow_view = list.snapshot_in_range(emacs_byte_range(4_000, 8_000));
+    assert!(!underflow_view.overlay_view_query_underflowed());
+    assert_eq!(
+        underflow_view.next_property_boundary_after_until_emacs_byte_pos(
+            emacs_byte_pos(100),
+            emacs_byte_pos(8_000),
+            &[invisible, display],
+        ),
+        None
+    );
+    assert!(
+        underflow_view.overlay_view_query_underflowed(),
+        "next_property_boundary_after_until_emacs_byte_pos must record underflow below capture floor"
+    );
+
+    // P2: `LiveOverlayView` fast paths must still latch `is_stale()` when the
+    // owner list mutates before an absent-property short-circuit.
+    let stale_prop = Value::symbol("never-present-prop-829");
+    let live_highest = list.live_view();
+    let live_boundary = list.live_view();
+    assert!(!live_highest.is_stale());
+    assert!(!live_boundary.is_stale());
+    list.insert_overlay(overlay_with_plist(
+        60_000,
+        60_010,
+        Value::list(vec![Value::symbol("face"), Value::symbol("bold")]),
+    ));
+    assert_eq!(
+        live_highest.highest_priority_overlay_property_value_at_emacs_byte_pos(
+            emacs_byte_pos(12),
+            stale_prop,
+            None,
+        ),
+        None
+    );
+    assert!(
+        live_highest.is_stale(),
+        "LiveOverlayView::highest_priority_overlay_property_value_at_emacs_byte_pos must latch stale on short-circuit"
+    );
+    assert_eq!(
+        live_boundary.next_property_boundary_after_until_emacs_byte_pos(
+            emacs_byte_pos(0),
+            emacs_byte_pos(100_000),
+            &[stale_prop],
+        ),
+        None
+    );
+    assert!(
+        live_boundary.is_stale(),
+        "LiveOverlayView::next_property_boundary_after_until_emacs_byte_pos must latch stale on short-circuit"
+    );
+
+    // Reusing memoized copies across a second `snapshot_in_range` must NOT bump
+    // `LispCollectionRevision` on the shared read-only copies and invalidate an
+    // earlier `CollectionReads` certificate that observed the first range view.
+    let first_view = list.snapshot_in_range(emacs_byte_range(0, 1_000));
+    let (observed_overlays, reads) = collection_reads::capture(|| {
+        first_view
+            .overlays_at_emacs_byte_pos(emacs_byte_pos(10))
+            .into_iter()
+            .filter_map(|ov| first_view.overlay_get_named(ov, Value::symbol("face")))
+            .collect::<Vec<_>>()
+    });
+    assert!(!observed_overlays.is_empty());
+    let reads = reads.expect("first range-view read must produce a coherent certificate");
+    assert!(reads.unchanged());
+    let second_view = list.snapshot_in_range(emacs_byte_range(0, 1_000));
+    let _ = second_view.overlays_at_emacs_byte_pos(emacs_byte_pos(10));
+    assert!(
+        reads.unchanged(),
+        "second snapshot_in_range reusing memoized copies must not invalidate prior CollectionReads"
     );
 }

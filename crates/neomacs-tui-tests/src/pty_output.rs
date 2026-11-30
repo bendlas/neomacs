@@ -80,8 +80,6 @@ impl InputReceipt {
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum InputFailure {
-    #[error("partial PTY write")]
-    PartialWrite,
     #[error("PTY write returned zero")]
     ZeroWrite,
     #[error("input deadline expired")]
@@ -450,6 +448,130 @@ impl Drop for PendingInput<'_> {
             TicketState::Consumed => {}
         }
     }
+}
+
+/// Failure from [`write_all_nonblocking_pty`], always retaining the exact
+/// committed prefix count alongside the underlying [`io::Error`].
+#[derive(Debug, thiserror::Error)]
+#[error("non-blocking PTY write failed after {written}/{requested} bytes: {source}")]
+pub struct NonblockingWriteError {
+    written: usize,
+    requested: usize,
+    #[source]
+    source: io::Error,
+}
+
+impl NonblockingWriteError {
+    pub const fn written(&self) -> usize {
+        self.written
+    }
+
+    pub const fn requested(&self) -> usize {
+        self.requested
+    }
+
+    pub fn kind(&self) -> io::ErrorKind {
+        self.source.kind()
+    }
+
+    pub fn into_io_error(self) -> io::Error {
+        self.source
+    }
+}
+
+/// Write the entire `bytes` slice to a non-blocking PTY master (or stream) fd,
+/// looping across POSIX short writes, `EINTR`, and `WouldBlock`/`EAGAIN` (by
+/// polling `POLLOUT`) up to `deadline`.
+///
+/// The deadline is checked at the top of every iteration (matching
+/// `Owner::input`), so even a continuous stream of `EINTR` is bounded. Real
+/// errors (`EIO`, `EPIPE`, `WriteZero`, `POLLHUP`/`POLLERR`/`POLLNVAL`, and
+/// deadline expiry) are returned with the exact number of bytes already
+/// accepted by the kernel.
+pub fn write_all_nonblocking_pty_within(
+    file: &mut std::fs::File,
+    bytes: &[u8],
+    cap: crate::HangCap,
+) -> Result<(), NonblockingWriteError> {
+    write_all_nonblocking_pty(file, bytes, cap.deadline_instant())
+}
+
+pub(crate) fn write_all_nonblocking_pty(
+    file: &mut std::fs::File,
+    bytes: &[u8],
+    deadline: Instant,
+) -> Result<(), NonblockingWriteError> {
+    let requested = bytes.len();
+    let mut written = 0usize;
+    let fail = |written, source| NonblockingWriteError {
+        written,
+        requested,
+        source,
+    };
+    while written < requested {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(fail(
+                written,
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "non-blocking PTY write deadline expired",
+                ),
+            ));
+        }
+        match file.write(&bytes[written..]) {
+            Ok(0) => {
+                return Err(fail(
+                    written,
+                    io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "non-blocking PTY write returned zero",
+                    ),
+                ));
+            }
+            Ok(count) => written += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(fail(
+                        written,
+                        io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "non-blocking PTY write deadline expired",
+                        ),
+                    ));
+                }
+                let wait = deadline
+                    .saturating_duration_since(now)
+                    .min(Duration::from_millis(50));
+                let timeout_ms = wait.as_millis().clamp(1, i32::MAX as u128) as i32;
+                let mut pfd = libc::pollfd {
+                    fd: file.as_raw_fd(),
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                // SAFETY: `pfd` points to a single valid `pollfd` for the live
+                // borrowed `file` descriptor.
+                let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+                if rc < 0 {
+                    let error = io::Error::last_os_error();
+                    if error.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(fail(written, error));
+                }
+                if pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+                    return Err(fail(
+                        written,
+                        io::Error::new(io::ErrorKind::BrokenPipe, "PTY closed"),
+                    ));
+                }
+            }
+            Err(error) => return Err(fail(written, error)),
+        }
+    }
+    Ok(())
 }
 
 fn set_nonblocking(fd: BorrowedFd<'_>) -> io::Result<()> {

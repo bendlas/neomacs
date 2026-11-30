@@ -44,37 +44,219 @@ impl TaggedHeap {
     /// Run a full mark-sweep garbage collection.
     ///
     /// `roots` must yield every reachable `TaggedValue`.
-    pub fn collect(&mut self, roots: impl Iterator<Item = TaggedValue>) {
-        self.collect_exact(roots);
+    ///
+    /// # Safety
+    ///
+    /// The caller has exclusive use of this heap: no alias from
+    /// `with_tagged_heap` or a mutation guard is live, and `roots` names
+    /// every value that must survive. Safe code collects through
+    /// `Context::gc_collect_exact`, which holds `&mut Context`. That safe
+    /// entry is sound only after Phase 1 stops handing out `&'static`
+    /// payload borrows. Until then a Rust local can keep a freed object.
+    pub unsafe fn collect(
+        &mut self,
+        stopped: &StoppedWorldProof<'_>,
+        roots: impl Iterator<Item = TaggedValue>,
+    ) {
+        stopped.assert_stopped(self, "collect");
+        // SAFETY: `collect` forwards the caller's stopped-world proof, exclusive heap, and roots.
+        unsafe { self.collect_exact(stopped, roots) }
     }
 
     /// Run a full mark-sweep collection using only the explicit roots provided.
-    pub fn collect_exact(&mut self, roots: impl Iterator<Item = TaggedValue>) {
-        self.begin_stw_collection();
-        for root in roots {
-            self.seed_root(root);
+    ///
+    /// # Safety
+    ///
+    /// Same contract as [`Self::collect`].
+    pub unsafe fn collect_exact(
+        &mut self,
+        stopped: &StoppedWorldProof<'_>,
+        roots: impl Iterator<Item = TaggedValue>,
+    ) {
+        stopped.assert_stopped(self, "collect_exact");
+        // SAFETY: the caller of this unsafe entry supplied the stopped-world
+        // proof, roots, and exclusive heap. `seed_root` does not free; the two
+        // sweep entries do.
+        unsafe {
+            self.begin_stw_collection(stopped);
+            for root in roots {
+                self.seed_root(root);
+            }
+            self.complete_collection(stopped);
         }
-        self.complete_collection();
     }
 
+    /// Test-support collection. Production code uses [`Self::collect_exact`].
+    ///
+    /// Compiled only on the test-support surface, so a production build has
+    /// no safe path to `collect`. This wrapper is deliberately unsound: it
+    /// does not protect an unrooted `&'static` borrow the test still holds.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn collect_rooted(&mut self, roots: impl Iterator<Item = TaggedValue>) {
+        // SAFETY: test-only wrapper; caller owns `&mut self` in a serial test
+        // harness with no concurrent marker. Deliberately does not guard
+        // unrooted `&'static` test borrows.
+        unsafe {
+            StoppedWorldProof::with_stopped_world(self, |heap, stopped| {
+                heap.collect_exact(stopped, roots)
+            })
+        }
+    }
+
+    /// Test-only sweep entries. Same deliberate unsoundness as [`Self::collect_rooted`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn begin_stw_collection_for_test(&mut self) {
+        // SAFETY: test-only serial harness entry; see `collect_rooted`.
+        unsafe {
+            StoppedWorldProof::with_stopped_world(self, |heap, stopped| {
+                heap.begin_stw_collection(stopped)
+            })
+        }
+    }
+
+    /// Test-only. Does not protect an unrooted borrow.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn complete_collection_for_test(&mut self) {
+        // SAFETY: test-only serial harness entry; see `collect_rooted`.
+        unsafe {
+            StoppedWorldProof::with_stopped_world(self, |heap, stopped| {
+                heap.complete_collection(stopped)
+            })
+        }
+    }
+
+    /// Test-only. Does not protect an unrooted borrow.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn begin_minor_collection_for_test(
+        &mut self,
+    ) -> Result<(), super::generational::MinorCollectionAdmissionError> {
+        // Check admission BEFORE minting `StoppedWorldProof`, so tests probing
+        // minor refusal while a concurrent marker is running observe
+        // `Err(CollectorBusy)` without minting a stopped-world proof under a
+        // live concurrent marker.
+        self.check_minor_admission()?;
+        // SAFETY: test-only serial harness entry; `check_minor_admission`
+        // above proved collector quiescence (`!concurrent_mark_running()`).
+        // See `collect_rooted`.
+        unsafe {
+            StoppedWorldProof::with_stopped_world(self, |heap, stopped| {
+                heap.begin_minor_collection(stopped)
+            })
+        }
+    }
+
+    /// Test-only. Does not protect an unrooted borrow.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn complete_minor_collection_for_test(&mut self) {
+        // SAFETY: test-only serial harness entry; see `collect_rooted`.
+        unsafe {
+            StoppedWorldProof::with_stopped_world(self, |heap, stopped| {
+                heap.complete_minor_collection(stopped)
+            })
+        }
+    }
+
+    /// Test-only. Does not protect an unrooted borrow.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn incremental_finish_for_test(&mut self, bytes_before: usize, pause: std::time::Instant) {
+        // SAFETY: test-only serial harness entry; see `collect_rooted`.
+        unsafe {
+            StoppedWorldProof::with_stopped_world(self, |heap, stopped| {
+                heap.incremental_finish(stopped, bytes_before, pause)
+            })
+        }
+    }
+
+    /// Test-only. Does not protect an unrooted borrow.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn incremental_sweep_slice_for_test(&mut self, budget: usize) -> bool {
+        // SAFETY: test-only serial harness entry; see `collect_rooted`.
+        unsafe {
+            StoppedWorldProof::with_stopped_world(self, |heap, stopped| {
+                heap.incremental_sweep_slice(stopped, budget)
+            })
+        }
+    }
+
+    /// Test-only. Does not protect an unrooted borrow.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn finish_incremental_sweep_now_for_test(&mut self) {
+        // SAFETY: test-only serial harness entry; see `collect_rooted`.
+        unsafe {
+            StoppedWorldProof::with_stopped_world(self, |heap, stopped| {
+                heap.finish_incremental_sweep_now(stopped)
+            })
+        }
+    }
+
+    /// Test-only. Same serial-harness contract as the sweep wrapper above.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn finish_first_partition_cycle_for_test(&mut self) {
+        // SAFETY: test-only serial harness entry; see `collect_rooted`.
+        unsafe {
+            StoppedWorldProof::with_stopped_world(self, |heap, stopped| {
+                heap.finish_first_partition_cycle(stopped)
+            })
+        }
+    }
+
+    /// Test-only helper for `#![deny(unsafe_code)]` unit tests inside `tagged::gc`.
+    #[cfg(test)]
+    pub(super) fn finalize_collection_for_test(
+        &mut self,
+        mark_us: u64,
+        bytes_before: usize,
+        t0: std::time::Instant,
+    ) {
+        // SAFETY: test-only serial harness entry; see `collect_rooted`.
+        unsafe {
+            StoppedWorldProof::with_stopped_world(self, |heap, stopped| {
+                heap.finalize_collection(stopped, mark_us, bytes_before, t0)
+            })
+        }
+    }
+
+    /// Test/test-support helper starting a major cycle directly. Production
+    /// callers go through `begin_stw_collection` or `raw_concurrent_begin`
+    /// with a [`StoppedWorldProof`].
+    ///
     /// # Safety
     /// The heap must be exclusively borrowed and quiescent: the call asserts
     /// that no concurrent marker is running and starts a major cycle.
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) unsafe fn begin_collection(&mut self) {
+        // Refuse before changing the cycle. The delegated entry also serves
+        // direct STW and minor callers, so it needs its own guard below.
+        self.assert_no_owner_cons_reserves();
+        assert!(
+            !self.has_unfinished_concurrent_mark(),
+            "begin_collection requires an explicit successful marker finish"
+        );
         self.generational.cycle = generational::GenerationCycle::Major;
-        self.begin_collection_with(false);
+        // SAFETY: caller holds exclusive quiescent `&mut self` in a test
+        // harness with no concurrent marker running.
+        unsafe {
+            StoppedWorldProof::with_stopped_world(self, |heap, stopped| {
+                heap.begin_collection_with(stopped, false)
+            })
+        };
     }
 
     /// [`Self::begin_collection`], told whether the stop-the-world entry
     /// (`begin_stw_collection`) called it: only that entry pre-marks the
     /// image for a first partition cycle (`premark_mapped_image`).
-    pub(super) fn begin_collection_with(&mut self, stw_entry: bool) {
+    pub(super) fn begin_collection_with(
+        &mut self,
+        stopped: &StoppedWorldProof<'_>,
+        stw_entry: bool,
+    ) {
+        stopped.assert_stopped(self, "begin_collection_with");
+        self.assert_no_owner_cons_reserves();
         assert!(
-            !self.concurrent_mark_running,
+            !self.has_unfinished_concurrent_mark(),
             "collection requires an explicit successful marker finish"
         );
-        #[cfg(any(test, debug_assertions, feature = "test-support"))]
-        crate::tagged::mutate::debug_assert_no_heap_mut_closure();
+        crate::tagged::mutate::assert_no_heap_mut_closure();
         // SAFETY: collection entry has the sole stopped owner, no worker,
         // callbacks, or allocation safepoint. Residual words must survive a
         // failed entry for diagnosis; begin never clears a SATB buffer.
@@ -91,7 +273,7 @@ impl TaggedHeap {
         if self.generational.enabled {
             self.generational.promo.clear();
             if self.generational.major_in_progress {
-                self.reset_generational_remembered_world_stopped();
+                self.reset_generational_remembered_world_stopped(stopped);
             }
             for mutator in self.mutators_mut() {
                 debug_assert!(mutator.black_cons_region_start.is_none());
@@ -168,10 +350,10 @@ impl TaggedHeap {
                 range.clear_marks();
             }
             for object in &mut self.mapped_veclike_objects {
-                object.marked = false;
+                object.set_marked(false);
             }
             for object in &mut self.mapped_string_objects {
-                object.marked = false;
+                object.set_marked(false);
             }
         }
         let clear_mapped_done = std::time::Instant::now();
@@ -233,7 +415,7 @@ impl TaggedHeap {
         self.clear_dirty_writes();
         self.seed_internal_runtime_roots();
         if self.is_minor_collection() {
-            self.seed_generational_remembered();
+            self.seed_generational_remembered(stopped);
         }
         if partitioned && !self.is_minor_collection() {
             // Re-scan dumped/tenured objects mutated to point at young heap
@@ -260,7 +442,11 @@ impl TaggedHeap {
                     unsafe {
                         MappedVeclikeScanSnapshot::capture(
                             &world,
-                            world.heap().mapped_veclike_objects.iter().map(|o| o.header),
+                            world
+                                .heap()
+                                .mapped_veclike_objects
+                                .iter()
+                                .map(MappedVecLikeObject::header),
                         )
                     }
                 };
@@ -268,7 +454,7 @@ impl TaggedHeap {
                 self.staged_mapped_cons_scan = Some(
                     self.mapped_cons_ranges
                         .iter()
-                        .map(|range| (range.start as usize, range.len))
+                        .map(|range| (range.start() as usize, range.len()))
                         .collect(),
                 );
             } else {
@@ -292,11 +478,11 @@ impl TaggedHeap {
     /// image's equivalent for heap-reconstructed rows); every other survivor
     /// is a runtime object and is tenured old (GEN1) or left young (GEN0), so
     /// full collections keep tracing it and the sweep can free it when dead.
-    pub(super) fn promote_and_blacken(&mut self) {
+    pub(super) fn promote_and_blacken_world_stopped(&mut self, stopped: &StoppedWorldProof<'_>) {
         // An open region's reserved slots would be classified (and its full
         // pages retired) as survivors.
         self.close_alloc_regions();
-        self.join_old_boxes_for_partition_world_stopped();
+        self.join_old_boxes_for_partition_world_stopped(stopped);
         // 1. Classify every surviving heap object. The first partition cycle
         //    ran a full trace+sweep, so everything still in `all_objects` is
         //    alive. An image resident (the pdump loader stamped it when it
@@ -346,7 +532,7 @@ impl TaggedHeap {
                     }
                     None if self.generational.enabled => {
                         (*obj).promote_to_old_generation();
-                        self.link_old_object_world_stopped(obj);
+                        self.link_old_object_world_stopped(stopped, obj);
                     }
                     None => {
                         (*obj).next = young_head;
@@ -387,7 +573,7 @@ impl TaggedHeap {
             .mapped_veclike_objects
             .iter()
             .filter_map(|object| {
-                let header = object.header;
+                let header = object.header();
                 // SAFETY: `header` is a live mapped veclike for the dump's lifetime.
                 unsafe {
                     if (*header).type_tag == VecLikeType::HashTable {
@@ -417,11 +603,11 @@ impl TaggedHeap {
         //    otherwise miss. It covers page-tenured owners too — see the
         //    page walk inside `scan_permanents_for_young_children`.
         self.scan_permanents_for_young_children();
-        self.clear_black_births_world_stopped();
+        self.clear_black_births_world_stopped(stopped);
     }
 
     /// Stage-3 promotion page walk (see the call site in
-    /// `promote_and_blacken` for the full rationale). One-shot: runs only at
+    /// `promote_and_blacken_world_stopped` for the full rationale). One-shot: runs only at
     /// the single promotion of the first partition cycle.
     pub(super) fn promote_arena_pages(&mut self) {
         // A retired page's slots are all permanent image residents, so the
@@ -430,7 +616,7 @@ impl TaggedHeap {
             for page in &mut arena.pages {
                 let mut all_resident = true;
                 for word_index in 0..ObjectPage::<T>::ALLOC_WORDS {
-                    let mut bits = page.alloc_bits[word_index];
+                    let mut bits = page.alloc_bits()[word_index];
                     while bits != 0 {
                         let bit = bits.trailing_zeros() as usize;
                         bits &= bits - 1;
@@ -456,10 +642,8 @@ impl TaggedHeap {
                 // any page with a runtime survivor stays sweepable so its
                 // dead slots are reclaimed. A full page has an empty free
                 // list and is off the partial chain by construction.
-                if all_resident && page.allocated == ObjectPage::<T>::SLOTS {
-                    debug_assert!(!page.on_partial, "full page on the partial chain");
-                    debug_assert_eq!(page.free_head, PAGE_NONE);
-                    page.retired = true;
+                if all_resident && page.allocated() == ObjectPage::<T>::SLOTS {
+                    page.retire_full();
                 }
             }
         }
@@ -484,10 +668,11 @@ impl TaggedHeap {
         let veclike: Vec<*mut VecLikeHeader> = self
             .mapped_veclike_objects
             .iter()
-            .map(|o| o.header)
+            .map(MappedVecLikeObject::header)
             .collect();
         for ptr in veclike {
-            if self.veclike_has_young_child(ptr) {
+            // SAFETY: object header was walked from `self`'s live arena/boxed partition during world-stopped GC.
+            if unsafe { self.veclike_has_young_child(ptr) } {
                 let value = unsafe { TaggedValue::from_veclike_ptr(ptr as *const VecLikeHeader) };
                 self.remember_owner(value);
             }
@@ -496,7 +681,7 @@ impl TaggedHeap {
         let cons_ranges: Vec<(*mut ConsCell, usize)> = self
             .mapped_cons_ranges
             .iter()
-            .map(|range| (range.start, range.len))
+            .map(|range| (range.start(), range.len()))
             .collect();
         for (start, len) in cons_ranges {
             for i in 0..len {
@@ -510,8 +695,11 @@ impl TaggedHeap {
             }
         }
         // -- mapped strings (text-prop intervals) --
-        let strings: Vec<*mut StringObj> =
-            self.mapped_string_objects.iter().map(|o| o.ptr).collect();
+        let strings: Vec<*mut StringObj> = self
+            .mapped_string_objects
+            .iter()
+            .map(MappedStringObject::ptr)
+            .collect();
         for ptr in strings {
             let mut roots: Vec<TaggedValue> = Vec::new();
             let intervals = unsafe { (*ptr).data.intervals() };
@@ -541,7 +729,8 @@ impl TaggedHeap {
             out
         };
         for header in tenured {
-            self.remember_tenured_owner_if_collectible_children(header);
+            // SAFETY: object header was walked from `self`'s live arena/boxed partition during world-stopped GC.
+            unsafe { self.remember_tenured_owner_if_collectible_children(header) };
         }
         // -- PAGE-TENURED objects (stage 3): the arenas' tenured slots are on
         //    no intrusive list, so the walk above never sees them. They MUST
@@ -559,7 +748,8 @@ impl TaggedHeap {
         //    oracle — retired pages included — so `record_heap_write` keeps
         //    remembering mutated page-tenured owners. --
         for header in self.collect_tenured_page_slot_headers() {
-            self.remember_tenured_owner_if_collectible_children(header);
+            // SAFETY: `collect_tenured_page_slot_headers` returns live allocated page slots.
+            unsafe { self.remember_tenured_owner_if_collectible_children(header) };
         }
     }
 
@@ -572,12 +762,22 @@ impl TaggedHeap {
     /// (or mapped) owner never traces again, and an ordinary-old owner is
     /// black during a minor (GEN1), so a missed edge would let the sweep free
     /// a live child.
-    pub(super) fn remember_tenured_owner_if_collectible_children(&mut self, header: *mut GcHeader) {
+    ///
+    /// # Safety
+    /// `header` must point to a live, initialized GC object owned by this heap
+    /// while the mutator world is stopped for collector inspection.
+    pub(super) unsafe fn remember_tenured_owner_if_collectible_children(
+        &mut self,
+        header: *mut GcHeader,
+    ) {
         let kind = unsafe { (*header).kind };
         let has_collectible = match kind {
-            HeapObjectKind::VecLike => self.veclike_has_young_child(header as *mut VecLikeHeader),
-            HeapObjectKind::String => self
-                .heap_object_children(header)
+            // SAFETY: caller guarantees `header` points to a live tenured `GcHeader` owned by `self`.
+            HeapObjectKind::VecLike => unsafe {
+                self.veclike_has_young_child(header as *mut VecLikeHeader)
+            },
+            // SAFETY: caller guarantees `header` points to a live tenured `GcHeader` owned by `self`.
+            HeapObjectKind::String => unsafe { self.heap_object_children(header) }
                 .iter()
                 .any(|c| self.permanent_child_needs_trace(*c)),
             HeapObjectKind::Float => false,
@@ -600,17 +800,24 @@ impl TaggedHeap {
     /// ([`Self::is_heap_young`]). Visits the children in place: collecting
     /// them into a vector per owner cost an allocation and a push per child
     /// for each of the ~12K image veclikes the first cycle's promotion scans.
-    fn veclike_has_young_child(&self, ptr: *mut VecLikeHeader) -> bool {
+    ///
+    /// # Safety
+    /// `ptr` must point to a live, initialized veclike object whose payload is
+    /// readable under collector exclusivity.
+    unsafe fn veclike_has_young_child(&self, ptr: *mut VecLikeHeader) -> bool {
         let mut young = false;
-        Self::for_each_veclike_child(
-            self.collector_tables(),
-            ptr,
-            &mut VisitChild(|child| {
-                if !young && self.permanent_child_needs_trace(child) {
-                    young = true;
-                }
-            }),
-        );
+        // SAFETY: caller guarantees `ptr` points to a live `VecLikeHeader` owned by `self`.
+        unsafe {
+            Self::for_each_veclike_child(
+                self.collector_tables(),
+                ptr,
+                &mut VisitChild(|child| {
+                    if !young && self.permanent_child_needs_trace(child) {
+                        young = true;
+                    }
+                }),
+            );
+        }
         young
     }
 
@@ -716,10 +923,10 @@ impl TaggedHeap {
             range.mark_all();
         }
         for object in &mut self.mapped_veclike_objects {
-            object.marked = true;
+            object.set_marked(true);
         }
         for object in &mut self.mapped_string_objects {
-            object.marked = true;
+            object.set_marked(true);
         }
     }
 
@@ -733,7 +940,7 @@ impl TaggedHeap {
         let cons_ranges: Vec<(*mut ConsCell, usize)> = self
             .mapped_cons_ranges
             .iter()
-            .map(|range| (range.start, range.len))
+            .map(|range| (range.start(), range.len()))
             .collect();
         for (start, len) in cons_ranges {
             for i in 0..len {
@@ -752,7 +959,7 @@ impl TaggedHeap {
         let veclike: Vec<*mut VecLikeHeader> = self
             .mapped_veclike_objects
             .iter()
-            .map(|o| o.header)
+            .map(MappedVecLikeObject::header)
             .collect();
         for ptr in veclike {
             #[cfg(any(test, feature = "test-support"))]
@@ -806,8 +1013,11 @@ impl TaggedHeap {
     /// handshake while staging veclikes (atomic-read slots) and cons ranges
     /// for the GC thread.
     pub(super) fn seed_mapped_string_children(&mut self) {
-        let strings: Vec<*mut StringObj> =
-            self.mapped_string_objects.iter().map(|o| o.ptr).collect();
+        let strings: Vec<*mut StringObj> = self
+            .mapped_string_objects
+            .iter()
+            .map(MappedStringObject::ptr)
+            .collect();
         for ptr in strings {
             let mut roots: Vec<TaggedValue> = Vec::new();
             let intervals = unsafe { (*ptr).data.intervals() };
@@ -881,7 +1091,9 @@ impl TaggedHeap {
                 // verifier never sees an unmarked weak child. This mirrors GNU's
                 // `mark_object` PVEC_HASH_TABLE (alloc.c): weak tables register
                 // themselves and do NOT mark their contents.
-                if let Some(weak_children) = self.register_weak_hash_table_for_sweep(ptr) {
+                // SAFETY: `ptr` was decoded from a live `VecLike` `TaggedValue` during marking.
+                if let Some(weak_children) = unsafe { self.register_weak_hash_table_for_sweep(ptr) }
+                {
                     for child in weak_children {
                         self.mark_or_push_child(child, origin);
                     }
@@ -891,13 +1103,16 @@ impl TaggedHeap {
                     // dump-partition verifier require every heap child of a
                     // permanent owner to be marked, or it is swept while still
                     // referenced (UAF).
-                    Self::for_each_veclike_child(
-                        self.collector_tables(),
-                        ptr as *mut VecLikeHeader,
-                        &mut VisitChild(|child| {
-                            self.mark_or_push_child(child, origin);
-                        }),
-                    );
+                    // SAFETY: `ptr` was decoded from a live `VecLike` `TaggedValue` during marking.
+                    unsafe {
+                        Self::for_each_veclike_child(
+                            self.collector_tables(),
+                            ptr as *mut VecLikeHeader,
+                            &mut VisitChild(|child| {
+                                self.mark_or_push_child(child, origin);
+                            }),
+                        );
+                    }
                 }
             }
         } else if owner.is_string()
@@ -924,7 +1139,7 @@ impl TaggedHeap {
     /// read "unmarked" at termination, and the weak sweep removed entries
     /// whose weak side was live image data reachable only through, say, a
     /// symbol's value cell (GNU keeps them). Image objects are never freed,
-    /// and `promote_and_blacken` marks every one of them at the end of this
+    /// and `promote_and_blacken_world_stopped` marks every one of them at the end of this
     /// same cycle, which is what every later cycle reads; this answers the
     /// same way one cycle earlier. The stop-the-world first cycle reads the
     /// side bits, which its pre-mark (`premark_mapped_image`) has set for
@@ -971,7 +1186,7 @@ impl TaggedHeap {
             // Heap-owned non-cons: every such object starts with a `GcHeader`
             // (`StringObj`/`FloatObj` headers and `VecLikeHeader.gc` are all
             // at offset 0). TENURED SHORT-CIRCUIT before the bit read:
-            // `promote_and_blacken` never removes tenured objects from
+            // `promote_and_blacken_world_stopped` never removes tenured objects from
             // `non_cons_object_addrs`, and a tenured bit froze at promotion,
             // so interpreting it against the current parity would read
             // "unmarked" on every other cycle — spurious partition/tricolor
@@ -991,7 +1206,7 @@ impl TaggedHeap {
             return self
                 .mapped_string_index_by_addr
                 .get(&addr)
-                .map(|&i| image_live || self.mapped_string_objects[i].marked)
+                .map(|&i| image_live || self.mapped_string_objects[i].is_marked())
                 .unwrap_or(true);
         }
         if value.is_float() {
@@ -1007,7 +1222,7 @@ impl TaggedHeap {
             return self
                 .mapped_veclike_index_by_addr
                 .get(&addr)
-                .map(|&i| image_live || self.mapped_veclike_objects[i].marked)
+                .map(|&i| image_live || self.mapped_veclike_objects[i].is_marked())
                 .unwrap_or(true);
         }
         true
@@ -1049,11 +1264,12 @@ impl TaggedHeap {
         let veclike: Vec<(*mut VecLikeHeader, VecLikeType)> = self
             .mapped_veclike_objects
             .iter()
-            .map(|o| (o.header, unsafe { (*o.header).type_tag }))
+            .map(|o| (o.header(), unsafe { (*o.header()).type_tag }))
             .collect();
         for (ptr, ty) in veclike {
             let owner = format!("{ty:?}");
-            for child in self.collect_veclike_children(ptr) {
+            // SAFETY: object header was walked from `self`'s live arena/boxed partition during world-stopped GC.
+            for child in unsafe { self.collect_veclike_children(ptr) } {
                 if child.is_heap_object() && !self.is_value_marked(child) {
                     record(&owner, child);
                 }
@@ -1063,7 +1279,7 @@ impl TaggedHeap {
         let cons_ranges: Vec<(*mut ConsCell, usize)> = self
             .mapped_cons_ranges
             .iter()
-            .map(|range| (range.start, range.len))
+            .map(|range| (range.start(), range.len()))
             .collect();
         for (start, len) in cons_ranges {
             for i in 0..len {
@@ -1076,8 +1292,11 @@ impl TaggedHeap {
             }
         }
         // Mapped strings (text-property intervals).
-        let strings: Vec<*mut StringObj> =
-            self.mapped_string_objects.iter().map(|o| o.ptr).collect();
+        let strings: Vec<*mut StringObj> = self
+            .mapped_string_objects
+            .iter()
+            .map(MappedStringObject::ptr)
+            .collect();
         for ptr in strings {
             let mut roots: Vec<TaggedValue> = Vec::new();
             let intervals = unsafe { (*ptr).data.intervals() };
@@ -1124,7 +1343,8 @@ impl TaggedHeap {
             } else {
                 format!("tenured:{kind:?}@{header:p}")
             };
-            let children: Vec<TaggedValue> = self.heap_object_children(header);
+            // SAFETY: object header was walked from `self`'s live arena/boxed partition during world-stopped GC.
+            let children: Vec<TaggedValue> = unsafe { self.heap_object_children(header) };
             for child in children {
                 if child.is_heap_object() && !self.is_value_marked(child) {
                     record(&owner, child);
@@ -1151,7 +1371,8 @@ impl TaggedHeap {
             } else {
                 format!("tenured-page:{kind:?}@{header:p}")
             };
-            for child in self.heap_object_children(header) {
+            // SAFETY: object header was walked from `self`'s live arena/boxed partition during world-stopped GC.
+            for child in unsafe { self.heap_object_children(header) } {
                 if child.is_heap_object() && !self.is_value_marked(child) {
                     record(&owner, child);
                 }
@@ -1163,7 +1384,7 @@ impl TaggedHeap {
         // catches a missed old-to-young edge before the young child is freed.
         if self.generational.enabled {
             for block in &self.cons_blocks {
-                for i in 0..block.next_index as usize {
+                for i in 0..block.next_index() {
                     if !block.trailer().is_old(i)
                         || (!self.is_minor_collection() && !block.trailer().is_marked(i))
                     {
@@ -1227,7 +1448,8 @@ impl TaggedHeap {
         };
         for header in young {
             let kind = unsafe { (*header).kind };
-            let children: Vec<TaggedValue> = self.heap_object_children(header);
+            // SAFETY: object header was walked from `self`'s live arena/boxed partition during world-stopped GC.
+            let children: Vec<TaggedValue> = unsafe { self.heap_object_children(header) };
             let owner = format!("young:{kind:?}");
             for child in children {
                 if child.is_heap_object() && !self.is_value_marked(child) {
@@ -1246,7 +1468,8 @@ impl TaggedHeap {
         for header in self.collect_young_marked_page_slot_headers() {
             let kind = unsafe { (*header).kind };
             let owner = format!("young-page:{kind:?}");
-            for child in self.heap_object_children(header) {
+            // SAFETY: object header was walked from `self`'s live arena/boxed partition during world-stopped GC.
+            for child in unsafe { self.heap_object_children(header) } {
                 if child.is_heap_object() && !self.is_value_marked(child) {
                     *violations.entry(owner.clone()).or_insert(0) += 1;
                     sample.get_or_insert(child.0);
@@ -1258,7 +1481,7 @@ impl TaggedHeap {
         let blocks: Vec<(*mut ConsCell, usize)> = self
             .cons_blocks
             .iter()
-            .map(|b| (b.cells_ptr(), b.next_index as usize))
+            .map(|b| (b.cells_ptr(), b.next_index()))
             .collect();
         for (cells, count) in blocks {
             for i in 0..count {
@@ -1293,9 +1516,16 @@ impl TaggedHeap {
     /// Direct heap children of any owned non-cons object by header, for the
     /// verifiers and the promotion-time permanents scan: veclike slots,
     /// string text-property interval roots, floats none.
-    pub(super) fn heap_object_children(&self, header: *mut GcHeader) -> Vec<TaggedValue> {
+    ///
+    /// # Safety
+    /// `header` must point to a live, initialized GC object owned by this heap
+    /// whose payload is readable without concurrent mutation.
+    pub(super) unsafe fn heap_object_children(&self, header: *mut GcHeader) -> Vec<TaggedValue> {
         match unsafe { (*header).kind } {
-            HeapObjectKind::VecLike => self.collect_veclike_children(header as *mut VecLikeHeader),
+            // SAFETY: caller guarantees `ptr` points to a live `VecLikeHeader` owned by `self`.
+            HeapObjectKind::VecLike => unsafe {
+                self.collect_veclike_children(header as *mut VecLikeHeader)
+            },
             HeapObjectKind::String => {
                 let mut roots = Vec::new();
                 let intervals = unsafe { (*(header as *const StringObj)).data.intervals() };
@@ -1405,7 +1635,10 @@ impl TaggedHeap {
     /// mark never re-touches because it is permanent-black — still be swept every
     /// full collection, matching GNU (whose non-generational mark re-encounters
     /// every live weak table every GC and rebuilds `weak_hash_tables`).
-    pub(super) fn register_weak_hash_table_for_sweep(
+    /// # Safety
+    /// `ptr` must point to a live, initialized veclike object and the heap must
+    /// be exclusively owned for marking.
+    pub(super) unsafe fn register_weak_hash_table_for_sweep(
         &mut self,
         ptr: *const VecLikeHeader,
     ) -> Option<Vec<TaggedValue>> {
@@ -1445,10 +1678,18 @@ impl TaggedHeap {
     ///
     /// `test-support` publishes this read so a core test can check the same
     /// edge the collector walks. Product builds keep it `pub(super)`.
+    ///
+    /// # Safety
+    /// `ptr` must point to a live, initialized veclike object whose slots are
+    /// readable without concurrent mutation.
     #[cfg_attr(feature = "test-support", visibility::make(pub))]
-    pub(super) fn collect_veclike_children(&self, ptr: *mut VecLikeHeader) -> Vec<TaggedValue> {
+    pub(super) unsafe fn collect_veclike_children(
+        &self,
+        ptr: *mut VecLikeHeader,
+    ) -> Vec<TaggedValue> {
         let mut out = Vec::new();
-        Self::for_each_veclike_child(self.collector_tables(), ptr, &mut out);
+        // SAFETY: forwarded from caller.
+        unsafe { Self::for_each_veclike_child(self.collector_tables(), ptr, &mut out) };
         out
     }
 
@@ -1456,7 +1697,12 @@ impl TaggedHeap {
     /// without collecting them: the remembered-set rescan and the SATB log
     /// visit ~80K children twice per cycle, and building a vector per owner
     /// cost more than the visits (jemalloc growth was most of it).
-    pub(super) fn for_each_veclike_child(
+    ///
+    /// # Safety
+    /// `ptr` must point to a live, initialized veclike object matching its
+    /// `type_tag`, and `tables` must remain valid for inspecting hash tables
+    /// during the visit.
+    pub(super) unsafe fn for_each_veclike_child(
         tables: collector_tables::CollectorTables,
         ptr: *mut VecLikeHeader,
         sink: &mut impl ChildSink,
@@ -1540,12 +1786,12 @@ impl TaggedHeap {
                         );
                         return;
                     }
-                    sink.child(data.arglist);
-                    if let Some(child) = data.params.heap_child() {
+                    sink.child(data.arglist());
+                    if let Some(child) = data.params().heap_child() {
                         sink.child(child);
                     }
-                    sink.children(data.constants.iter().copied());
-                    if let Some(env) = data.env {
+                    sink.children(data.constants().iter().copied());
+                    if let Some(env) = data.env() {
                         sink.child(env);
                     }
                     if let Some(doc_form) = data.doc_form {
@@ -1725,10 +1971,18 @@ impl TaggedHeap {
         self.last_runtime_seed_us = seed_t0.elapsed().as_micros() as u64;
     }
 
+    /// # Safety
+    ///
+    /// Sweeps and frees unmarked objects. The caller supplies a live
+    /// [`StoppedWorldProof`] bound to this heap, has finished marking, and
+    /// holds the only live heap borrow. No pointer the sweep can free is live
+    /// across the call.
     #[doc(hidden)]
-    pub fn complete_collection(&mut self) {
+    pub unsafe fn complete_collection(&mut self, stopped: &StoppedWorldProof<'_>) {
+        stopped.assert_stopped(self, "complete_collection");
+        self.assert_no_owner_cons_reserves();
         assert!(
-            !self.concurrent_mark_running,
+            !self.has_unfinished_concurrent_mark(),
             "sweeping requires an explicit successful marker finish"
         );
         // Collector code never sees an open allocation region
@@ -1761,7 +2015,7 @@ impl TaggedHeap {
             );
         }
 
-        self.finalize_collection(mark_us, bytes_before, t0);
+        self.finalize_collection(stopped, mark_us, bytes_before, t0);
     }
 
     /// Post-mark adapters shared by `complete_collection` and
@@ -1780,6 +2034,10 @@ impl TaggedHeap {
     /// sweep, so incremental termination can keep its handshake split. The
     /// ephemeron fixpoints and the reclaims sit outside those two timers.
     pub(super) fn finish_stopped_mark_adapters(&mut self) -> (u64, u64) {
+        assert!(
+            !self.has_unfinished_concurrent_mark(),
+            "finish_stopped_mark_adapters cannot run while a concurrent mark is unfinished"
+        );
         self.mark_reached_ephemeron_records_to_fixpoint();
         // Queue doomed finalizers before the weak sweep (GNU
         // `queue_doomed_finalizers` runs before
@@ -2155,10 +2413,17 @@ impl TaggedHeap {
     /// the marker chain heads are installed.
     pub(super) fn finalize_collection(
         &mut self,
+        stopped: &StoppedWorldProof<'_>,
         mark_us: u64,
         bytes_before: usize,
         t0: std::time::Instant,
     ) {
+        stopped.assert_stopped(self, "finalize_collection");
+        self.assert_no_owner_cons_reserves();
+        assert!(
+            !self.has_unfinished_concurrent_mark(),
+            "finalize_collection cannot sweep while a concurrent mark is unfinished"
+        );
         // The generation census reads the final marks before the sweep (no-op
         // unless `NEOVM_GC_CENSUS`).
         if self.census.is_some() {
@@ -2191,17 +2456,17 @@ impl TaggedHeap {
         // allocation is still live until `sweep_objects` runs below.
         #[cfg(feature = "gc-memory-telemetry")]
         memory_telemetry::observe(self, memory_telemetry::Phase::FinalMark);
-        self.promote_survivors_world_stopped();
+        self.promote_survivors_world_stopped(stopped);
         self.unchain_dead_markers();
-        self.reset_generational_remembered_world_stopped();
+        self.reset_generational_remembered_world_stopped(stopped);
 
         // -- Sweep phase --
         let cons_live_bytes = self.sweep_cons();
         if self.generational.major_in_progress {
-            self.begin_old_sweep_world_stopped();
-            self.sweep_old_objects_slice(usize::MAX);
+            self.begin_old_sweep_world_stopped(stopped);
+            self.sweep_old_objects_slice(stopped, usize::MAX);
         }
-        let object_live_bytes = self.sweep_objects();
+        let object_live_bytes = self.sweep_objects(stopped);
         // Object arena pages: the intrusive-list sweep above never sees page
         // floats/strings/vectors; their page sweeps are the second half of
         // the eager sweep. Survivor bytes are VARIABLE-size
@@ -2225,7 +2490,7 @@ impl TaggedHeap {
         // in its own pass, the way GNU's `sweep_conses` does.
         let _released_object_pages = self.release_empty_object_pages();
         if self.generational.major_in_progress {
-            self.recompute_old_bytes_world_stopped();
+            self.recompute_old_bytes_world_stopped(stopped);
         }
         self.live_bytes = cons_live_bytes
             .saturating_add(object_live_bytes)
@@ -2243,9 +2508,9 @@ impl TaggedHeap {
         // Promote them to the tenured old generation and blacken the dump so
         // all later cycles skip both regions.
         if self.partition_dump && !self.dump_blackened {
-            self.promote_and_blacken();
+            self.promote_and_blacken_world_stopped(stopped);
             self.dump_blackened = true;
-            self.recompute_old_bytes_world_stopped();
+            self.recompute_old_bytes_world_stopped(stopped);
         }
         if self.generational.enabled {
             self.finish_generation_pacing();
@@ -2277,8 +2542,16 @@ impl TaggedHeap {
             // Per-class dump composition: sizes the first-cycle-concurrent
             // work split (conses scan on the GC thread; veclikes/strings are
             // handshake-side until their concurrent-read safety is proven).
-            let dump_cons: usize = self.mapped_cons_ranges.iter().map(|range| range.len).sum();
-            let dump_float: usize = self.mapped_float_ranges.iter().map(|range| range.len).sum();
+            let dump_cons: usize = self
+                .mapped_cons_ranges
+                .iter()
+                .map(MappedConsRange::len)
+                .sum();
+            let dump_float: usize = self
+                .mapped_float_ranges
+                .iter()
+                .map(MappedFloatRange::len)
+                .sum();
             eprintln!(
                 "{}",
                 super::incremental::format_eager_gc_trace_line(
@@ -2370,7 +2643,12 @@ impl TaggedHeap {
     pub(super) fn mark_all_on_gc_thread(&mut self) {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let ptr = self as *mut TaggedHeap;
-        send_to_collector(self.identity, GcRequest::MarkAll(HeapPtr(ptr), done_tx));
+        // SAFETY: `self` is exclusively borrowed and this call blocks on
+        // `done_rx` until the collector finishes `mark_all()`.
+        unsafe {
+            let heap_ptr = HeapPtr::new(ptr);
+            send_to_collector(self.identity, GcRequest::MarkAll(heap_ptr, done_tx));
+        }
         // Block until the GC thread has finished marking on the shared heap.
         done_rx.recv().expect("neovm-gc thread did not respond");
     }

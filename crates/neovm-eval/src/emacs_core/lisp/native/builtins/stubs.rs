@@ -61,6 +61,10 @@ pub struct NeomacsMonitorInfo {
     pub y: i32,
     pub width: i32,
     pub height: i32,
+    /// Optional usable workarea `[x, y, width, height]` in the same coordinate
+    /// convention as `(x, y, width, height)` (for example macOS `visibleFrame`
+    /// excluding menu bar and Dock). Falls back to full monitor geometry when `None`.
+    pub workarea: Option<[i32; 4]>,
     pub scale: f64,
     pub width_mm: i32,
     pub height_mm: i32,
@@ -151,12 +155,7 @@ fn neomacs_gui_frame_geometry(
     if frame.effective_window_system().is_none() {
         return Ok(None);
     }
-    let external_bar_height = i64::from(
-        frame
-            .menu_bar_height
-            .saturating_add(frame.tool_bar_height)
-            .saturating_add(frame.compact_bar_height),
-    );
+    let external_bar_height = i64::from(frame.external_bar_height());
     let tool_bar_position = frame
         .parameters
         .get(&Value::symbol("tool-bar-position"))
@@ -170,7 +169,7 @@ fn neomacs_gui_frame_geometry(
         top: frame.top_pos,
         external_bar_height,
         menu_bar_height: i64::from(frame.menu_bar_height),
-        tool_bar_height: i64::from(frame.tool_bar_height),
+        tool_bar_height: i64::from(frame.reserved_tool_bar_height()),
         tab_bar_height: i64::from(frame.tab_bar_height),
         internal_border_width: frame.internal_border_width().max(0),
         tool_bar_position,
@@ -940,7 +939,7 @@ pub fn builtin_describe_vector(
                 continue;
             }
             let key = Value::fixnum(index as i64);
-            describe_vector_insert_entry(eval, formatter, key, *value, &mut first)?;
+            describe_vector_insert_entry(eval, formatter, key, value, &mut first)?;
         }
     }
 
@@ -1184,7 +1183,7 @@ pub fn builtin_garbage_collect_maybe(
     }
 
     let since_gc = eval.tagged_heap.bytes_since_gc_exact();
-    let inhibited = eval.gc_inhibit_depth > 0 && neovm_value::hashtab::hash_test_parity_enabled();
+    let inhibited = eval.is_explicit_gc_inhibited();
     if inhibited {
         // A callback can dynamically bind a new divisor threshold. The saved
         // allocation countdown still uses the threshold at guard entry.

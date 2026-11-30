@@ -63,7 +63,7 @@ fn attachment_publishes_handle_before_observed_property_reads() {
     for published in [false, true] {
         let mut index = OverlayIndex::new();
         if published {
-            let _ = index.endpoint_index();
+            index.publish_endpoints();
         }
         let face = Value::symbol("face");
         let before_string = Value::symbol("before-string");
@@ -75,9 +75,16 @@ fn attachment_publishes_handle_before_observed_property_reads() {
         assert!(reads.unchanged(), "attachment invalidated its own reads");
         assert_owner_observed(&reads, overlay);
         assert_attachment(&index, overlay, 2, 8);
-        assert_eq!(index.direct_property_keys.get(&face.bits()), Some(&2));
         assert_eq!(
-            index.direct_property_keys.get(&before_string.bits()),
+            index.core.read().direct_property_keys.get(&face.bits()),
+            Some(&2)
+        );
+        assert_eq!(
+            index
+                .core
+                .read()
+                .direct_property_keys
+                .get(&before_string.bits()),
             Some(&1)
         );
         assert!(index.may_contain_property(face));
@@ -90,7 +97,7 @@ fn attachment_publishes_handle_before_observed_property_reads() {
             index.previous_boundary_before(EmacsBytePos::new(10), EmacsBytePos::ZERO),
             Some(EmacsBytePos::new(8))
         );
-        assert_eq!(index.endpoints.get().is_some(), published);
+        assert_eq!(index.is_endpoints_published(), published);
         assert!(reads.unchanged(), "read-only checks changed the attachment");
         assert_later_mutation_invalidates(&reads, overlay);
     }
@@ -120,9 +127,16 @@ fn batch_attachment_publishes_handles_before_observed_property_reads() {
         assert_owner_observed(&reads, second);
         assert_attachment(&index, first, 2, 8);
         assert_attachment(&index, second, 4, 6);
-        assert_eq!(index.direct_property_keys.get(&face.bits()), Some(&4));
         assert_eq!(
-            index.direct_property_keys.get(&before_string.bits()),
+            index.core.read().direct_property_keys.get(&face.bits()),
+            Some(&4)
+        );
+        assert_eq!(
+            index
+                .core
+                .read()
+                .direct_property_keys
+                .get(&before_string.bits()),
             Some(&2)
         );
         assert!(index.may_contain_property(face));
@@ -135,7 +149,7 @@ fn batch_attachment_publishes_handles_before_observed_property_reads() {
             index.previous_boundary_before(EmacsBytePos::new(8), EmacsBytePos::ZERO),
             Some(EmacsBytePos::new(6))
         );
-        assert!(index.endpoints.get().is_none(), "geometry must stay cold");
+        assert!(!index.is_endpoints_published(), "geometry must stay cold");
         assert!(reads.unchanged(), "read-only checks changed the batch");
         assert_later_mutation_invalidates(&reads, first);
     }

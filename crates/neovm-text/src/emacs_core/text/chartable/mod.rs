@@ -411,7 +411,7 @@ pub fn builtin_char_table_parent(args: Vec<Value>) -> EvalResult {
     if !is_char_table(table) {
         return Err(wrong_type("char-table-p", table));
     }
-    Ok(table.as_char_table_obj().unwrap().parent.get())
+    Ok(table.as_char_table_obj().unwrap().parent())
 }
 /// `(set-char-table-parent CHAR-TABLE PARENT)` -- set the parent table.
 #[doc(hidden)]
@@ -440,7 +440,7 @@ pub fn builtin_set_char_table_parent(args: Vec<Value>) -> EvalResult {
                     )],
                 ));
             }
-            cursor = cursor.as_char_table_obj().unwrap().parent.get();
+            cursor = cursor.as_char_table_obj().unwrap().parent();
         }
     }
 
@@ -610,14 +610,15 @@ fn encode_uniprop_value_run_length(
     value: Value,
     mode: SymbolMode,
 ) -> Result<Value, Flow> {
-    let value_table = char_table_extra_slot_value(&table, 4)
-        .filter(|v| v.is_vector())
-        .and_then(|v| v.as_vector_data());
-    let found = value_table.and_then(|values| {
-        values
-            .iter()
-            .position(|entry| eq_value_swp(entry, &value, mode == SymbolMode::Positioned))
-    });
+    let value_table = char_table_extra_slot_value(&table, 4).filter(|v| v.is_vector());
+    let found = value_table
+        .as_ref()
+        .and_then(|v| v.as_vector_data())
+        .and_then(|values| {
+            values
+                .iter()
+                .position(|entry| eq_value_swp(&entry, &value, mode == SymbolMode::Positioned))
+        });
     match found {
         Some(index) => Ok(Value::fixnum(index as i64)),
         None => Err(signal(
@@ -639,8 +640,9 @@ fn encode_uniprop_value_numeric(
     mode: SymbolMode,
 ) -> Result<Value, Flow> {
     let _ = expect_fixnump(&value)?;
-    let mut value_table: Vec<Value> = char_table_extra_slot_value(&table, 4)
-        .filter(|v| v.is_vector())
+    let value_table_val = char_table_extra_slot_value(&table, 4).filter(|v| v.is_vector());
+    let mut value_table: Vec<Value> = value_table_val
+        .as_ref()
         .and_then(|v| v.as_vector_data())
         .map(|values| values.to_vec())
         .unwrap_or_default();

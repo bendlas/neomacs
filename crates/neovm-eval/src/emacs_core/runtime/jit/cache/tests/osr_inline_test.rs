@@ -35,10 +35,10 @@ fn function(ops: Vec<Op>, constants: Vec<Value>) -> ByteCodeFunction {
     let mut f = ByteCodeFunction::new(LambdaParams::simple(vec![neovm_value::intern::intern(
         "osr-inline-arg",
     )]));
-    f.lexical = true;
-    f.ops = ops;
-    f.constants = constants.into();
-    f.max_stack = crate::emacs_core::bytecode::StackDepth::for_test(16);
+    f.set_lexical(true);
+    f.set_ops(ops);
+    f.set_constants(constants.into());
+    f.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
     f.seal_hand_assembled_ops_for_test();
     f.jit_runtime().set_hot_for_test();
     f
@@ -94,12 +94,14 @@ fn osr_inline_chain_maps_a_shifted_header_and_resumes_inside_the_callee() {
     assert!(!entry.leaf.chains.is_empty(), "OSR lowers the v2 body");
     let maximum = Value::fixnum(Value::MOST_POSITIVE_FIXNUM);
     let arguments = [maximum.bits() as i64];
-    let run = entry.leaf.invoke_osr(
-        &mut ctx as *mut Context as *mut u8,
-        arguments.as_ptr(),
-        physical.jit_constant_base(),
-        None,
-    );
+    let run = unsafe {
+        entry.leaf.invoke_osr(
+            &mut ctx as *mut Context as *mut u8,
+            arguments.as_ptr(),
+            physical.jit_constant_base(),
+            None,
+        )
+    };
     let NativeRun::DeoptAt(resume) = run else {
         panic!("callee overflow must yield a precise chain deopt");
     };
@@ -125,22 +127,24 @@ fn osr_inline_chain_feedback_retires_the_osr_leaf_and_widens_the_inner_source() 
     OSR_CACHE.with(|cache| cache.borrow_mut().insert((id, 0), Some(entry)));
     let snapshot = [Value::fixnum(1)];
     assert_eq!(
-        reopt::note_deopt_chain(
-            &ctx,
-            &physical,
-            &inner,
-            &leaf,
-            LeafOrigin::Osr {
-                header_pc: 0,
-                snapshot: &snapshot,
-            },
-            2,
-            DeoptEvent::Precise {
-                pc: 1,
-                stack: &[],
-                cause: Some(reopt::DeoptCause::ArithOperands(NumericFeedback::Float)),
-            },
-        ),
+        unsafe {
+            reopt::note_deopt_chain(
+                &ctx,
+                &physical,
+                &inner,
+                &leaf,
+                LeafOrigin::Osr {
+                    header_pc: 0,
+                    snapshot: &snapshot,
+                },
+                2,
+                DeoptEvent::Precise {
+                    pc: 1,
+                    stack: &[],
+                    cause: Some(reopt::DeoptCause::ArithOperands(NumericFeedback::Float)),
+                },
+            )
+        },
         ReoptVerdict::Invalidated
     );
     assert_eq!(
@@ -219,7 +223,7 @@ fn baseline_with_dependencies(
 ) -> Rc<CompiledLeaf> {
     let mut leaf = compile::lower_leaf_full(
         physical.executable_ops(),
-        &physical.constants,
+        physical.constants(),
         1,
         physical.executable_gnu_byte_offset_map(),
         Some(&ctx.obarray),

@@ -28,7 +28,7 @@ use crate::font_backend::{
 use neomacs_display_protocol::font::{FontBackendKind, FontFileAsset, ResolvedFontIdentity};
 use neovm_core::emacs_core::eval::FontSpecSelection;
 use neovm_core::emacs_core::fontset::{
-    FontSpecEntry, StoredFontSpec, StoredOtfSpec, fontset_generation, matching_entries_for_char,
+    FontSpecEntry, StoredFontSpec, StoredOtfSpec, fontset_generation, rendering_groups_for_char,
 };
 use neovm_core::emacs_core::intern::intern;
 use neovm_core::face::{FontSlant, FontWeight, FontWidth};
@@ -38,7 +38,7 @@ use std::sync::Mutex;
 /// Platform-neutral request for GNU entity enumeration or driver matching.
 /// Optional fields remain optional all the way to the native adapter; no
 /// platform is selected by the caller.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct FontEntityQuery {
     selection: FontSpecSelection,
     family: Option<FontFamilyName>,
@@ -192,11 +192,143 @@ impl FontEntityMatchPolicy {
     }
 }
 
+/// Maximum entries in [`FontResolver::entity_cache`].
+///
+/// 512 gives 4x headroom over Fontconfig's 128-entry raw candidate cache so
+/// large sessions (e.g. telega / icon / emoji font-info loops) keep their
+/// entire working set resident, while single-entry LRU eviction bounds memory
+/// (~128 KiB worst-case) without clear-all thrashing.
+pub(crate) const ENTITY_CACHE_CAP: usize = 512;
+
+/// Maximum entries in [`FontResolver::opened_entity_cache`].
+///
+/// Keyed by `(FontEntityQuery, pixel_size)` so distinct frame sizes/DPIs never
+/// alias. 512 covers ~50 families x ~10 pixel sizes with O(1) LRU eviction.
+pub(crate) const OPENED_ENTITY_CACHE_CAP: usize = 512;
+
+struct LruSlot<K, V> {
+    key: K,
+    value: V,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// Fixed-capacity O(1) LRU cache with single-entry oldest eviction.
+///
+/// Avoids clear-all thrashing when a working set hovers near the capacity
+/// bound while keeping worst-case memory strictly capped.
+struct BoundedLruCache<K, V> {
+    capacity: usize,
+    index: HashMap<K, usize>,
+    slots: Vec<LruSlot<K, V>>,
+    head: Option<usize>,
+    tail: Option<usize>,
+}
+
+impl<K: Eq + std::hash::Hash + Clone, V> BoundedLruCache<K, V> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            index: HashMap::default(),
+            slots: Vec::new(),
+            head: None,
+            tail: None,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.index.clear();
+        self.slots.clear();
+        self.head = None;
+        self.tail = None;
+    }
+
+    fn get(&mut self, key: &K) -> Option<&V> {
+        let &slot_idx = self.index.get(key)?;
+        self.move_to_front(slot_idx);
+        Some(&self.slots[slot_idx].value)
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        if self.capacity == 0 {
+            return;
+        }
+        if let Some(&slot_idx) = self.index.get(&key) {
+            self.slots[slot_idx].value = value;
+            self.move_to_front(slot_idx);
+            return;
+        }
+        if self.slots.len() < self.capacity {
+            let slot_idx = self.slots.len();
+            self.slots.push(LruSlot {
+                key: key.clone(),
+                value,
+                prev: None,
+                next: None,
+            });
+            self.index.insert(key, slot_idx);
+            self.link_front(slot_idx);
+            return;
+        }
+        // Evict the single least-recently-used slot (`tail`) and reuse it in place.
+        let evict_idx = self.tail.expect("non-empty LRU has a tail");
+        self.unlink(evict_idx);
+        let old_key = std::mem::replace(&mut self.slots[evict_idx].key, key.clone());
+        self.index.remove(&old_key);
+        self.slots[evict_idx].value = value;
+        self.index.insert(key, evict_idx);
+        self.link_front(evict_idx);
+    }
+
+    fn move_to_front(&mut self, slot_idx: usize) {
+        if self.head == Some(slot_idx) {
+            return;
+        }
+        self.unlink(slot_idx);
+        self.link_front(slot_idx);
+    }
+
+    fn unlink(&mut self, slot_idx: usize) {
+        let prev = self.slots[slot_idx].prev.take();
+        let next = self.slots[slot_idx].next.take();
+        match prev {
+            Some(p) => self.slots[p].next = next,
+            None => self.head = next,
+        }
+        match next {
+            Some(n) => self.slots[n].prev = prev,
+            None => self.tail = prev,
+        }
+    }
+
+    fn link_front(&mut self, slot_idx: usize) {
+        let old_head = self.head;
+        self.slots[slot_idx].prev = None;
+        self.slots[slot_idx].next = old_head;
+        match old_head {
+            Some(h) => self.slots[h].prev = Some(slot_idx),
+            None => self.tail = Some(slot_idx),
+        }
+        self.head = Some(slot_idx);
+    }
+}
+
+/// Distinguishes native matched-entity metric opens (which prefer backend
+/// `design_metrics`) from standalone file probes in `opened_identity_cache`
+/// so the two formulas can never collide on the same `(file, 0, size, weight)`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+enum IdentityMetricsProbeKind {
+    MatchedEntity,
+    StandaloneFile,
+}
+
 /// Platform-neutral owner of fontset policy and candidate scoring.
 pub struct FontResolver {
     worker_policy: Option<worker_policy::WorkerPolicy>,
     backend: Box<dyn FontBackend>,
     materializer: Option<neomacs_font_materializer::FontMaterializer>,
+    #[cfg(target_os = "linux")]
+    desktop_render_options: Option<neomacs_display_protocol::DesktopFontRenderOptions>,
     capability_cache: Mutex<
         HashMap<
             neomacs_display_protocol::font::FontFileAsset,
@@ -218,8 +350,42 @@ pub struct FontResolver {
         >,
     >,
     primary_cache: Mutex<HashMap<PrimaryCacheKey, Option<PlatformFontMatch>>>,
-    char_cache: Mutex<HashMap<CharCacheKey, Option<PlatformFontMatch>>>,
+    char_cache: Mutex<HashMap<CharCacheKey, CachedCharResolution>>,
     exact_cache: Mutex<HashMap<ResolvedFontIdentity, Option<PlatformFontMatch>>>,
+    /// Bounded LRU of resolved font entities per `FontEntityQuery` (covering
+    /// `font-info`, `find-font`, and `open_entity`). Cleared alongside all
+    /// other service caches on catalog-generation, render-options, and
+    /// `(clear-font-cache)` invalidation edges.
+    entity_cache: Mutex<BoundedLruCache<FontEntityQuery, Option<ResolvedFontEntity>>>,
+    /// Bounded LRU of opened entity metrics keyed by `(FontEntityQuery, pixel_size)`.
+    /// Distinct frame sizes/DPIs resolve to distinct `pixel_size` keys so one
+    /// frame's realization is never served to another. Cleared on the same
+    /// catalog/render-options/`clear-font-cache` edges as `entity_cache`.
+    opened_entity_cache: Mutex<BoundedLruCache<(FontEntityQuery, u32), Option<OpenedFontEntity>>>,
+    /// Bounded LRU of opened pixel metrics keyed by exact
+    /// `(IdentityMetricsProbeKind, ResolvedFontIdentity, pixel_size, fallback_weight)`
+    /// for native entity handles and standalone file probes.
+    /// Avoids re-enumerating Fontconfig (which omits `FC_POSTSCRIPT_NAME` from
+    /// GNU's listing projection) and avoids re-running `FcFreeTypeQuery` /
+    /// `FcFontMatch` / FreeType cmap scans on repeat `font-info` calls.
+    opened_identity_cache: Mutex<
+        BoundedLruCache<
+            (
+                IdentityMetricsProbeKind,
+                ResolvedFontIdentity,
+                u32,
+                Option<u16>,
+            ),
+            Option<crate::font::probe::FontPxMetrics>,
+        >,
+    >,
+    /// Fonts already opened for one face and font-def, in open order.
+    ///
+    /// GNU `fontset_find_font` checks these with `font_has_char` before
+    /// `font_find_for_lface` (`src/fontset.c`). The key is the face plus the
+    /// font spec, not the character, so a later character covered by an
+    /// opened fallback does not get a new equal-score pick.
+    opened_fallbacks: Mutex<HashMap<OpenedFallbackKey, Vec<PlatformFontMatch>>>,
 }
 
 impl FontResolver {
@@ -228,6 +394,8 @@ impl FontResolver {
             backend,
             worker_policy: None,
             materializer: neomacs_font_materializer::FontMaterializer::new().ok(),
+            #[cfg(target_os = "linux")]
+            desktop_render_options: None,
             capability_cache: Mutex::new(HashMap::default()),
             otf_capability_cache: Mutex::new(crate::font::probe::OtfCapabilityCache::default()),
             #[cfg(target_os = "linux")]
@@ -235,7 +403,19 @@ impl FontResolver {
             primary_cache: Mutex::new(HashMap::default()),
             char_cache: Mutex::new(HashMap::default()),
             exact_cache: Mutex::new(HashMap::default()),
+            entity_cache: Mutex::new(BoundedLruCache::new(ENTITY_CACHE_CAP)),
+            opened_entity_cache: Mutex::new(BoundedLruCache::new(OPENED_ENTITY_CACHE_CAP)),
+            opened_identity_cache: Mutex::new(BoundedLruCache::new(OPENED_ENTITY_CACHE_CAP)),
+            opened_fallbacks: Mutex::new(HashMap::default()),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn set_desktop_render_options(
+        &mut self,
+        options: Option<neomacs_display_protocol::DesktopFontRenderOptions>,
+    ) {
+        self.desktop_render_options = options;
     }
 
     /// Cache policy under this resolver's catalog owner and exact physical size.
@@ -265,6 +445,25 @@ impl FontResolver {
         options
     }
 
+    /// Native Fontconfig render options with the active graphical display's
+    /// Wayland/PGTK `DesktopFontRenderOptions` override applied, matching
+    /// `FontMetricsService::apply_desktop_font_render_options` and GNU
+    /// `ftcrfont_open` (`src/ftcrfont.c:175-185`).
+    #[cfg(target_os = "linux")]
+    fn effective_render_options(
+        &self,
+        file: &str,
+        selector: u32,
+        size: f32,
+        weight: Option<f32>,
+    ) -> Option<neomacs_font_materializer::fontconfig::FontRenderOptions> {
+        let options = self.render_options(file, selector, size, weight)?;
+        Some(apply_desktop_font_render_options(
+            options,
+            self.desktop_render_options,
+        ))
+    }
+
     pub fn platform_default() -> Self {
         Self::new(crate::font_backend::default_font_backend())
     }
@@ -285,6 +484,14 @@ impl FontResolver {
 
     pub(crate) fn poll_catalog_change(&mut self) -> crate::font::catalog::FontCatalogChange {
         self.backend.poll_catalog_change()
+    }
+
+    pub(crate) fn force_refresh_catalog(&mut self) -> crate::font::catalog::FontCatalogChange {
+        self.backend.force_refresh_catalog()
+    }
+
+    pub(crate) fn published_catalog_generation(&self) -> u64 {
+        self.backend.published_catalog_generation()
     }
 
     /// List platform families in native discovery order, removing duplicate
@@ -310,6 +517,11 @@ impl FontResolver {
     /// platform adapter.  Unlike the former binary-side helper this never
     /// assumes Fontconfig on CoreText or DirectWrite builds.
     pub fn resolve_entity(&self, query: &FontEntityQuery) -> Option<ResolvedFontEntity> {
+        if let Ok(mut cache) = self.entity_cache.lock()
+            && let Some(cached) = cache.get(query)
+        {
+            return cached.clone();
+        }
         let candidate_query = self.entity_candidate_query(query);
         let selected = match query.selection {
             FontSpecSelection::Enumerate => self.select_entity_candidates(
@@ -346,12 +558,16 @@ impl FontResolver {
                     self.match_entity_driver(&preferences, query)
                         .filter(|matched| self.driver_match_satisfies_otf(query, matched))
                 }),
-        }?;
-        Some(ResolvedFontEntity {
+        };
+        let resolved = selected.map(|selected| ResolvedFontEntity {
             matched: selected,
             registry: Some("iso10646-1".to_owned()),
             driver: font_driver_symbol(self.backend.kind()),
-        })
+        });
+        if let Ok(mut cache) = self.entity_cache.lock() {
+            cache.insert(query.clone(), resolved.clone());
+        }
+        resolved
     }
 
     /// Enumerate every matching entity in native discovery order. Preference
@@ -640,6 +856,94 @@ impl FontResolver {
             .and_then(|(_, candidate)| self.backend.finalize_match(candidate.matched))
     }
 
+    /// Open one already-resolved platform entity for `font-info` at
+    /// `pixel_size`, reusing bounded LRU metrics keyed by exact
+    /// `(IdentityMetricsProbeKind::MatchedEntity, ResolvedFontIdentity, pixel_size, fallback_weight)`.
+    pub fn open_matched_entity_metrics(
+        &self,
+        matched: &PlatformFontMatch,
+        pixel_size: u32,
+        fallback_weight: Option<u16>,
+    ) -> Option<crate::font::probe::FontPxMetrics> {
+        let pixel_size = pixel_size.max(1);
+        let cache_key = (
+            IdentityMetricsProbeKind::MatchedEntity,
+            matched.identity.clone(),
+            pixel_size,
+            fallback_weight,
+        );
+        if let Ok(mut cache) = self.opened_identity_cache.lock()
+            && let Some(cached) = cache.get(&cache_key)
+        {
+            return *cached;
+        }
+        let enriched = self.with_native_metrics(matched.clone());
+        let metrics = enriched.pixel_metrics(pixel_size as f32).or_else(|| {
+            let identity = &enriched.identity;
+            let file = identity.file_path.as_deref()?;
+            let explicit_weight = identity
+                .variation_coords
+                .iter()
+                .find(|coord| coord.tag() == u32::from_be_bytes(*b"wght"))
+                .map(|coord| coord.value())
+                .or_else(|| fallback_weight.map(f32::from));
+            let selector = identity.freetype_selector()?;
+            #[cfg(target_os = "linux")]
+            return crate::font::probe::probe_font_px_metrics_with_policy(
+                file,
+                selector,
+                pixel_size,
+                explicit_weight,
+                |size| self.effective_render_options(file, selector, size as f32, explicit_weight),
+            );
+            #[cfg(not(target_os = "linux"))]
+            crate::font::probe::probe_font_px_metrics(file, selector, pixel_size, explicit_weight)
+        });
+        if let Ok(mut cache) = self.opened_identity_cache.lock() {
+            cache.insert(cache_key, metrics);
+        }
+        metrics
+    }
+
+    /// Cached standalone-file pixel metrics fallback under the same bounded
+    /// LRU and catalog/render-options invalidation contract as native entities.
+    pub fn probe_file_entity_metrics(
+        &self,
+        file: &str,
+        pixel_size: u32,
+        weight: Option<u16>,
+    ) -> Option<crate::font::probe::FontPxMetrics> {
+        let pixel_size = pixel_size.max(1);
+        let identity = ResolvedFontIdentity::from_file(file, 0, None);
+        let cache_key = (
+            IdentityMetricsProbeKind::StandaloneFile,
+            identity,
+            pixel_size,
+            weight,
+        );
+        if let Ok(mut cache) = self.opened_identity_cache.lock()
+            && let Some(cached) = cache.get(&cache_key)
+        {
+            return *cached;
+        }
+        let explicit_weight = weight.map(f32::from);
+        #[cfg(target_os = "linux")]
+        let metrics = crate::font::probe::probe_font_px_metrics_with_policy(
+            file,
+            0,
+            pixel_size,
+            explicit_weight,
+            |size| self.effective_render_options(file, 0, size as f32, explicit_weight),
+        );
+        #[cfg(not(target_os = "linux"))]
+        let metrics =
+            crate::font::probe::probe_font_px_metrics(file, 0, pixel_size, explicit_weight);
+        if let Ok(mut cache) = self.opened_identity_cache.lock() {
+            cache.insert(cache_key, metrics);
+        }
+        metrics
+    }
+
     /// Open one selected entity through its owning backend for `font-info`.
     /// Native design metrics win; Linux falls back to probing the exact
     /// Fontconfig/FreeType identity selected above.
@@ -648,39 +952,23 @@ impl FontResolver {
         query: &FontEntityQuery,
         pixel_size: u32,
     ) -> Option<OpenedFontEntity> {
-        let mut entity = self.resolve_entity(query)?;
-        entity.matched = self.with_native_metrics(entity.matched);
         let pixel_size = pixel_size.max(1);
-        let metrics = entity
-            .matched
-            .pixel_metrics(pixel_size as f32)
-            .or_else(|| {
-                let identity = &entity.matched.identity;
-                let file = identity.file_path.as_deref()?;
-                let explicit_weight = identity
-                    .variation_coords
-                    .iter()
-                    .find(|coord| coord.tag() == u32::from_be_bytes(*b"wght"))
-                    .map(|coord| coord.value())
-                    .or_else(|| query.weight.map(f32::from));
-                let selector = identity.freetype_selector()?;
-                #[cfg(target_os = "linux")]
-                return crate::font::probe::probe_font_px_metrics_with_policy(
-                    file,
-                    selector,
-                    pixel_size,
-                    explicit_weight,
-                    |size| self.render_options(file, selector, size as f32, explicit_weight),
-                );
-                #[cfg(not(target_os = "linux"))]
-                crate::font::probe::probe_font_px_metrics(
-                    file,
-                    selector,
-                    pixel_size,
-                    explicit_weight,
-                )
-            })?;
-        Some(OpenedFontEntity { entity, metrics })
+        let cache_key = (query.clone(), pixel_size);
+        if let Ok(mut cache) = self.opened_entity_cache.lock()
+            && let Some(cached) = cache.get(&cache_key)
+        {
+            return cached.clone();
+        }
+        let opened = (|| {
+            let entity = self.resolve_entity(query)?;
+            let metrics =
+                self.open_matched_entity_metrics(&entity.matched, pixel_size, query.weight)?;
+            Some(OpenedFontEntity { entity, metrics })
+        })();
+        if let Ok(mut cache) = self.opened_entity_cache.lock() {
+            cache.insert(cache_key, opened.clone());
+        }
+        opened
     }
 
     /// Resolve a primary face from candidates in one concrete family.
@@ -727,6 +1015,8 @@ impl FontResolver {
                 queried_family: Some(&family),
                 size,
             },
+            EqualScoreTie::Discovery,
+            &[],
         )
         .and_then(|matched| self.backend.finalize_match(matched))
         .map(|matched| self.with_native_metrics(matched));
@@ -747,11 +1037,63 @@ impl FontResolver {
         width: FontWidth,
         size: FontSelectionSize,
     ) -> Option<PlatformFontMatch> {
-        let families = FontFamilySource::Face(family).capture();
+        let (families, _generation) = self.capture_face_family_policy(family)?;
         self.resolve_face_policy(&families, foundry, weight, slant, width, size)
     }
 
-    fn resolve_face_policy(
+    /// Capture a face family's alternative search policy together with its
+    /// governing font-selection generation. On a background layout worker
+    /// (`worker_policy.is_some()`), reads strictly from the evaluator-captured
+    /// `FrozenCharacterPolicies::primary_families` without touching live
+    /// `ALTERNATIVE_FONT_FAMILY_ALIST`. On the evaluator thread, reads both
+    /// the family list and generation atomically under the alist read lock.
+    pub(crate) fn active_fontset_generation(&self) -> u64 {
+        if let Some(worker) = &self.worker_policy {
+            worker.policies.generation.get()
+        } else {
+            neovm_core::emacs_core::fontset::fontset_generation()
+        }
+    }
+
+    pub(crate) fn capture_face_family_policy(
+        &self,
+        family: &str,
+    ) -> Option<(CapturedFontFamilyPolicy, u64)> {
+        if let Some(worker) = &self.worker_policy {
+            let generation = worker.policies.generation.get();
+            if family.is_empty() {
+                return Some((
+                    CapturedFontFamilyPolicy::Inherited(std::iter::empty().collect()),
+                    generation,
+                ));
+            }
+            if let Some(inherited) = worker.policies.primary_family(family) {
+                return Some((
+                    CapturedFontFamilyPolicy::Inherited(inherited.clone()),
+                    generation,
+                ));
+            }
+            worker.mark_missing();
+            return None;
+        }
+        if family.is_empty() {
+            return Some((
+                CapturedFontFamilyPolicy::Inherited(std::iter::empty().collect()),
+                neovm_core::emacs_core::fontset::fontset_generation(),
+            ));
+        }
+        let (families, generation) =
+            neovm_core::emacs_core::font::capture_alternative_font_families_with_generation(family)
+                .unwrap_or_else(|_| {
+                    (
+                        std::iter::once(family.to_owned()).collect(),
+                        neovm_core::emacs_core::fontset::fontset_generation(),
+                    )
+                });
+        Some((CapturedFontFamilyPolicy::Inherited(families), generation))
+    }
+
+    pub(crate) fn resolve_face_policy(
         &self,
         families: &CapturedFontFamilyPolicy,
         foundry: Option<&str>,
@@ -761,13 +1103,20 @@ impl FontResolver {
         size: FontSelectionSize,
     ) -> Option<PlatformFontMatch> {
         for family in families.search_order(|family| self.backend.resolve_family(family)) {
-            let scope = match family {
+            let (scope, prefer_monospace, queried_family) = match &family {
                 FontFamilyCandidate::Family(family) => {
-                    FontCandidateScope::Family(FontFamilyName::new(family.as_ref())?)
+                    let Some(family_name) = FontFamilyName::new(family.as_ref()) else {
+                        continue;
+                    };
+                    (
+                        FontCandidateScope::Family(family_name),
+                        self.family_prefers_monospace(family.as_ref()),
+                        Some(family.as_ref()),
+                    )
                 }
                 // This is GNU's family=nil enumeration, not a character's
                 // native fallback cascade or a generic monospace request.
-                FontFamilyCandidate::NativeFallback => FontCandidateScope::All,
+                FontFamilyCandidate::NativeFallback => (FontCandidateScope::All, false, None),
             };
             let query = FontCandidateQuery {
                 scope,
@@ -800,13 +1149,17 @@ impl FontResolver {
                     slant,
                     width: Some(width),
                     spacing: None,
-                    prefer_monospace: false,
-                    queried_family: None,
+                    prefer_monospace,
+                    queried_family,
                     size,
                 };
-                if let Some(matched) =
-                    select_best_candidate(self.classify_unknown_candidate_sizes(matching), &request)
-                        .and_then(|selected| self.backend.finalize_match(selected))
+                if let Some(matched) = select_best_candidate(
+                    self.classify_unknown_candidate_sizes(matching),
+                    &request,
+                    EqualScoreTie::Discovery,
+                    &[],
+                )
+                .and_then(|selected| self.backend.finalize_match(selected))
                 {
                     return Some(self.with_native_metrics(matched));
                 }
@@ -877,10 +1230,33 @@ impl FontResolver {
         requested_width: FontWidth,
         size: FontSelectionSize,
     ) -> Option<PlatformFontMatch> {
+        self.resolve_character(
+            family,
+            ch,
+            requested_weight,
+            requested_slant,
+            requested_width,
+            size,
+            crate::font::fallback_order::FaceFontsetId::default(),
+        )
+        .font
+    }
+
+    pub(crate) fn resolve_character(
+        &self,
+        family: &str,
+        ch: char,
+        requested_weight: u16,
+        requested_slant: FontSlant,
+        requested_width: FontWidth,
+        size: FontSelectionSize,
+        fontset: crate::font::fallback_order::FaceFontsetId,
+    ) -> CharacterResolution {
         if ch.is_ascii() {
-            return None;
+            return CharacterResolution::none();
         }
         let key = CharCacheKey {
+            fontset,
             family: family.to_string(),
             ch,
             weight: requested_weight,
@@ -897,44 +1273,87 @@ impl FontResolver {
         if self.worker_policy.is_some() {
             return self.resolve_worker_character(key);
         }
-        if let Ok(cache) = self.char_cache.lock()
-            && let Some(cached) = cache.get(&key)
-        {
-            return cached.clone();
+        let order_key = crate::font::fallback_order::FallbackOrderKey {
+            fontset,
+            family: family.to_owned(),
+            weight: requested_weight,
+            slant: requested_slant.gnu_numeric(),
+            width: requested_width.gnu_numeric(),
+            size: Some(size),
+            fontset_generation: key.fontset_generation,
+        };
+        if let Some(cached) = self.cached_character(&key) {
+            return cached;
         }
 
+        let generation = key.fontset_generation;
         let prefer_monospace = self.family_prefers_monospace(family);
-        let mut selected = None;
+        let mut resolution = None;
         let mut allow_generic_fallback = true;
-        for entry in matching_entries_for_char(ch) {
-            match entry {
-                FontSpecEntry::ExplicitNone => {
-                    allow_generic_fallback = false;
+        let (specific, fallback) = rendering_groups_for_char(ch);
+        let mut selected = None;
+        let mut fallback_winner = None;
+        let mut fallback_generation = None;
+        for entry in specific {
+            let keep_going = self.consider_fontset_entry(
+                &entry,
+                family,
+                ch,
+                requested_weight,
+                requested_slant,
+                requested_width,
+                size,
+                prefer_monospace,
+                generation,
+                &mut allow_generic_fallback,
+                &mut resolution,
+            );
+            if let Some(found) = resolution.take()
+                && let Some(font) = self.finish_character_resolution(Some(found))
+            {
+                selected = Some(font);
+                break;
+            }
+            if !keep_going {
+                break;
+            }
+        }
+        if selected.is_none() && allow_generic_fallback {
+            let fallback = crate::font::fallback_order::order_fallback_group(&order_key, fallback);
+            for entry in &fallback {
+                let keep_going = self.consider_fontset_entry(
+                    entry,
+                    family,
+                    ch,
+                    requested_weight,
+                    requested_slant,
+                    requested_width,
+                    size,
+                    prefer_monospace,
+                    generation,
+                    &mut allow_generic_fallback,
+                    &mut resolution,
+                );
+                if let Some(found) = resolution.take()
+                    && let Some(font) = self.finish_character_resolution(Some(found))
+                {
+                    fallback_generation = Some(crate::font::fallback_order::promote_fallback(
+                        &order_key, entry,
+                    ));
+                    selected = Some(font);
+                    fallback_winner = Some(entry.clone());
                     break;
                 }
-                FontSpecEntry::Font(spec) => {
-                    if let Some(matched) = self.resolve_from_spec(
-                        family,
-                        ch,
-                        prefer_monospace,
-                        requested_weight,
-                        requested_slant,
-                        requested_width,
-                        size,
-                        &spec,
-                    ) {
-                        selected = Some(matched);
-                        break;
-                    }
+                if !keep_going {
+                    break;
                 }
             }
         }
 
         if selected.is_none() && allow_generic_fallback {
-            selected = self.resolve_from_spec(
+            let policy = CapturedCharacterPolicy::capture(
                 family,
                 ch,
-                prefer_monospace,
                 requested_weight,
                 requested_slant,
                 requested_width,
@@ -950,14 +1369,156 @@ impl FontResolver {
                     definition: None,
                 },
             );
+            selected = self.finish_character_resolution(self.resolve_spec(
+                policy,
+                prefer_monospace,
+                generation,
+            ));
         }
-        let selected = selected
-            .and_then(|matched| self.backend.finalize_match(matched))
-            .map(|matched| self.with_native_metrics(matched));
-        if let Ok(mut cache) = self.char_cache.lock() {
-            cache.insert(key, selected.clone());
+        let fallback = fallback_winner
+            .zip(fallback_generation)
+            .map(
+                |(winner, generation)| crate::font::fallback_order::FallbackAnswerStamp {
+                    order_key,
+                    winner,
+                    generation,
+                },
+            );
+        self.store_character(key, fallback.clone(), selected.clone());
+        CharacterResolution {
+            font: selected,
+            fallback,
         }
-        selected
+    }
+
+    /// Reuse an opened font for this face and font-def when it covers `ch`.
+    /// A miss lists candidates and records the newly opened font.
+    fn resolve_spec(
+        &self,
+        policy: CapturedCharacterPolicy,
+        prefer_monospace: bool,
+        generation: u64,
+    ) -> Option<SpecResolution> {
+        let group = OpenedFallbackKey::from_policy(&policy, generation);
+        // A character the requested family covers must not inherit a fallback
+        // opened for a different character. That reuse changed é from 16px on
+        // a fresh engine to 17px after offscreen preparation.
+        if let Some(matched) =
+            self.resolve_from_policy(&policy, prefer_monospace, CatalogPass::NamedFamilies)
+        {
+            return Some(SpecResolution::Fresh(group, matched));
+        }
+        if let Some(reused) = self.reuse_opened(&group, policy.ch) {
+            return Some(SpecResolution::Reused(reused));
+        }
+        self.resolve_from_policy(
+            &policy,
+            prefer_monospace,
+            CatalogPass::UnconstrainedFallback,
+        )
+        .map(|matched| SpecResolution::Fresh(group, matched))
+    }
+
+    fn finish_character_resolution(
+        &self,
+        resolution: Option<SpecResolution>,
+    ) -> Option<PlatformFontMatch> {
+        match resolution {
+            Some(SpecResolution::Reused(matched)) => Some(matched),
+            Some(SpecResolution::Fresh(group, matched)) => {
+                let selected = self
+                    .backend
+                    .finalize_match(matched)
+                    .map(|matched| self.with_native_metrics(matched));
+                if let Some(selected) = &selected {
+                    self.remember_opened(group, selected.clone());
+                }
+                selected
+            }
+            None => None,
+        }
+    }
+
+    /// Try one fontset entry. Returns false when the walk must stop.
+    #[allow(clippy::too_many_arguments)]
+    fn consider_fontset_entry(
+        &self,
+        entry: &FontSpecEntry,
+        family: &str,
+        ch: char,
+        requested_weight: u16,
+        requested_slant: FontSlant,
+        requested_width: FontWidth,
+        size: FontSelectionSize,
+        prefer_monospace: bool,
+        generation: u64,
+        allow_generic_fallback: &mut bool,
+        resolution: &mut Option<SpecResolution>,
+    ) -> bool {
+        match entry {
+            FontSpecEntry::ExplicitNone => {
+                *allow_generic_fallback = false;
+                false
+            }
+            FontSpecEntry::Font(spec) => {
+                let policy = CapturedCharacterPolicy::capture(
+                    family,
+                    ch,
+                    requested_weight,
+                    requested_slant,
+                    requested_width,
+                    size,
+                    spec,
+                );
+                if let Some(found) = self.resolve_spec(policy, prefer_monospace, generation) {
+                    *resolution = Some(found);
+                }
+                true
+            }
+        }
+    }
+
+    fn reuse_opened(&self, key: &OpenedFallbackKey, ch: char) -> Option<PlatformFontMatch> {
+        let opened = {
+            let guard = self.opened_fallbacks.lock().ok()?;
+            guard.get(key).cloned().unwrap_or_default()
+        };
+        opened
+            .into_iter()
+            .find(|matched| self.opened_font_covers(matched, ch))
+    }
+
+    /// GNU `font_has_char` on an already opened font object. This asks the
+    /// backend about that identity only; it does not score a new entity list.
+    fn opened_font_covers(&self, matched: &PlatformFontMatch, ch: char) -> bool {
+        let query = FontCandidateQuery {
+            scope: FontCandidateScope::All,
+            required: RequiredFontCoverage::Character(ch),
+            charset_ranges: Vec::new(),
+            languages: Vec::new(),
+            requested_weight: matched.weight().unwrap_or(400),
+            requested_slant: matched.slant(),
+            requested_width: FontWidth::Normal,
+            direction: TextDirection::for_char(ch),
+        };
+        self.backend
+            .list_candidates_for_identity(&query, &matched.identity)
+            .iter()
+            .any(|candidate| candidate.matched.identity == matched.identity)
+    }
+
+    fn remember_opened(&self, key: OpenedFallbackKey, matched: PlatformFontMatch) {
+        let Ok(mut opened) = self.opened_fallbacks.lock() else {
+            return;
+        };
+        let fonts = opened.entry(key).or_default();
+        if fonts
+            .iter()
+            .any(|existing| existing.identity == matched.identity)
+        {
+            return;
+        }
+        fonts.push(matched);
     }
 
     pub(super) fn with_native_metrics(&self, mut matched: PlatformFontMatch) -> PlatformFontMatch {
@@ -1041,10 +1602,20 @@ impl FontResolver {
         result
     }
 
-    pub(crate) fn clear_caches(&mut self) {
+    /// Drop this resolver's caches. The process-global fallback orders stay:
+    /// a worker rebuild must not wipe moves that belong to other frames.
+    ///
+    /// A redisplay does not call this. The entries live until the catalog
+    /// changes, or until `fontset_generation` in the key misses. Reuse applies
+    /// only after the requested family misses, so a character that family
+    /// covers is not drawn with an older fallback.
+    pub(crate) fn clear_service_caches(&mut self) {
         if let Some(policy) = &mut self.worker_policy {
             policy.admitted_queries.clear();
         }
+        // On Linux this also drops the process-wide fontconfig query cache,
+        // so a worker rebuild invalidates main's queries. Fallback orders
+        // are not cleared here.
         self.backend.advance_catalog_generation();
         #[cfg(target_os = "linux")]
         self.render_options_cache
@@ -1063,6 +1634,22 @@ impl FontResolver {
             .get_mut()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
+        self.entity_cache
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.opened_entity_cache
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.opened_identity_cache
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.opened_fallbacks
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
         self.capability_cache
             .get_mut()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1071,6 +1658,65 @@ impl FontResolver {
             .get_mut()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
+    }
+
+    /// Service-local clear plus the process-global fallback orders.
+    /// Main-side catalog, fontset, and symbol-policy changes use this.
+    /// A worker install uses [`Self::clear_service_caches`].
+    pub(crate) fn clear_caches(&mut self) {
+        self.clear_service_caches();
+        crate::font::fallback_order::clear_fallback_orders();
+    }
+
+    /// Drop admitted worker queries whose fontset epoch is older than
+    /// `epoch`, when `epoch` is still at the high-water mark. A stale job
+    /// leaves the newer epoch's keys in place.
+    pub(crate) fn discard_stale_worker_queries(&mut self, epoch: u64) {
+        if epoch < crate::font::fallback_order::fontset_epoch_high_water() {
+            return;
+        }
+        let Some(policy) = &mut self.worker_policy else {
+            return;
+        };
+        policy
+            .admitted_queries
+            .retain(|key| key.fontset.frame == 0 || key.fontset.face_epoch >= epoch);
+    }
+
+    /// Drop per-character answers for realized fontsets that `drop_fontset`
+    /// names. Opened fonts and the ASCII primary cache stay: they are not
+    /// keyed by a face epoch.
+    pub(crate) fn prune_realized_fontsets(
+        &mut self,
+        drop_fontset: &impl Fn(&crate::font::fallback_order::FaceFontsetId) -> bool,
+    ) {
+        self.char_cache
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|key, _| !drop_fontset(&key.fontset));
+        if let Some(policy) = &mut self.worker_policy {
+            policy
+                .admitted_queries
+                .retain(|key| !drop_fontset(&key.fontset));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn realized_fontset_cache_len(&self) -> usize {
+        self.char_cache.lock().map(|cache| cache.len()).unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn entries_at_face_epoch(&self, epoch: u64) -> usize {
+        let at = |fontset: &crate::font::fallback_order::FaceFontsetId| {
+            fontset.frame != 0 && fontset.face_epoch == epoch
+        };
+        let chars = self
+            .char_cache
+            .lock()
+            .map(|cache| cache.keys().filter(|key| at(&key.fontset)).count())
+            .unwrap_or(0);
+        chars
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1094,7 +1740,7 @@ impl FontResolver {
             size,
             spec,
         );
-        self.resolve_from_policy(&policy, prefer_monospace)
+        self.resolve_from_policy(&policy, prefer_monospace, CatalogPass::All)
     }
 
     /// Native discovery and scoring use only owned policy, never Lisp symbols
@@ -1103,11 +1749,16 @@ impl FontResolver {
         &self,
         policy: &CapturedCharacterPolicy,
         prefer_monospace: bool,
+        pass: CatalogPass,
     ) -> Option<PlatformFontCandidate> {
         let search_order = policy
             .families
             .search_order(|family| self.backend.resolve_family(family));
         for family in search_order {
+            let unconstrained = family.as_family().is_none();
+            if !pass.allows(unconstrained) {
+                continue;
+            }
             let scope = match &family {
                 FontFamilyCandidate::Family(family) => {
                     FontCandidateScope::Family(FontFamilyName::new(family.as_ref())?)
@@ -1151,13 +1802,46 @@ impl FontResolver {
                     .collect(),
                 None => candidates,
             };
-            if let Some(matched) =
-                select_best_candidate(self.classify_unknown_candidate_sizes(candidates), &request)
-            {
+            let candidates = self.classify_unknown_candidate_sizes(candidates);
+            // FcFontSort reorders only the unconstrained fallback. An explicit
+            // fontset family, and the primary face, keep GNU list order when
+            // scores tie. Scoring itself is unchanged.
+            let (tie, sort_ranks) = if family.as_family().is_none() {
+                (
+                    EqualScoreTie::Fallback,
+                    self.fallback_sort_ranks(policy, &candidates),
+                )
+            } else {
+                (EqualScoreTie::Discovery, Vec::new())
+            };
+            if let Some(matched) = select_best_candidate(candidates, &request, tie, &sort_ranks) {
                 return Some(matched);
             }
         }
         None
+    }
+
+    /// `FcFontSort` order for this face and the character's language.
+    /// A fontset language wins; otherwise kana, Hangul, and Bopomofo name one.
+    fn fallback_sort_ranks(
+        &self,
+        policy: &CapturedCharacterPolicy,
+        candidates: &[FontCandidate],
+    ) -> Vec<Option<u32>> {
+        let Some(lang) = policy
+            .languages
+            .first()
+            .map(String::as_str)
+            .filter(|lang| !lang.is_empty())
+            .or_else(|| tie_break_language(policy.ch))
+        else {
+            return Vec::new();
+        };
+        if policy.requested_family.is_empty() {
+            return Vec::new();
+        }
+        self.backend
+            .equal_score_sort_ranks(&policy.requested_family, lang, candidates)
     }
 
     /// GNU `font_spec_match`'s `:otf` arm: the candidate must advertise the
@@ -1242,6 +1926,23 @@ impl FontResolver {
             .get_mut()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
+        self.entity_cache
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.opened_entity_cache
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.opened_identity_cache
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.opened_fallbacks
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        crate::font::fallback_order::clear_fallback_orders();
         self.capability_cache
             .get_mut()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1320,6 +2021,54 @@ impl CapturedCharacterPolicy {
     }
 }
 
+enum SpecResolution {
+    Reused(PlatformFontMatch),
+    Fresh(OpenedFallbackKey, PlatformFontCandidate),
+}
+
+/// Identity of one realized font-def on one face. The character is absent:
+/// coverage is asked of the opened font, the way `RFONT_DEF_OBJECT` is.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+struct OpenedFallbackKey {
+    requested_family: String,
+    families: OpenedFamilyKey,
+    languages: Vec<String>,
+    weight: u16,
+    slant: u16,
+    width: u16,
+    size: FontSelectionSize,
+    otf: Option<StoredOtfSpec>,
+    fontset_generation: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+enum OpenedFamilyKey {
+    Explicit(String),
+    Inherited(Vec<String>),
+}
+
+impl OpenedFallbackKey {
+    fn from_policy(policy: &CapturedCharacterPolicy, fontset_generation: u64) -> Self {
+        let families = match &policy.families {
+            CapturedFontFamilyPolicy::Explicit(family) => OpenedFamilyKey::Explicit(family.clone()),
+            CapturedFontFamilyPolicy::Inherited(families) => {
+                OpenedFamilyKey::Inherited(families.iter().map(str::to_owned).collect())
+            }
+        };
+        Self {
+            requested_family: policy.requested_family.clone(),
+            families,
+            languages: policy.languages.clone(),
+            weight: policy.weight,
+            slant: policy.slant.gnu_numeric(),
+            width: policy.width.gnu_numeric(),
+            size: policy.size,
+            otf: policy.otf.clone(),
+            fontset_generation,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 struct PrimaryCacheKey {
     family: String,
@@ -1329,8 +2078,63 @@ struct PrimaryCacheKey {
     size: FontSelectionSize,
 }
 
+/// A cached character answer. Fallback-group hits record the entry that was
+/// the front when the answer was stored. Any other answer stays valid when
+/// that order moves.
+struct CachedCharResolution {
+    fallback: Option<crate::font::fallback_order::FallbackAnswerStamp>,
+    font: Option<PlatformFontMatch>,
+}
+
+pub(crate) struct CharacterResolution {
+    pub(crate) font: Option<PlatformFontMatch>,
+    pub(crate) fallback: Option<crate::font::fallback_order::FallbackAnswerStamp>,
+}
+
+impl CharacterResolution {
+    fn none() -> Self {
+        Self {
+            font: None,
+            fallback: None,
+        }
+    }
+}
+
+impl FontResolver {
+    /// `None` is a miss. `Some` is a hit, including a cached absence.
+    ///
+    /// A generation match takes no order lock. A mismatch checks the front
+    /// while `char_cache` is held and then takes `FALLBACK_ORDERS`. Callers
+    /// must not hold `FALLBACK_ORDERS` here.
+    fn cached_character(&self, key: &CharCacheKey) -> Option<CharacterResolution> {
+        let mut cache = self.char_cache.lock().ok()?;
+        let cached = cache.get_mut(key)?;
+        if let Some(stamp) = cached.fallback.as_mut()
+            && !crate::font::fallback_order::stamp_still_front(stamp)
+        {
+            return None;
+        }
+        Some(CharacterResolution {
+            font: cached.font.clone(),
+            fallback: cached.fallback.clone(),
+        })
+    }
+
+    fn store_character(
+        &self,
+        key: CharCacheKey,
+        fallback: Option<crate::font::fallback_order::FallbackAnswerStamp>,
+        font: Option<PlatformFontMatch>,
+    ) {
+        if let Ok(mut cache) = self.char_cache.lock() {
+            cache.insert(key, CachedCharResolution { fallback, font });
+        }
+    }
+}
+
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 struct CharCacheKey {
+    fontset: crate::font::fallback_order::FaceFontsetId,
     family: String,
     ch: char,
     weight: u16,
@@ -1399,34 +2203,127 @@ fn requested_width_distance(requested: Option<FontWidth>, candidate: Option<Font
     })
 }
 
+/// Language for the fallback `FcFontSort` pattern when the font spec has none.
+///
+/// Kana, Hangul, and Bopomofo name a language. A bare Han ideograph does
+/// not: GNU takes that language from the fontset registry (`fontset.el`
+/// orders GB2312/`zh-cn` ahead of JISX0208/`ja` for `han`).
+fn tie_break_language(ch: char) -> Option<&'static str> {
+    match ch {
+        '\u{3040}'..='\u{30FF}' | '\u{31F0}'..='\u{31FF}' | '\u{FF66}'..='\u{FF9D}' => Some("ja"),
+        '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}' | '\u{AC00}'..='\u{D7AF}' => Some("ko"),
+        '\u{3100}'..='\u{312F}' => Some("zh"),
+        _ => None,
+    }
+}
+
+/// Which part of the family search to run.
+///
+/// Named families are tried before an opened fallback. The unconstrained
+/// catalog pass runs only when those families miss, so a character the
+/// requested family covers does not inherit an older fallback.
+#[derive(Clone, Copy)]
+enum CatalogPass {
+    NamedFamilies,
+    UnconstrainedFallback,
+    All,
+}
+
+impl CatalogPass {
+    fn allows(self, unconstrained: bool) -> bool {
+        match self {
+            Self::NamedFamilies => !unconstrained,
+            Self::UnconstrainedFallback => unconstrained,
+            Self::All => true,
+        }
+    }
+}
+
+/// How an equal [`candidate_score`] chooses among entities.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum EqualScoreTie {
+    /// GNU `font_sort_entities` does not reorder. The driver's list order wins.
+    Discovery,
+    /// Unconstrained fallback. `FcFontSort`, then family name, then file path.
+    Fallback,
+}
+
 fn select_best_candidate(
     candidates: Vec<FontCandidate>,
     request: &SelectionRequest<'_>,
+    tie: EqualScoreTie,
+    sort_ranks: &[Option<u32>],
 ) -> Option<PlatformFontCandidate> {
-    // GNU scores every entity independently. Equal scores retain the entity's
-    // own Fontconfig discovery order; a different named instance in the same
-    // variable file must not donate an earlier ordinal to the winner.
-    let selected = candidates
-        .into_iter()
-        .enumerate()
-        .filter_map(|(ordinal, candidate)| {
-            let score = candidate_score(&candidate, request)?;
-            Some((ordinal, score, candidate.matched))
-        })
-        .min_by_key(|(ordinal, score, _)| (*score, *ordinal));
-    if let Some((ordinal, score, matched)) = selected.as_ref() {
+    // GNU scores every entity independently and keeps `FcFontList` order on a
+    // tie. That order follows the font directory, so only the unconstrained
+    // fallback replaces it: `FcFontSort` rank, then family name, then path.
+    // The discovery ordinal stays last, so two instances of one file do not
+    // borrow each other's rank. Primary and explicit-family searches stay on
+    // the GNU list order. An empty rank list is that list order too: macOS
+    // and Windows have no `FcFontSort`, and a missing language does not
+    // invent an alphabetical order.
+    let tie = if tie == EqualScoreTie::Fallback && !sort_ranks.iter().any(|rank| rank.is_some()) {
+        EqualScoreTie::Discovery
+    } else {
+        tie
+    };
+    let mut ranked = Vec::new();
+    for (ordinal, candidate) in candidates.into_iter().enumerate() {
+        let Some(score) = candidate_score(&candidate, request) else {
+            continue;
+        };
+        let (sort_rank, family, path) = if tie == EqualScoreTie::Fallback {
+            (
+                sort_ranks
+                    .get(ordinal)
+                    .copied()
+                    .flatten()
+                    .unwrap_or(u32::MAX),
+                candidate.matched.family().to_ascii_lowercase(),
+                candidate.matched.file_path().unwrap_or("").to_owned(),
+            )
+        } else {
+            (0, String::new(), String::new())
+        };
+        ranked.push((score, sort_rank, family, path, ordinal, candidate.matched));
+    }
+    ranked.sort_by(|left, right| {
+        let by_score = left.0.cmp(&right.0);
+        if tie == EqualScoreTie::Discovery {
+            return by_score.then(left.4.cmp(&right.4));
+        }
+        by_score
+            .then(left.1.cmp(&right.1))
+            .then(left.2.cmp(&right.2))
+            .then(left.3.cmp(&right.3))
+            .then(left.4.cmp(&right.4))
+    });
+    for (rank, (score, sort_rank, _, _, ordinal, matched)) in ranked.iter().enumerate() {
         tracing::trace!(
             target: "font_boundary",
+            rank,
             family = matched.family(),
             identity = %matched.identity.stable_key,
             weight = matched.weight(),
             slant = ?matched.slant(),
             ordinal,
+            sort_rank,
             ?score,
-            "shared font resolver selected platform candidate"
+            "shared font resolver ranked platform candidate"
         );
     }
-    selected.map(|(_, _, matched)| matched)
+    let (score, _, _, _, ordinal, matched) = ranked.into_iter().next()?;
+    tracing::trace!(
+        target: "font_boundary",
+        family = matched.family(),
+        identity = %matched.identity.stable_key,
+        weight = matched.weight(),
+        slant = ?matched.slant(),
+        ordinal,
+        ?score,
+        "shared font resolver selected platform candidate"
+    );
+    Some(matched)
 }
 
 fn candidate_score(
@@ -1526,6 +2423,21 @@ fn family_affinity_score(queried_family: Option<&str>, candidate_family: &str) -
         15
     } else {
         80
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn apply_desktop_font_render_options(
+    options: neomacs_font_materializer::fontconfig::FontRenderOptions,
+    desktop_render_options: Option<neomacs_display_protocol::DesktopFontRenderOptions>,
+) -> neomacs_font_materializer::fontconfig::FontRenderOptions {
+    match desktop_render_options {
+        Some(preferences) => options.for_pgtk(
+            neomacs_font_materializer::fontconfig::SurfaceFontOptions::from_desktop_options(
+                preferences,
+            ),
+        ),
+        None => options,
     }
 }
 

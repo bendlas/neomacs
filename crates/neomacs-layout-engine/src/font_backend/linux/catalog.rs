@@ -27,6 +27,11 @@ impl Default for FontconfigCatalogMonitor {
 }
 
 impl FontconfigCatalogMonitor {
+    pub(super) fn published_generation(&self) -> u64 {
+        let _ = self;
+        CATALOG_CHANGES.current()
+    }
+
     pub(super) fn poll(&mut self) -> FontCatalogChange {
         match self.poller.begin(&CATALOG_CHANGES) {
             FontCatalogPollAction::PublishedChange => return FontCatalogChange::Changed,
@@ -53,6 +58,24 @@ impl FontconfigCatalogMonitor {
         if unsafe { fontconfig_sys::FcInitReinitialize() } == 0 {
             tracing::warn!(target: "font_catalog", "Fontconfig catalog refresh failed");
             return FontCatalogChange::Unchanged;
+        }
+        self.poller.publish_detected(&CATALOG_CHANGES)
+    }
+
+    /// Force an immediate Fontconfig reload for explicit cache clears such as
+    /// Lisp `(clear-font-cache)`, bypassing `CATALOG_POLL_INTERVAL` and
+    /// same-second `FcConfigUptoDate` mtime granularity, and publishing a
+    /// generation edge so secondary `FontMetricsService` instances invalidate
+    /// on their next safe point.
+    pub(super) fn force_refresh(&mut self) -> FontCatalogChange {
+        // SAFETY: `FcInitReinitialize` takes no pointers, runs on the evaluator
+        // thread at an explicit safe point matching `poll()`, and concurrent
+        // Fontconfig readers hold their own `FcConfigReference` snapshots.
+        if unsafe { fontconfig_sys::FcInitReinitialize() } == 0 {
+            tracing::warn!(
+                target: "font_catalog",
+                "Fontconfig forced catalog refresh failed"
+            );
         }
         self.poller.publish_detected(&CATALOG_CHANGES)
     }

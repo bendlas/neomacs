@@ -115,7 +115,7 @@ fn overlapping_native_observations_commit_actual_grid_before_font_changes() {
 }
 
 #[test]
-fn inhibited_font_change_preserves_an_unsent_explicit_resize() {
+fn explicit_resize_is_delivered_before_an_inhibited_font_change() {
     let mut eval = crate::test_utils::new_context();
     let buffer = eval.edit.buffers.create_buffer("*font-resize*");
     let fid = eval
@@ -131,8 +131,29 @@ fn inhibited_font_change_preserves_an_unsent_explicit_resize() {
     eval.eval_str("(internal-set-lisp-face-attribute 'default :font \"Remapped Mono-24\" nil)")
         .unwrap();
     assert_eq!(requests.borrow().len(), 1);
+    // UNATTESTED as a GNU X-window measurement. This host fixture checks the
+    // inhibit-1 delivery rule from src/frame.c:5307 and :885-900: the explicit
+    // 80x25 is the second host request, sent before any geometry read.
     eval.eval_str("(modify-frame-parameters nil '((width . 80) (height . 25)))")
         .unwrap();
+    assert_eq!(
+        requests.borrow().len(),
+        2,
+        "explicit width/height is delivered without a geometry query"
+    );
+    assert_eq!(
+        (requests.borrow()[1].width, requests.borrow()[1].height),
+        (1312, 800),
+        "80x25 at the opened 16x32 cell, plus 32px of horizontal chrome"
+    );
+    assert!(
+        eval.frame_manager()
+            .get(fid)
+            .unwrap()
+            .pending_gui_resize
+            .is_none(),
+        "an explicit size must not stay queued"
+    );
 
     let mut host = RecordingDisplayHost::with_resolved_frame_font(resolved_frame_font(
         "Small Mono",
@@ -156,14 +177,11 @@ fn inhibited_font_change_preserves_an_unsent_explicit_resize() {
         .unwrap();
     assert_eq!(
         requests.borrow().len(),
-        1,
-        "inhibition must not request another native resize"
+        2,
+        "an inhibited font change keeps the delivered pixels and sends nothing more"
     );
 
     let tx = crate::host_input::HostInputPublisher::install(&mut eval);
-    // 80 columns at 9px plus 16px of fringes and the GNU 16px scroll-bar
-    // default: the explicit native resize is column-aligned, so it must reach
-    // the host unchanged.
     tx.send(neovm_eval::emacs_core::eval::keyboard::InputEvent::Resize {
         width: 752,
         height: 450,
@@ -172,13 +190,12 @@ fn inhibited_font_change_preserves_an_unsent_explicit_resize() {
     })
     .unwrap();
     eval.eval_str("(frame-native-width)").unwrap();
-    let requests = requests.borrow();
     assert_eq!(
-        requests.len(),
+        requests.borrow().len(),
         2,
-        "the explicit request must still reach the host"
+        "a geometry query must not rediscover an explicit size that was already sent"
     );
-    assert_eq!((requests[1].width, requests[1].height), (752, 450));
+    assert_eq!(eval.frame_manager().get(fid).unwrap().width, 752);
 }
 
 struct ChromeResizeFixture {
@@ -244,10 +261,11 @@ fn asynchronous_rejected_resize_commits_native_grid_before_later_font_change() {
 }
 
 #[test]
-fn authoritative_native_resize_preserves_unsent_queued_grid_for_later_font_change() {
+fn explicit_resize_is_delivered_and_a_native_resize_replaces_it() {
     let mut fixture = ChromeResizeFixture::new();
-    // A same-metric font change defers parameter geometry without sending a
-    // native resize. Queued intent has not yet reached the native system.
+    // UNATTESTED as a GNU X-window measurement. The host fixture's contract is
+    // the inhibit-1 rule: the 90x40 is delivered immediately, and a later
+    // native allocation replaces it. No unsent 90x40 survives that allocation.
     fixture
         .eval
         .eval_str(r#"(internal-set-lisp-face-attribute 'default :font "Chrome Mono-14" nil)"#)
@@ -256,15 +274,21 @@ fn authoritative_native_resize_preserves_unsent_queued_grid_for_later_font_chang
         .eval
         .eval_str("(modify-frame-parameters nil '((width . 90) (height . 40)))")
         .unwrap();
-    assert!(fixture.requests.borrow().is_empty());
-    let queued = fixture
-        .eval
-        .frame_manager()
-        .get(fixture.frame_id)
-        .unwrap()
-        .pending_gui_resize
-        .unwrap();
-    assert!(queued.is_queued());
+    assert_eq!(
+        fixture.requests.borrow().len(),
+        1,
+        "explicit width/height is delivered without a geometry query"
+    );
+    assert!(
+        fixture
+            .eval
+            .frame_manager()
+            .get(fixture.frame_id)
+            .unwrap()
+            .pending_gui_resize
+            .is_none(),
+        "an explicit size must not stay queued"
+    );
     fixture
         .eval
         .apply_resize_input_event(760, fixture.initial_height, 1.0, fixture.frame_id.0, false)
@@ -278,14 +302,15 @@ fn authoritative_native_resize_preserves_unsent_queued_grid_for_later_font_chang
             .width,
         760
     );
-    assert_eq!(
+    assert!(
         fixture
             .eval
             .frame_manager()
             .get(fixture.frame_id)
             .unwrap()
-            .pending_gui_resize,
-        Some(queued)
+            .pending_gui_resize
+            .is_none(),
+        "the adopted native size leaves no unsent explicit grid"
     );
 
     let host = RecordingDisplayHost::with_resolved_frame_font(remapped_mono_font_metrics());
@@ -295,22 +320,23 @@ fn authoritative_native_resize_preserves_unsent_queued_grid_for_later_font_chang
         .eval
         .eval_str(r#"(internal-set-lisp-face-attribute 'default :font "Remapped Mono-24" nil)"#)
         .unwrap();
-    assert_eq!(requests.borrow().last().unwrap().width, 90 * 16);
+    let font_request = requests.borrow().last().unwrap().clone();
     assert_eq!(
-        fixture
-            .eval
-            .frame_manager()
-            .get(fixture.frame_id)
-            .unwrap()
-            .pending_gui_resize
-            .unwrap()
-            .total_lines,
-        40
+        font_request.width, 1520,
+        "95 adopted columns at the new 16px cell, not an unsent 90"
     );
+    let pending = fixture
+        .eval
+        .frame_manager()
+        .get(fixture.frame_id)
+        .unwrap()
+        .pending_gui_resize
+        .map(|pending| (pending.total_lines, pending.is_queued()));
+    assert_eq!(pending, Some((35, false)), "pending after the font change");
 }
 
 #[test]
-fn native_resize_drains_before_queued_geometry_flush_without_losing_input_order() {
+fn native_resize_keeps_input_order_after_delivered_explicit_size() {
     use neovm_eval::emacs_core::eval::keyboard::{InputEvent, KeyEvent};
 
     for staged in [false, true] {
@@ -323,15 +349,20 @@ fn native_resize_drains_before_queued_geometry_flush_without_losing_input_order(
             .eval
             .eval_str("(modify-frame-parameters nil '((width . 90) (height . 40)))")
             .unwrap();
-        let queued = fixture
-            .eval
-            .frame_manager()
-            .get(fixture.frame_id)
-            .unwrap()
-            .pending_gui_resize
-            .unwrap();
-        assert!(queued.is_queued());
-        assert!(fixture.requests.borrow().is_empty());
+        assert_eq!(
+            fixture.requests.borrow().len(),
+            1,
+            "explicit width/height is delivered before input is drained"
+        );
+        assert!(
+            fixture
+                .eval
+                .frame_manager()
+                .get(fixture.frame_id)
+                .unwrap()
+                .pending_gui_resize
+                .is_none()
+        );
         let tx = crate::host_input::HostInputPublisher::install(&mut fixture.eval);
         for event in [
             InputEvent::Focus {
@@ -366,14 +397,18 @@ fn native_resize_drains_before_queued_geometry_flush_without_losing_input_order(
 
         assert!(
             fixture.eval.sync_pending_resize_events(),
-            "native observation must drain even while geometry is queued; staged={staged}"
+            "native observation must drain after an explicit size was delivered; staged={staged}"
         );
         let frame = fixture.eval.frame_manager().get(fixture.frame_id).unwrap();
         assert_eq!(frame.width, 760);
-        assert_eq!(frame.pending_gui_resize, Some(queued));
         assert!(
-            fixture.requests.borrow().is_empty(),
-            "sync must not dispatch queued geometry"
+            frame.pending_gui_resize.is_none(),
+            "an adopted native size leaves no unsent explicit grid; staged={staged}"
+        );
+        assert_eq!(
+            fixture.requests.borrow().len(),
+            1,
+            "sync must not send the explicit size again"
         );
         assert!(matches!(
             fixture
@@ -394,15 +429,12 @@ fn native_resize_drains_before_queued_geometry_flush_without_losing_input_order(
             2
         );
 
-        // A separate geometry query now sends the unsent grid exactly once.
         fixture.eval.eval_str("(frame-native-width)").unwrap();
-        let requests = fixture.requests.borrow();
-        assert_eq!(requests.len(), 1);
         assert_eq!(
-            (requests[0].width, requests[0].height),
-            (720, 640 + 34 + fixture.menu_height)
+            fixture.requests.borrow().len(),
+            1,
+            "a geometry query must not send an explicit size that was already delivered"
         );
-        drop(requests);
         assert_eq!(fixture.eval.read_char().unwrap(), Value::fixnum('r' as i64));
     }
 }
@@ -541,6 +573,218 @@ fn older_completion_does_not_retire_a_newer_identical_resize_target() {
     fixture.assert_geometry(100, 35, 560);
 }
 
+#[test]
+fn window_moved_event_updates_frame_position_and_left_top_parameters() {
+    let mut fixture = ChromeResizeFixture::new();
+    let tx = crate::host_input::HostInputPublisher::install(&mut fixture.eval);
+
+    assert_eq!(
+        fixture
+            .eval
+            .eval_str(
+                "(list (frame-position) (frame-parameter nil 'left) (frame-parameter nil 'top))"
+            )
+            .unwrap(),
+        Value::list(vec![
+            Value::cons(Value::fixnum(0), Value::fixnum(0)),
+            Value::NIL,
+            Value::NIL,
+        ])
+    );
+
+    tx.send(
+        neovm_eval::emacs_core::eval::keyboard::InputEvent::WindowMoved {
+            x: 250,
+            y: 190,
+            emacs_frame_id: fixture.frame_id.0,
+        },
+    )
+    .unwrap();
+    fixture
+        .eval
+        .service_wait_request_special_input_events()
+        .unwrap();
+
+    assert_eq!(
+        fixture
+            .eval
+            .eval_str(
+                "(list (frame-position) (frame-parameter nil 'left) (frame-parameter nil 'top))"
+            )
+            .unwrap(),
+        Value::list(vec![
+            Value::cons(Value::fixnum(250), Value::fixnum(190)),
+            Value::fixnum(250),
+            Value::fixnum(190),
+        ])
+    );
+
+    // Secondary monitor positioned to the left of the primary display produces
+    // negative outer coordinates; those must round-trip intact.
+    tx.send(
+        neovm_eval::emacs_core::eval::keyboard::InputEvent::WindowMoved {
+            x: -1440,
+            y: 120,
+            emacs_frame_id: fixture.frame_id.0,
+        },
+    )
+    .unwrap();
+    fixture
+        .eval
+        .service_wait_request_special_input_events()
+        .unwrap();
+
+    assert_eq!(
+        fixture
+            .eval
+            .eval_str(
+                "(list (frame-position) (frame-parameter nil 'left) (frame-parameter nil 'top))"
+            )
+            .unwrap(),
+        Value::list(vec![
+            Value::cons(Value::fixnum(-1440), Value::fixnum(120)),
+            Value::fixnum(-1440),
+            Value::fixnum(120),
+        ])
+    );
+}
+
+#[test]
+fn window_fullscreen_changed_clears_maximized_after_external_resize_and_preserves_partial_modes() {
+    use neovm_value::display_vocab::FrameFullscreen;
+
+    let mut fixture = ChromeResizeFixture::new();
+    let tx = crate::host_input::HostInputPublisher::install(&mut fixture.eval);
+
+    fixture
+        .eval
+        .eval_str("(modify-frame-parameters nil '((fullscreen . maximized)))")
+        .unwrap();
+    assert_eq!(
+        fixture
+            .eval
+            .eval_str("(frame-parameter nil 'fullscreen)")
+            .unwrap(),
+        Value::symbol("maximized")
+    );
+
+    // External WM resize/unmaximize reports the new geometry and windowed state.
+    tx.send(neovm_eval::emacs_core::eval::keyboard::InputEvent::Resize {
+        width: 700,
+        height: 400,
+        scale_factor: 1.0,
+        emacs_frame_id: fixture.frame_id.0,
+    })
+    .unwrap();
+    tx.send(
+        neovm_eval::emacs_core::eval::keyboard::InputEvent::WindowFullscreenChanged {
+            fullscreen: FrameFullscreen::Windowed,
+            emacs_frame_id: fixture.frame_id.0,
+        },
+    )
+    .unwrap();
+    fixture.eval.sync_pending_resize_events();
+    assert_eq!(
+        fixture
+            .eval
+            .eval_str("(frame-parameter nil 'fullscreen)")
+            .unwrap(),
+        Value::NIL
+    );
+
+    // WM-driven maximize and fullboth updates reflect on the frame parameter.
+    tx.send(
+        neovm_eval::emacs_core::eval::keyboard::InputEvent::WindowFullscreenChanged {
+            fullscreen: FrameFullscreen::Maximized,
+            emacs_frame_id: fixture.frame_id.0,
+        },
+    )
+    .unwrap();
+    fixture.eval.sync_pending_resize_events();
+    assert_eq!(
+        fixture
+            .eval
+            .eval_str("(frame-parameter nil 'fullscreen)")
+            .unwrap(),
+        Value::symbol("maximized")
+    );
+
+    tx.send(
+        neovm_eval::emacs_core::eval::keyboard::InputEvent::WindowFullscreenChanged {
+            fullscreen: FrameFullscreen::Fullboth,
+            emacs_frame_id: fixture.frame_id.0,
+        },
+    )
+    .unwrap();
+    fixture.eval.sync_pending_resize_events();
+    assert_eq!(
+        fixture
+            .eval
+            .eval_str("(frame-parameter nil 'fullscreen)")
+            .unwrap(),
+        Value::symbol("fullboth")
+    );
+
+    // Preserve explicit `fullscreen` symbol when WM reports fullboth, and clear
+    // it when WM restores windowed mode.
+    fixture
+        .eval
+        .eval_str("(modify-frame-parameters nil '((fullscreen . fullscreen)))")
+        .unwrap();
+    tx.send(
+        neovm_eval::emacs_core::eval::keyboard::InputEvent::WindowFullscreenChanged {
+            fullscreen: FrameFullscreen::Fullboth,
+            emacs_frame_id: fixture.frame_id.0,
+        },
+    )
+    .unwrap();
+    fixture.eval.sync_pending_resize_events();
+    assert_eq!(
+        fixture
+            .eval
+            .eval_str("(frame-parameter nil 'fullscreen)")
+            .unwrap(),
+        Value::symbol("fullscreen")
+    );
+    tx.send(
+        neovm_eval::emacs_core::eval::keyboard::InputEvent::WindowFullscreenChanged {
+            fullscreen: FrameFullscreen::Windowed,
+            emacs_frame_id: fixture.frame_id.0,
+        },
+    )
+    .unwrap();
+    fixture.eval.sync_pending_resize_events();
+    assert_eq!(
+        fixture
+            .eval
+            .eval_str("(frame-parameter nil 'fullscreen)")
+            .unwrap(),
+        Value::NIL
+    );
+
+    // Partial modes not tracked by winit (`fullwidth` / `fullheight`) are not
+    // clobbered by a windowed notification.
+    fixture
+        .eval
+        .eval_str("(modify-frame-parameters nil '((fullscreen . fullwidth)))")
+        .unwrap();
+    tx.send(
+        neovm_eval::emacs_core::eval::keyboard::InputEvent::WindowFullscreenChanged {
+            fullscreen: FrameFullscreen::Windowed,
+            emacs_frame_id: fixture.frame_id.0,
+        },
+    )
+    .unwrap();
+    fixture.eval.sync_pending_resize_events();
+    assert_eq!(
+        fixture
+            .eval
+            .eval_str("(frame-parameter nil 'fullscreen)")
+            .unwrap(),
+        Value::symbol("fullwidth")
+    );
+}
+
 impl ChromeResizeFixture {
     fn new() -> Self {
         crate::test_utils::init_test_tracing();
@@ -577,6 +821,10 @@ impl ChromeResizeFixture {
             frame.set_parameter(Value::symbol(key), value);
         }
         frame.sync_bar_heights_from_parameters();
+        // This fixture is a live frame after the first tool-bar allocation.
+        // `FRAME_TOOLBAR_HEIGHT` is already stored (gtkutil.c:5804). Rows that
+        // start before that allocation set `ToolkitToolBar::Unallocated`.
+        frame.toolkit_tool_bar = crate::window::ToolkitToolBar::Allocated;
         // Keep the text allocation fixed across frontend chrome models. GNU
         // NS has a global menu; GTK reserves a menu band in this window.
         let menu_height = frame.menu_bar_height;
@@ -691,6 +939,372 @@ fn toolbar_implied_resize_honors_true_parameter_list_and_force_inhibition() {
     }
 }
 
+#[test]
+fn allocated_explicit_size_includes_the_tool_bar_under_inhibition() {
+    for form in [
+        "(modify-frame-parameters nil '((width . 90) (height . 40)))",
+        "(set-frame-size nil 90 40)",
+    ] {
+        let mut fixture = ChromeResizeFixture::new();
+        fixture
+            .eval
+            .eval_str("(setq frame-inhibit-implied-resize t)")
+            .unwrap();
+        fixture.requests.borrow_mut().clear();
+        fixture.eval.eval_str(form).unwrap();
+        assert_eq!(fixture.requests.borrow().len(), 1, "{form}");
+        let request = fixture.requests.borrow()[0].clone();
+        let toolbar = fixture
+            .eval
+            .frame_manager()
+            .get(fixture.frame_id)
+            .unwrap()
+            .tool_bar_height;
+        assert!(toolbar > 0, "{form}");
+        // gtkutil.c:1181-1182 adds FRAME_TOOLBAR_HEIGHT once the bar exists.
+        // frame-inhibit-implied-resize is not consulted for inhibit 1.
+        assert_eq!(
+            (request.width, request.height),
+            (720, 640 + toolbar + fixture.menu_height),
+            "{form}: an allocated tool bar stays in the explicit outer height"
+        );
+        fixture.acknowledge(&request);
+        fixture.assert_geometry(90, 40, 640);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn clear_tool_bar_allocation(fixture: &mut ChromeResizeFixture) {
+    fixture
+        .eval
+        .frame_manager_mut()
+        .get_mut(fixture.frame_id)
+        .unwrap()
+        .toolkit_tool_bar = crate::window::ToolkitToolBar::Unallocated {
+        explicit_size_omitted: false,
+    };
+}
+
+#[cfg(target_os = "linux")]
+fn tool_bar_state(fixture: &ChromeResizeFixture) -> crate::window::ToolkitToolBar {
+    fixture
+        .eval
+        .frame_manager()
+        .get(fixture.frame_id)
+        .unwrap()
+        .toolkit_tool_bar
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn explicit_size_before_tool_bar_allocation_omits_the_bar() {
+    let mut fixture = ChromeResizeFixture::new();
+    clear_tool_bar_allocation(&mut fixture);
+    fixture
+        .eval
+        .eval_str("(setq frame-inhibit-implied-resize t)")
+        .unwrap();
+    fixture.requests.borrow_mut().clear();
+    fixture.eval.eval_str("(set-frame-size nil 90 40)").unwrap();
+    let request = fixture.requests.borrow()[0].clone();
+    let toolbar = fixture
+        .eval
+        .frame_manager()
+        .get(fixture.frame_id)
+        .unwrap()
+        .tool_bar_height;
+    assert!(toolbar > 0);
+    assert_eq!(
+        (request.width, request.height),
+        (720, 640 + fixture.menu_height)
+    );
+    fixture.acknowledge(&request);
+    // Layout withholds the band until allocation, so the requested 40 rows
+    // survive the size that left the bar out (gtkutil.c:1181-1182).
+    fixture.assert_geometry(90, 40, 640);
+    assert!(matches!(
+        tool_bar_state(&fixture),
+        crate::window::ToolkitToolBar::Unallocated {
+            explicit_size_omitted: true
+        }
+    ));
+    let outer = fixture
+        .eval
+        .eval_str("(neomacs-frame-edges nil 'outer-edges)")
+        .unwrap();
+    let native = fixture.eval.eval_str("(neomacs-frame-edges)").unwrap();
+    let outer_top = list_to_vec(&outer).unwrap()[1].as_int().unwrap();
+    let native_top = list_to_vec(&native).unwrap()[1].as_int().unwrap();
+    assert_eq!(
+        native_top,
+        outer_top + i64::from(fixture.menu_height),
+        "an omitted tool bar is outside the native top"
+    );
+    let gap_y = fixture.menu_height as f32 + 1.0;
+    let position = Context::make_mouse_position(4.0, gap_y, fixture.frame_id.0, &fixture.eval);
+    let area = list_to_vec(&position).unwrap()[1].as_bare_symbol_name();
+    assert_ne!(
+        area,
+        Some("tool-bar"),
+        "the omitted gap is text, so that click is not the tool bar"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn first_tool_bar_allocation_grows_only_when_the_explicit_size_omitted_the_bar() {
+    let mut grow = ChromeResizeFixture::new();
+    clear_tool_bar_allocation(&mut grow);
+    grow.requests.borrow_mut().clear();
+    grow.eval.eval_str("(set-frame-size nil 90 40)").unwrap();
+    let request = grow.requests.borrow()[0].clone();
+    let toolbar = grow
+        .eval
+        .frame_manager()
+        .get(grow.frame_id)
+        .unwrap()
+        .tool_bar_height;
+    assert_eq!(
+        (request.width, request.height),
+        (720, 640 + grow.menu_height)
+    );
+    grow.acknowledge(&request);
+    grow.assert_geometry(90, 40, 640);
+    grow.requests.borrow_mut().clear();
+    // Fixture inhibit is `(tab-bar-lines)`, so tool-bar-lines preserves the grid.
+    crate::emacs_core::frame::note_linux_toolkit_tool_bar_allocation(
+        &mut grow.eval,
+        grow.frame_id,
+        true,
+    );
+    assert_eq!(grow.requests.borrow().len(), 1);
+    let grown = grow.requests.borrow()[0].clone();
+    assert_eq!(
+        (grown.width, grown.height),
+        (720, 640 + toolbar + grow.menu_height)
+    );
+    grow.acknowledge(&grown);
+    grow.assert_geometry(90, 40, 640);
+    assert_eq!(
+        tool_bar_state(&grow),
+        crate::window::ToolkitToolBar::Allocated
+    );
+    drop(grow);
+
+    for policy in ["t", "'(tool-bar-lines)"] {
+        let mut fixture = ChromeResizeFixture::new();
+        clear_tool_bar_allocation(&mut fixture);
+        fixture
+            .eval
+            .eval_str(&format!("(setq frame-inhibit-implied-resize {policy})"))
+            .unwrap();
+        fixture.requests.borrow_mut().clear();
+        fixture.eval.eval_str("(set-frame-size nil 90 40)").unwrap();
+        let request = fixture.requests.borrow()[0].clone();
+        assert_eq!(
+            (request.width, request.height),
+            (720, 640 + fixture.menu_height),
+            "{policy}"
+        );
+        fixture.acknowledge(&request);
+        fixture.assert_geometry(90, 40, 640);
+        fixture.requests.borrow_mut().clear();
+        crate::emacs_core::frame::note_linux_toolkit_tool_bar_allocation(
+            &mut fixture.eval,
+            fixture.frame_id,
+            true,
+        );
+        assert!(
+            fixture.requests.borrow().is_empty(),
+            "{policy}: preserving the allocation sends no request"
+        );
+        let toolbar = fixture
+            .eval
+            .frame_manager()
+            .get(fixture.frame_id)
+            .unwrap()
+            .tool_bar_height;
+        let text_px = 640u32.saturating_sub(toolbar);
+        fixture.assert_geometry(90, (text_px / 16) as i64, text_px as i64);
+        assert_eq!(
+            tool_bar_state(&fixture),
+            crate::window::ToolkitToolBar::Allocated,
+            "{policy}"
+        );
+    }
+
+    let mut marked = ChromeResizeFixture::new();
+    clear_tool_bar_allocation(&mut marked);
+    marked.requests.borrow_mut().clear();
+    crate::emacs_core::frame::note_linux_toolkit_tool_bar_allocation(
+        &mut marked.eval,
+        marked.frame_id,
+        true,
+    );
+    assert!(marked.requests.borrow().is_empty());
+    marked.assert_geometry(100, 35, 560);
+    assert_eq!(
+        tool_bar_state(&marked),
+        crate::window::ToolkitToolBar::Allocated
+    );
+}
+
+/// #864: an init file's `set-frame-size` is still in flight when the first
+/// redisplay allocates the tool bar. GNU's grow keeps `FRAME_TEXT_HEIGHT`,
+/// which already holds the request because `xg_frame_set_char_size` waited
+/// for it. The grow must keep the requested text size, not the size the frame
+/// had before the request.
+#[cfg(target_os = "linux")]
+#[test]
+fn tool_bar_allocation_during_an_explicit_resize_keeps_the_requested_text_size() {
+    let mut fixture = ChromeResizeFixture::new();
+    clear_tool_bar_allocation(&mut fixture);
+    fixture.requests.borrow_mut().clear();
+    fixture.eval.eval_str("(set-frame-size nil 90 40)").unwrap();
+    let request = fixture.requests.borrow()[0].clone();
+    assert_eq!(
+        (request.width, request.height),
+        (720, 640 + fixture.menu_height)
+    );
+    let toolbar = fixture
+        .eval
+        .frame_manager()
+        .get(fixture.frame_id)
+        .unwrap()
+        .tool_bar_height;
+    assert!(toolbar > 0);
+    fixture.requests.borrow_mut().clear();
+    // No native answer yet: the frame still has its pre-request pixels.
+    crate::emacs_core::frame::note_linux_toolkit_tool_bar_allocation(
+        &mut fixture.eval,
+        fixture.frame_id,
+        true,
+    );
+    assert_eq!(fixture.requests.borrow().len(), 1);
+    let grown = fixture.requests.borrow()[0].clone();
+    assert_eq!(
+        (grown.width, grown.height),
+        (720, 640 + toolbar + fixture.menu_height),
+        "the grow keeps the 90x40 text area the in-flight request asked for"
+    );
+    // The stale answer to the first request, then the grow's own answer.
+    fixture.acknowledge(&request);
+    fixture.acknowledge(&grown);
+    fixture.assert_geometry(90, 40, 640);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn erroring_window_setup_hook_still_allocates_the_tool_bar() {
+    let mut fixture = ChromeResizeFixture::new();
+    clear_tool_bar_allocation(&mut fixture);
+    let signaled = fixture
+        .eval
+        .eval_str(
+            "(condition-case err
+                 (progn
+                   (setq window-setup-hook (list (lambda () (signal 'error (list \"n827\")))))
+                   (run-hooks 'window-setup-hook)
+                   'ran)
+               (error 'signaled))",
+        )
+        .unwrap();
+    assert_eq!(signaled, Value::symbol("signaled"));
+    fixture.requests.borrow_mut().clear();
+    crate::emacs_core::frame::note_linux_toolkit_tool_bar_allocation(
+        &mut fixture.eval,
+        fixture.frame_id,
+        true,
+    );
+    assert!(fixture.requests.borrow().is_empty());
+    fixture.assert_geometry(100, 35, 560);
+    assert_eq!(
+        tool_bar_state(&fixture),
+        crate::window::ToolkitToolBar::Allocated
+    );
+}
+
+/// Packed bar, lines to 0, lines back to 1, then an explicit size before the
+/// next item-bearing redisplay. GNU `x_change_tool_bar_height` calls
+/// `update_frame_tool_bar` as soon as the height is positive again
+/// (`xfns.c:1902-1908`). `n_tool_bar_items` survives `free_frame_tool_bar`
+/// (`gtkutil.c:6168-6206`), so that update packs (`gtkutil.c:6149-6155`) and
+/// the following inhibit-1 size includes `FRAME_TOOLBAR_HEIGHT`
+/// (`gtkutil.c:1181-1182`).
+#[cfg(target_os = "linux")]
+#[test]
+fn explicit_size_after_tool_bar_reenable_includes_the_bar_before_redisplay() {
+    let mut fixture = ChromeResizeFixture::new();
+    fixture
+        .eval
+        .eval_str("(setq frame-inhibit-implied-resize t)")
+        .unwrap();
+    fixture.requests.borrow_mut().clear();
+    fixture
+        .eval
+        .eval_str("(modify-frame-parameters nil '((tool-bar-lines . 0)))")
+        .unwrap();
+    assert!(
+        fixture.requests.borrow().is_empty(),
+        "inhibit t sends no request when the bar is removed"
+    );
+    assert_eq!(
+        tool_bar_state(&fixture),
+        crate::window::ToolkitToolBar::Unallocated {
+            explicit_size_omitted: false
+        }
+    );
+    fixture
+        .eval
+        .eval_str("(modify-frame-parameters nil '((tool-bar-lines . 1)))")
+        .unwrap();
+    assert!(
+        fixture.requests.borrow().is_empty(),
+        "inhibit t sends no request when the bar is restored"
+    );
+    fixture.requests.borrow_mut().clear();
+    fixture.eval.eval_str("(set-frame-size nil 90 40)").unwrap();
+    let request = fixture.requests.borrow()[0].clone();
+    let toolbar = fixture
+        .eval
+        .frame_manager()
+        .get(fixture.frame_id)
+        .unwrap()
+        .tool_bar_height;
+    assert!(toolbar > 0);
+    assert_eq!(
+        (request.width, request.height),
+        (720, 640 + toolbar + fixture.menu_height),
+        "a re-enabled bar is in the explicit outer height before redisplay"
+    );
+    assert_eq!(
+        tool_bar_state(&fixture),
+        crate::window::ToolkitToolBar::Allocated
+    );
+    fixture.acknowledge(&request);
+    fixture.assert_geometry(90, 40, 640);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn tool_bar_lines_zero_clears_toolkit_allocation() {
+    let mut fixture = ChromeResizeFixture::new();
+    assert_eq!(
+        tool_bar_state(&fixture),
+        crate::window::ToolkitToolBar::Allocated
+    );
+    fixture
+        .eval
+        .eval_str("(modify-frame-parameters nil '((tool-bar-lines . 0)))")
+        .unwrap();
+    assert_eq!(
+        tool_bar_state(&fixture),
+        crate::window::ToolkitToolBar::Unallocated {
+            explicit_size_omitted: false
+        }
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn toolbar_creation_geometry_ignores_ordinary_inhibition_but_honors_force() {
@@ -720,6 +1334,161 @@ fn toolbar_creation_geometry_ignores_ordinary_inhibition_but_honors_force() {
             fixture.assert_geometry(100, 37, 594);
         }
     }
+}
+
+/// `make-frame` under `frame-inhibit-implied-resize` t.
+///
+/// GNU's creation-time `update_frame_tool_bar` runs with no items, so
+/// `FRAME_TOOLBAR_HEIGHT` is still 0 when the window is sized
+/// (`gtkutil.c:1680-1681`, `:6149-6160`, `:1181-1182`). The outer height is
+/// the text plus the menu bar. After `after-make-frame`, the first
+/// item-bearing update is inhibited (`frame.c:204-209`) and the text shrinks
+/// by the packed bar. Attested on the pinned linux-gtk3 oracle: a 120x40
+/// frame returns `toolh=0`, `menuh=28`, `textpx=680`, `outer` height 708;
+/// after redisplay under t, `toolh=41`, `textpx=639`, outer height stays 708.
+#[cfg(target_os = "linux")]
+#[test]
+fn make_frame_under_t_omits_the_tool_bar_until_its_redisplay() {
+    let mut fixture = ChromeResizeFixture::new();
+    fixture.requests.borrow_mut().clear();
+    let created = fixture
+        .eval
+        .eval_str(
+            r#"(progn
+                (setq frame-inhibit-implied-resize t)
+                (setq n827-made (x-create-frame
+                  '((width . 90) (height . 40)
+                    (menu-bar-lines . 1) (tool-bar-lines . 1)
+                    (vertical-scroll-bars . nil)
+                    (horizontal-scroll-bars . nil)
+                    (left-fringe . 0) (right-fringe . 0)
+                    (internal-border-width . 0)
+                    (tab-bar-lines . 0))))
+                n827-made)"#,
+        )
+        .expect("make a frame under inhibit t");
+    let fid = crate::window::FrameId(created.as_frame_id().expect("new frame"));
+    let (menu, tool, outer) = {
+        let frame = fixture.eval.frame_manager().get(fid).unwrap();
+        assert!(frame.tool_bar_height > 0, "the frame still knows its bar");
+        assert_eq!(
+            frame.reserved_tool_bar_height(),
+            0,
+            "the creation window does not reserve the unpacked bar"
+        );
+        assert_eq!(
+            frame.toolkit_tool_bar,
+            crate::window::ToolkitToolBar::Unallocated {
+                explicit_size_omitted: true
+            }
+        );
+        (frame.menu_bar_height, frame.tool_bar_height, frame.height)
+    };
+    assert_eq!(menu, 16, "one menu row at the fixture's 16px line");
+    assert_eq!(
+        outer,
+        640 + menu,
+        "outer is 40 lines plus the menu, not the tool bar"
+    );
+    assert_eq!(
+        fixture
+            .eval
+            .eval_str("(frame-text-height n827-made)")
+            .unwrap()
+            .as_int(),
+        Some(640)
+    );
+    assert!(
+        fixture.requests.borrow().is_empty(),
+        "creation sizes the window once; it does not send a later resize"
+    );
+
+    fixture
+        .eval
+        .eval_str("(frame-after-make-frame n827-made t)")
+        .unwrap();
+    crate::emacs_core::frame::note_linux_toolkit_tool_bar_allocation(&mut fixture.eval, fid, true);
+    assert!(
+        fixture.requests.borrow().is_empty(),
+        "inhibit t keeps the outer window when the bar packs"
+    );
+    assert_eq!(fixture.eval.frame_manager().get(fid).unwrap().height, outer);
+    assert_eq!(
+        fixture
+            .eval
+            .eval_str("(frame-text-height n827-made)")
+            .unwrap()
+            .as_int(),
+        Some(640 - i64::from(tool))
+    );
+    assert_eq!(
+        fixture
+            .eval
+            .frame_manager()
+            .get(fid)
+            .unwrap()
+            .toolkit_tool_bar,
+        crate::window::ToolkitToolBar::Allocated
+    );
+}
+
+/// The same creation window under nil grows on the first packed bar.
+///
+/// Attested beside the t row: after redisplay, outer height goes 708 → 749
+/// and `textpx` stays 680.
+#[cfg(target_os = "linux")]
+#[test]
+fn make_frame_under_nil_grows_when_the_tool_bar_packs() {
+    let mut fixture = ChromeResizeFixture::new();
+    fixture.requests.borrow_mut().clear();
+    let created = fixture
+        .eval
+        .eval_str(
+            r#"(progn
+                (setq frame-inhibit-implied-resize nil)
+                (setq n827-made (x-create-frame
+                  '((width . 90) (height . 40)
+                    (menu-bar-lines . 1) (tool-bar-lines . 1)
+                    (vertical-scroll-bars . nil)
+                    (horizontal-scroll-bars . nil)
+                    (left-fringe . 0) (right-fringe . 0)
+                    (internal-border-width . 0)
+                    (tab-bar-lines . 0))))
+                n827-made)"#,
+        )
+        .expect("make a frame under inhibit nil");
+    let fid = crate::window::FrameId(created.as_frame_id().expect("new frame"));
+    let (menu, tool, outer) = {
+        let frame = fixture.eval.frame_manager().get(fid).unwrap();
+        (frame.menu_bar_height, frame.tool_bar_height, frame.height)
+    };
+    assert_eq!(outer, 640 + menu);
+    assert_eq!(
+        fixture
+            .eval
+            .eval_str("(frame-text-height n827-made)")
+            .unwrap()
+            .as_int(),
+        Some(640)
+    );
+    fixture
+        .eval
+        .eval_str("(frame-after-make-frame n827-made t)")
+        .unwrap();
+    fixture.requests.borrow_mut().clear();
+    crate::emacs_core::frame::note_linux_toolkit_tool_bar_allocation(&mut fixture.eval, fid, true);
+    assert_eq!(fixture.requests.borrow().len(), 1);
+    let grown = fixture.requests.borrow()[0].clone();
+    assert_eq!((grown.width, grown.height), (720, outer + tool));
+    assert_eq!(
+        fixture
+            .eval
+            .eval_str("(frame-text-height n827-made)")
+            .unwrap()
+            .as_int(),
+        Some(640),
+        "the grow keeps the requested text"
+    );
 }
 
 #[test]
@@ -782,10 +1551,10 @@ fn toolbar_change_commits_each_native_observation_after_coalesced_requests() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn toolbar_change_preserves_unsent_explicit_size_after_same_metric_font_change() {
+fn toolbar_change_follows_a_delivered_explicit_size_after_same_metric_font_change() {
     let mut fixture = ChromeResizeFixture::new();
-    // Opening a different font with the same cell metrics defers subsequent
-    // explicit parameters, without itself requiring a native size change.
+    // A same-metric font change does not itself resize. The following explicit
+    // size is delivered immediately, and the toolbar change is a later request.
     fixture
         .eval
         .eval_str(r#"(internal-set-lisp-face-attribute 'default :font "Chrome Mono-14" nil)"#)
@@ -794,15 +1563,26 @@ fn toolbar_change_preserves_unsent_explicit_size_after_same_metric_font_change()
         .eval
         .eval_str("(modify-frame-parameters nil '((width . 90) (height . 40)))")
         .unwrap();
-    assert!(fixture.requests.borrow().is_empty());
+    assert_eq!(fixture.requests.borrow().len(), 1);
+    let explicit = fixture.requests.borrow()[0].clone();
+    assert_eq!((explicit.width, explicit.height), (720, 690));
+    assert!(
+        fixture
+            .eval
+            .frame_manager()
+            .get(fixture.frame_id)
+            .unwrap()
+            .pending_gui_resize
+            .is_none()
+    );
     fixture
         .eval
         .eval_str("(modify-frame-parameters nil '((tool-bar-lines . 0)))")
         .unwrap();
-    assert_eq!(fixture.requests.borrow().len(), 1);
-    let request = fixture.requests.borrow()[0].clone();
-    assert_eq!((request.width, request.height), (720, 656));
-    fixture.acknowledge(&request);
+    assert_eq!(fixture.requests.borrow().len(), 2);
+    let toolbar = fixture.requests.borrow()[1].clone();
+    assert_eq!((toolbar.width, toolbar.height), (720, 656));
+    fixture.acknowledge(&toolbar);
     fixture.assert_geometry(90, 40, 640);
 }
 

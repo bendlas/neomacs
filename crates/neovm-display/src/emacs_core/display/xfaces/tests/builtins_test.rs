@@ -91,7 +91,8 @@ fn clear_font_cache_resets_face_caches() {
         assert!(!slot.borrow().selected_overrides.is_empty());
     });
 
-    let result = clear_font_cache(vec![]).unwrap();
+    let mut eval = Context::new(crate::test_utils::unit_runtime());
+    let result = clear_font_cache(&mut eval, vec![]).unwrap();
     assert!(result.is_nil());
 
     FACE_ATTR_STATE.with(|slot| assert!(slot.borrow().created_lisp_faces.is_empty()));
@@ -468,14 +469,14 @@ fn internal_lisp_face_p_is_a_pure_read_of_the_live_table() {
     // ~0. The 100 KB bound sits ~200x below the old cost and far above any
     // incidental allocation, so it separates the two without flaking.
     let bytes_before =
-        neovm_value::tagged::gc::with_tagged_heap(|heap| heap.total_allocated_bytes());
+        unsafe { neovm_value::tagged::gc::with_tagged_heap(|heap| heap.total_allocated_bytes()) };
     let default_sym = Value::symbol("default");
     for _ in 0..500 {
         let v = builtin_internal_lisp_face_p(&mut eval, vec![default_sym]).unwrap();
         assert!(v.is_vector());
     }
     let bytes_after =
-        neovm_value::tagged::gc::with_tagged_heap(|heap| heap.total_allocated_bytes());
+        unsafe { neovm_value::tagged::gc::with_tagged_heap(|heap| heap.total_allocated_bytes()) };
     let grew = bytes_after.saturating_sub(bytes_before);
     assert!(
         grew < 100_000,
@@ -750,16 +751,22 @@ fn copy_to_defaults_keeps_ignore_defface_stored_and_get_returns_unspecified() {
     let stored = builtin_internal_lisp_face_p(&mut eval, vec![Value::symbol(target)]).unwrap();
     let slots = stored.as_vector_data().unwrap();
     assert_eq!(
-        slots[crate::face::LFaceAttr::Underline as usize].as_bare_symbol_name(),
+        slots
+            .at(crate::face::LFaceAttr::Underline as usize)
+            .as_bare_symbol_name(),
         Some(":ignore-defface"),
         "the defaults vector keeps the sentinel GNU stores"
     );
     assert_eq!(
-        slots[crate::face::LFaceAttr::Inherit as usize].as_bare_symbol_name(),
+        slots
+            .at(crate::face::LFaceAttr::Inherit as usize)
+            .as_bare_symbol_name(),
         Some(":ignore-defface")
     );
     assert_eq!(
-        slots[crate::face::LFaceAttr::Weight as usize].as_bare_symbol_name(),
+        slots
+            .at(crate::face::LFaceAttr::Weight as usize)
+            .as_bare_symbol_name(),
         Some("normal")
     );
 
@@ -802,7 +809,10 @@ fn copy_to_defaults_keeps_ignore_defface_stored_and_get_returns_unspecified() {
     let frame_stored =
         builtin_internal_lisp_face_p(&mut eval, vec![Value::symbol(frame_target), frame]).unwrap();
     assert_eq!(
-        frame_stored.as_vector_data().unwrap()[crate::face::LFaceAttr::Underline as usize]
+        frame_stored
+            .as_vector_data()
+            .unwrap()
+            .at(crate::face::LFaceAttr::Underline as usize)
             .as_bare_symbol_name(),
         Some("unspecified"),
         "a live frame does not gain :ignore-defface from an unspecified copy"
@@ -845,11 +855,19 @@ fn internal_copy_lisp_face_keeps_global_and_frame_domains_separate() {
     let global_vector =
         builtin_internal_lisp_face_p(&mut eval, vec![Value::symbol(face_name)]).unwrap();
     assert_eq!(
-        frame_vector.as_vector_data().unwrap()[5].as_bare_symbol_name(),
+        frame_vector
+            .as_vector_data()
+            .unwrap()
+            .at(5)
+            .as_bare_symbol_name(),
         Some("bold")
     );
     assert_eq!(
-        global_vector.as_vector_data().unwrap()[5].as_bare_symbol_name(),
+        global_vector
+            .as_vector_data()
+            .unwrap()
+            .at(5)
+            .as_bare_symbol_name(),
         Some("unspecified")
     );
 }
@@ -1431,7 +1449,7 @@ fn unresolved_live_default_font_request_preserves_opened_font_and_geometry() {
         FrameFaceInitial::SelectedBase,
     )
     .expect("default face vector");
-    let before = vector.as_vector_data().unwrap().as_slice().to_vec();
+    let before = vector.as_vector_data().unwrap().to_vec();
     eval.set_display_host(Box::new(LiveFrameFontDisplayHost { realized: None }));
 
     // Attested GNU31.1 linux-gtk3: font_load_for_lface retries this string as
@@ -1470,10 +1488,7 @@ fn unresolved_live_default_font_request_preserves_opened_font_and_geometry() {
             .as_utf8_str(),
         Some("Missing Font-17")
     );
-    assert_eq!(
-        vector.as_vector_data().unwrap().as_slice(),
-        before.as_slice()
-    );
+    assert_eq!(vector.as_vector_data().unwrap(), before.as_slice());
 
     let frame = eval.frame_manager().get(frame_id).expect("selected frame");
     assert_eq!(frame.parameter("font-parameter"), Some(old_font));

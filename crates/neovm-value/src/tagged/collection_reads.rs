@@ -120,7 +120,7 @@ pub(crate) fn with_cold_state_held<R>(body: impl FnOnce() -> R) -> R {
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn capture_active_for_test() -> bool {
-    ACTIVE.with(Cell::get)
+    ACTIVE.with(Cell::get) != ActiveFlag::Inactive
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -167,17 +167,23 @@ pub fn hoist_reads() -> bool {
 #[inline]
 #[doc(hidden)]
 pub fn reads_need_observation() -> bool {
+    #[cfg(any(debug_assertions, feature = "test-support"))]
+    if FORBID_OBSERVED_READS.with(Cell::get) != 0 {
+        return true;
+    }
     let policy = CAPTURE_SCOPES.load(Ordering::Relaxed);
     if policy == 0 {
         return false;
     }
-    policy & ReadPolicyBit::ObservedTraversal as usize != 0 || ACTIVE.with(Cell::get)
+    policy & ReadPolicyBit::ObservedTraversal as usize != 0
+        || ACTIVE.with(Cell::get) != ActiveFlag::Inactive
 }
 
 #[inline]
 #[doc(hidden)]
 pub fn is_active() -> bool {
-    CAPTURE_SCOPES.load(Ordering::Relaxed) & !POLICY_MASK != 0 && ACTIVE.with(Cell::get)
+    CAPTURE_SCOPES.load(Ordering::Relaxed) & !POLICY_MASK != 0
+        && ACTIVE.with(Cell::get) != ActiveFlag::Inactive
 }
 
 #[inline]
@@ -189,8 +195,27 @@ const JOURNAL_SIZE: usize = 8192;
 const MAX_READS: usize = 16_384;
 const MAX_DEPTH: usize = 8;
 
+/// Private mutator-local observation state mirrored in `ACTIVE`. Same 1-byte
+/// size and alignment as `bool`; distinguishes ordinary active captures from
+/// states with suspended foreign-World captures so `observe_active` skips
+/// `reject_foreign_capture_reads` unless a foreign capture is actually pending.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum ActiveFlag {
+    Inactive = 0,
+    Active = 1,
+    ActiveWithSuspended = 2,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<ActiveFlag>() == std::mem::size_of::<bool>());
+    assert!(std::mem::align_of::<ActiveFlag>() == std::mem::align_of::<bool>());
+};
+
 thread_local! {
-    static ACTIVE: Cell<bool> = const { Cell::new(false) };
+    static ACTIVE: Cell<ActiveFlag> = const { Cell::new(ActiveFlag::Inactive) };
+    #[cfg(any(debug_assertions, feature = "test-support"))]
+    static FORBID_OBSERVED_READS: Cell<usize> = const { Cell::new(0) };
     static RECENT_READS: RecentReads = const { RecentReads::new() };
     static STATE: store_state::StateSlot = store_state::StateSlot::default();
     #[cfg(any(test, feature = "test-support"))]
@@ -461,6 +486,14 @@ impl CollectionReads {
         self.reads.full_validation_invocations_for_test()
     }
 
+    /// Total mutation-journal slots scanned by this lease across incremental
+    /// validations. The counter stays in pooled heap storage, outside TLS.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn journal_slots_scanned_for_test(&self) -> usize {
+        self.reads.journal_slots_scanned_for_test()
+    }
+
     /// A nested cache hit reads its original dependencies transitively.
     pub fn unchanged_and_observe(&self) -> bool {
         if !self.unchanged() {
@@ -469,7 +502,7 @@ impl CollectionReads {
         if !self.owner.is_current() {
             return false;
         }
-        if ACTIVE.with(Cell::get) {
+        if ACTIVE.with(Cell::get) != ActiveFlag::Inactive {
             for &bits in self.reads.iter() {
                 // The original observation already published its sticky mark
                 // and this mutator's envelope. Certificates retain identities,
@@ -493,19 +526,35 @@ impl Drop for CollectionReads {
     }
 }
 
-fn unchanged_since(
+/// Check whether any journal slot in `(after_sequence, target_sequence]`
+/// mutated a dependency in `reads`.
+///
+/// Returns `(unchanged, slots_scanned)`. Callers must enforce the bounded
+/// `JOURNAL_SIZE` horizon from the certificate's original capture revision;
+/// `delta <= JOURNAL_SIZE` is also checked here defensively.
+fn unchanged_in_range(
     reads: &FxHashSet<usize>,
-    revision: LispCollectionRevision,
+    after_sequence: u64,
+    target_sequence: u64,
     store: &StoreState,
-) -> bool {
-    let count = store.sequence().wrapping_sub(revision.sequence());
-    if count > JOURNAL_SIZE as u64 {
-        return false;
+) -> (bool, usize) {
+    // An observation that read zero mutable collections cannot be invalidated
+    // by unrelated writes in its own World even after the bounded journal wraps.
+    if reads.is_empty() {
+        return (true, 0);
     }
-    (1..=count).all(|offset| {
-        let slot = revision.sequence().wrapping_add(offset) as usize % JOURNAL_SIZE;
-        !reads.contains(&store.journal()[slot].get())
-    })
+    let delta = target_sequence.wrapping_sub(after_sequence);
+    if delta > JOURNAL_SIZE as u64 {
+        return (false, 0);
+    }
+    let journal = store.journal();
+    for offset in 1..=delta {
+        let slot = after_sequence.wrapping_add(offset) as usize % JOURNAL_SIZE;
+        if reads.contains(&journal[slot].get()) {
+            return (false, offset as usize);
+        }
+    }
+    (true, delta as usize)
 }
 
 /// Nested observations contribute reads to their enclosing observation too.
@@ -548,7 +597,11 @@ impl CollectionReadScope {
             });
             true
         });
-        ACTIVE.with(|active| active.set(true));
+        ACTIVE.with(|active| {
+            if active.get() == ActiveFlag::Inactive {
+                active.set(ActiveFlag::Active);
+            }
+        });
         if admitted {
             CAPTURE_SCOPES.fetch_add(SCOPE_INCREMENT, Ordering::Relaxed);
         }
@@ -634,7 +687,11 @@ impl CollectionReadScope {
             store.mutator.observe.set(active);
             if self.owner.is_current() {
                 clear_recent_reads();
-                ACTIVE.with(|membership| membership.set(active));
+                ACTIVE.with(|membership| {
+                    if !active && membership.get() == ActiveFlag::Active {
+                        membership.set(ActiveFlag::Inactive);
+                    }
+                });
             }
             CAPTURE_SCOPES.fetch_sub(SCOPE_INCREMENT, Ordering::Relaxed);
             capture
@@ -655,29 +712,44 @@ impl Drop for CollectionReadScope {
 
 #[inline]
 pub(crate) fn observe(value: TaggedValue) {
+    #[cfg(any(debug_assertions, feature = "test-support"))]
+    assert_eq!(
+        FORBID_OBSERVED_READS.with(Cell::get),
+        0,
+        "observed Lisp collection read inside assert_no_observed_reads scope"
+    );
     // This private membership is read afresh for each pointer projection. A
     // different mutator cannot change it, and no state is cached across reads
     // or callbacks. begin/take restore it before running any user code.
-    if !ACTIVE.with(Cell::get) {
+    if ACTIVE.with(Cell::get) == ActiveFlag::Inactive {
         return;
     }
     if CAPTURE_SCOPES.load(Ordering::Relaxed) & !(ReadPolicyBit::ObservedTraversal as usize) == 0 {
         return;
     }
-    observe_active(value.bits());
+    // SAFETY: `value` is a live `TaggedValue` whose pointer projection is in progress.
+    unsafe { observe_active(value.bits()) };
 }
 
 // Inactive pointer reads return at the inline membership check. Keep active
 // dependency recording cold and retain its existing private membership guard;
 // neither gate runs a callback or can change this mutator's capture stack.
+//
+// # Safety
+// `bits` must encode a live `TaggedValue` whose header remains valid for the
+// duration of this call.
 #[cold]
 #[inline(never)]
-fn observe_active(bits: usize) {
-    if !ACTIVE.with(Cell::get) {
+unsafe fn observe_active(bits: usize) {
+    let active = ACTIVE.with(Cell::get);
+    if active == ActiveFlag::Inactive {
         return;
     }
-    store_state::reject_foreign_capture_reads();
-    observe_bits(bits);
+    if active == ActiveFlag::ActiveWithSuspended {
+        store_state::reject_foreign_capture_reads();
+    }
+    // SAFETY: caller upholds live-value contract for `bits`.
+    unsafe { observe_bits(bits) };
 }
 
 fn clear_recent_reads() {
@@ -699,8 +771,11 @@ fn recent_publication_epoch() -> Option<u64> {
     })
 }
 
+/// # Safety
+/// `bits` must encode a live `TaggedValue` whose header remains valid for the
+/// duration of this call.
 #[inline]
-fn observe_bits(bits: usize) {
+unsafe fn observe_bits(bits: usize) {
     // Keep exact-identity hits outside the mutable capture state. Ordinary
     // cons/vector access can inline this check without entering the slow
     // dependency recorder. Scope changes clear it so every active scope
@@ -709,7 +784,8 @@ fn observe_bits(bits: usize) {
     // collector and heap-installation handshakes clear this shortcut before
     // a replacement address can be accepted, so only misses publish owners.
     if !recently_observed(bits) {
-        observe_new_owner(bits);
+        // SAFETY: caller upholds live-value contract for `bits`.
+        unsafe { observe_new_owner(bits) };
     }
 }
 
@@ -750,36 +826,72 @@ pub(super) fn reset_recent_reads_for_heap_installation() {
     });
 }
 
+/// # Safety
+/// `bits` must encode a live `TaggedValue` whose header remains valid for the
+/// duration of this call.
 #[cold]
 #[inline(never)]
-fn observe_new_owner(bits: usize) {
-    store_state::note_recent_miss(bits);
+unsafe fn observe_new_owner(bits: usize) {
     // Misses acquire the shared epoch here, rather than on every cached read.
     // A real owner remains live while its pointer projection executes, even
     // if unrelated reclamation advances the global epoch concurrently.
     let publication_epoch = recent_publication_epoch();
-    with_state(|state| {
+    store_state::with_current_state_and_miss(bits, |state, revision| {
         let mut state = state.borrow_mut();
-        if let Some(epoch) = publication_epoch
-            && state.observed.was_refreshed_at(epoch)
-            && state.captures.last().is_some_and(|capture| {
-                !capture.overflow
-                    && capture.publication_epoch == Some(epoch)
-                    && capture.reads.contains_key(&bits)
-            })
-        {
-            // First insertion recorded every active outer scope too. Keep
-            // each scope's original revision; a subsequent write still makes
-            // the certificate incoherent. A new nested scope starts empty.
-            return;
+        if let Some(epoch) = publication_epoch {
+            if state.observed.is_published_in_cache(epoch, bits) {
+                debug_assert!(
+                    bits & super::value::TAG_MASK != super::value::TAG_VECLIKE
+                        || state.observed.has_slot_geometry(bits)
+                        || unsafe { native_window_collection_owner(bits) }
+                            != NativeWindowCollectionOwner::Slots,
+                    "PublishedCache hit for live VecLike bits={bits:#x} must not skip Slots geometry promotion"
+                );
+                if let Some((last, outer)) = state.captures.split_last_mut()
+                    && !last.overflow
+                    && last.publication_epoch == Some(epoch)
+                {
+                    match last.reads.insert_first_outcome(bits, revision) {
+                        capture_storage::InsertFirstOutcome::Existing => return,
+                        capture_storage::InsertFirstOutcome::Inserted => {}
+                        capture_storage::InsertFirstOutcome::Overflow => {
+                            last.overflow = true;
+                        }
+                    }
+                    #[cfg(any(test, feature = "test-support"))]
+                    OBSERVATION_STATE_ACCESSES.with(|count| count.set(count.get() + 1));
+                    for capture in outer {
+                        if capture.publication_epoch != Some(epoch) {
+                            capture.publication_epoch = None;
+                        }
+                        if capture.overflow {
+                            continue;
+                        }
+                        if !capture.reads.insert_first(bits, revision) {
+                            capture.overflow = true;
+                        }
+                    }
+                    return;
+                }
+                record_observation(&mut state, bits, revision, Some(epoch));
+                return;
+            }
+            if state.observed.was_refreshed_at(epoch)
+                && state.captures.last().is_some_and(|capture| {
+                    !capture.overflow
+                        && capture.publication_epoch == Some(epoch)
+                        && capture.reads.contains_key(&bits)
+                })
+            {
+                // First insertion recorded every active outer scope too. Keep
+                // each scope's original revision; a subsequent write still makes
+                // the certificate incoherent. A new nested scope starts empty.
+                return;
+            }
         }
-        publish_observed_owner_in_state(&mut state, bits);
-        record_observation(
-            &mut state,
-            bits,
-            LispCollectionRevision::current(),
-            publication_epoch,
-        );
+        // SAFETY: caller upholds live-value contract for `bits`.
+        unsafe { publish_observed_owner_in_state_at_epoch(&mut state, bits, publication_epoch) };
+        record_observation(&mut state, bits, revision, publication_epoch);
     });
 }
 
@@ -787,7 +899,9 @@ fn observe_new_owner(bits: usize) {
 #[inline(never)]
 fn observe_uncached(bits: usize) {
     store_state::note_recent_miss(bits);
-    store_state::reject_foreign_capture_reads();
+    if ACTIVE.with(Cell::get) == ActiveFlag::ActiveWithSuspended {
+        store_state::reject_foreign_capture_reads();
+    }
     with_state(|state| {
         let mut state = state.borrow_mut();
         // A transitive cache hit must never dereference its old owner words.
@@ -795,7 +909,8 @@ fn observe_uncached(bits: usize) {
         refresh_observed_envelope(&mut state);
         let recent_epoch = recent_publication_epoch();
         let publication_epoch = recent_epoch.filter(|&epoch| {
-            state.observed.was_refreshed_at(epoch) && state.observed.already_published(bits)
+            state.observed.was_refreshed_at(epoch)
+                && state.observed.already_published_at_epoch(epoch, bits)
         });
         if recent_epoch.is_some() && publication_epoch.is_none() {
             // Off-mode certificates may contain an identity which was never
@@ -979,13 +1094,14 @@ fn record_projected_write_observed(store: &StoreState, value: TaggedValue, proje
     if projected && !recent {
         store_state::note_recent_miss(value.bits());
     }
-    if projected {
+    if projected && ACTIVE.with(Cell::get) == ActiveFlag::ActiveWithSuspended {
         store_state::reject_foreign_capture_reads();
     }
     with_state(|state| {
         let mut state = state.borrow_mut();
         if projected && !recent {
-            publish_observed_owner_in_state(&mut state, value.bits());
+            // SAFETY: `value` is a live projected `TaggedValue` owned by the mutator.
+            unsafe { publish_observed_owner_in_state_at_epoch(&mut state, value.bits(), None) };
         }
         let revision = LispCollectionRevision::from_sequence(store.advance());
         store.record(value.bits(), revision.sequence());
@@ -1158,24 +1274,56 @@ fn refresh_observed_envelope(state: &mut State) {
     }
 }
 
+#[cfg(test)]
 #[cold]
 #[inline(never)]
-fn publish_observed_owner_in_state(state: &mut State, bits: usize) -> bool {
+/// # Safety
+/// `bits` must encode a live `TaggedValue` whose header (if non-cons) remains
+/// valid and readable for the duration of this call.
+unsafe fn publish_observed_owner_in_state(state: &mut State, bits: usize) -> bool {
+    // SAFETY: caller upholds live-value contract for `bits`.
+    unsafe { publish_observed_owner_in_state_at_epoch(state, bits, None) }
+}
+
+#[cold]
+#[inline(never)]
+/// # Safety
+/// `bits` must encode a live `TaggedValue` whose header (if non-cons) remains
+/// valid and readable for the duration of this call.
+unsafe fn publish_observed_owner_in_state_at_epoch(
+    state: &mut State,
+    bits: usize,
+    known_epoch: Option<u64>,
+) -> bool {
     if compiled_journal_mode() != CompiledJournalMode::Observed {
         return false;
     }
+    let epoch = known_epoch.unwrap_or_else(super::gc::collection_observation_epoch);
     // Same-epoch membership proves sticky publication, but reclamation on
     // another mutator can reuse a veclike address and mark its new lifetime
     // before this ledger refreshes. Promote cached native eligibility only
     // from a real live projection; stale certificate replay never reads a
     // header. Positive slot eligibility may conservatively survive reuse.
     let tag = bits & super::value::TAG_MASK;
-    let promoted_geometry = if state.observed.already_published(bits) {
+    if state.observed.is_published_in_cache(epoch, bits) {
+        debug_assert!(
+            tag != super::value::TAG_VECLIKE
+                || state.observed.has_slot_geometry(bits)
+                || unsafe { native_window_collection_owner(bits) }
+                    != NativeWindowCollectionOwner::Slots,
+            "PublishedCache hit in publish_observed_owner_in_state_at_epoch for VecLike bits={bits:#x} must not skip Slots geometry promotion"
+        );
+        return false;
+    }
+    let promoted_geometry = if state.observed.already_published_at_epoch(epoch, bits) {
         if tag != super::value::TAG_VECLIKE || state.observed.has_slot_geometry(bits) {
+            state.observed.note_published_in_cache(epoch, bits);
             return false;
         }
-        let live_geometry = native_window_collection_owner(bits);
+        // SAFETY: caller upholds live-value contract for `bits`.
+        let live_geometry = unsafe { native_window_collection_owner(bits) };
         if live_geometry != NativeWindowCollectionOwner::Slots {
+            state.observed.note_published_in_cache(epoch, bits);
             return false;
         }
         Some(live_geometry)
@@ -1194,21 +1342,26 @@ fn publish_observed_owner_in_state(state: &mut State, bits: usize) -> bool {
         // Header subtype is immutable throughout this live owner's lifetime.
         // Capture only the eligibility fact here: reclamation and transitive
         // replay must never dereference the ledger's unrooted owner addresses.
+        // SAFETY: caller upholds live-value contract for `bits`.
         let native_geometry =
-            promoted_geometry.unwrap_or_else(|| native_window_collection_owner(bits));
+            promoted_geometry.unwrap_or_else(|| unsafe { native_window_collection_owner(bits) });
         let changed = state.observed.insert(bits, native_geometry);
         // Between prunes the ledger can retain a dead lifetime's identity at
         // this reused address; its cleared mark must be published again.
         let newly = if changed || !super::gc::collection_observed_metadata(bits) {
             #[cfg(any(test, feature = "test-support"))]
             OBSERVED_OWNER_PUBLICATIONS.with(|count| count.set(count.get() + 1));
-            super::gc::mark_collection_observed(bits)
+            // SAFETY: caller upholds live-value contract for `bits`.
+            unsafe { super::gc::mark_collection_observed(bits) }
         } else {
             // The retained identity's exact metadata mark was found above.
             false
         };
         if refreshed || changed {
             super::gc::publish_collection_observation_window(state.observed.gate());
+        }
+        if let Some(current_epoch) = state.observed.current_epoch() {
+            state.observed.note_published_in_cache(current_epoch, bits);
         }
         newly
     } else if refreshed {
@@ -1227,15 +1380,18 @@ fn publish_observed_owner_in_state(state: &mut State, bits: usize) -> bool {
 /// avoids recursively observing through `as_veclike_ptr`/`veclike_type`.
 /// Every owner still receives the same sticky mark and full publication-ledger
 /// membership; this fact only limits native address-window geometry.
+///
+/// # Safety
+/// If `bits` carries `TAG_VECLIKE`, `bits & !TAG_MASK` must point to a live,
+/// aligned `VecLikeHeader` readable for the duration of this call.
 #[inline]
-fn native_window_collection_owner(bits: usize) -> NativeWindowCollectionOwner {
+unsafe fn native_window_collection_owner(bits: usize) -> NativeWindowCollectionOwner {
     use super::header::{VecLikeHeader, VecLikeType};
     match bits & super::value::TAG_MASK {
         super::value::TAG_CONS => NativeWindowCollectionOwner::Cons,
         super::value::TAG_VECLIKE => {
-            // SAFETY: called only for a live non-null veclike owner during its
-            // real first pointer projection. Serialized/stale certificate
-            // identities never enter this header-reading publication path.
+            // SAFETY: caller upholds that `bits` names a live non-null veclike
+            // owner during its real first pointer projection.
             let header = unsafe { &*((bits & !super::value::TAG_MASK) as *const VecLikeHeader) };
             if matches!(header.type_tag, VecLikeType::Vector | VecLikeType::Record) {
                 NativeWindowCollectionOwner::Slots
@@ -1252,6 +1408,41 @@ enum NativeWindowCollectionOwner {
     Other,
     Cons,
     Slots,
+}
+
+/// Execute `body` while asserting (in debug and `test-support` builds) that
+/// no observed Lisp collection read occurs. Compiles to a direct call with
+/// zero overhead in release production builds.
+///
+/// Precondition: `body` must be synchronous and non-yielding (it must not park
+/// a carrier or switch worlds while the scope is active).
+///
+/// Lazy derived-index publishers (such as `publish_endpoints_for`) wrap their
+/// publication work in this scope so reintroducing a Lisp plist/heap walk
+/// fails immediately instead of silently exhausting `MAX_READS` during a
+/// caller's `collection_reads::capture`.
+#[inline]
+pub fn assert_no_observed_reads<R>(body: impl FnOnce() -> R) -> R {
+    #[cfg(any(debug_assertions, feature = "test-support"))]
+    {
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                FORBID_OBSERVED_READS.with(|depth| {
+                    let prev = depth.get();
+                    debug_assert!(prev > 0, "FORBID_OBSERVED_READS depth underflow");
+                    depth.set(prev.saturating_sub(1));
+                });
+            }
+        }
+        FORBID_OBSERVED_READS.with(|depth| depth.set(depth.get() + 1));
+        let _guard = Guard;
+        body()
+    }
+    #[cfg(not(any(debug_assertions, feature = "test-support")))]
+    {
+        body()
+    }
 }
 
 /// Observe reads made by `read`, rejecting reuse if its dependency budget or
@@ -1302,6 +1493,10 @@ mod recent_clear_tests;
 #[path = "collection_reads/tests/validation_cache_test.rs"]
 mod validation_cache_tests;
 
+#[cfg(test)]
+#[path = "collection_reads/tests/no_op_string_clear_test.rs"]
+mod no_op_string_clear_tests;
+
 /// Round 3w (plan-3w.md section 7, C1): this World state lives in a
 /// thread-local while its World's Baton holder runs, and in the World while
 /// it is parked; the Green runtime moves it at each park and resume, so
@@ -1340,11 +1535,17 @@ mod observed_reused_subtype_tests;
 #[path = "collection_reads/tests/observed_sweep_amortization_test.rs"]
 mod observed_sweep_amortization_tests;
 
+#[cfg(all(test, feature = "jit"))]
+#[path = "collection_reads/tests/observed_working_set_cache_test.rs"]
+mod observed_working_set_cache_tests;
+
 /// Carrier park: clear this thread's read-observation scope and recent-read
 /// cache. `STATE` is World-carried by the swap protocol and is not touched.
 #[doc(hidden)]
 pub fn reset_carrier_tls() {
-    ACTIVE.with(|slot| slot.set(false));
+    ACTIVE.with(|slot| slot.set(ActiveFlag::Inactive));
+    #[cfg(any(debug_assertions, feature = "test-support"))]
+    FORBID_OBSERVED_READS.with(|slot| slot.set(0));
     // Epoch 0 is the fresh-thread value (`RecentReads::new`), so the snapshot
     // probe can compare a parked carrier with a fresh one; any later lookup
     // validates against the live epoch and misses.
@@ -1356,6 +1557,7 @@ pub fn reset_carrier_tls() {
 #[doc(hidden)]
 pub fn carrier_tls_fingerprint(h: &mut u64) {
     crate::tls_fingerprint::mix(h, ACTIVE.with(|slot| slot.get() as u64));
+    crate::tls_fingerprint::mix(h, FORBID_OBSERVED_READS.with(|slot| slot.get() as u64));
     crate::tls_fingerprint::mix(
         h,
         RECENT_READS.with(|r| {

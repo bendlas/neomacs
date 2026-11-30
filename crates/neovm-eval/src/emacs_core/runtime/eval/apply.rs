@@ -820,13 +820,7 @@ impl Context {
             .iter()
             .rev()
             .take(max_scan)
-            .find_map(|entry| match entry {
-                SpecBinding::Backtrace { function, .. }
-                | SpecBinding::Backtrace1 { function, .. }
-                | SpecBinding::Backtrace2 { function, .. }
-                | SpecBinding::BacktraceNative { function, .. } => Some(*function),
-                _ => None,
-            })
+            .find_map(SpecBinding::backtrace_function)
     }
 
     /// The function of the innermost backtrace frame within `max_scan`
@@ -846,14 +840,13 @@ impl Context {
             .iter()
             .rev()
             .take(max_scan)
-            .filter_map(|entry| match entry {
-                SpecBinding::Backtrace { function, args, .. } => {
-                    Some((*function, args.is_unevalled()))
-                }
-                SpecBinding::Backtrace1 { function, .. }
-                | SpecBinding::Backtrace2 { function, .. }
-                | SpecBinding::BacktraceNative { function, .. } => Some((*function, false)),
-                _ => None,
+            .filter_map(|entry| {
+                let function = entry.backtrace_function()?;
+                let unevalled = matches!(
+                    entry,
+                    SpecBinding::Backtrace { args, .. } if args.is_unevalled()
+                );
+                Some((function, unevalled))
             })
             .find(|&(function, _)| keep(function))
             .and_then(|(function, unevalled)| (!unevalled).then_some(function))
@@ -2711,6 +2704,10 @@ impl Context {
     ) -> EvalResult {
         #[cfg(feature = "jit")]
         {
+            if self.legacy_jit_withdrawn() {
+                let mut vm = super::super::bytecode::Vm::from_context(self);
+                return vm.execute_with_func_value(bc_data, args, func_value);
+            }
             use crate::emacs_core::jit::cache;
             // Direct entry, as in `dispatch_bytecode_call_from_stack`: an armed
             // slot means this function already tiered up, so the heat
@@ -2744,13 +2741,16 @@ impl Context {
                     // reallocate `bc_buf` under a pointer into it, this vector
                     // is a local that nothing appends to for the duration of
                     // the call.
-                    cache::run_armed_leaf(
-                        ctx_ptr,
-                        bc_data,
-                        func_value,
-                        leaf,
-                        args.as_ptr().cast::<i64>(),
-                    )
+                    // SAFETY: `ctx_ptr` is the live `Context`, `leaf` is pinned by the cache/slot, and `bits` holds rooted argument words matching the leaf arity.
+                    unsafe {
+                        cache::run_armed_leaf(
+                            ctx_ptr,
+                            bc_data,
+                            func_value,
+                            leaf,
+                            args.as_ptr().cast::<i64>(),
+                        )
+                    }
                 } else {
                     // Normalize to the leaf's ABI exactly as `call_consts`
                     // does: nil-padded for omitted `&optional`, the tail
@@ -2770,7 +2770,10 @@ impl Context {
                         };
                         bits.push(rest.bits() as i64);
                     }
-                    cache::run_armed_leaf(ctx_ptr, bc_data, func_value, leaf, bits.as_ptr())
+                    // SAFETY: `ctx_ptr` is the live `Context`, `leaf` is pinned by the cache/slot, and `bits` holds rooted argument words matching the leaf arity.
+                    unsafe {
+                        cache::run_armed_leaf(ctx_ptr, bc_data, func_value, leaf, bits.as_ptr())
+                    }
                 };
                 restore_scratch_gc_roots(saved_roots);
                 return match native {
@@ -2806,6 +2809,10 @@ impl Context {
         args: LispArgVec,
         func_value: Value,
     ) -> EvalResult {
+        if self.legacy_jit_withdrawn() {
+            let mut vm = super::super::bytecode::Vm::from_context(self);
+            return vm.execute_with_func_value(bc_data, args, func_value);
+        }
         use crate::emacs_core::jit::{Plan, cache};
         match bc_data
             .jit_runtime()
@@ -2840,7 +2847,8 @@ impl Context {
                 // cache probe above — the same hand-off
                 // `dispatch_bytecode_call_from_stack` makes.
                 if matches!(native, Ok(Some(_))) {
-                    cache::arm_leaf_slot(ctx_ptr, bc_data);
+                    // SAFETY: `ctx_ptr` is the live `Context` for this bytecode call and `bc_data` is rooted for the duration of arming.
+                    unsafe { cache::arm_leaf_slot(ctx_ptr, bc_data) };
                 }
                 restore_scratch_gc_roots(saved_roots);
                 match native {
@@ -3201,6 +3209,12 @@ impl Context {
         arg0: Value,
         func_value: Value,
     ) -> EvalResult {
+        if self.legacy_jit_withdrawn() {
+            let mut args = LispArgVec::new();
+            args.push(arg0);
+            let mut vm = super::super::bytecode::Vm::from_context(self);
+            return vm.execute_with_func_value(bc_data, args, func_value);
+        }
         use crate::emacs_core::jit::cache;
         if let Some((leaf, nonrest, has_rest)) = cache::armed_leaf_for_stack_call(bc_data, 1) {
             crate::emacs_core::jit::stats::record_dispatch(true);
@@ -3212,13 +3226,16 @@ impl Context {
             let native = if !has_rest && nonrest == 1 {
                 // `Value` is `#[repr(transparent)]` over a word: the local IS
                 // a one-element argument array in the leaf's ABI.
-                cache::run_armed_leaf(
-                    ctx_ptr,
-                    bc_data,
-                    func_value,
-                    leaf,
-                    std::ptr::from_ref(&arg0).cast::<i64>(),
-                )
+                // SAFETY: `ctx_ptr` is the live `Context`, `leaf` is pinned by the cache/slot, and `bits` holds rooted argument words matching the leaf arity.
+                unsafe {
+                    cache::run_armed_leaf(
+                        ctx_ptr,
+                        bc_data,
+                        func_value,
+                        leaf,
+                        std::ptr::from_ref(&arg0).cast::<i64>(),
+                    )
+                }
             } else {
                 let nil = Value::NIL.bits() as i64;
                 let fixed = nonrest.min(1);
@@ -3235,7 +3252,8 @@ impl Context {
                     };
                     bits.push(rest.bits() as i64);
                 }
-                cache::run_armed_leaf(ctx_ptr, bc_data, func_value, leaf, bits.as_ptr())
+                // SAFETY: `ctx_ptr` is the live `Context`, `leaf` is pinned by the cache/slot, and `bits` holds rooted argument words matching the leaf arity.
+                unsafe { cache::run_armed_leaf(ctx_ptr, bc_data, func_value, leaf, bits.as_ptr()) }
             };
             return match native {
                 Ok(Some(b)) => Ok(unsafe {
@@ -3373,19 +3391,26 @@ impl Context {
         args: &[Value; 2],
         function: Value,
     ) -> EvalResult {
+        if self.legacy_jit_withdrawn() {
+            let mut vm = super::super::bytecode::Vm::from_context(self);
+            return vm.execute_with_func_value(bc_data, LispArgVec::from_slice(args), function);
+        }
         use crate::emacs_core::jit::cache;
         if let Some((leaf, nonrest, has_rest)) = cache::armed_leaf_for_stack_call(bc_data, 2) {
             crate::emacs_core::jit::stats::record_dispatch(true);
             let ctx_ptr = self as *mut Context;
             let saved_roots = save_scratch_gc_roots();
             let native = if !has_rest && nonrest == 2 {
-                cache::run_armed_leaf(
-                    ctx_ptr,
-                    bc_data,
-                    function,
-                    leaf,
-                    args.as_ptr().cast::<i64>(),
-                )
+                // SAFETY: `ctx_ptr` is the live `Context`, `leaf` is pinned by the cache/slot, and `bits` holds rooted argument words matching the leaf arity.
+                unsafe {
+                    cache::run_armed_leaf(
+                        ctx_ptr,
+                        bc_data,
+                        function,
+                        leaf,
+                        args.as_ptr().cast::<i64>(),
+                    )
+                }
             } else {
                 let fixed = nonrest.min(2);
                 let nil = Value::NIL.bits() as i64;
@@ -3402,7 +3427,8 @@ impl Context {
                     };
                     bits.push(rest.bits() as i64);
                 }
-                cache::run_armed_leaf(ctx_ptr, bc_data, function, leaf, bits.as_ptr())
+                // SAFETY: `ctx_ptr` is the live `Context`, `leaf` is pinned by the cache/slot, and `bits` holds rooted argument words matching the leaf arity.
+                unsafe { cache::run_armed_leaf(ctx_ptr, bc_data, function, leaf, bits.as_ptr()) }
             };
             return match native {
                 Ok(Some(bits)) => Ok(unsafe {
@@ -3463,6 +3489,9 @@ impl Context {
     ) -> BytecodeStackCallDispatch {
         #[cfg(feature = "jit")]
         {
+            if self.legacy_jit_withdrawn() {
+                return BytecodeStackCallDispatch::Interpret;
+            }
             use crate::emacs_core::jit::{Plan, cache};
             let ctx_ptr = self as *mut Context;
             // Direct entry first (slice C1): an armed slot means this function
@@ -3510,8 +3539,10 @@ impl Context {
                     };
                     bits[nonrest] = rest.bits() as i64;
                 }
-                let native =
-                    cache::run_armed_leaf(ctx_ptr, bc_data, func_value, leaf, bits.as_ptr());
+                // SAFETY: `ctx_ptr` is the live `Context`, `leaf` is pinned by the cache/slot, and `bits` holds rooted argument words matching the leaf arity.
+                let native = unsafe {
+                    cache::run_armed_leaf(ctx_ptr, bc_data, func_value, leaf, bits.as_ptr())
+                };
                 restore_scratch_gc_roots(saved_roots);
                 return Self::stack_call_dispatch_from_native(native);
             }
@@ -3534,7 +3565,8 @@ impl Context {
                         )
                     };
                     if matches!(native, Ok(Some(_))) {
-                        cache::arm_leaf_slot(ctx_ptr, bc_data);
+                        // SAFETY: `ctx_ptr` is the live `Context` for this bytecode call and `bc_data` is rooted for the duration of arming.
+                        unsafe { cache::arm_leaf_slot(ctx_ptr, bc_data) };
                     }
                     restore_scratch_gc_roots(saved_roots);
                     Self::stack_call_dispatch_from_native(native)
@@ -4657,12 +4689,8 @@ impl Context {
                 return Err(signal(LispCondition::InvalidFunction, vec![func_value]));
             };
             let (Some(arglist), Some(body)) = (
-                slots
-                    .get(neovm_value::tagged::header::CLOSURE_ARGLIST)
-                    .copied(),
-                slots
-                    .get(neovm_value::tagged::header::CLOSURE_CODE)
-                    .copied(),
+                slots.get(neovm_value::tagged::header::CLOSURE_ARGLIST),
+                slots.get(neovm_value::tagged::header::CLOSURE_CODE),
             ) else {
                 return Err(signal(LispCondition::InvalidFunction, vec![func_value]));
             };
@@ -4670,7 +4698,6 @@ impl Context {
             // invalid function (the accessor returned None there too).
             let env = slots
                 .get(neovm_value::tagged::header::CLOSURE_CONSTANTS)
-                .copied()
                 .filter(|env| !env.is_nil());
             (arglist, body, env)
         };
@@ -4743,13 +4770,10 @@ impl Context {
         // allocates (the slice must not be held across an allocation).
         let (arglist, body, env) = match func.closure_slots() {
             Some(slots) => (
-                slots.get(CLOSURE_ARGLIST).copied(),
-                slots
-                    .get(neovm_value::tagged::header::CLOSURE_CODE)
-                    .copied(),
+                slots.get(CLOSURE_ARGLIST),
+                slots.get(neovm_value::tagged::header::CLOSURE_CODE),
                 slots
                     .get(neovm_value::tagged::header::CLOSURE_CONSTANTS)
-                    .copied()
                     .filter(|env| !env.is_nil()),
             ),
             None => (None, None, None),

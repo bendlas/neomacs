@@ -661,6 +661,10 @@ impl BufferDisplayPropertyReplacementItem {
         self.start_byte_pos.get().checked_sub(text_start_byte)
     }
 
+    pub(crate) fn end_byte_idx(&self, text_start_byte: usize) -> Option<usize> {
+        self.end_byte_pos.get().checked_sub(text_start_byte)
+    }
+
     pub(crate) fn source_anchor(
         &self,
         text_start_byte: usize,
@@ -842,6 +846,10 @@ pub(crate) struct DisplaySourceMappedText {
     /// mapped text; `Some([])` is an empty display vector; a run whose face is
     /// `None` explicitly resets those glyphs to the saved face.
     lisp_face_runs: Option<Box<[DisplaySourceMappedFaceRun]>>,
+    /// Starting glyph index within the source character's display-table vector
+    /// (GNU `it->current.dpvec_index`). `Some(idx)` for display-table vector
+    /// items and their face segments; `None` for non-display-table mapped text.
+    dpvec_start_index: Option<usize>,
 }
 
 impl DisplaySourceMappedText {
@@ -860,6 +868,7 @@ impl DisplaySourceMappedText {
             semantic_face_overlay: None,
             glyph_string_start: None,
             lisp_face_runs: None,
+            dpvec_start_index: None,
         }
     }
 
@@ -877,6 +886,7 @@ impl DisplaySourceMappedText {
             semantic_face_overlay: None,
             glyph_string_start: Some(glyph_string_start),
             lisp_face_runs: None,
+            dpvec_start_index: None,
         }
     }
 
@@ -892,6 +902,12 @@ impl DisplaySourceMappedText {
             "display-source face runs must cover the mapped text exactly"
         );
         self.lisp_face_runs = Some(face_runs);
+        self.dpvec_start_index = Some(self.dpvec_start_index.unwrap_or(0));
+        self
+    }
+
+    pub(crate) fn with_dpvec_start_index(mut self, index: usize) -> Self {
+        self.dpvec_start_index = Some(index);
         self
     }
 
@@ -914,11 +930,31 @@ impl DisplaySourceMappedText {
             semantic_face_overlay: None,
             glyph_string_start,
             lisp_face_runs: None,
+            dpvec_start_index: None,
         }
     }
 
     pub(crate) const fn is_display_table_vector(&self) -> bool {
         self.lisp_face_runs.is_some()
+    }
+
+    /// True when this mapped text should emit per-glyph hit slots rather than
+    /// merging contiguous glyphs into one span (a `buffer-display-table` vector
+    /// segment, an escape/nobreak substitution, or a replacing `'display`
+    /// string carrying `glyph_string_start`, matching GNU
+    /// `row->glyphs[TEXT_AREA][it.hpos]` in `src/dispnew.c:6396-6414`).
+    pub(crate) const fn is_per_glyph_expansion(&self) -> bool {
+        self.lisp_face_runs.is_some()
+            || self.dpvec_start_index.is_some()
+            || self.semantic_face_overlay.is_some()
+            || self.glyph_string_start.is_some()
+    }
+
+    pub(crate) const fn dpvec_start_index(&self) -> usize {
+        match self.dpvec_start_index {
+            Some(index) => index,
+            None => 0,
+        }
     }
 
     pub(crate) fn lisp_face_runs(&self) -> &[DisplaySourceMappedFaceRun] {
@@ -928,21 +964,26 @@ impl DisplaySourceMappedText {
         }
     }
 
-    /// Remove a display-vector's terminal newline glyph while keeping its
-    /// per-glyph face metadata aligned with the visible prefix.
-    pub(crate) fn into_prefix_without_last_char(mut self) -> Self {
-        let char_len = self.text.chars().count();
-        let keep_chars = char_len.saturating_sub(1);
-        let keep_bytes = self
+    /// Slice a display-table vector to start at glyph index `start_char`
+    /// (GNU `it->current.dpvec_index`), keeping `lisp_face_runs` aligned.
+    pub(crate) fn into_display_vector_suffix(mut self, start_char: usize) -> Self {
+        if start_char == 0 {
+            return self;
+        }
+        let split_byte = self
             .text
             .char_indices()
-            .nth(keep_chars)
+            .nth(start_char)
             .map_or(self.text.len(), |(byte, _)| byte);
-        self.text = self.text[..keep_bytes].into();
-        self.lisp_face_runs = self.lisp_face_runs.map(|runs| {
-            let (prefix, _) = split_face_runs_at(&runs, keep_chars);
-            prefix.into()
-        });
+        self.text = self.text[split_byte..].into();
+        self.lisp_face_runs = self
+            .lisp_face_runs
+            .map(|runs| split_face_runs_at(&runs, start_char).1.into());
+        self.dpvec_start_index = Some(
+            self.dpvec_start_index
+                .unwrap_or(0)
+                .saturating_add(start_char),
+        );
         self
     }
 
@@ -954,6 +995,9 @@ impl DisplaySourceMappedText {
             .char_indices()
             .nth(emitted_chars)
             .map(|(byte, _)| byte)?;
+        let dpvec_start_index = self
+            .dpvec_start_index
+            .map(|idx| idx.saturating_add(emitted_chars));
         Some(Self {
             measurement_face: self.measurement_face,
             text: self.text[split_byte..].into(),
@@ -964,6 +1008,7 @@ impl DisplaySourceMappedText {
             lisp_face_runs: self
                 .lisp_face_runs
                 .map(|runs| split_face_runs_at(&runs, emitted_chars).1.into()),
+            dpvec_start_index,
         })
     }
 }
@@ -1200,6 +1245,7 @@ pub(crate) struct DisplayImageItem {
     pub(crate) horizontal_margin: f32,
     pub(crate) vertical_margin: f32,
     pub(crate) opaque_background: Option<u32>,
+    pub(crate) presentation: neomacs_display_protocol::ImageGlyphPresentation,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1244,6 +1290,7 @@ pub(crate) enum DisplayMediaReplacementKind {
         margin_top: f32,
         margin_bottom: f32,
         opaque_background: Option<u32>,
+        presentation: neomacs_display_protocol::ImageGlyphPresentation,
     },
     /// A valid image replacement whose GNU slice resolves to no pixels. The
     /// source text is still consumed, but no placeholder or drawable glyph is
@@ -1353,6 +1400,7 @@ impl DisplayImageReplacement {
             margin_top,
             margin_bottom,
             opaque_background,
+            presentation,
         } = self.0.kind
         else {
             return None;
@@ -1374,6 +1422,7 @@ impl DisplayImageReplacement {
                 margin_top,
                 margin_bottom,
                 opaque_background,
+                presentation,
             },
             width: visible_px,
             ..self.0
@@ -1406,6 +1455,7 @@ impl DisplayMediaReplacement {
                 margin_top: vertical_margin,
                 margin_bottom: vertical_margin,
                 opaque_background: image.opaque_background,
+                presentation: image.presentation,
             },
             width: display_replacement_dimension(image.width) + 2.0 * horizontal_margin,
             height: display_replacement_dimension(image.height) + 2.0 * vertical_margin,

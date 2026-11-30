@@ -80,7 +80,7 @@ struct DecodeEntry {
 
 enum DecodeStatus {
     Pending,
-    Complete(Result<ImageMetadata, ImageDiagnostic>),
+    Complete(Result<ImageMetadata, ImageDecodeFailure>),
     Retired,
 }
 
@@ -127,7 +127,7 @@ impl DecodeOutputSink {
                 let terminal = match &outcome {
                     WorkerDecodeOutcome::Band { .. } => None,
                     WorkerDecodeOutcome::Ready(decoded) => Some(Ok(decoded.metadata.clone())),
-                    WorkerDecodeOutcome::Failed { diagnostic, .. } => Some(Err(diagnostic.clone())),
+                    WorkerDecodeOutcome::Failed { failure, .. } => Some(Err(failure.clone())),
                 };
                 if let Some(terminal) = terminal {
                     state
@@ -274,13 +274,14 @@ impl ImageDecodeClient {
             DecodeOutputSink::Shared(Arc::clone(&self.shared)).publish(
                 WorkerDecodeOutcome::Failed {
                     load,
-                    diagnostic: ImageDiagnostic::NotDrawable,
+                    failure: ImageDecodeFailure::new(ImageDiagnostic::NotDrawable),
                 },
             );
         }
     }
 
     /// Submit a file decode. Repeating a token is a no-op, even after completion.
+    #[allow(clippy::too_many_arguments)]
     pub fn load_file_with_id(
         &self,
         load: ImageLoadToken,
@@ -289,6 +290,7 @@ impl ImageDecodeClient {
         rotation: ImageRotation,
         realization: ImageRealization,
         colors: ImageColorContext,
+        color_symbols: neomacs_display_protocol::ImageColorSymbols,
         mask: ImageMaskPolicy,
         animation: ImageAnimationPolicy,
         frame: ImageFrameIndex,
@@ -306,6 +308,7 @@ impl ImageDecodeClient {
             rotation,
             realization,
             colors,
+            color_symbols,
             mask,
             animation,
             frame,
@@ -315,6 +318,7 @@ impl ImageDecodeClient {
     }
 
     /// Submit encoded data for full decoding, not merely a header measurement.
+    #[allow(clippy::too_many_arguments)]
     pub fn load_data_with_id(
         &self,
         load: ImageLoadToken,
@@ -323,6 +327,7 @@ impl ImageDecodeClient {
         rotation: ImageRotation,
         realization: ImageRealization,
         colors: ImageColorContext,
+        color_symbols: neomacs_display_protocol::ImageColorSymbols,
         mask: ImageMaskPolicy,
         animation: ImageAnimationPolicy,
         frame: ImageFrameIndex,
@@ -342,6 +347,7 @@ impl ImageDecodeClient {
             rotation,
             realization,
             colors,
+            color_symbols,
             mask,
             animation,
             frame,
@@ -357,7 +363,7 @@ impl ImageDecodeClient {
         &self,
         load: ImageLoadToken,
         timeout: Duration,
-    ) -> Option<Result<ImageMetadata, ImageDiagnostic>> {
+    ) -> Option<Result<ImageMetadata, ImageDecodeFailure>> {
         let started = Instant::now();
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {

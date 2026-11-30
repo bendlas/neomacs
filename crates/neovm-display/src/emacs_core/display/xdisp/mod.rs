@@ -618,10 +618,52 @@ pub(crate) struct ElementExtent {
 /// an image's advance is an absolute pixel count that has no cell count at all.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum DisplayElement {
-    /// A `(space ...)` stretch, in text columns.
+    /// A `(space :width ...)` stretch, in text columns.
     Cells(f32),
+    /// A `(space :align-to N)` stretch resolved against the live row column at
+    /// delivery time (after any overlay strings preceding the stretch, matching
+    /// GNU `produce_stretch_glyph`).
+    AlignToCells(usize),
     /// An element with its own pixel metrics.
     Pixels(ElementExtent),
+    /// A `(space :align-to (PX))` pixel stretch resolved against the live row
+    /// column at delivery time.
+    AlignToPixels {
+        target: f32,
+        ascent: f32,
+        descent: f32,
+    },
+    /// A replacing display string (`STRINGP (value)` in GNU
+    /// `handle_single_display_spec`, `src/xdisp.c:6512-6603`).  Rendered into
+    /// the same row state without re-entering replacing `display` properties
+    /// (`string_from_display_prop_p`, `src/xdisp.c:6338`).
+    Text(Value),
+    /// A marginal-area replacing spec (`((margin left-margin|right-margin) VALUE)`,
+    /// `src/xdisp.c:6477-6562`) whose content produces glyphs in the margin:
+    /// advances zero inline width in `TEXT_AREA`, folds one text-cell baseline
+    /// split into the row, and blocks later replacing specs.
+    MarginBaseline,
+    /// A replacing spec that consumes its covered text without advancing
+    /// inline width or contributing a baseline split (GNU
+    /// `(left-fringe BITMAP [FACE])` / `(right-fringe BITMAP [FACE])`,
+    /// `src/xdisp.c:6380-6475` and `32397-32405`, or an empty/all-invisible
+    /// marginal-area spec).
+    Consumed,
+}
+
+/// Outcome of GNU `handle_display_spec` / `handle_single_display_spec`
+/// (`src/xdisp.c:5999-6650`) for a single `display` property value.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ResolvedDisplay {
+    element: DisplayElement,
+    /// True when a `(left-fringe ...)` or `(right-fringe ...)` spec ran on a
+    /// non-window-system frame (`!FRAME_WINDOW_P`) in a buffer object
+    /// (`src/xdisp.c:6387-6402`), advancing `*position` directly to `run_end`
+    /// without calling `push_it` so overlay strings anchored at `scan` are
+    /// skipped.  GUI `push_it` behavior (`src/xdisp.c:6447-6470`) keeps
+    /// scan-anchored overlay strings and leaves this `false` (source-matched;
+    /// UNATTESTED under a live GUI display server).
+    tty_fringe_direct_advance: bool,
 }
 
 /// One display line's horizontal extent.
@@ -797,7 +839,6 @@ fn fallback_space_element(
     eval: &neovm_eval::emacs_core::eval::Context,
     frame: FrameId,
     plist: Value,
-    column: usize,
 ) -> Option<DisplayElement> {
     for (keyword, align) in [(":width", false), (":align-to", true)] {
         let Some(spec) = neovm_value::plist::plist_get(plist, &Value::symbol(keyword)) else {
@@ -807,12 +848,11 @@ fn fallback_space_element(
             && let Some(columns) = calc_space_columns(spec, align)
         {
             let columns = columns.max(0.0).round() as usize;
-            let advance = if align {
-                columns.saturating_sub(column)
+            return Some(if align {
+                DisplayElement::AlignToCells(columns)
             } else {
-                columns
-            };
-            return Some(DisplayElement::Cells(advance as f32));
+                DisplayElement::Cells(columns as f32)
+            });
         }
         if spec.is_cons() && spec.cons_cdr().is_nil() {
             let operand = spec.cons_car();
@@ -827,16 +867,19 @@ fn fallback_space_element(
                     frame.char_height,
                     frame.font_cell_ascent(),
                 );
-                let origin = if align {
-                    column as f32 * cell.width
+                return Some(if align {
+                    DisplayElement::AlignToPixels {
+                        target: pixels as f32,
+                        ascent: cell.ascent,
+                        descent: cell.descent(),
+                    }
                 } else {
-                    0.0
-                };
-                return Some(DisplayElement::Pixels(ElementExtent {
-                    advance: (pixels as f32 - origin).max(0.0),
-                    ascent: cell.ascent,
-                    descent: cell.descent(),
-                }));
+                    DisplayElement::Pixels(ElementExtent {
+                        advance: (pixels as f32).max(0.0),
+                        ascent: cell.ascent,
+                        descent: cell.descent(),
+                    })
+                });
             }
         }
     }
@@ -950,6 +993,224 @@ pub(crate) enum CharColumnWidth {
     DisplayWidth,
 }
 
+/// Snapshot of the buffer-local variables that govern GNU `textget`
+/// (`lookup_char_property` with `textprop = true`, `src/intervals.c:1708-1742`)
+/// and `TEXT_PROP_MEANS_INVISIBLE` during a measurement walk.
+///
+/// Read once per [`region_text_metrics_with_display`] call and refreshed
+/// whenever a `display` `(when FORM . SPEC)` evaluation runs Lisp.  Every
+/// interval/string fast path consults this single predicate so `category`,
+/// `char-property-alias-alist`, and `default-text-properties` fallbacks are
+/// never bypassed.
+#[derive(Clone, Copy)]
+struct MeasurePropEnv {
+    display_sym: Value,
+    invisible_sym: Value,
+    category_sym: Value,
+    invis_spec: Value,
+    has_display_alias: bool,
+    has_invis_alias: bool,
+    has_default_display: bool,
+    has_default_invis: bool,
+}
+
+impl MeasurePropEnv {
+    fn alist_has_non_empty_entry(alist: Value, key: &Value) -> bool {
+        let mut tail = alist;
+        while tail.is_cons() {
+            let entry = tail.cons_car();
+            if entry.is_cons() && eq_value(&entry.cons_car(), key) {
+                return entry.cons_cdr().is_cons();
+            }
+            tail = tail.cons_cdr();
+        }
+        false
+    }
+
+    fn read(eval: &neovm_eval::emacs_core::eval::Context, buffer_id: BufferId) -> Self {
+        let mut env = Self {
+            display_sym: Value::symbol("display"),
+            invisible_sym: Value::symbol("invisible"),
+            category_sym: Value::symbol("category"),
+            invis_spec: Value::NIL,
+            has_display_alias: false,
+            has_invis_alias: false,
+            has_default_display: false,
+            has_default_invis: false,
+        };
+        env.refresh(eval, buffer_id);
+        env
+    }
+
+    fn refresh(&mut self, eval: &neovm_eval::emacs_core::eval::Context, buffer_id: BufferId) {
+        let Some(buf) = eval.edit.buffers.get(buffer_id) else {
+            self.invis_spec = Value::NIL;
+            self.has_display_alias = false;
+            self.has_invis_alias = false;
+            self.has_default_display = false;
+            self.has_default_invis = false;
+            return;
+        };
+        let vars = eval.variables();
+        self.invis_spec = vars
+            .value_in_buffer_by_name(Some(buf), "buffer-invisibility-spec")
+            .unwrap_or(Value::NIL);
+        let alias_alist = vars
+            .value_in_buffer_by_name(Some(buf), "char-property-alias-alist")
+            .unwrap_or(Value::NIL);
+        self.has_display_alias = Self::alist_has_non_empty_entry(alias_alist, &self.display_sym);
+        self.has_invis_alias = Self::alist_has_non_empty_entry(alias_alist, &self.invisible_sym);
+        let default_props = vars
+            .value_in_buffer_by_name(Some(buf), "default-text-properties")
+            .unwrap_or(Value::NIL);
+        self.has_default_display = default_props.is_cons()
+            && neovm_value::plist::plist_get(default_props, &self.display_sym)
+                .is_some_and(|v| !v.is_nil());
+        self.has_default_invis = default_props.is_cons()
+            && neovm_value::plist::plist_get(default_props, &self.invisible_sym)
+                .is_some_and(|v| !v.is_nil());
+    }
+
+    #[inline]
+    fn invis_active(&self) -> bool {
+        !self.invis_spec.is_nil()
+    }
+
+    /// True when a propertyless string cannot hide any char under `textget`.
+    #[inline]
+    fn propertyless_string_has_no_invis(&self) -> bool {
+        !self.invis_active() || !self.has_default_invis
+    }
+
+    /// True when a propertyless string or gap cannot produce `display` or
+    /// active `invisible` under `textget`.
+    #[inline]
+    fn propertyless_has_no_display_or_invis(&self) -> bool {
+        !self.has_default_display && (!self.invis_active() || !self.has_default_invis)
+    }
+
+    /// True when `table` cannot hide any char under `textget` (`invisible`,
+    /// `category`, aliases, and `default-text-properties` all ruled out).
+    fn table_has_no_invis(
+        &self,
+        table: &neovm_value::value::text_props::TextPropertyTable,
+    ) -> bool {
+        use neovm_value::value::text_props::PropertyNamePresence::DefinitelyAbsent;
+        if !self.invis_active() {
+            return true;
+        }
+        if self.has_default_invis || self.has_invis_alias {
+            return false;
+        }
+        table.property_name_presence(self.invisible_sym) == DefinitelyAbsent
+            && table.property_name_presence(self.category_sym) == DefinitelyAbsent
+    }
+
+    /// True when `table` cannot produce `display` or active `invisible` under
+    /// `textget`.
+    fn table_has_no_display_or_invis(
+        &self,
+        table: &neovm_value::value::text_props::TextPropertyTable,
+    ) -> bool {
+        use neovm_value::value::text_props::PropertyNamePresence::DefinitelyAbsent;
+        if self.has_default_display || self.has_display_alias {
+            return false;
+        }
+        if self.invis_active() && (self.has_default_invis || self.has_invis_alias) {
+            return false;
+        }
+        table.property_name_presence(self.display_sym) == DefinitelyAbsent
+            && table.property_name_presence(self.category_sym) == DefinitelyAbsent
+            && (!self.invis_active()
+                || table.property_name_presence(self.invisible_sym) == DefinitelyAbsent)
+    }
+
+    /// True when an overlay-free buffer cannot produce `display` or active
+    /// `invisible` anywhere under `textget`.
+    fn buffer_has_no_display_or_invis(&self, buf: &Buffer) -> bool {
+        use neovm_value::value::text_props::PropertyNamePresence::DefinitelyAbsent;
+        if !buf.overlays().is_empty() {
+            return false;
+        }
+        if self.has_default_display || self.has_display_alias {
+            return false;
+        }
+        if self.invis_active() && (self.has_default_invis || self.has_invis_alias) {
+            return false;
+        }
+        buf.text_props_property_name_presence(self.display_sym) == DefinitelyAbsent
+            && buf.text_props_property_name_presence(self.category_sym) == DefinitelyAbsent
+            && (!self.invis_active()
+                || buf.text_props_property_name_presence(self.invisible_sym) == DefinitelyAbsent)
+    }
+
+    /// True when one interval plist cannot produce `display` or active
+    /// `invisible` under `textget`.  Any `category` entry falls back to full
+    /// `textget`.
+    fn plist_has_no_display_or_invis(&self, plist: Option<Value>) -> bool {
+        if self.has_default_display || self.has_display_alias {
+            return false;
+        }
+        if self.invis_active() && (self.has_default_invis || self.has_invis_alias) {
+            return false;
+        }
+        let Some(pl) = plist else {
+            return true;
+        };
+        let mut tail = pl;
+        while tail.is_cons() {
+            let key = tail.cons_car();
+            let rest = tail.cons_cdr();
+            if !rest.is_cons() {
+                break;
+            }
+            let val = rest.cons_car();
+            if eq_value(&key, &self.category_sym) {
+                return false;
+            }
+            if eq_value(&key, &self.display_sym) && !val.is_nil() {
+                return false;
+            }
+            if self.invis_active() && eq_value(&key, &self.invisible_sym) && !val.is_nil() {
+                return false;
+            }
+            tail = rest.cons_cdr();
+        }
+        true
+    }
+
+    /// True when one interval plist cannot produce active `invisible` under
+    /// `textget`.  Any `category` entry falls back to full `textget`.
+    fn plist_has_no_invis(&self, plist: Option<Value>) -> bool {
+        if !self.invis_active() {
+            return true;
+        }
+        if self.has_default_invis || self.has_invis_alias {
+            return false;
+        }
+        let Some(pl) = plist else {
+            return true;
+        };
+        let mut tail = pl;
+        while tail.is_cons() {
+            let key = tail.cons_car();
+            let rest = tail.cons_cdr();
+            if !rest.is_cons() {
+                break;
+            }
+            let val = rest.cons_car();
+            if eq_value(&key, &self.category_sym) {
+                return false;
+            }
+            if eq_value(&key, &self.invisible_sym) && !val.is_nil() {
+                return false;
+            }
+            tail = rest.cons_cdr();
+        }
+        true
+    }
+}
+
 /// The one display-aware region scanner.
 ///
 /// Scans the buffer's byte range `[from, to)` honoring the `display` text
@@ -982,7 +1243,7 @@ pub(crate) enum CharColumnWidth {
 /// clamps the returned height.
 #[allow(clippy::too_many_arguments)] // measurement bounds and display policy are independent inputs
 pub(crate) fn region_text_metrics_with_display(
-    eval: &neovm_eval::emacs_core::eval::Context,
+    eval: &mut neovm_eval::emacs_core::eval::Context,
     frame: FrameId,
     buffer_id: BufferId,
     range: MeasuredRange,
@@ -990,134 +1251,600 @@ pub(crate) fn region_text_metrics_with_display(
     cell: TextCellPixels,
     char_width: CharColumnWidth,
     edge: Option<RowEdge>,
+    rewind_edge: Option<RowEdge>,
+    explicit_x_limit: bool,
     y_limit: Option<f32>,
-) -> RegionTextMetrics {
-    let Some(buf) = eval.edit.buffers.get(buffer_id) else {
-        return RegionTextMetrics::EMPTY;
-    };
+) -> Result<RegionTextMetrics, Flow> {
+    use crate::emacs_core::display_when::DisplayWhenContextExt;
 
-    // The GNU `TO == t` semantics measure through the line ending the last
-    // non-empty line, not through trailing blank lines.  We reuse the existing
-    // byte-level trimmer to find the trimmed end, then scan with display props.
-    let scan_end = if apply_trim {
-        let mut bytes = Vec::new();
-        buf.copy_emacs_byte_range_to(EmacsByteRange::new(range.from, range.to), &mut bytes);
-        let trimmed_len = trim_window_text_to_non_empty_line_end(&bytes).len();
-        EmacsBytePos::new(range.from.get() + trimmed_len)
-    } else {
-        range.to
-    };
+    if eval.edit.buffers.get(buffer_id).is_none() {
+        return Ok(RegionTextMetrics::EMPTY);
+    }
 
-    let display_sym = Value::symbol("display");
-    let invisible_sym = Value::symbol("invisible");
-    // GNU's `FETCH_BYTE (start_bpos) == '\n'`: a newline at FROM takes no place
-    // on display, so the walk pretends to start at the next line's origin.
-    let origin_is_newline = buf.emacs_byte_at_pos(range.from) == Some(b'\n');
-    let mut state = ScanState::new(
-        cell,
-        char_width,
-        edge,
-        y_limit,
-        range.from,
-        origin_is_newline,
-    );
-
-    // GNU rewinds to the beginning of FROM's display line and walks forward to
-    // FROM, so the prefix is walked even when the measured range is empty:
-    // FROM == TO still reports the row FROM sits on.
-    let mut scan = range.line_start.get().min(range.from.get());
-    let end = scan_end.get().max(range.from.get());
-    while scan < end {
-        if state.y_limit_reached() {
-            break;
-        }
-
-        if state.before_origin() && scan >= range.from.get() {
-            state.reach_origin();
-            // The origin's own character is still to be processed.
-        }
-
-        // GNU's display iterator processes overlay strings anchored at a
-        // position *before* the buffer character there: before-strings of
-        // overlays starting here, plus after-strings of overlays ending here
-        // (see `load_overlay_strings`/`get_overlay_strings` in xdisp.c).  Each
-        // contributes its own laid-out columns to the running line width.
-        process_overlay_strings_at(eval, frame, buf, scan, &display_sym, &mut state);
-
-        // GNU's display iterator elides an `invisible` run
-        // (`handle_invisible_prop`, xdisp.c): the covered characters take no
-        // columns, and a spec element `(PROP . t)` shows one ellipsis glyph
-        // instead.  `org-string-width` depends on this -- a bracketed link's
-        // destination is hidden, so a clocktable cell measures the visible
-        // description rather than the raw markup -- and so do outlines and
-        // folded blocks.
-        if let Some((invisibility, run_end)) =
-            invisible_measure_run(eval, buf, scan, &invisible_sym, end)
-            && run_end > scan
-        {
-            if invisibility.shows_ellipsis() {
-                state.push_ellipsis();
-            }
-            state.last_code = None;
-            scan = run_end;
-            continue;
-        }
-
-        // A `display` property (text property or overlay) whose value replaces
-        // the text it covers -- a `(space ...)` stretch or an image -- defines
-        // the whole run's extent.  Resolve it once and advance over the run
-        // atomically.
-        if let Some((element, run_end)) = display_element_run(
-            eval,
-            frame,
-            buf,
-            scan,
-            state.line_columns(),
-            &display_sym,
-            end,
-        ) && run_end > scan
-        {
-            state.push_display_element(element);
-            state.last_code = None;
-            scan = run_end.min(end);
-            continue;
-        }
-
-        let scan_pos = EmacsBytePos::new(scan);
-        let Some(code) = buf.char_code_after_emacs_byte_pos(scan_pos) else {
-            break;
+    eval.with_display_buffer_current(buffer_id, |eval| -> Result<RegionTextMetrics, Flow> {
+        let Some(buf) = eval.edit.buffers.get(buffer_id) else {
+            return Ok(RegionTextMetrics::EMPTY);
         };
-        let char_len = buf
-            .char_after_emacs_byte_len(scan_pos)
-            .map(|len| len.get().max(1))
-            .unwrap_or(1);
 
-        state.push_char(code);
-        scan += char_len;
+        // The GNU `TO == t` semantics measure through the line ending the last
+        // non-empty line, not through trailing blank lines.  We reuse the existing
+        // byte-level trimmer to find the trimmed end, then scan with display props.
+        let scan_end = if apply_trim {
+            let mut bytes = Vec::new();
+            buf.copy_emacs_byte_range_to(EmacsByteRange::new(range.from, range.to), &mut bytes);
+            let trimmed_len = trim_window_text_to_non_empty_line_end(&bytes).len();
+            EmacsBytePos::new(range.from.get() + trimmed_len)
+        } else {
+            range.to
+        };
+
+        // GNU's `FETCH_BYTE (start_bpos) == '\n'`: a newline at FROM takes no place
+        // on display, so the walk pretends to start at the next line's origin.
+        let origin_is_newline = buf.emacs_byte_at_pos(range.from) == Some(b'\n');
+        // GNU `window_text_pixel_size` (`src/xdisp.c:11867-11912`) rewinds via
+        // `move_it_vertically_backward (&it, 0)` + `move_it_by_lines (&it, nlines)`
+        // (`src/xdisp.c:11268-11347, 11511-11528`).  When `FROM` is at `BEGV` or
+        // mid-line (not immediately after a buffer `\n`), newline-bearing
+        // overlay strings and display strings at `FROM` are consumed in that
+        // rewound prefix and `it.current_x` is reset to 0 (`src/xdisp.c:11868`);
+        // after a buffer `\n`, `move_it_by_lines` lands at `FROM` before entering
+        // them.
+        let accessible_start = buf.accessible_emacs_byte_region().start();
+        let origin_not_after_buffer_newline = range.from <= accessible_start
+            || buf.emacs_byte_at_pos(EmacsBytePos::new(range.from.get() - 1)) != Some(b'\n');
+        let mut prop_env = MeasurePropEnv::read(eval, buffer_id);
+        let mut state = ScanState::new(
+            cell,
+            char_width,
+            edge,
+            rewind_edge,
+            explicit_x_limit,
+            y_limit,
+            range.from,
+            origin_is_newline,
+        );
+
+        // GNU rewinds to the beginning of FROM's display line and walks forward to
+        // FROM, so the prefix is walked even when the measured range is empty:
+        // FROM == TO still reports the row FROM sits on.
+        let mut scan = range.line_start.get().min(range.from.get());
+        let end = scan_end.get().max(range.from.get());
+        // Byte horizon up to which an overlay-free buffer has no `display` /
+        // `invisible` (nor `category` / alias / default fallback), turning
+        // plain or font-lock-only spans into O(1) / O(intervals) scans instead
+        // of per-character property lookups.
+        let mut next_prop_check_byte = eval
+            .edit
+            .buffers
+            .get(buffer_id)
+            .filter(|buf| prop_env.buffer_has_no_display_or_invis(buf))
+            .map_or(0usize, |_| end);
+        let mut from_rewind = FromRewindState::None;
+        // Set when a non-string replacing display spec followed by a TTY fringe
+        // (`((space ...) (left-fringe ...))`) already processed overlay strings
+        // anchored at `run_end` before delivering its stretch, so the loop's
+        // next iteration at `run_end` (or trailing `end`) skips re-processing
+        // those same overlay strings.
+        let mut skip_overlay_strings_at_byte: Option<usize> = None;
+        while scan < end {
+            if from_rewind == FromRewindState::None && state.y_limit_reached() {
+                break;
+            }
+
+            if scan > range.from.get() {
+                if from_rewind != FromRewindState::None {
+                    state.reset_after_from_rewind(true);
+                    from_rewind = FromRewindState::None;
+                } else if state.before_origin() {
+                    state.reach_origin();
+                }
+            }
+
+            // Fast path when `scan` lies inside a verified propertyless /
+            // non-display / non-invisible interval of an overlay-free buffer.
+            if from_rewind == FromRewindState::None && scan < next_prop_check_byte {
+                if state.before_origin() && scan >= range.from.get() {
+                    state.reach_origin();
+                }
+                let Some(buf) = eval.edit.buffers.get(buffer_id) else {
+                    break;
+                };
+                let scan_pos = EmacsBytePos::new(scan);
+                let Some(code) = buf.char_code_after_emacs_byte_pos(scan_pos) else {
+                    break;
+                };
+                let char_len = buf
+                    .char_after_emacs_byte_len(scan_pos)
+                    .map(|len| len.get().max(1))
+                    .unwrap_or(1);
+                state.push_char(code);
+                scan += char_len;
+                continue;
+            }
+
+            // Advance `next_prop_check_byte` across the whole buffer or current
+            // interval when the buffer is overlay-free and `textget` is proven
+            // plain for `display` and active `invisible`.
+            if from_rewind == FromRewindState::None
+                && let Some(buf) = eval.edit.buffers.get(buffer_id)
+                && buf.overlays().is_empty()
+            {
+                let run_end_byte = if prop_env.buffer_has_no_display_or_invis(buf) {
+                    end
+                } else {
+                    let charpos0 = buf.emacs_byte_pos_to_char_pos_clamped(EmacsBytePos::new(scan));
+                    let (plist, _, run_end_char) = buf.interval_plist_run_at_char_pos(charpos0);
+                    if prop_env.plist_has_no_display_or_invis(plist) {
+                        buf.char_pos_to_emacs_byte_pos_clamped(run_end_char).get()
+                    } else {
+                        0
+                    }
+                };
+                if run_end_byte > scan {
+                    next_prop_check_byte = run_end_byte;
+                    if state.before_origin() && scan >= range.from.get() {
+                        state.reach_origin();
+                    }
+                    let scan_pos = EmacsBytePos::new(scan);
+                    let Some(code) = buf.char_code_after_emacs_byte_pos(scan_pos) else {
+                        break;
+                    };
+                    let char_len = buf
+                        .char_after_emacs_byte_len(scan_pos)
+                        .map(|len| len.get().max(1))
+                        .unwrap_or(1);
+                    state.push_char(code);
+                    scan += char_len;
+                    continue;
+                }
+            }
+
+            let at_origin_rewind = scan == range.from.get() && origin_not_after_buffer_newline;
+            let midline_prefix = range.from > range.line_start;
+
+            // When `FROM` is at `line_start` (or immediately after a buffer `\n`),
+            // `origin_x` is 0 so single-line overlay strings and `:align-to` specs
+            // at `FROM` see their real column from 0.  When `FROM > line_start`
+            // (mid-line), keep `before_origin` active across single-line overlay
+            // strings at `FROM` so GNU's `move_it_to(&it, start)` folds them into
+            // `start_x`.
+            if state.before_origin()
+                && scan == range.from.get()
+                && (!at_origin_rewind || !midline_prefix)
+            {
+                state.reach_origin();
+            }
+
+            // GNU `handle_stop` (`src/xdisp.c:4250-4293`) runs `it_props[]`
+            // (`handle_display_prop` BEFORE `handle_invisible_prop`) before
+            // loading overlay strings (`get_overlay_strings_1`):
+            // - A TTY `(left-fringe ...)` / `(right-fringe ...)` spec advances
+            //   `*position` directly to `run_end` without `push_it`
+            //   (`src/xdisp.c:6387-6402`), so overlay strings anchored at
+            //   `scan` are skipped.  If an earlier non-string spec in the same
+            //   list/vector (such as `(space ...)` or `((margin ...) (space ...))`)
+            //   already pushed a stretch, `get_overlay_strings_1` loads overlay
+            //   strings at `run_end` before the stretch is delivered.
+            // - Any other replacing `display` spec pushes its element and
+            //   resets `*position = scan`, so overlay strings at `scan` still
+            //   run first; if those overlay strings evaluate Lisp `when`, GNU
+            //   recomputes `it_props[]` (`HANDLED_RECOMPUTE_PROPS`,
+            //   `src/xdisp.c:4291`).
+            // - A non-replacing or `(when nil ...)` spec falls through to
+            //   `invisible` at the same position (observing any
+            //   `default-text-properties` / `buffer-invisibility-spec`
+            //   mutations made by its `when` form).
+            let (mut display_run, display_ran_lisp) =
+                display_element_run(eval, frame, buffer_id, scan, &mut prop_env, end)?;
+            if display_ran_lisp {
+                next_prop_check_byte = 0;
+            }
+
+            if let Some((resolved, run_end)) = display_run
+                && run_end > scan
+                && resolved.tty_fringe_direct_advance
+            {
+                let run_end = run_end.min(end);
+                if resolved.element == DisplayElement::Consumed {
+                    state.last_code = None;
+                    scan = run_end;
+                    continue;
+                }
+                if state.before_origin() && scan >= range.from.get() {
+                    state.reach_origin();
+                }
+                if skip_overlay_strings_at_byte != Some(run_end) {
+                    if process_overlay_strings_at(
+                        eval,
+                        frame,
+                        buffer_id,
+                        run_end,
+                        &mut prop_env,
+                        at_origin_rewind,
+                        &mut from_rewind,
+                        &mut state,
+                    )? {
+                        next_prop_check_byte = 0;
+                    }
+                    skip_overlay_strings_at_byte = Some(run_end);
+                    if from_rewind == FromRewindState::None && state.y_limit_reached() {
+                        break;
+                    }
+                }
+                state.push_display_element(eval, buffer_id, resolved.element, &prop_env);
+                scan = run_end;
+                continue;
+            }
+
+            // GNU's display iterator processes overlay strings anchored at a
+            // position *before* the buffer character (or pushed display
+            // element) there (see `load_overlay_strings`/`get_overlay_strings`
+            // in xdisp.c).  Root any resolved `DisplayElement::Text` across the
+            // overlay walk in case an overlay string evaluates Lisp.
+            let ov_ran_lisp = if skip_overlay_strings_at_byte == Some(scan) {
+                false
+            } else {
+                let text_root_scope = if let Some((
+                    ResolvedDisplay {
+                        element: DisplayElement::Text(text_val),
+                        ..
+                    },
+                    _,
+                )) = display_run
+                    && text_val.is_heap_object()
+                    && eval
+                        .edit
+                        .buffers
+                        .get(buffer_id)
+                        .is_some_and(|b| !b.overlays().is_empty())
+                {
+                    let scope = eval.save_specpdl_roots();
+                    eval.push_specpdl_root(text_val);
+                    Some(scope)
+                } else {
+                    None
+                };
+                let ov_res = process_overlay_strings_at(
+                    eval,
+                    frame,
+                    buffer_id,
+                    scan,
+                    &mut prop_env,
+                    at_origin_rewind,
+                    &mut from_rewind,
+                    &mut state,
+                );
+                if let Some(scope) = text_root_scope {
+                    eval.restore_specpdl_roots(scope);
+                }
+                ov_res?
+            };
+            if ov_ran_lisp {
+                next_prop_check_byte = 0;
+            }
+            if from_rewind == FromRewindState::None && state.y_limit_reached() {
+                break;
+            }
+
+            if state.before_origin()
+                && scan == range.from.get()
+                && from_rewind == FromRewindState::None
+            {
+                state.reach_origin();
+            }
+
+            // Mirror GNU `HANDLED_RECOMPUTE_PROPS` (`src/xdisp.c:4291`): if an
+            // overlay string at `scan` evaluated Lisp, re-resolve `display` at
+            // `scan` in case the overlay's `when` mutated buffer properties.
+            if ov_ran_lisp {
+                let (recomputed, recomputed_ran_lisp) =
+                    display_element_run(eval, frame, buffer_id, scan, &mut prop_env, end)?;
+                if recomputed_ran_lisp {
+                    next_prop_check_byte = 0;
+                }
+                display_run = recomputed;
+            }
+
+            if let Some((resolved, run_end)) = display_run
+                && run_end > scan
+            {
+                if at_origin_rewind {
+                    let is_text = matches!(resolved.element, DisplayElement::Text(_));
+                    if is_text {
+                        state.start_rewind_probe();
+                    }
+                    let breaks_before = state.rewind_break_count();
+                    state.push_display_element(eval, buffer_id, resolved.element, &prop_env);
+                    let broke = is_text && state.rewind_break_count() > breaks_before;
+                    let glyphs_after = state.rewind_glyphs_after_last_break();
+                    state.stop_rewind_probe();
+                    if broke {
+                        if !glyphs_after {
+                            state.reset_after_from_rewind(false);
+                            from_rewind = FromRewindState::None;
+                        } else {
+                            from_rewind = FromRewindState::MidDisplayString;
+                        }
+                    }
+                } else {
+                    state.push_display_element(eval, buffer_id, resolved.element, &prop_env);
+                }
+                scan = run_end.min(end);
+                continue;
+            }
+
+            // GNU's display iterator elides an `invisible` run
+            // (`handle_invisible_prop`, xdisp.c): the covered characters take no
+            // columns, and a spec element `(PROP . t)` shows one ellipsis glyph
+            // instead.  `org-string-width` depends on this -- a bracketed link's
+            // destination is hidden, so a clocktable cell measures the visible
+            // description rather than the raw markup -- and so do outlines and
+            // folded blocks.
+            let invisible_run = if !prop_env.invis_active() {
+                None
+            } else {
+                eval.edit.buffers.get(buffer_id).and_then(|buf| {
+                    invisible_measure_run(
+                        eval,
+                        buf,
+                        scan,
+                        &prop_env.invisible_sym,
+                        prop_env.invis_spec,
+                        end,
+                    )
+                })
+            };
+            if let Some((invisibility, run_end)) = invisible_run
+                && run_end > scan
+            {
+                if from_rewind == FromRewindState::None {
+                    if state.before_origin() && scan >= range.from.get() {
+                        state.reach_origin();
+                    }
+                    if invisibility.shows_ellipsis() {
+                        state.push_ellipsis();
+                    }
+                }
+                state.last_code = None;
+                scan = run_end;
+                continue;
+            }
+
+            if from_rewind == FromRewindState::MidOverlayString {
+                // GNU `move_it_by_lines` -> `move_it_to(FROM + 0)` exits
+                // overlay strings and stops at `GET_FROM_BUFFER` at `FROM`,
+                // resetting `it.current_x = 0` (`src/xdisp.c:11526, 11868`).
+                state.reset_after_from_rewind(true);
+                from_rewind = FromRewindState::None;
+            }
+
+            let Some(buf) = eval.edit.buffers.get(buffer_id) else {
+                break;
+            };
+            let scan_pos = EmacsBytePos::new(scan);
+            let Some(code) = buf.char_code_after_emacs_byte_pos(scan_pos) else {
+                break;
+            };
+            let char_len = buf
+                .char_after_emacs_byte_len(scan_pos)
+                .map(|len| len.get().max(1))
+                .unwrap_or(1);
+
+            state.push_char(code);
+            scan += char_len;
+        }
+
+        // The overlay strings anchored at the scan end (`point-max`) are appended
+        // after the last buffer char: the *before-string* of an overlay STARTING at
+        // `end` (e.g. the zero-length `vertico--candidates-ov` whose before-string
+        // holds the whole candidate list — see vertico.el
+        // `(make-overlay (point-max) (point-max) ...)` + `'before-string`), and the
+        // *after-string* of an overlay ENDING at `end`.  GNU's display iterator
+        // reaches `point-max` and runs `handle_stop` -> `get_overlay_strings` there,
+        // laying out both kinds before stopping, so we must too.  The main loop only
+        // visits positions `scan < end`, so `end` itself is processed exactly once
+        // here with the same full `before = true` collection used in the loop body.
+        if !state.y_limit_reached() && skip_overlay_strings_at_byte != Some(end) {
+            let at_end_origin_rewind = end == range.from.get() && origin_not_after_buffer_newline;
+            if at_end_origin_rewind && state.before_origin() && range.from == range.line_start {
+                state.reach_origin();
+            }
+            process_overlay_strings_at(
+                eval,
+                frame,
+                buffer_id,
+                end,
+                &mut prop_env,
+                at_end_origin_rewind,
+                &mut from_rewind,
+                &mut state,
+            )?;
+        }
+
+        // A range that ends where it starts never entered the loop, and one whose
+        // last byte is the origin's own character left the origin unreached; both
+        // still measure FROM's display line, one of GNU's rewound positions.
+        if from_rewind != FromRewindState::None {
+            state.reset_after_from_rewind(true);
+        } else if state.before_origin() {
+            state.reach_origin();
+            // GNU `move_it_to` (`src/xdisp.c:11936`) on a non-truncating window
+            // wraps past `last_visible_x` before stopping at `end == start`,
+            // clearing `start_x = 0` (`(4 . 1)` on `"abcdefghij" FROM=5..6 TO=FROM X-LIMIT=4`),
+            // while `truncate-lines = t` stays on row 0 (`(0 . 1)` / `(-1 . 1)`).
+            if !origin_is_newline
+                && state
+                    .wrapping_edge()
+                    .is_some_and(|edge| state.line_width() >= edge)
+            {
+                state.crossed_display_line = true;
+            }
+        }
+
+        Ok(state.finish())
+    })?
+}
+
+/// Lightweight lockstep tracker for GNU's `FROM`-rewind line-break check
+/// (`move_it_by_lines (&it, 0)`, `src/xdisp.c:11268-11347, 11867-11868`)
+/// during an `at_origin_rewind` overlay-string or `display`-string walk once
+/// `ScanState` has passed `reach_origin()` (so its live measurement edge is
+/// `measure_edge` and `y_limit` is active).
+///
+/// Tracks hard newlines and soft-wraps against `rewind_edge` (`body_edge`) in
+/// the same single pass as `ScanState` (so Lisp `display`/`when` specs inside
+/// the string are evaluated at most once), ignoring `measure_edge` and
+/// `y_limit_stop`.
+#[derive(Clone, Copy, Debug)]
+struct RewindBreakProbe {
+    edge: Option<RowEdge>,
+    line_x: f32,
+    truncated: bool,
+    breaks: u64,
+    glyphs_after_last_break: bool,
+}
+
+impl RewindBreakProbe {
+    fn new(edge: Option<RowEdge>, initial_line_x: f32) -> Self {
+        Self {
+            edge,
+            line_x: initial_line_x.max(0.0),
+            truncated: false,
+            breaks: 0,
+            glyphs_after_last_break: false,
+        }
     }
 
-    // The overlay strings anchored at the scan end (`point-max`) are appended
-    // after the last buffer char: the *before-string* of an overlay STARTING at
-    // `end` (e.g. the zero-length `vertico--candidates-ov` whose before-string
-    // holds the whole candidate list — see vertico.el
-    // `(make-overlay (point-max) (point-max) ...)` + `'before-string`), and the
-    // *after-string* of an overlay ENDING at `end`.  GNU's display iterator
-    // reaches `point-max` and runs `handle_stop` -> `get_overlay_strings` there,
-    // laying out both kinds before stopping, so we must too.  The main loop only
-    // visits positions `scan < end`, so `end` itself is processed exactly once
-    // here with the same full `before = true` collection used in the loop body.
-    if !state.y_limit_reached() {
-        process_overlay_strings_at(eval, frame, buf, end, &display_sym, &mut state);
+    fn wrapping_edge(&self) -> Option<f32> {
+        self.edge
+            .filter(|edge| !edge.wrap.truncates())
+            .map(|edge| edge.x)
     }
 
-    // A range that ends where it starts never entered the loop, and one whose
-    // last byte is the origin's own character left the origin unreached; both
-    // still measure FROM's display line, one of GNU's rewound positions.
-    if state.before_origin() {
-        state.reach_origin();
+    fn truncating_edge(&self) -> Option<f32> {
+        self.edge
+            .filter(|edge| edge.wrap.truncates())
+            .map(|edge| edge.x)
     }
 
-    state.finish()
+    fn reset_line(&mut self) {
+        self.line_x = 0.0;
+        self.truncated = false;
+        self.glyphs_after_last_break = false;
+    }
+
+    fn newline(&mut self) {
+        self.breaks += 1;
+        self.reset_line();
+    }
+
+    fn note_margin_baseline(&mut self) {
+        self.glyphs_after_last_break = true;
+    }
+
+    fn push_pixels(&mut self, advance: f32) {
+        if self.truncated {
+            return;
+        }
+        let advance = advance.max(0.0);
+        if let Some(limit) = self.truncating_edge() {
+            let room = (limit - self.line_x).max(0.0);
+            if room <= 0.0 {
+                self.truncated = true;
+                return;
+            }
+            if advance > room {
+                self.line_x = limit;
+                self.glyphs_after_last_break = true;
+                self.truncated = true;
+                return;
+            }
+        }
+        if let Some(wrap_at) = self.wrapping_edge()
+            && self.line_x + advance > wrap_at
+            && self.line_x > 0.0
+        {
+            self.breaks += 1;
+            self.line_x = 0.0;
+        }
+        self.line_x += advance;
+        self.glyphs_after_last_break = true;
+        if let Some(limit) = self.truncating_edge()
+            && self.line_x >= limit
+        {
+            self.truncated = true;
+        }
+    }
+
+    fn advance_columns(&mut self, columns: f32, cell_width: f32) {
+        if self.truncated {
+            return;
+        }
+        if let Some(limit) = self.truncating_edge() {
+            let room = (limit - self.line_x).max(0.0);
+            if columns * cell_width > room {
+                self.line_x = limit;
+                self.glyphs_after_last_break = true;
+                self.truncated = true;
+                return;
+            }
+        }
+        let mut remaining = columns;
+        while remaining > 0.0 {
+            match self.wrapping_edge() {
+                Some(wrap_at) if wrap_at > 0.0 => {
+                    if self.line_x >= wrap_at {
+                        self.breaks += 1;
+                        self.line_x = 0.0;
+                    }
+                    let available = wrap_at - self.line_x;
+                    let advanced = (available / cell_width).min(remaining);
+                    if advanced <= 0.0 {
+                        break;
+                    }
+                    self.line_x += advanced * cell_width;
+                    self.glyphs_after_last_break = true;
+                    remaining -= advanced;
+                    if remaining > 0.0 {
+                        self.breaks += 1;
+                        self.line_x = 0.0;
+                    }
+                }
+                _ => {
+                    self.line_x += remaining * cell_width;
+                    self.glyphs_after_last_break = true;
+                    remaining = 0.0;
+                }
+            }
+            if let Some(limit) = self.truncating_edge()
+                && self.line_x >= limit
+            {
+                self.truncated = true;
+                break;
+            }
+        }
+    }
+
+    fn align_to_cells(&mut self, target: usize, cell_width: f32) {
+        let cols = (self.line_x / cell_width).round().max(0.0) as usize;
+        let advance = target.saturating_sub(cols);
+        self.advance_columns(advance as f32, cell_width);
+    }
+
+    fn align_to_pixels(&mut self, target: f32) {
+        let advance = (target - self.line_x).max(0.0);
+        self.push_pixels(advance);
+    }
+
+    fn push_tab(&mut self, cell_width: f32) {
+        if self.truncated {
+            return;
+        }
+        let tab_width = 8.0 * cell_width;
+        let next_tab_x = (1.0 + (self.line_x / tab_width).floor()) * tab_width;
+        let advance = (next_tab_x - self.line_x).max(0.0);
+        self.advance_columns((advance / cell_width).round(), cell_width);
+    }
 }
 
 /// Mutable accounting state shared between the buffer-text scan and the
@@ -1128,10 +1855,22 @@ pub(crate) fn region_text_metrics_with_display(
 struct ScanState {
     cell: TextCellPixels,
     char_width: CharColumnWidth,
-    /// GNU's row edge (`it.last_visible_x`) and what the window does there.
+    /// GNU's post-rewind measurement row edge (`it.last_visible_x = max_x`,
+    /// `src/xdisp.c:11922-11924`, or window body width when `X-LIMIT` is nil).
     /// `None` means an unbounded row, which only `buffer-text-pixel-size`
     /// reaches when the window has no geometry at all.
-    edge: Option<RowEdge>,
+    measure_edge: Option<RowEdge>,
+    /// GNU's `FROM`-rewind row edge: the window's body width installed by
+    /// `start_display` -> `init_iterator` (`src/xdisp.c:3507-3518, 11812`)
+    /// before `move_it_by_lines (&it, 0)` + `move_it_to (&it, start)`.
+    rewind_edge: Option<RowEdge>,
+    /// True when the caller supplied a non-nil `X-LIMIT` (GNU `!NILP (x_limit)`,
+    /// `src/xdisp.c:11985-11990`), which is the only case where GNU clamps
+    /// `widest` to `max_x` before subtracting `start_x`.
+    explicit_x_limit: bool,
+    /// Lockstep rewind-break probe active only during post-`reach_origin()`
+    /// `at_origin_rewind` overlay/display-string walks.
+    rewind_probe: Option<RewindBreakProbe>,
     /// GNU's Y-LIMIT in pixels.  It stops the walk at the first row whose
     /// pixel span contains it and clamps the returned height to it.
     y_limit: Option<f32>,
@@ -1170,13 +1909,24 @@ struct ScanState {
     line_ascent: f32,
     line_descent: f32,
     last_code: Option<u32>,
+    /// Monotonic count of screen-line breaks (`\n` or soft wrap) taken by this
+    /// scan state, used to detect breaks inside overlay/display strings at `FROM`.
+    line_breaks: u64,
+    /// Whether any visible glyph/stretch/image/margin element has been emitted
+    /// since the last screen-line break.  Mirrors GNU's
+    /// `!IT_POS_VALID_AFTER_MOVE_P` (`IT_STRING_CHARPOS != 0`) after crossing a
+    /// screen-line break inside a string at `FROM`.
+    glyphs_after_last_break: bool,
 }
 
 impl ScanState {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         cell: TextCellPixels,
         char_width: CharColumnWidth,
-        edge: Option<RowEdge>,
+        measure_edge: Option<RowEdge>,
+        rewind_edge: Option<RowEdge>,
+        explicit_x_limit: bool,
         y_limit: Option<f32>,
         origin: EmacsBytePos,
         origin_is_newline: bool,
@@ -1185,7 +1935,10 @@ impl ScanState {
         Self {
             cell,
             char_width,
-            edge: edge.filter(|edge| edge.x.is_finite()),
+            measure_edge: measure_edge.filter(|edge| edge.x.is_finite()),
+            rewind_edge: rewind_edge.filter(|edge| edge.x.is_finite()),
+            explicit_x_limit,
+            rewind_probe: None,
             y_limit: y_limit.filter(|limit| limit.is_finite() && *limit >= 0.0),
             y_limit_stop: None,
             origin_x: 0.0,
@@ -1199,7 +1952,43 @@ impl ScanState {
             line_ascent: 0.0,
             line_descent: 0.0,
             last_code: None,
+            line_breaks: 0,
+            glyphs_after_last_break: false,
         }
+    }
+
+    /// The row edge currently governing wrapping/truncation: `rewind_edge`
+    /// (`body_edge`) before reaching `FROM` (`src/xdisp.c:3507, 11867-11912`),
+    /// switching to `measure_edge` (`explicit_x_limit.or(body_edge)`) at
+    /// `reach_origin()` (`src/xdisp.c:11922-11924`).
+    fn active_edge(&self) -> Option<RowEdge> {
+        if self.before_origin() {
+            self.rewind_edge
+        } else {
+            self.measure_edge
+        }
+    }
+
+    fn start_rewind_probe(&mut self) {
+        if !self.before_origin() {
+            self.rewind_probe = Some(RewindBreakProbe::new(self.rewind_edge, self.line_width()));
+        }
+    }
+
+    fn stop_rewind_probe(&mut self) {
+        self.rewind_probe = None;
+    }
+
+    fn rewind_break_count(&self) -> u64 {
+        self.rewind_probe
+            .map_or(self.line_breaks, |probe| probe.breaks)
+    }
+
+    fn rewind_glyphs_after_last_break(&self) -> bool {
+        self.rewind_probe
+            .map_or(self.glyphs_after_last_break, |probe| {
+                probe.glyphs_after_last_break
+            })
     }
 
     /// Whether the walk has passed GNU's FROM yet.
@@ -1234,12 +2023,37 @@ impl ScanState {
         self.height = 0.0;
         self.lines = 1;
         self.last_code = None;
+        self.glyphs_after_last_break = false;
         // GNU's "If FROM is on a newline, pretend that we start at the
         // beginning of the next line, because the newline takes no place on
         // display" (src/xdisp.c:11920) zeroes the iterator's x for the walk --
         // but not `start_x`, which was read from the iterator just before.
         if self.origin_is_newline {
             self.line.restart();
+        }
+    }
+
+    /// Apply GNU's post-rewind reset (`window_text_pixel_size`,
+    /// `src/xdisp.c:11867-11868`): discard rewound display lines and reset
+    /// horizontal advance to `x = 0` (`start_x = 0`), keeping the post-break
+    /// baseline split when visible glyphs were consumed after the break.
+    fn reset_after_from_rewind(&mut self, keep_baseline: bool) {
+        self.origin_pos = None;
+        self.origin_x = 0.0;
+        self.crossed_display_line = false;
+        self.y_limit_stop = None;
+        self.max_width = 0.0;
+        self.height = 0.0;
+        self.lines = 1;
+        self.line.restart();
+        self.last_code = None;
+        self.glyphs_after_last_break = false;
+        if let Some(probe) = self.rewind_probe.as_mut() {
+            probe.reset_line();
+        }
+        if !keep_baseline {
+            self.line_ascent = 0.0;
+            self.line_descent = 0.0;
         }
     }
 
@@ -1268,20 +2082,20 @@ impl ScanState {
     fn line_at_limit(&self) -> bool {
         self.line.truncated_at.is_some()
             || self
-                .edge
+                .active_edge()
                 .is_some_and(|edge| edge.wrap.truncates() && self.line_width() >= edge.x)
     }
 
     /// How much room is left on a truncating row before the edge.
     fn room_to_limit(&self) -> Option<f32> {
-        self.edge
+        self.active_edge()
             .filter(|edge| edge.wrap.truncates())
             .map(|edge| (edge.x - self.line_width()).max(0.0))
     }
 
     /// End the row at the edge, as GNU's `MOVE_LINE_TRUNCATED` does.
     fn truncate_at_limit(&mut self) {
-        self.line.truncated_at = self.edge.map(|edge| edge.x);
+        self.line.truncated_at = self.active_edge().map(|edge| edge.x);
     }
 
     /// One ellipsis glyph for an ellipsis-bearing invisible run.  GNU shows a
@@ -1293,11 +2107,173 @@ impl ScanState {
 
     /// Place a `display` spec's element on the current line, each in its own
     /// unit: a stretch counts text cells (so a long line stays exact), an
-    /// image counts its own pixels.
-    fn push_display_element(&mut self, element: DisplayElement) {
+    /// image counts its own pixels, a display string emits its visible
+    /// characters into this row state without re-entering replacing `display`
+    /// properties, a glyph-producing margin spec folds the text baseline with
+    /// zero inline advance, and a consumed spec (fringe bitmap or empty/hidden
+    /// margin spec) advances neither width nor baseline height.
+    fn push_display_element(
+        &mut self,
+        eval: &neovm_eval::emacs_core::eval::Context,
+        buffer_id: BufferId,
+        element: DisplayElement,
+        prop_env: &MeasurePropEnv,
+    ) {
         match element {
-            DisplayElement::Cells(columns) => self.advance_columns(columns),
-            DisplayElement::Pixels(extent) => self.push_element(extent),
+            DisplayElement::Cells(columns) => {
+                self.advance_columns(columns);
+                if self.y_limit_stop.is_none() {
+                    self.last_code = None;
+                }
+            }
+            DisplayElement::AlignToCells(target) => {
+                if let Some(probe) = self.rewind_probe.as_mut() {
+                    probe.align_to_cells(target, self.cell.width);
+                }
+                if self.y_limit_stop.is_none() {
+                    let advance = target.saturating_sub(self.line_columns());
+                    self.advance_columns_no_probe(advance as f32);
+                    self.last_code = None;
+                }
+            }
+            DisplayElement::Pixels(extent) => {
+                self.push_element(extent);
+                if self.y_limit_stop.is_none() {
+                    self.last_code = None;
+                }
+            }
+            DisplayElement::AlignToPixels {
+                target,
+                ascent,
+                descent,
+            } => {
+                if let Some(probe) = self.rewind_probe.as_mut() {
+                    probe.align_to_pixels(target);
+                }
+                if self.y_limit_stop.is_none() {
+                    let origin = self.line_columns() as f32 * self.cell.width;
+                    self.push_element_no_probe(ElementExtent {
+                        advance: (target - origin).max(0.0),
+                        ascent,
+                        descent,
+                    });
+                    self.last_code = None;
+                }
+            }
+            DisplayElement::Text(string) => {
+                self.push_display_string(eval, buffer_id, string, prop_env);
+            }
+            DisplayElement::MarginBaseline => {
+                if let Some(probe) = self.rewind_probe.as_mut() {
+                    probe.note_margin_baseline();
+                }
+                if self.y_limit_stop.is_none() {
+                    self.note_text_baseline();
+                    self.glyphs_after_last_break = true;
+                    self.last_code = None;
+                }
+            }
+            DisplayElement::Consumed => {
+                if self.y_limit_stop.is_none() {
+                    self.last_code = None;
+                }
+            }
+        }
+    }
+
+    /// Emit characters of a replacing `display` string into this scan state.
+    ///
+    /// Mirrors GNU `handle_single_display_spec` (`src/xdisp.c:6563-6603`),
+    /// `string_from_display_prop_p` (`src/xdisp.c:6338`), and
+    /// `handle_invisible_prop` (`src/xdisp.c:5215-5234`): nested replacing
+    /// `display` properties inside the replacement string are ignored, while
+    /// `invisible` runs (including `(PROP . t)` ellipses), newlines, tabs,
+    /// wrapping/truncation edges, and `y_limit` apply normally.
+    fn push_display_string(
+        &mut self,
+        eval: &neovm_eval::emacs_core::eval::Context,
+        buffer_id: BufferId,
+        string: Value,
+        prop_env: &MeasurePropEnv,
+    ) {
+        let Some(s) = string.as_lisp_string() else {
+            self.last_code = None;
+            return;
+        };
+        let schars = s.schars();
+        if schars == 0 {
+            self.last_code = None;
+            return;
+        }
+        let bytes = s.as_bytes();
+        let multibyte = s.is_multibyte();
+        let prop_table = neovm_value::value::borrow_string_text_properties_table_for_value(string);
+        let skip_all_invis = match prop_table {
+            None => prop_env.propertyless_string_has_no_invis(),
+            Some(table) => prop_env.table_has_no_invis(table),
+        };
+        let mut next_invis_check_char = if skip_all_invis { schars } else { 0usize };
+        let mut char_index = 0usize;
+        let mut byte_off = 0usize;
+        while char_index < schars && byte_off < bytes.len() {
+            if self.y_limit_reached() && self.rewind_probe.is_none() {
+                return;
+            }
+            if char_index >= next_invis_check_char {
+                let (interval_end, need_full_lookup) = match prop_table {
+                    Some(table) => {
+                        let (plist, _, run_end) =
+                            table.interval_plist_run_at_char_pos(CharPos0::new(char_index), schars);
+                        let run_end = run_end.get().max(char_index + 1);
+                        (run_end, !prop_env.plist_has_no_invis(plist))
+                    }
+                    None => (schars, true),
+                };
+                if !need_full_lookup {
+                    next_invis_check_char = interval_end;
+                } else if let Some((invisibility, run_end_char)) = string_invisible_measure_run(
+                    eval,
+                    buffer_id,
+                    string,
+                    char_index,
+                    &prop_env.invisible_sym,
+                    prop_env.invis_spec,
+                    schars,
+                ) && run_end_char > char_index
+                {
+                    if invisibility.shows_ellipsis() {
+                        self.push_ellipsis();
+                    }
+                    let mut skip = run_end_char.min(schars) - char_index;
+                    while skip > 0 && byte_off < bytes.len() {
+                        let len = if multibyte {
+                            neovm_value::emacs_char::string_char(&bytes[byte_off..])
+                                .1
+                                .max(1)
+                        } else {
+                            1
+                        };
+                        byte_off += len;
+                        char_index += 1;
+                        skip -= 1;
+                    }
+                    self.last_code = None;
+                    continue;
+                } else {
+                    // No Lisp runs inside a display string, so the same plist
+                    // throughout `[char_index, interval_end)` stays visible.
+                    next_invis_check_char = interval_end;
+                }
+            }
+            let (code, len) = if multibyte {
+                let (code, len) = neovm_value::emacs_char::string_char(&bytes[byte_off..]);
+                (code.code(), len.max(1))
+            } else {
+                (bytes[byte_off] as u32, 1)
+            };
+            self.push_char(code);
+            byte_off += len;
+            char_index += 1;
         }
     }
 
@@ -1317,7 +2293,14 @@ impl ScanState {
     /// to it (`produce_image_glyph`, src/xdisp.c:32500-32514) while still
     /// contributing its height: the row is as tall as what it draws.
     fn push_element(&mut self, extent: ElementExtent) {
-        if self.line.truncated_at.is_some() {
+        if let Some(probe) = self.rewind_probe.as_mut() {
+            probe.push_pixels(extent.advance);
+        }
+        self.push_element_no_probe(extent);
+    }
+
+    fn push_element_no_probe(&mut self, extent: ElementExtent) {
+        if self.y_limit_stop.is_some() || self.line.truncated_at.is_some() {
             return;
         }
         if let Some(room) = self.room_to_limit() {
@@ -1340,10 +2323,14 @@ impl ScanState {
             && self.line_width() > 0.0
         {
             self.soft_wrap();
+            if self.y_limit_stop.is_some() {
+                return;
+            }
         }
         self.note_text_baseline();
         self.line.pixels += extent.advance.max(0.0);
         self.fold_vertical(extent);
+        self.glyphs_after_last_break = true;
         if self.line_at_limit() {
             self.truncate_at_limit();
         }
@@ -1351,7 +2338,7 @@ impl ScanState {
 
     /// The row edge when the window continues past it instead of truncating.
     fn wrapping_edge(&self) -> Option<f32> {
-        self.edge
+        self.active_edge()
             .filter(|edge| !edge.wrap.truncates())
             .map(|edge| edge.x)
     }
@@ -1365,7 +2352,14 @@ impl ScanState {
 
     /// Advance the running line by `columns` text cells.
     fn advance_columns(&mut self, columns: f32) {
-        if self.line.truncated_at.is_some() {
+        if let Some(probe) = self.rewind_probe.as_mut() {
+            probe.advance_columns(columns, self.cell.width);
+        }
+        self.advance_columns_no_probe(columns);
+    }
+
+    fn advance_columns_no_probe(&mut self, columns: f32) {
+        if self.y_limit_stop.is_some() || self.line.truncated_at.is_some() {
             return;
         }
         // A run that straddles the truncation edge is displayed up to the edge,
@@ -1375,6 +2369,7 @@ impl ScanState {
         {
             self.note_text_baseline();
             self.line.pixels += room;
+            self.glyphs_after_last_break = true;
             self.truncate_at_limit();
             return;
         }
@@ -1387,19 +2382,27 @@ impl ScanState {
                 Some(wrap_at) => {
                     if self.line_width() >= wrap_at {
                         self.soft_wrap();
+                        if self.y_limit_stop.is_some() {
+                            return;
+                        }
                         self.note_text_baseline();
                     }
                     let available = wrap_at - self.line_width();
                     let advanced = (available / self.cell.width).min(remaining);
                     self.line.columns += advanced;
+                    self.glyphs_after_last_break = true;
                     remaining -= advanced;
                     if remaining > 0.0 {
                         self.soft_wrap();
+                        if self.y_limit_stop.is_some() {
+                            return;
+                        }
                         self.note_text_baseline();
                     }
                 }
                 None => {
                     self.line.columns += remaining;
+                    self.glyphs_after_last_break = true;
                     remaining = 0.0;
                 }
             }
@@ -1432,6 +2435,8 @@ impl ScanState {
             // than from FROM.
             self.crossed_display_line = true;
         }
+        self.line_breaks += 1;
+        self.glyphs_after_last_break = false;
         self.lines += 1;
         self.max_width = self.max_width.max(self.line_width());
         self.height += self.line_height();
@@ -1467,30 +2472,47 @@ impl ScanState {
     /// GNU's returned width: the widest display line walked, minus `start_x`
     /// unless the walk crossed a display-line boundary.
     fn measurement_width(&self) -> f32 {
-        let widest = if self.y_limit_stop.is_some() {
-            // The row Y-LIMIT landed in was retracted: GNU restored the
-            // iterator to that row's start before recording `max_current_x`,
-            // so whatever width the row had reached is not part of the answer.
+        let widest = if self.y_limit_stop.is_some() && !self.explicit_x_limit {
+            // When X-LIMIT is nil, GNU's `move_it_to` (`src/xdisp.c:10982-11028`)
+            // calls `move_it_in_display_line_to` with `to_x = 0`, hits
+            // `MOVE_X_REACHED`, and restores `it` to `it_backup` (`x = 0`),
+            // retracting the row Y-LIMIT landed in. When X-LIMIT is non-nil
+            // (`op & MOVE_TO_X`, `to_x = INT_MAX`, `src/xdisp.c:11928-11929`),
+            // GNU scans the full row without restoring `it_backup` and records
+            // `max_current_x = max(it->current_x, max_current_x)`
+            // (`src/xdisp.c:11088`) before stopping.
             self.max_width
         } else {
             self.max_width.max(self.line_width())
+        };
+        // GNU clamps `x` to `max_x` (`if (!NILP (x_limit)) if (x > max_x) x = max_x`,
+        // src/xdisp.c:11985-11990) BEFORE subtracting `start_x` (src/xdisp.c:12052),
+        // which produces `max_x - start_x` (negative) when a truncated line's
+        // pre-FROM prefix already exceeded an explicit `X-LIMIT`.
+        let widest = if self.explicit_x_limit {
+            match self.measure_edge {
+                Some(edge) => widest.min(edge.x),
+                None => widest,
+            }
+        } else {
+            widest
         };
         let from_origin = if self.crossed_display_line {
             0.0
         } else {
             self.origin_x
         };
-        let width = widest - from_origin;
-        // GNU: `if (x > max_x) x = max_x;` (src/xdisp.c:12000), the row edge
-        // when the caller supplied X-LIMIT and the body width otherwise.
-        match self.edge {
-            Some(edge) => width.min(edge.x),
-            None => width,
-        }
+        widest - from_origin
     }
 
     /// End the current line, record its width, and reset for the next line.
     fn newline(&mut self) {
+        if let Some(probe) = self.rewind_probe.as_mut() {
+            probe.newline();
+        }
+        if self.y_limit_stop.is_some() {
+            return;
+        }
         // The newline is a produced element like any other: GNU's iterator
         // produces it, so `it.max_ascent + it.max_descent` holds the font's
         // split by the time the row closes and an empty display line is one
@@ -1505,8 +2527,11 @@ impl ScanState {
     fn push_char(&mut self, code: u32) {
         if code == '\n' as u32 {
             self.newline();
-        } else if self.line.truncated_at.is_none() {
-            if code == '\t' as u32 {
+        } else if code == '\t' as u32 {
+            if let Some(probe) = self.rewind_probe.as_mut() {
+                probe.push_tab(self.cell.width);
+            }
+            if self.y_limit_stop.is_none() && self.line.truncated_at.is_none() {
                 // GNU's tab stops are pixel multiples of
                 // `tab_width * FRAME_COLUMN_WIDTH` from the row's left edge
                 // (`gui_produce_glyphs`, src/xdisp.c), so text after an image
@@ -1519,25 +2544,27 @@ impl ScanState {
                 if self.line.pixels == 0.0 {
                     // A text-only row's stops are whole columns; rounding the
                     // division keeps that exact for a fractional cell width.
-                    self.advance_columns((advance / self.cell.width).round());
+                    self.advance_columns_no_probe((advance / self.cell.width).round());
                 } else {
-                    self.push_element(ElementExtent {
+                    self.push_element_no_probe(ElementExtent {
                         advance,
                         ascent: self.cell.ascent,
                         descent: self.cell.descent(),
                     });
                 }
-            } else {
-                let columns = match self.char_width {
-                    CharColumnWidth::One => 1.0,
-                    CharColumnWidth::DisplayWidth => char::from_u32(code)
-                        .map(neovm_text::encoding::char_width)
-                        .unwrap_or(1) as f32,
-                };
-                self.advance_columns(columns);
             }
+        } else {
+            let columns = match self.char_width {
+                CharColumnWidth::One => 1.0,
+                CharColumnWidth::DisplayWidth => char::from_u32(code)
+                    .map(neovm_text::encoding::char_width)
+                    .unwrap_or(1) as f32,
+            };
+            self.advance_columns(columns);
         }
-        self.last_code = Some(code);
+        if self.y_limit_stop.is_none() {
+            self.last_code = Some(code);
+        }
     }
 
     fn finish(mut self) -> RegionTextMetrics {
@@ -1573,78 +2600,377 @@ impl ScanState {
     }
 }
 
+/// Resolve the first replacing element from a `display` property value,
+/// mirroring GNU `handle_display_spec` / `handle_single_display_spec`
+/// (`src/xdisp.c:5999-6650`).
+///
+/// Decodes the outer shape via `DisplayPropertySpecs::of` (handling
+/// `(disable-eval ...)`, lists of specs, vectors of specs, and single specs),
+/// unwraps one `(when FORM . VALUE)` clause per spec (evaluating `FORM` via
+/// `DisplayWhenContextExt::display_when_form_holds` unless eval is disabled,
+/// in which case only literal `t` holds), and returns the first replacing
+/// element modeled by this measurement in GNU spec order:
+///   * a display string (`STRINGP (value)`, `src/xdisp.c:6512-6603`) ->
+///     [`DisplayElement::Text`]
+///   * `((margin left-margin|right-margin|nil) VALUE)` (`src/xdisp.c:6477-6562`)
+///     when `VALUE` is a valid replacing spec (string, `(space ...)`, or GUI
+///     image): `nil` renders inline in `TEXT_AREA`, while `left-margin` /
+///     `right-margin` consume covered text with zero inline width
+///     ([`DisplayElement::MarginBaseline`] or [`DisplayElement::Consumed`])
+///   * `(left-fringe BITMAP [FACE])` / `(right-fringe BITMAP [FACE])` with
+///     `CONSP (XCDR (spec))` (`src/xdisp.c:6380-6475`) -> [`DisplayElement::Consumed`]
+///   * `(space ...)` -> [`fallback_space_element`]
+///   * `(image ...)` on a window-system frame -> [`DisplayElement::Pixels`]
+///
+/// Deliberately unmodelled: `(slice ...)`, `(height ...)`, `(raise ...)`,
+/// `(space-width ...)`, `(min-width ...)`, `(xwidget ...)`, and the neomacs
+/// media heads (`video` / `webkit` / `surface`).
+#[allow(clippy::too_many_arguments)]
+fn resolve_display_element(
+    eval: &mut neovm_eval::emacs_core::eval::Context,
+    frame: FrameId,
+    buffer_id: BufferId,
+    display: Value,
+    object: Value,
+    position: i64,
+    buffer_position: i64,
+    prop_env: &mut MeasurePropEnv,
+) -> Result<(Option<ResolvedDisplay>, bool), Flow> {
+    use crate::emacs_core::display_when::DisplayWhenContextExt;
+    use neovm_eval::emacs_core::eval::data::display_spec::{
+        DisplayEval, DisplayMarginLocation, DisplayPropertySpecs, DisplaySpecKind,
+        display_margin_spec, display_spec_kind, display_spec_when_parts,
+    };
+    use std::ops::ControlFlow;
+
+    let property = DisplayPropertySpecs::of(display);
+    let mut specs = Vec::new();
+    property.for_each(|spec| {
+        specs.push(spec);
+        ControlFlow::Continue(())
+    });
+
+    let needs_when_eval = property.eval == DisplayEval::Enabled
+        && specs.iter().any(|&spec| {
+            display_spec_when_parts(spec)
+                .is_some_and(|(form, _)| !form.is_nil() && !eval.symbol_mode().unwrap(form).is_t())
+        });
+
+    let root_scope = if needs_when_eval {
+        let scope = eval.save_specpdl_roots();
+        for value in [display, object].into_iter().chain(specs.iter().copied()) {
+            if value.is_heap_object() {
+                eval.push_specpdl_root(value);
+            }
+        }
+        Some(scope)
+    } else {
+        None
+    };
+
+    let is_buffer_object = object.is_buffer();
+    let mut ran_lisp = false;
+    let outcome = (|| -> Result<Option<ResolvedDisplay>, Flow> {
+        let mut resolved: Option<DisplayElement> = None;
+        let mut string_from_display_prop = false;
+        let mut tty_fringe_direct_advance = false;
+
+        // GNU `handle_display_spec` (`src/xdisp.c:6032-6060`) walks every spec
+        // in a buffer property list/vector (breaking early only for string
+        // objects, line 6043):
+        // - Once a string spec (direct or `((margin ...) STRING)`) runs, GNU
+        //   sets `it->string_from_display_prop_p = true` (`src/xdisp.c:6574`),
+        //   so line 6338 (`if (it->string_from_display_prop_p) return 0;`)
+        //   prevents any later replacing spec (including TTY fringe) from
+        //   running.
+        // - A `(space ...)` or `((margin ...) (space ...))` spec does NOT set
+        //   `string_from_display_prop_p`, so a later TTY `(left-fringe ...)` /
+        //   `(right-fringe ...)` in the same list/vector still runs and
+        //   advances `*position` directly to `run_end` (`src/xdisp.c:6387-6402`)
+        //   while keeping the earlier stretch element.
+        // - Other replacing specs only take effect when `display_replaced == 0`
+        //   (`src/xdisp.c:6521`).
+        for mut spec in specs {
+            if let Some((form, inner)) = display_spec_when_parts(spec) {
+                if form.is_nil() {
+                    continue;
+                }
+                if !eval.symbol_mode().unwrap(form).is_t() {
+                    if property.eval == DisplayEval::Disabled {
+                        continue;
+                    }
+                    if inner.is_heap_object() {
+                        eval.push_specpdl_root(inner);
+                    }
+                    ran_lisp = true;
+                    let holds =
+                        eval.display_when_form_holds(form, object, position, buffer_position)?;
+                    prop_env.refresh(eval, buffer_id);
+                    if !holds {
+                        continue;
+                    }
+                }
+                spec = inner;
+            }
+
+            if string_from_display_prop {
+                continue;
+            }
+
+            let frame_window_p = eval
+                .frame_manager()
+                .get(frame)
+                .is_some_and(|frame| frame.effective_window_system().is_some());
+
+            match display_spec_kind(spec, property.eval) {
+                // GNU `xdisp.c:6380-6475` requires `CONSP (XCDR (spec))`:
+                // `(left-fringe)` and `(left-fringe . sym)` leave the covered
+                // text intact, while any cons cdr (including `(left-fringe nil)`)
+                // consumes the covered text with zero inline width and zero
+                // baseline height (`xdisp.c:32397-32405`).  On TTY frames
+                // (`!FRAME_WINDOW_P`) in a buffer object, GNU returns directly
+                // with `*position = run_end` without `push_it`, even after an
+                // earlier non-string replacing spec such as `(space ...)`.
+                DisplaySpecKind::LeftFringe | DisplaySpecKind::RightFringe
+                    if spec.is_cons() && spec.cons_cdr().is_cons() =>
+                {
+                    if !frame_window_p && is_buffer_object {
+                        tty_fringe_direct_advance = true;
+                    }
+                    if resolved.is_none() {
+                        resolved = Some(DisplayElement::Consumed);
+                    }
+                }
+                // GNU `xdisp.c:6512-6603`: a string replaces the covered text
+                // in-place and sets `string_from_display_prop_p = true`.
+                DisplaySpecKind::Text if resolved.is_none() => {
+                    resolved = Some(DisplayElement::Text(spec));
+                    string_from_display_prop = true;
+                }
+                // GNU `xdisp.c:6477-6562`: strip one `((margin AREA) CONTENT)`
+                // prefix.  `AREA == nil` (or omitted) displays `CONTENT` in
+                // `TEXT_AREA`; `left-margin` / `right-margin` display valid
+                // `CONTENT` in the margin (zero inline width, blocking later
+                // replacing specs).  String content also sets
+                // `string_from_display_prop_p = true` (`xdisp.c:6574`).
+                DisplaySpecKind::Margin if resolved.is_none() => {
+                    if let Some(margin) = display_margin_spec(spec) {
+                        let content = margin.content();
+                        match margin.location() {
+                            DisplayMarginLocation::Text => {
+                                match display_spec_kind(content, property.eval) {
+                                    DisplaySpecKind::Text => {
+                                        resolved = Some(DisplayElement::Text(content));
+                                        string_from_display_prop = true;
+                                    }
+                                    DisplaySpecKind::Space => {
+                                        if let Some(element) =
+                                            fallback_space_element(eval, frame, content.cons_cdr())
+                                        {
+                                            resolved = Some(element);
+                                        }
+                                    }
+                                    DisplaySpecKind::Image if frame_window_p => {
+                                        if let Some(extent) =
+                                            image_element_extent(eval, frame, content)
+                                        {
+                                            resolved = Some(DisplayElement::Pixels(extent));
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            DisplayMarginLocation::Left | DisplayMarginLocation::Right => {
+                                match display_spec_kind(content, property.eval) {
+                                    DisplaySpecKind::Text => {
+                                        resolved = Some(
+                                            if display_string_produces_glyphs(
+                                                eval, buffer_id, content, prop_env,
+                                            ) {
+                                                DisplayElement::MarginBaseline
+                                            } else {
+                                                DisplayElement::Consumed
+                                            },
+                                        );
+                                        string_from_display_prop = true;
+                                    }
+                                    DisplaySpecKind::Space => {
+                                        resolved = Some(DisplayElement::MarginBaseline);
+                                    }
+                                    DisplaySpecKind::Image if frame_window_p => {
+                                        if let Some(extent) =
+                                            image_element_extent(eval, frame, content)
+                                        {
+                                            resolved =
+                                                Some(DisplayElement::Pixels(ElementExtent {
+                                                    advance: 0.0,
+                                                    ascent: extent.ascent,
+                                                    descent: extent.descent,
+                                                }));
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+                DisplaySpecKind::Space if resolved.is_none() => {
+                    if let Some(element) = fallback_space_element(eval, frame, spec.cons_cdr()) {
+                        resolved = Some(element);
+                    }
+                }
+                // An image replaces its text only on a frame that can display
+                // one: GNU's `valid_image_p` is false without a window system,
+                // and the covered characters are then displayed normally.
+                DisplaySpecKind::Image if frame_window_p && resolved.is_none() => {
+                    if let Some(extent) = image_element_extent(eval, frame, spec) {
+                        resolved = Some(DisplayElement::Pixels(extent));
+                    }
+                }
+                _ => {}
+            }
+
+            if !is_buffer_object && resolved.is_some() {
+                break;
+            }
+            if string_from_display_prop && !needs_when_eval {
+                break;
+            }
+        }
+        Ok(resolved.map(|element| ResolvedDisplay {
+            element,
+            tty_fringe_direct_advance,
+        }))
+    })();
+
+    if let Some(scope) = root_scope {
+        eval.restore_specpdl_roots(scope);
+    }
+    outcome.map(|el| (el, ran_lisp))
+}
+
+/// Whether `string` contains any visible glyph (a non-hidden character or an
+/// ellipsis-producing invisible run) under `buffer_id`'s
+/// `buffer-invisibility-spec`.
+fn display_string_produces_glyphs(
+    eval: &neovm_eval::emacs_core::eval::Context,
+    buffer_id: BufferId,
+    string: Value,
+    prop_env: &MeasurePropEnv,
+) -> bool {
+    let Some(s) = string.as_lisp_string() else {
+        return false;
+    };
+    let schars = s.schars();
+    if schars == 0 {
+        return false;
+    }
+    let skip_all_invis =
+        match neovm_value::value::borrow_string_text_properties_table_for_value(string) {
+            None => prop_env.propertyless_string_has_no_invis(),
+            Some(table) => prop_env.table_has_no_invis(table),
+        };
+    if skip_all_invis {
+        return true;
+    }
+    let mut char_index = 0usize;
+    while char_index < schars {
+        if let Some((invisibility, run_end_char)) = string_invisible_measure_run(
+            eval,
+            buffer_id,
+            string,
+            char_index,
+            &prop_env.invisible_sym,
+            prop_env.invis_spec,
+            schars,
+        ) && run_end_char > char_index
+        {
+            if invisibility.shows_ellipsis() {
+                return true;
+            }
+            char_index = run_end_char.min(schars);
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
 /// The extent of the `display` property at buffer byte `pos`, if its value
 /// replaces the covered text with an element that has its own size.
 ///
-/// Returns `(element, run_end_byte)`.  Mirrors the `display`-spec branch of
-/// GNU's display iterator: the covered run is laid out as ONE element -- a
-/// stretch glyph for `(space ...)`, an image glyph for `(image ...)` -- and
-/// the iterator jumps to the end of the run.  `cur_column` is the running row
-/// width in text columns, which `(space :align-to N)` needs (an absolute
-/// target column).
+/// Returns `((resolved, run_end_byte), ran_lisp)`.  Mirrors the `display`-spec
+/// branch of GNU's display iterator: the covered run is laid out as ONE element
+/// -- a display string, a stretch glyph for `(space ...)`, an image glyph for
+/// `(image ...)`, a marginal-area spec, or a consumed zero-width run for
+/// `(left-fringe ...)` / `(right-fringe ...)` -- and the iterator jumps to the
+/// end of the run.  `(space :align-to ...)` targets are captured symbolically
+/// and resolved against live `state.line_columns()` in `push_display_element`.
 ///
-/// Returns `None` when there is no `display` property, or its value is not a
-/// spec this measurement models.  Deliberately unmodelled: `(slice ...)`,
-/// `(when ...)`, `((margin ...) ...)`, fringe bitmaps and the neomacs media
-/// heads (`video` / `webkit` / `surface`), all of which also replace text on a
-/// window-system frame.
+/// Returns `(None, ran_lisp)` when there is no `display` property, or its value
+/// is not a spec this measurement models.  `ran_lisp` is true whenever a
+/// `(when FORM . SPEC)` clause evaluated Lisp (even if the clause returned nil
+/// so the returned element is `None`).  Deliberately unmodelled: `(slice ...)`,
+/// `(height ...)`, `(raise ...)`, `(space-width ...)`, `(min-width ...)`,
+/// `(xwidget ...)`, and the neomacs media heads (`video` / `webkit` /
+/// `surface`), which either modify text geometry or replace text in widgets
+/// this fallback does not track.
+#[allow(clippy::too_many_arguments)]
 fn display_element_run(
-    eval: &neovm_eval::emacs_core::eval::Context,
+    eval: &mut neovm_eval::emacs_core::eval::Context,
     frame: FrameId,
-    buf: &Buffer,
+    buffer_id: BufferId,
     pos: usize,
-    cur_column: usize,
-    display_sym: &Value,
+    prop_env: &mut MeasurePropEnv,
     region_end: usize,
-) -> Option<(DisplayElement, usize)> {
-    let charpos0 = buf.emacs_byte_pos_to_char_pos_clamped(EmacsBytePos::new(pos));
-    let charpos1 = charpos0.get() as i64 + 1;
-
-    // GNU consults overlays and text properties (get_char_property_and_overlay).
-    let (display, overlay) = neovm_edit::emacs_core::textprop::buffer_overlay_property_at_byte_pos(
-        eval.variables(),
-        &eval.edit.buffers,
-        buf,
-        pos,
-        *display_sym,
-        None,
-    )
-    .map(|(v, ov)| (v, Some(ov)))
-    .or_else(|| {
-        let v = neovm_edit::emacs_core::textprop::builtin_get_text_property_in_state(
-            eval.variables(),
-            &eval.edit.buffers,
-            &[Value::fixnum(charpos1), *display_sym],
-        )
-        .ok()?;
-        if v.is_nil() { None } else { Some((v, None)) }
-    })?;
-
-    // This fallback takes only a bare `(space …)` or `(image …)` value, which
-    // is eval-enabled (GNU `handle_display_spec`).  Unlike GNU it does not
-    // unwrap `(disable-eval …)`: a wrapped value has that head, classifies
-    // as `Other`, and is left alone here.
-    let element = match neovm_eval::emacs_core::eval::data::display_spec::display_spec_kind(
-        display,
-        neovm_eval::emacs_core::eval::data::display_spec::DisplayEval::Enabled,
-    ) {
-        neovm_eval::emacs_core::eval::data::display_spec::DisplaySpecKind::Space => {
-            fallback_space_element(eval, frame, display.cons_cdr(), cur_column)?
-        }
-        // An image replaces its text only on a frame that can display one:
-        // GNU's `valid_image_p` is false without a window system, and the
-        // covered characters are then displayed normally.
-        neovm_eval::emacs_core::eval::data::display_spec::DisplaySpecKind::Image
-            if eval
-                .frame_manager()
-                .get(frame)
-                .is_some_and(|frame| frame.effective_window_system().is_some()) =>
-        {
-            DisplayElement::Pixels(image_element_extent(eval, frame, display)?)
-        }
-        _ => return None,
+) -> Result<(Option<(ResolvedDisplay, usize)>, bool), Flow> {
+    let display_sym = prop_env.display_sym;
+    let Some((charpos1, display, overlay)) = eval.edit.buffers.get(buffer_id).and_then(|buf| {
+        let charpos0 = buf.emacs_byte_pos_to_char_pos_clamped(EmacsBytePos::new(pos));
+        let charpos1 = charpos0.get() as i64 + 1;
+        // GNU consults overlays and text properties (get_char_property_and_overlay).
+        let (display, overlay) =
+            neovm_edit::emacs_core::textprop::buffer_overlay_property_at_byte_pos(
+                eval.variables(),
+                &eval.edit.buffers,
+                buf,
+                pos,
+                display_sym,
+                None,
+            )
+            .map(|(v, ov)| (v, Some(ov)))
+            .or_else(|| {
+                let v = neovm_edit::emacs_core::textprop::builtin_get_text_property_in_state(
+                    eval.variables(),
+                    &eval.edit.buffers,
+                    &[Value::fixnum(charpos1), display_sym],
+                )
+                .ok()?;
+                if v.is_nil() { None } else { Some((v, None)) }
+            })?;
+        Some((charpos1, display, overlay))
+    }) else {
+        return Ok((None, false));
     };
 
+    let (resolved, ran_lisp) = resolve_display_element(
+        eval,
+        frame,
+        buffer_id,
+        display,
+        Value::make_buffer(buffer_id),
+        charpos1,
+        charpos1,
+        prop_env,
+    )?;
+    let Some(resolved) = resolved else {
+        return Ok((None, ran_lisp));
+    };
+
+    let Some(buf) = eval.edit.buffers.get(buffer_id) else {
+        return Ok((None, ran_lisp));
+    };
     // End of the run: overlay-end for an overlay `display`, else the
     // text-property range end (GNU `OVERLAY_END` vs `get_property_and_range`).
     let run_end = if let Some(ov) = overlay {
@@ -1657,7 +2983,7 @@ fn display_element_run(
             neovm_edit::emacs_core::textprop::builtin_next_single_property_change_in_state(
                 eval.variables(),
                 &eval.edit.buffers,
-                &[Value::fixnum(charpos1), *display_sym],
+                &[Value::fixnum(charpos1), display_sym],
             )
             .ok()
             .and_then(|v| match v.kind() {
@@ -1669,7 +2995,7 @@ fn display_element_run(
             .get()
     };
 
-    Some((element, run_end.min(region_end)))
+    Ok((Some((resolved, run_end.min(region_end))), ran_lisp))
 }
 
 /// GNU's invisible-run boundary for the measurement walk.
@@ -1686,6 +3012,7 @@ fn invisible_measure_run(
     buf: &Buffer,
     pos: usize,
     invisible_sym: &Value,
+    invis_spec: Value,
     region_end: usize,
 ) -> Option<(Invisibility, usize)> {
     let charpos0 = buf.emacs_byte_pos_to_char_pos_clamped(EmacsBytePos::new(pos));
@@ -1717,13 +3044,7 @@ fn invisible_measure_run(
     if prop.is_nil() {
         return None;
     }
-    // `buffer-invisibility-spec` is a DEFVAR_PER_BUFFER: read the measured
-    // buffer's own binding, and only after a hiding property is present.
-    let spec = eval
-        .variables()
-        .value_in_buffer_by_name(Some(buf), "buffer-invisibility-spec")
-        .unwrap_or(Value::NIL);
-    let invisibility = text_prop_means_invisible(prop, spec);
+    let invisibility = text_prop_means_invisible(prop, invis_spec);
     if !invisibility.hides_source() {
         return None;
     }
@@ -1749,6 +3070,48 @@ fn invisible_measure_run(
             .get()
     };
     Some((invisibility, run_end.min(region_end)))
+}
+
+/// String-object analogue of [`invisible_measure_run`]: GNU's
+/// `handle_invisible_prop` (`src/xdisp.c:5215-5234`) checks the `invisible`
+/// text property of any string being iterated (display strings and overlay
+/// strings alike) against the measured buffer's `buffer-invisibility-spec`.
+fn string_invisible_measure_run(
+    eval: &neovm_eval::emacs_core::eval::Context,
+    _buffer_id: BufferId,
+    string: Value,
+    char_index: usize,
+    invisible_sym: &Value,
+    invis_spec: Value,
+    schars: usize,
+) -> Option<(Invisibility, usize)> {
+    let prop = neovm_edit::emacs_core::textprop::builtin_get_text_property_in_state(
+        eval.variables(),
+        &eval.edit.buffers,
+        &[Value::fixnum(char_index as i64), *invisible_sym, string],
+    )
+    .ok()?;
+    if prop.is_nil() {
+        return None;
+    }
+    let invisibility = text_prop_means_invisible(prop, invis_spec);
+    if !invisibility.hides_source() {
+        return None;
+    }
+    let run_end_char =
+        neovm_edit::emacs_core::textprop::builtin_next_single_property_change_in_state(
+            eval.variables(),
+            &eval.edit.buffers,
+            &[Value::fixnum(char_index as i64), *invisible_sym, string],
+        )
+        .ok()
+        .and_then(|v| match v.kind() {
+            ValueKind::Fixnum(n) if n >= 0 => Some(n as usize),
+            _ => None,
+        })
+        .unwrap_or(schars)
+        .min(schars);
+    Some((invisibility, run_end_char))
 }
 
 /// The display extent of an image spec, in logical pixels.
@@ -1777,12 +3140,40 @@ fn image_element_extent(
         environment,
         eval.face_table().default_face_colors(),
     )?;
-    let placement = eval
+    let lookup = eval
         .display_host
         .as_ref()?
         .image_catalog()?
-        .lookup(request, environment.size_limit())
-        .placement();
+        .lookup(request, environment.size_limit());
+
+    if let super::image_catalog::ImageLookup::Failed(failed) = lookup {
+        // GNU `lookup_image` (`src/image.c:3573-3614`) sets width/height to the
+        // failed placeholder (fixnum :width/:height or 30x30) and skips :margin,
+        // :relief, and :ascent (keeping DEFAULT_IMAGE_ASCENT = 50).
+        // `produce_image_glyph` (`src/xdisp.c:32444`) guards `== 0` and clamps
+        // negative widths to -1 (`src/xdisp.c:32529`); Neomacs's unsigned
+        // `ImageLayoutExtent` intentionally returns zero extent for `<= 0`
+        // (explicit divergence for negative `:width`/`:height`).
+        let Some(extent) = failed.failed_extent().drawable_extent() else {
+            return Some(ElementExtent {
+                advance: 0.0,
+                ascent: 0.0,
+                descent: 0.0,
+            });
+        };
+        let width = extent.width() as f32;
+        let height = extent.height() as f32;
+        // GNU `image_ascent` (`src/image.c:1921`) truncates `height * (50 / 100.0)`
+        // to `int` (e.g. 31 -> ascent 15, descent 16).
+        let ascent = (extent.height() / 2) as f32;
+        return Some(ElementExtent {
+            advance: width,
+            ascent,
+            descent: (height - ascent).max(0.0),
+        });
+    }
+
+    let placement = lookup.placement();
 
     // GNU's glyph arithmetic, for a whole (unsliced) image:
     //   it->pixel_width = img->width + 2 * img->hmargin
@@ -1877,8 +3268,9 @@ fn collect_overlay_strings_at(buf: &Buffer, pos: usize, before: bool) -> Vec<Ove
         EmacsBytePos::new(pos + 1),
     );
     let mut overlay_ids = buf.overlays().overlays_in_emacs_byte_range(scan_range);
-    overlay_ids.sort();
-    overlay_ids.dedup();
+    // Deduplicate by object identity (`eq`), not `Value::eq` (Lisp `equal`).
+    overlay_ids.sort_by_key(|v| v.bits());
+    overlay_ids.dedup_by_key(|v| v.bits());
 
     let mut entries = Vec::new();
     for oid in overlay_ids {
@@ -1932,143 +3324,335 @@ fn collect_overlay_strings_at(buf: &Buffer, pos: usize, before: bool) -> Vec<Ove
     entries
 }
 
+/// State of GNU's `FROM` rewind (`move_it_by_lines` ->
+/// `IT_POS_VALID_AFTER_MOVE_P` -> `move_it_to(FROM + string_from_display_prop_p)`,
+/// `src/xdisp.c:10071, 11268-11347, 11511-11528, 11867-11912`) while scanning
+/// elements anchored at `FROM`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FromRewindState {
+    /// No pending mid-string rewind at `FROM`.
+    None,
+    /// A screen-line break (newline or soft wrap) landed mid-string inside an
+    /// overlay string at `FROM` (`!IT_POS_VALID_AFTER_MOVE_P`,
+    /// `string_from_display_prop_p == 0`): consume remaining overlay strings
+    /// and any `invisible` or replacing `display` run at `FROM`, then reset to
+    /// `x = 0` (keeping post-break baseline) before the first ordinary buffer
+    /// character.
+    MidOverlayString,
+    /// A screen-line break landed mid-string inside a `display` string at
+    /// `FROM` (either a buffer/overlay `display` property or a `display`
+    /// property inside an overlay string — `!IT_POS_VALID_AFTER_MOVE_P`,
+    /// `string_from_display_prop_p == 1`): consume through `FROM` (including
+    /// the buffer char/display at `FROM` if still at `FROM`), then reset to
+    /// `x = 0` (keeping post-break baseline) once `scan > FROM`.
+    MidDisplayString,
+}
+
 /// Process the overlay before- and after-strings anchored at buffer byte `pos`,
 /// folding each one's laid-out columns (and embedded newlines) into `state`.
+/// Returns `true` if any overlay string was walked.
+#[allow(clippy::too_many_arguments)]
 fn process_overlay_strings_at(
-    eval: &neovm_eval::emacs_core::eval::Context,
+    eval: &mut neovm_eval::emacs_core::eval::Context,
     frame: FrameId,
-    buf: &Buffer,
+    buffer_id: BufferId,
     pos: usize,
-    display_sym: &Value,
+    prop_env: &mut MeasurePropEnv,
+    at_origin_rewind: bool,
+    from_rewind: &mut FromRewindState,
     state: &mut ScanState,
-) {
-    if buf.overlays().is_empty() {
-        return;
+) -> Result<bool, Flow> {
+    let Some((entries, buf_charpos1)) = eval.edit.buffers.get(buffer_id).and_then(|buf| {
+        if buf.overlays().is_empty() {
+            return None;
+        }
+        let entries = collect_overlay_strings_at(buf, pos, true);
+        if entries.is_empty() {
+            return None;
+        }
+        let charpos1 = buf
+            .emacs_byte_pos_to_char_pos_clamped(EmacsBytePos::new(pos))
+            .get() as i64
+            + 1;
+        Some((entries, charpos1))
+    }) else {
+        return Ok(false);
+    };
+    let root_scope = eval.save_specpdl_roots();
+    for entry in &entries {
+        if entry.string.is_heap_object() {
+            eval.push_specpdl_root(entry.string);
+        }
     }
-    for entry in collect_overlay_strings_at(buf, pos, true) {
-        walk_overlay_string(eval, frame, entry.string, display_sym, state);
+    let outcome = (|| -> Result<bool, Flow> {
+        for entry in entries {
+            // Re-check per entry: at mid-line `FROM`, an earlier overlay string
+            // ending in `\n` calls `reset_after_from_rewind(false)` and clears
+            // `before_origin()`, switching `active_edge()` to `measure_edge`
+            // while `rewind_probe` was still `None` before the loop.
+            if at_origin_rewind && state.rewind_probe.is_none() {
+                state.start_rewind_probe();
+            }
+            let breaks_before = state.rewind_break_count();
+            let mid_display_break = walk_overlay_string(
+                eval,
+                frame,
+                buffer_id,
+                entry.string,
+                buf_charpos1,
+                prop_env,
+                state,
+            )?;
+            if at_origin_rewind && state.rewind_break_count() > breaks_before {
+                if !state.rewind_glyphs_after_last_break() {
+                    // The last screen-line break ended right at the end of this
+                    // overlay string: `IT_POS_VALID_AFTER_MOVE_P` holds at char 0
+                    // of the next overlay string (or buffer `FROM`), so reset now.
+                    state.reset_after_from_rewind(false);
+                    *from_rewind = FromRewindState::None;
+                } else if mid_display_break {
+                    *from_rewind = FromRewindState::MidDisplayString;
+                } else {
+                    *from_rewind = FromRewindState::MidOverlayString;
+                }
+            }
+        }
+        Ok(true)
+    })();
+    if at_origin_rewind {
+        state.stop_rewind_probe();
     }
+    eval.restore_specpdl_roots(root_scope);
+    outcome
 }
 
 /// Walk an overlay string character by character, folding it into `state`.
 ///
-/// The string carries its OWN `display` text properties: a `(space :align-to N)`
-/// / `(space :width N)` advances/jumps the running column exactly like the same
-/// spec in buffer text (resolved via the shared [`fallback_space_element`]),
-/// replacing the covered string chars.  Embedded newlines end the current line
-/// (updating the max width) and reset the column to 0 — critical for the
+/// Returns `true` when the last screen-line break inside this overlay string
+/// landed mid-string inside a nested `display` string (`string_from_display_prop_p
+/// == 1` in GNU `move_it_by_lines`, `src/xdisp.c:11526`).
+///
+/// The string carries its OWN `invisible` and `display` text properties: an
+/// invisible run is elided (or emits an ellipsis) under the buffer's
+/// `buffer-invisibility-spec`, a `(space :align-to N)` / `(space :width N)`
+/// advances/jumps the running column exactly like the same spec in buffer text
+/// (resolved via the shared [`fallback_space_element`]), a fringe or margin
+/// spec consumes the covered string chars with zero inline advance, a display
+/// string emits its visible characters, and embedded newlines end the current
+/// line (updating the max width) and reset the column to 0 — critical for the
 /// multi-line vertico candidate after-string, whose widest line determines the
 /// posframe width.  Other chars count as their display width.
+#[allow(clippy::too_many_arguments)]
 fn walk_overlay_string(
-    eval: &neovm_eval::emacs_core::eval::Context,
+    eval: &mut neovm_eval::emacs_core::eval::Context,
     frame: FrameId,
+    buffer_id: BufferId,
     string: Value,
-    display_sym: &Value,
+    buf_charpos1: i64,
+    prop_env: &mut MeasurePropEnv,
     state: &mut ScanState,
-) {
-    let Some(s) = string.as_lisp_string() else {
-        return;
+) -> Result<bool, Flow> {
+    let Some((schars, byte_len, multibyte)) = string
+        .as_lisp_string()
+        .map(|s| (s.schars(), s.as_bytes().len(), s.is_multibyte()))
+    else {
+        return Ok(false);
     };
-    let schars = s.schars();
     if schars == 0 {
-        return;
+        return Ok(false);
     }
-    let bytes = s.as_bytes();
-    let multibyte = s.is_multibyte();
 
+    let skip_all_props =
+        match neovm_value::value::borrow_string_text_properties_table_for_value(string) {
+            None => prop_env.propertyless_has_no_display_or_invis(),
+            Some(table) => prop_env.table_has_no_display_or_invis(table),
+        };
+    let mut next_prop_check_char = if skip_all_props { schars } else { 0usize };
+    let mut mid_display_break = false;
     let mut char_index = 0usize; // 0-based char position into the string
     let mut byte_off = 0usize;
-    while char_index < schars && byte_off < bytes.len() {
-        if state.y_limit_reached() {
-            return;
+    while char_index < schars && byte_off < byte_len {
+        if state.y_limit_reached() && state.rewind_probe.is_none() {
+            return Ok(mid_display_break);
         }
 
-        // Resolve this string's own `display` property at the char position.  A
-        // spec that replaces its text -- `(space ...)`, an image -- covers the
-        // run up to the next `display` change and defines its extent.
-        if let Some((element, run_end_char)) = string_display_element_run(
-            eval,
-            frame,
-            string,
-            char_index,
-            state.line_columns(),
-            display_sym,
-        ) && run_end_char > char_index
-        {
-            state.push_display_element(element);
-            // Skip the covered chars (advance both char and byte cursors).
-            let mut skip = run_end_char.min(schars) - char_index;
-            while skip > 0 && byte_off < bytes.len() {
-                let len = if multibyte {
-                    neovm_value::emacs_char::string_char(&bytes[byte_off..])
-                        .1
-                        .max(1)
-                } else {
-                    1
-                };
-                byte_off += len;
-                char_index += 1;
-                skip -= 1;
+        if char_index >= next_prop_check_char {
+            // Fast O(1)/O(intervals) skip when `textget` is proven plain for
+            // `display` and active `invisible` across this string or interval.
+            match neovm_value::value::borrow_string_text_properties_table_for_value(string) {
+                None => {
+                    if prop_env.propertyless_has_no_display_or_invis() {
+                        next_prop_check_char = schars;
+                    }
+                }
+                Some(table) => {
+                    if prop_env.table_has_no_display_or_invis(table) {
+                        next_prop_check_char = schars;
+                    } else {
+                        let (plist, _, run_end) =
+                            table.interval_plist_run_at_char_pos(CharPos0::new(char_index), schars);
+                        if prop_env.plist_has_no_display_or_invis(plist) {
+                            next_prop_check_char = run_end.get().max(char_index + 1);
+                        }
+                    }
+                }
             }
-            state.last_code = None;
-            continue;
         }
 
+        if char_index >= next_prop_check_char {
+            // GNU `it_props[]` (`src/xdisp.c:1018-1019`) runs `handle_display_prop`
+            // BEFORE `handle_invisible_prop` on overlay strings too.  A replacing
+            // `display` spec covers its run before `invisible` is consulted, while
+            // a non-replacing / `(when nil ...)` spec falls through to `invisible`
+            // at the same char position.
+            let (display_run, ran_lisp) = string_display_element_run(
+                eval,
+                frame,
+                buffer_id,
+                string,
+                char_index,
+                buf_charpos1,
+                prop_env,
+            )?;
+            if ran_lisp {
+                next_prop_check_char = 0;
+            }
+            if let Some((element, run_end_char)) = display_run
+                && run_end_char > char_index
+            {
+                let is_text = matches!(element, DisplayElement::Text(_));
+                let b_before = state.rewind_break_count();
+                state.push_display_element(eval, buffer_id, element, prop_env);
+                if state.rewind_break_count() > b_before {
+                    mid_display_break = is_text && state.rewind_glyphs_after_last_break();
+                }
+                let Some(bytes) = string.as_lisp_string().map(|s| s.as_bytes()) else {
+                    return Ok(mid_display_break);
+                };
+                // Skip the covered chars (advance both char and byte cursors).
+                let mut skip = run_end_char.min(schars) - char_index;
+                while skip > 0 && byte_off < bytes.len() {
+                    let len = if multibyte {
+                        neovm_value::emacs_char::string_char(&bytes[byte_off..])
+                            .1
+                            .max(1)
+                    } else {
+                        1
+                    };
+                    byte_off += len;
+                    char_index += 1;
+                    skip -= 1;
+                }
+                continue;
+            }
+
+            if prop_env.invis_active()
+                && let Some((invisibility, run_end_char)) = string_invisible_measure_run(
+                    eval,
+                    buffer_id,
+                    string,
+                    char_index,
+                    &prop_env.invisible_sym,
+                    prop_env.invis_spec,
+                    schars,
+                )
+                && run_end_char > char_index
+            {
+                if invisibility.shows_ellipsis() {
+                    let b_before = state.rewind_break_count();
+                    state.push_ellipsis();
+                    if state.rewind_break_count() > b_before {
+                        mid_display_break = false;
+                    }
+                }
+                let Some(bytes) = string.as_lisp_string().map(|s| s.as_bytes()) else {
+                    return Ok(mid_display_break);
+                };
+                let mut skip = run_end_char.min(schars) - char_index;
+                while skip > 0 && byte_off < bytes.len() {
+                    let len = if multibyte {
+                        neovm_value::emacs_char::string_char(&bytes[byte_off..])
+                            .1
+                            .max(1)
+                    } else {
+                        1
+                    };
+                    byte_off += len;
+                    char_index += 1;
+                    skip -= 1;
+                }
+                state.last_code = None;
+                continue;
+            }
+        }
+
+        let Some(bytes) = string.as_lisp_string().map(|s| s.as_bytes()) else {
+            return Ok(mid_display_break);
+        };
+        if byte_off >= bytes.len() {
+            break;
+        }
         let (code, len) = if multibyte {
             let (code, len) = neovm_value::emacs_char::string_char(&bytes[byte_off..]);
             (code.code(), len.max(1))
         } else {
             (bytes[byte_off] as u32, 1)
         };
+        let b_before = state.rewind_break_count();
         state.push_char(code);
+        if state.rewind_break_count() > b_before {
+            mid_display_break = false;
+        }
         byte_off += len;
         char_index += 1;
     }
+    Ok(mid_display_break)
 }
 
 /// String-object analogue of [`display_element_run`]: the element an overlay
 /// string's own `display` text property contributes at char position
-/// `char_index`, with the position its run ends at.
+/// `char_index`, with the position its run ends at and whether a `when` clause
+/// evaluated Lisp.
 ///
-/// `cur_col` is the running column at the spec, needed for `:align-to` (an
-/// absolute target).  `run_end_char` is the next `display`-property change in
-/// the string (the end of the covered run), defaulting to the string length.
+/// `(space :align-to ...)` targets resolve lazily against live
+/// `state.line_columns()` in `push_display_element`.  `run_end_char` is the
+/// next `display`-property change in the string (the end of the covered run),
+/// defaulting to the string length.
+#[allow(clippy::too_many_arguments)]
 fn string_display_element_run(
-    eval: &neovm_eval::emacs_core::eval::Context,
+    eval: &mut neovm_eval::emacs_core::eval::Context,
     frame: FrameId,
+    buffer_id: BufferId,
     string: Value,
     char_index: usize,
-    cur_col: usize,
-    display_sym: &Value,
-) -> Option<(DisplayElement, usize)> {
+    buf_charpos1: i64,
+    prop_env: &mut MeasurePropEnv,
+) -> Result<(Option<(DisplayElement, usize)>, bool), Flow> {
+    let display_sym = prop_env.display_sym;
     // `get-text-property` on a string takes a 0-based char position.
-    let display = neovm_edit::emacs_core::textprop::builtin_get_text_property_in_state(
+    let Ok(display) = neovm_edit::emacs_core::textprop::builtin_get_text_property_in_state(
         eval.variables(),
         &eval.edit.buffers,
-        &[Value::fixnum(char_index as i64), *display_sym, string],
-    )
-    .ok()?;
+        &[Value::fixnum(char_index as i64), display_sym, string],
+    ) else {
+        return Ok((None, false));
+    };
+    if display.is_nil() {
+        return Ok((None, false));
+    }
 
-    // This fallback takes only a bare `(space …)` or `(image …)` value, which
-    // is eval-enabled (GNU `handle_display_spec`).  Unlike GNU it does not
-    // unwrap `(disable-eval …)`: a wrapped value has that head, classifies
-    // as `Other`, and is left alone here.
-    let element = match neovm_eval::emacs_core::eval::data::display_spec::display_spec_kind(
+    let (resolved, ran_lisp) = resolve_display_element(
+        eval,
+        frame,
+        buffer_id,
         display,
-        neovm_eval::emacs_core::eval::data::display_spec::DisplayEval::Enabled,
-    ) {
-        neovm_eval::emacs_core::eval::data::display_spec::DisplaySpecKind::Space => {
-            fallback_space_element(eval, frame, display.cons_cdr(), cur_col)?
-        }
-        neovm_eval::emacs_core::eval::data::display_spec::DisplaySpecKind::Image
-            if eval
-                .frame_manager()
-                .get(frame)
-                .is_some_and(|frame| frame.effective_window_system().is_some()) =>
-        {
-            DisplayElement::Pixels(image_element_extent(eval, frame, display)?)
-        }
-        _ => return None,
+        string,
+        char_index as i64,
+        buf_charpos1,
+        prop_env,
+    )?;
+    let Some(resolved) = resolved else {
+        return Ok((None, ran_lisp));
     };
 
     let schars = string.as_lisp_string().map(|s| s.schars()).unwrap_or(0);
@@ -2076,7 +3660,7 @@ fn string_display_element_run(
         neovm_edit::emacs_core::textprop::builtin_next_single_property_change_in_state(
             eval.variables(),
             &eval.edit.buffers,
-            &[Value::fixnum(char_index as i64), *display_sym, string],
+            &[Value::fixnum(char_index as i64), display_sym, string],
         )
         .ok()
         .and_then(|v| match v.kind() {
@@ -2086,7 +3670,7 @@ fn string_display_element_run(
         .unwrap_or(schars)
         .min(schars);
 
-    Some((element, run_end_char))
+    Ok((Some((resolved.element, run_end_char)), ran_lisp))
 }
 
 fn trim_window_text_to_non_empty_line_end(bytes: &[u8]) -> &[u8] {
@@ -2258,7 +3842,7 @@ pub(crate) fn format_mode_line_from_state(
     vars: VariableView<'_>,
     dynamic: &[OrderedRuntimeBindingMap],
     frames: &crate::window::FrameManager,
-    buffers: &mut neovm_edit::buffer::BufferManager,
+    buffers: &mut neovm_edit::buffer::BufferManagerMut<'_>,
     processes: &neovm_eval::emacs_core::eval::data::process_state::ProcessManager,
     args: Vec<Value>,
 ) -> Result<Option<Value>, Flow> {
@@ -2291,8 +3875,12 @@ pub(crate) fn format_mode_line_from_state(
         // dynamic `symbols-with-pos-enabled` binding.
         neovm_value::tagged::SymbolMode::Bare,
     );
-    let pctx =
-        build_mode_line_percent_context(frames, &*buffers, args.get(2), StoredTarget::NoProperties);
+    let pctx = build_mode_line_percent_context(
+        frames,
+        &**buffers,
+        args.get(2),
+        StoredTarget::NoProperties,
+    );
     let mut result = ModeLineRendered::default();
     let needs_eval = format_mode_line_recursive_in_state(
         vars,
@@ -2368,13 +3956,54 @@ pub fn format_mode_line_for_display_with_sources(
     buffer: Value,
     target_cols: usize,
 ) -> ModeLineDisplayOutput {
+    format_mode_line_for_display_with_sources_policy(
+        eval,
+        format_val,
+        window,
+        buffer,
+        target_cols,
+        ModeLineEvalPolicy::AllowLisp,
+    )
+}
+
+/// Callback-inhibited variant of [`format_mode_line_for_display_with_sources`]:
+/// formats static strings, symbols, `%` specs, conditionals, and `:propertize`
+/// normally, while skipping `(:eval FORM)` (treating it as `nil`) so no Lisp
+/// runs during an exhaustion snapshot pass.
+pub fn format_mode_line_for_display_with_sources_inhibit_lisp(
+    eval: &mut neovm_eval::emacs_core::eval::Context,
+    format_val: Value,
+    window: Value,
+    buffer: Value,
+    target_cols: usize,
+) -> ModeLineDisplayOutput {
+    format_mode_line_for_display_with_sources_policy(
+        eval,
+        format_val,
+        window,
+        buffer,
+        target_cols,
+        ModeLineEvalPolicy::InhibitLisp,
+    )
+}
+
+fn format_mode_line_for_display_with_sources_policy(
+    eval: &mut neovm_eval::emacs_core::eval::Context,
+    format_val: Value,
+    window: Value,
+    buffer: Value,
+    target_cols: usize,
+    eval_policy: ModeLineEvalPolicy,
+) -> ModeLineDisplayOutput {
     if eval.has_mode_line_display_flow() {
         return ModeLineDisplayOutput::from_root_string(Value::string(""));
     }
     // GNU's enclosing window handler covers the safe evaluator's bindings
     // and unwind as well as its body. Register it before dispatch, so an
     // ordinary error cannot reach outer handler-bind callbacks or debugger.
-    let condition_stack_base = mode_line_flow_policy::enabled().then(|| {
+    let condition_stack_base = (eval_policy == ModeLineEvalPolicy::AllowLisp
+        && mode_line_flow_policy::enabled())
+    .then(|| {
         let base = eval.condition_stack_len();
         eval.push_condition_frame(
             neovm_eval::emacs_core::eval::ConditionFrame::ConditionCase {
@@ -2387,20 +4016,28 @@ pub fn format_mode_line_for_display_with_sources(
         );
         base
     });
-    let result = try_format_mode_line_for_display_with_sources(
-        eval,
-        format_val,
-        window,
-        buffer,
-        target_cols,
-    );
+    let result = {
+        let _display_scope = ModeLineDisplayScope::enter(&eval.mode_line_output_owner());
+        try_format_mode_line_display_with_policy(
+            eval,
+            format_val,
+            window,
+            buffer,
+            ModeLineDisplayDestination::Rows {
+                columns: DisplayColumn::new(target_cols),
+            },
+            eval_policy,
+        )
+    };
     if let Some(base) = condition_stack_base {
         eval.truncate_condition_stack(base);
     }
     match result {
         Ok(output) => output,
         Err(flow) => {
-            mode_line_flow_policy::handle_display_error(eval, flow);
+            if eval_policy == ModeLineEvalPolicy::AllowLisp {
+                mode_line_flow_policy::handle_display_error(eval, flow);
+            }
             ModeLineDisplayOutput::from_root_string(Value::string(""))
         }
     }
@@ -2417,7 +4054,7 @@ pub fn try_format_mode_line_for_display_with_sources(
     target_cols: usize,
 ) -> Result<ModeLineDisplayOutput, Flow> {
     let _display_scope = ModeLineDisplayScope::enter(&eval.mode_line_output_owner());
-    try_format_mode_line_display(
+    try_format_mode_line_display_with_policy(
         eval,
         format_val,
         window,
@@ -2425,6 +4062,7 @@ pub fn try_format_mode_line_for_display_with_sources(
         ModeLineDisplayDestination::Rows {
             columns: DisplayColumn::new(target_cols),
         },
+        ModeLineEvalPolicy::AllowLisp,
     )
 }
 
@@ -2464,6 +4102,13 @@ pub fn try_format_frame_title_for_display(
     .map(ModeLineDisplayOutput::into_value)
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum ModeLineEvalPolicy {
+    #[default]
+    AllowLisp,
+    InhibitLisp,
+}
+
 #[derive(Clone, Copy)]
 enum ModeLineDisplayDestination {
     Rows { columns: DisplayColumn },
@@ -2476,6 +4121,7 @@ struct ModeLineRenderRequest<'input, T: mode_line_walk::WalkPolicy> {
     point_selection: mode_line_point::PointSelection,
     format: &'input Value,
     face: ModeLineFaceSpec,
+    eval_policy: ModeLineEvalPolicy,
 }
 
 #[inline(always)]
@@ -2490,9 +4136,10 @@ fn render_mode_line_target<T: mode_line_walk::WalkPolicy>(
         request.window,
         request.target,
     );
-    let (frames, buffers) = eval.frame_manager_and_buffers_mut();
+    pctx.eval_policy = request.eval_policy;
+    let (frames, mut buffers) = eval.frame_manager_and_buffer_view_mut();
     pctx.point
-        .enter_context(frames, buffers, request.point_selection);
+        .enter_context(frames, &buffers, request.point_selection);
     let mut rendered = ModeLineRendered::default();
     let _accumulator_roots = mode_line_gc::ScratchRoots::new();
     mode_line_walk::with_root_scope(eval, |eval| {
@@ -2519,6 +4166,25 @@ fn try_format_mode_line_display(
     window: Value,
     buffer: Value,
     destination: ModeLineDisplayDestination,
+) -> Result<ModeLineDisplayOutput, Flow> {
+    try_format_mode_line_display_with_policy(
+        eval,
+        format_val,
+        window,
+        buffer,
+        destination,
+        ModeLineEvalPolicy::AllowLisp,
+    )
+}
+
+#[inline(always)]
+fn try_format_mode_line_display_with_policy(
+    eval: &mut neovm_eval::emacs_core::eval::Context,
+    format_val: Value,
+    window: Value,
+    buffer: Value,
+    destination: ModeLineDisplayDestination,
+    eval_policy: ModeLineEvalPolicy,
 ) -> Result<ModeLineDisplayOutput, Flow> {
     let save_match_data = match destination {
         ModeLineDisplayDestination::Rows { .. } => true,
@@ -2630,6 +4296,7 @@ fn try_format_mode_line_display(
                     point_selection: mode_line_point::PointSelection::CurrentBuffer,
                     format: &format_val,
                     face: face_spec,
+                    eval_policy,
                 },
                 title_selection.as_mut(),
             ),
@@ -2641,6 +4308,7 @@ fn try_format_mode_line_display(
                     point_selection: mode_line_point::PointSelection::CurrentBuffer,
                     format: &format_val,
                     face: face_spec,
+                    eval_policy,
                 },
                 title_selection.as_mut(),
             ),
@@ -2718,6 +4386,7 @@ pub(crate) fn finish_format_mode_line_in_eval(
                     point_selection,
                     format: &format_val,
                     face: face_spec,
+                    eval_policy: ModeLineEvalPolicy::AllowLisp,
                 },
                 selection.as_mut(),
             )
@@ -2741,7 +4410,7 @@ pub(crate) fn finish_format_mode_line_in_state_with_eval(
     vars: VariableView<'_>,
     dynamic: &[OrderedRuntimeBindingMap],
     frames: &crate::window::FrameManager,
-    buffers: &mut neovm_edit::buffer::BufferManager,
+    buffers: &mut neovm_edit::buffer::BufferManagerMut<'_>,
     processes: &neovm_eval::emacs_core::eval::data::process_state::ProcessManager,
     args: &[Value],
     mut eval_form: impl FnMut(&Value, &neovm_edit::buffer::BufferManager) -> Result<Value, Flow>,
@@ -2781,7 +4450,7 @@ pub(crate) fn finish_format_mode_line_in_state_with_eval(
         );
         let pctx = build_mode_line_percent_context(
             frames,
-            &*buffers,
+            &**buffers,
             args.get(2),
             StoredTarget::NoProperties,
         );
@@ -3039,6 +4708,8 @@ struct ModeLinePercentContext<T: TargetPolicy = StoredTarget<'static>> {
     /// Context walks read live PT and the original window's shared counter;
     /// read-only split entry points retain their isolated native snapshot.
     point: mode_line_point::PointContext,
+    /// Whether `(:eval FORM)` executes Lisp or is treated as `nil`.
+    eval_policy: ModeLineEvalPolicy,
 }
 
 impl Default for ModeLinePercentContext<StoredTarget<'static>> {
@@ -3057,6 +4728,7 @@ impl<T: TargetPolicy> ModeLinePercentContext<T> {
             coding_frame: mode_line_coding::CodingFrame::WindowSystem,
             target,
             point: mode_line_point::PointContext::default(),
+            eval_policy: ModeLineEvalPolicy::AllowLisp,
         }
     }
 }
@@ -6121,9 +7793,11 @@ fn selected_line_pixel_height(
         .selected_frame()
         .is_some_and(|frame| frame.id == fid)
     {
-        let (frames, buffers) = eval.frame_manager_and_buffers_mut();
+        let (frames, mut buffers) = eval.frame_manager_and_buffer_view_mut();
         crate::emacs_core::window_cmds::remember_selected_window_point_in_state(
-            frames, buffers, fid,
+            frames,
+            &mut buffers,
+            fid,
         );
     }
     let row_height = |snapshot: &WindowDisplaySnapshot| {
@@ -6687,6 +8361,8 @@ pub fn builtin_window_text_pixel_size_ctx(
         cell,
         columns: CharColumnWidth::One,
         edge,
+        rewind_edge: body_edge,
+        explicit_x_limit: explicit_x_limit.is_some(),
         y_limit,
     }
     .measure(eval)?;
@@ -6910,13 +8586,13 @@ pub fn builtin_pos_visible_in_window_p_ctx(
     if let Some(visibility) = live_position_visibility(eval, args.get(1), args.first())? {
         return Ok(visibility.into_lisp(args.get(2).is_some_and(|value| value.is_truthy())));
     }
-    let (frames, buffers) = eval.frame_manager_and_buffers_mut();
-    pos_visible_in_window_p_impl(frames, buffers, args)
+    let (frames, mut buffers) = eval.frame_manager_and_buffer_view_mut();
+    pos_visible_in_window_p_impl(frames, &mut buffers, args)
 }
 
 fn pos_visible_in_window_p_impl(
     frames: &mut crate::window::FrameManager,
-    buffers: &mut neovm_edit::buffer::BufferManager,
+    buffers: &mut neovm_edit::buffer::BufferManagerMut<'_>,
     args: Vec<Value>,
 ) -> EvalResult {
     expect_args_range("pos-visible-in-window-p", &args, 0, 3)?;
@@ -7089,14 +8765,36 @@ pub fn builtin_window_line_height(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     args: &[Value],
 ) -> EvalResult {
+    expect_args_range("window-line-height", args, 0, 2)?;
+    validate_optional_window_designator(
+        eval,
+        args.get(1),
+        crate::emacs_core::window_cmds::WindowDomain::Live,
+    )?;
     let noninteractive = eval.noninteractive();
-    let (frames, buffers) = eval.frame_manager_and_buffers_mut();
-    window_line_height_impl(frames, buffers, noninteractive, args)
+    if !noninteractive {
+        let current = resolve_live_window_identity(&eval.frame_manager(), args.get(1))?.and_then(
+            |(frame, window)| {
+                let buffer = eval
+                    .frame_manager()
+                    .get(frame)?
+                    .find_window(window)?
+                    .buffer_id()?;
+                eval.gnu_current_matrix_snapshot(frame, window, buffer)
+            },
+        );
+        // GNU refuses an outdated current matrix before inspecting LINE.
+        if current.is_none() {
+            return Ok(Value::NIL);
+        }
+    }
+    let (frames, mut buffers) = eval.frame_manager_and_buffer_view_mut();
+    window_line_height_impl(frames, &mut buffers, noninteractive, args)
 }
 
 fn window_line_height_impl(
     frames: &mut crate::window::FrameManager,
-    buffers: &mut neovm_edit::buffer::BufferManager,
+    buffers: &mut neovm_edit::buffer::BufferManagerMut<'_>,
     noninteractive: bool,
     args: &[Value],
 ) -> EvalResult {
@@ -7130,17 +8828,22 @@ fn window_line_height_impl(
     {
         let line_spec = args.first().copied().unwrap_or(Value::NIL);
         let metrics = if line_spec.is_nil() {
+            // GNU reads point's row from the current matrix redisplay just
+            // built (`w->cursor.vpos`, window.c:2090-2097). The caller proved
+            // that matrix current, so the completed redisplay answers; the
+            // renderer's active presentation may still lag it.
             resolve_exact_visible_metrics(
                 frames,
                 buffers,
                 args.get(1),
                 None,
-                PositionGeometrySource::Presented,
+                PositionGeometrySource::Redisplay,
             )?
             .and_then(|(_, metrics)| {
+                let vpos = snapshot.output_row_for_body_row(metrics.row);
                 snapshot
-                    .row_metrics(metrics.row)
-                    .map(|row| snapshot_text_row_line_metrics(snapshot, row))
+                    .row_metrics(vpos)
+                    .map(|row| snapshot_row_line_metrics(row, vpos))
             })
         } else if let Some(selector) = WindowLineSelector::from_lisp_value(line_spec) {
             snapshot_chrome_line_metrics(snapshot, selector)
@@ -7644,15 +9347,15 @@ pub fn builtin_tool_bar_height_ctx(
     args: Vec<Value>,
 ) -> EvalResult {
     expect_args_range("tool-bar-height", &args, 0, 2)?;
-    let (frames, buffers) = eval.frame_manager_and_buffers_mut();
+    let (frames, mut buffers) = eval.frame_manager_and_buffer_view_mut();
     let fid = match args.first().filter(|frame| !frame.is_nil()) {
         Some(frame) => super::window_cmds::resolve_frame_id_in_state(
             frames,
-            buffers,
+            &mut buffers,
             Some(frame),
             crate::emacs_core::window_cmds::FrameDomain::Any,
         )?,
-        None => super::window_cmds::ensure_selected_frame_id_in_state(frames, buffers),
+        None => super::window_cmds::ensure_selected_frame_id_in_state(frames, &mut buffers),
     };
     let frame = eval
         .frame_manager()
@@ -7688,15 +9391,15 @@ pub fn builtin_tab_bar_height_ctx(
     args: Vec<Value>,
 ) -> EvalResult {
     expect_args_range("tab-bar-height", &args, 0, 2)?;
-    let (frames, buffers) = eval.frame_manager_and_buffers_mut();
+    let (frames, mut buffers) = eval.frame_manager_and_buffer_view_mut();
     let fid = match args.first().filter(|frame| !frame.is_nil()) {
         Some(frame) => super::window_cmds::resolve_frame_id_in_state(
             frames,
-            buffers,
+            &mut buffers,
             Some(frame),
             crate::emacs_core::window_cmds::FrameDomain::Any,
         )?,
-        None => super::window_cmds::ensure_selected_frame_id_in_state(frames, buffers),
+        None => super::window_cmds::ensure_selected_frame_id_in_state(frames, &mut buffers),
     };
     let frame = eval
         .frame_manager()
@@ -8059,16 +9762,15 @@ fn snapshot_text_rows(snapshot: &WindowDisplaySnapshot) -> Vec<&DisplayRowSnapsh
     rows
 }
 
-fn snapshot_text_row_line_metrics(
-    snapshot: &WindowDisplaySnapshot,
-    row: &DisplayRowSnapshot,
-) -> WindowLineMetrics {
-    let top_chrome_rows = snapshot.top_chrome_rows();
-    let top_chrome_height = snapshot.top_chrome_height();
+/// GNU `Fwindow_line_height`'s `found_row` (window.c:2153-2156): YPOS is the
+/// row's `y`, measured from the window top with the tab and header lines
+/// included. VPOS is the caller's: the matrix row for LINE nil, the text-row
+/// index for an integer LINE.
+fn snapshot_row_line_metrics(row: &DisplayRowSnapshot, vpos: i64) -> WindowLineMetrics {
     WindowLineMetrics {
         height: row.height,
-        vpos: row.row - top_chrome_rows,
-        ypos: row.y - top_chrome_height,
+        vpos,
+        ypos: row.y,
         offbot: 0,
     }
 }
@@ -8087,7 +9789,7 @@ fn snapshot_text_line_metrics(
         return None;
     }
     rows.get(idx as usize)
-        .map(|row| snapshot_text_row_line_metrics(snapshot, row))
+        .map(|row| snapshot_row_line_metrics(row, idx))
 }
 
 fn resolve_live_window_display_context(
@@ -8632,13 +10334,380 @@ fn take_position_query_flow(
     Ok(())
 }
 
+/// Where GNU `pos_visible_p` (xdisp.c) takes the X of a character displayed
+/// from a display vector.  Its walk stops on the vector's LAST glyph, so it
+/// re-walks from window start to the previous position and reports the x
+/// reached after consuming that character (the "Hack alert" branch).  That
+/// re-walk has not produced the line-number glyphs when the previous
+/// character starts its row, so the gutter is not in that x, and at a row
+/// start it takes the glyph row's x.  `posn-at-point' inherits the result
+/// through `posn-at-x-y'.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DisplayVectorRewalk {
+    /// The position starts its line or the window: GNU reports the row's x.
+    RowStart,
+    /// GNU reports the x reached after this previous position.
+    AfterPrevious(LispCharPos1),
+}
+
+impl DisplayVectorRewalk {
+    /// `None` unless POS shows its character through a non-empty display
+    /// vector, which is when GNU's walk ends in GET_FROM_DISPLAY_VECTOR:
+    /// - an entry of the display table `window_display_table' selects
+    ///   (window.c): the window's own table, else `buffer-display-table'
+    ///   (its default included), else `standard-display-table', counted
+    ///   only when it is a `DISP_TABLE_P' table (disptab.h);
+    /// - otherwise a C0 control other than TAB and newline, or DEL, which
+    ///   GNU shows as a `^X' or `\\ooo' escape vector.
+    /// An EMPTY vector displays nothing, so GNU's walk does not stop on it.
+    /// A `display' property on the character, or a `glyphless-char-display'
+    /// mapping for it, sends GNU down other branches (handle_stop's string,
+    /// image and stretch methods; IT_GLYPHLESS), so neither is a vector here.
+    fn for_position(
+        eval: &neovm_eval::emacs_core::eval::Context,
+        window_id: WindowId,
+        buffer_id: neovm_edit::buffer::BufferId,
+        window_start: LispCharPos1,
+        pos: LispCharPos1,
+    ) -> Option<Self> {
+        let buffer = eval.edit.buffers.get(buffer_id)?;
+        let byte = buffer.lisp_pos_to_emacs_byte_pos(pos);
+        let ch = buffer.char_after_emacs_byte_pos(byte)?;
+        let after_newline = buffer.char_before_emacs_byte_pos(byte) == Some('\n');
+        let vars = eval.variables();
+        let table = [
+            eval.frame_manager().window_display_table(window_id),
+            vars.value_in_buffer_by_name(Some(buffer), "buffer-display-table")
+                .unwrap_or(Value::NIL),
+            vars.value_in_buffer_by_name(Some(buffer), "standard-display-table")
+                .unwrap_or(Value::NIL),
+        ]
+        .into_iter()
+        .find(|table| display_table_p(*table));
+        let graphical = eval
+            .frame_manager()
+            .frame_list()
+            .into_iter()
+            .filter_map(|fid| eval.frame_manager().get(fid))
+            .find(|frame| frame.find_window(window_id).is_some())
+            .is_some_and(|frame| frame.effective_window_system().is_some());
+        let glyphless = vars
+            .value_in_buffer_by_name(Some(buffer), "glyphless-char-display")
+            .is_some_and(|table| glyphless_method_p(table, ch, graphical));
+        let displayed_by_vector = match table
+            .and_then(|table| neovm_value::chartab::ct_lookup(&table, ch as i64).ok())
+            .filter(|entry| entry.is_vector())
+        {
+            Some(entry) => entry
+                .as_vector_data()
+                .is_some_and(|glyphs| !glyphs.is_empty()),
+            None => !glyphless && ((ch < ' ' && ch != '\t' && ch != '\n') || ch == '\u{7f}'),
+        };
+        if !displayed_by_vector {
+            return None;
+        }
+        // `get-char-property' for WINDOW: text property, or an overlay that
+        // applies to this window (an overlay's `window' property can limit
+        // it to another one).
+        let display =
+            neovm_edit::emacs_core::textprop::builtin_get_char_property_with_window_lookup(
+                eval.variables(),
+                &eval.edit.buffers,
+                neovm_eval::emacs_core::eval::data::window_state::char_property_window_lookup(
+                    Some(&eval.frame_manager()),
+                ),
+                &[
+                    Value::fixnum(pos.as_i64()),
+                    Value::symbol("display"),
+                    Value::make_window(window_id.0),
+                ],
+            )
+            .is_ok_and(|spec| replacing_display_spec_p(spec, graphical));
+        if display {
+            return None;
+        }
+        if pos.as_i64() < 2 || window_start >= pos || after_newline {
+            return Some(Self::RowStart);
+        }
+        Some(Self::AfterPrevious(LispCharPos1::new(pos.as_i64() - 1)))
+    }
+
+    /// The x GNU reports, given point's own glyph x, the x where its row's
+    /// text starts after the line-number gutter, and the previous
+    /// position's display point.  Every x here is in Neomacs's text-area
+    /// coordinates, which already carry GNU's hscroll subtraction.
+    ///
+    /// GNU's re-walk stops after the previous character.  It has produced
+    /// the line number only once it has emitted a glyph past the row's
+    /// first column.  So the gutter is in the reported x only when the
+    /// previous character is a visible glyph past column 0.  In every
+    /// other case GNU reports point's own gutter-less x, which is the
+    /// previous character's unscrolled end less the hscroll:
+    /// - the previous character starts the row;
+    /// - it is hidden by the hscroll;
+    /// - it straddles the hscroll edge;
+    /// - it is under the left-truncation mark;
+    /// - point starts its line.
+    fn reported_x(
+        self,
+        glyph_x: i64,
+        gutter_x: i64,
+        previous_point: impl FnOnce(LispCharPos1) -> Option<PreviousPoint>,
+    ) -> i64 {
+        // A position the hscroll hides already carries GNU's x: its own
+        // unscrolled start less the hscroll, with no gutter.
+        if glyph_x < 0 {
+            return glyph_x;
+        }
+        match self {
+            Self::RowStart => glyph_x - gutter_x,
+            Self::AfterPrevious(previous) => match previous_point(previous) {
+                Some(PreviousPoint::Visible { x, width, col }) if col > 0 => x + width,
+                Some(PreviousPoint::Visible { .. } | PreviousPoint::Hidden) | None => {
+                    glyph_x - gutter_x
+                }
+            },
+        }
+    }
+}
+
+/// The x where ROW's text starts after the line-number gutter: the first
+/// drawn glyph's x less the columns before it.  Cells before the first
+/// drawn glyph -- the left-truncation mark and the visible part of a
+/// character straddling the hscroll edge -- are whole columns.
+fn row_gutter_x(snapshot: &WindowDisplaySnapshot, row: i64, column_width: i64) -> i64 {
+    let lnum_cols = snapshot.line_number_cols;
+    snapshot
+        .iter_row_points(row)
+        .filter(|point| point.role.is_position())
+        .min_by_key(|point| point.col)
+        .map_or(0, |point| {
+            point.x - point.col.saturating_sub(lnum_cols) * column_width
+        })
+}
+
+/// The previous position as `DisplayVectorRewalk::reported_x' needs it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreviousPoint {
+    /// Hidden by the hscroll: no glyph of its own is on the row.
+    Hidden,
+    /// Drawn on the row at X with WIDTH, in display column COL.
+    Visible { x: i64, width: i64, col: i64 },
+}
+
+impl PreviousPoint {
+    fn from_display_point(point: &crate::window::DisplayPointSnapshot, hidden: bool) -> Self {
+        // Hidden is decided from the position's column against the hscroll,
+        // not from the marker drawn at the first visible column: that
+        // marker may stand on a visible character.
+        if hidden || point.x < 0 || !point.role.is_position() {
+            Self::Hidden
+        } else {
+            Self::Visible {
+                x: point.x,
+                width: point.width,
+                col: point.col,
+            }
+        }
+    }
+}
+
+/// The display-vector rewalk for POS in WINDOW_ID's buffer, if any.
+/// Whether GNU's `lookup_glyphless_char_display' (xdisp.c) gives CH a
+/// glyphless method in TABLE: the table needs an extra slot, a (GUI . TTY)
+/// entry is split by frame kind, and only a known method or a string
+/// counts (`acronym' only as a string); anything else falls back to nil.
+fn glyphless_method_p(table: Value, ch: char, graphical: bool) -> bool {
+    if !table.is_char_table()
+        || table
+            .as_char_table_obj()
+            .is_none_or(|obj| obj.extras.is_empty())
+    {
+        return false;
+    }
+    let Ok(mut method) = neovm_value::chartab::ct_lookup(&table, ch as i64) else {
+        return false;
+    };
+    if method.is_cons() {
+        method = if graphical {
+            method.cons_car()
+        } else {
+            method.cons_cdr()
+        };
+    }
+    // `acronym' is a method only as a string (GLYPHLESS_DISPLAY_ACRONYM,
+    // xdisp.c); the bare symbol is not one of the accepted methods.
+    method.is_string()
+        || ["zero-width", "thin-space", "empty-box", "hex-code"]
+            .into_iter()
+            .any(|name| method == Value::symbol(name))
+}
+
+/// Whether a `display' property value REPLACES the text it covers, which
+/// sends GNU's iterator to a string, image, stretch or fringe instead of the
+/// character.  This follows handle_display_spec and
+/// handle_single_display_spec (xdisp.c):
+/// - `(disable-eval SPEC)' is SPEC with evaluation off;
+/// - a list or vector of specs replaces when one of them does;
+/// - `(when FORM . SPEC)' applies SPEC when FORM is `t'.  When FORM is nil,
+///   or evaluation is disabled, it does not apply.  A FORM that needs
+///   evaluating is NOT evaluated here, so such a spec is treated as not
+///   applying; GNU would `dsafe_eval' it;
+/// - `(left-fringe ...)' and `(right-fringe ...)' always replace;
+/// - `((margin LOCATION) VALUE)' with LOCATION nil, `left-margin' or
+///   `right-margin', or a bare VALUE, replaces when VALUE is valid: a
+///   string, an image spec on a graphical frame, a `(space ...)' spec, or
+///   an `xwidget' spec.
+/// `(raise ...)', `(height ...)', `(space-width ...)', `(slice ...)' and
+/// the like only modify how the character is drawn.
+fn replacing_display_spec_p(spec: Value, graphical: bool) -> bool {
+    // `(disable-eval SPEC)' only stops evaluation, and nothing is evaluated
+    // here, so it is SPEC.
+    let mut spec = spec;
+    if spec.is_cons() && spec.cons_car() == Value::symbol("disable-eval") {
+        let rest = spec.cons_cdr();
+        spec = if rest.is_cons() {
+            rest.cons_car()
+        } else {
+            Value::NIL
+        };
+    }
+    let symbol = |value: Value, name: &'static str| value == Value::symbol(name);
+    // handle_display_spec walks SPEC as a list of specs unless its head
+    // names a single spec (xdisp.c handle_display_spec): `image',
+    // `xwidget', `space', `when', `slice', `space-width', `height', `raise',
+    // a `(margin ...)' cons, `left-fringe', `right-fringe', `min-width', or
+    // nil.  A string head, as in ("CR" (raise 0.2)), is a list.
+    let list_of_specs = |spec: Value| {
+        if !spec.is_cons() {
+            return false;
+        }
+        let head = spec.cons_car();
+        if head.is_nil() || (head.is_cons() && symbol(head.cons_car(), "margin")) {
+            return false;
+        }
+        ![
+            "image",
+            "xwidget",
+            "space",
+            "when",
+            "slice",
+            "space-width",
+            "height",
+            "raise",
+            "left-fringe",
+            "right-fringe",
+            "min-width",
+        ]
+        .into_iter()
+        .any(|name| symbol(head, name))
+    };
+    let single = |spec: Value| -> bool {
+        let mut spec = spec;
+        if spec.is_cons() && symbol(spec.cons_car(), "when") {
+            let rest = spec.cons_cdr();
+            if !rest.is_cons() {
+                return false;
+            }
+            let form = rest.cons_car();
+            spec = rest.cons_cdr();
+            // Only a literal `t' applies without evaluation; see above.
+            if !form.is_t() {
+                return false;
+            }
+        }
+        if spec.is_cons()
+            && (symbol(spec.cons_car(), "left-fringe") || symbol(spec.cons_car(), "right-fringe"))
+            && spec.cons_cdr().is_cons()
+        {
+            return true;
+        }
+        let mut value = spec;
+        if spec.is_cons() && spec.cons_car().is_cons() {
+            let head = spec.cons_car();
+            if symbol(head.cons_car(), "margin") {
+                let location = head.cons_cdr();
+                let location = if location.is_cons() {
+                    location.cons_car()
+                } else {
+                    Value::NIL
+                };
+                if location.is_nil()
+                    || symbol(location, "left-margin")
+                    || symbol(location, "right-margin")
+                {
+                    let rest = spec.cons_cdr();
+                    value = if rest.is_cons() {
+                        rest.cons_car()
+                    } else {
+                        rest
+                    };
+                }
+            }
+        }
+        value.is_string()
+            || (value.is_cons()
+                && ((graphical && symbol(value.cons_car(), "image"))
+                    || symbol(value.cons_car(), "space")
+                    || symbol(value.cons_car(), "xwidget")))
+    };
+    if spec.is_nil() {
+        return false;
+    }
+    // A list or vector of specs: GNU walks each element.
+    if list_of_specs(spec) {
+        let mut rest = spec;
+        while rest.is_cons() {
+            if single(rest.cons_car()) {
+                return true;
+            }
+            rest = rest.cons_cdr();
+        }
+        return false;
+    }
+    if let Some(items) = spec.as_vector_data() {
+        return items.iter().any(single);
+    }
+    single(spec)
+}
+
+/// GNU `DISP_TABLE_P' (disptab.h): a char-table whose purpose is
+/// `display-table' and which has the 18 display-table extra slots.
+fn display_table_p(table: Value) -> bool {
+    table.is_char_table()
+        && table.as_char_table_obj().is_some_and(|obj| {
+            obj.purpose() == Value::symbol("display-table") && obj.extras.len() == 18
+        })
+}
+
+struct ResolvedPositionVisibility {
+    visibility: PositionVisibility,
+    computed: Option<WindowDisplaySnapshot>,
+    source: PositionGeometrySource,
+}
+
 fn live_position_visibility(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     window: Option<&Value>,
     position: Option<&Value>,
 ) -> Result<Option<PositionVisibility>, Flow> {
+    Ok(
+        live_position_visibility_with_snapshot(eval, window, position)?
+            .map(|resolved| resolved.visibility),
+    )
+}
+
+fn live_position_visibility_with_snapshot(
+    eval: &mut neovm_eval::emacs_core::eval::Context,
+    window: Option<&Value>,
+    position: Option<&Value>,
+) -> Result<Option<ResolvedPositionVisibility>, Flow> {
     let Some((fid, wid)) = resolve_live_window_identity(&eval.frame_manager(), window)? else {
-        return Ok(Some(PositionVisibility::NotVisible));
+        return Ok(Some(ResolvedPositionVisibility {
+            visibility: PositionVisibility::NotVisible,
+            computed: None,
+            source: PositionGeometrySource::Redisplay,
+        }));
     };
     let frame = eval.frame_manager().get(fid).expect("resolved live frame");
     let Some(Window::Leaf {
@@ -8646,10 +10715,15 @@ fn live_position_visibility(
         window_start,
         point,
         bounds,
+        hscroll,
         ..
     }) = frame.find_window(wid)
     else {
-        return Ok(Some(PositionVisibility::NotVisible));
+        return Ok(Some(ResolvedPositionVisibility {
+            visibility: PositionVisibility::NotVisible,
+            computed: None,
+            source: PositionGeometrySource::Redisplay,
+        }));
     };
     let buffer_id = *buffer_id;
     let buffer = eval
@@ -8660,6 +10734,12 @@ fn live_position_visibility(
     let start = *window_start;
     let beg = buffer.point_min_lisp_char_pos();
     let end = buffer.point_max_lisp_char_pos();
+    let ends_with_newline = beg < end
+        && buffer.char_before_emacs_byte_pos(buffer.accessible_emacs_byte_region().end())
+            == Some('\n');
+    let graphical = frame.effective_window_system().is_some();
+    let default_ascent = frame.font_cell_ascent().round() as i64;
+    let window_hscroll = *hscroll as i64;
     let fallback_height = bounds.height.round() as i64;
     let last_row = position.is_some_and(|value| value.is_t());
     let pos = if last_row {
@@ -8670,7 +10750,11 @@ fn live_position_visibility(
             value,
         )?;
         if raw < start.as_i64() || raw < beg.as_i64() || raw > end.as_i64() {
-            return Ok(Some(PositionVisibility::NotVisible));
+            return Ok(Some(ResolvedPositionVisibility {
+                visibility: PositionVisibility::NotVisible,
+                computed: None,
+                source: PositionGeometrySource::Redisplay,
+            }));
         }
         Some(LispCharPos1::new(raw))
     } else {
@@ -8687,55 +10771,222 @@ fn live_position_visibility(
         )
     };
     if start < beg || start > end || pos.is_some_and(|pos| pos < start || pos < beg || pos > end) {
-        return Ok(Some(PositionVisibility::NotVisible));
+        return Ok(Some(ResolvedPositionVisibility {
+            visibility: PositionVisibility::NotVisible,
+            computed: None,
+            source: PositionGeometrySource::Redisplay,
+        }));
     }
-    let measure = |snapshot: &WindowDisplaySnapshot| {
-        let pos = pos.or_else(|| {
-            snapshot
-                .rows
-                .iter()
-                .rev()
-                .find_map(|row| row.start_buffer_pos)
-        });
-        let Some(point) = pos.and_then(|pos| snapshot.point_for_buffer_pos(pos)) else {
-            return PositionVisibility::NotVisible;
+    let rewalk =
+        pos.and_then(|pos| DisplayVectorRewalk::for_position(eval, wid, buffer_id, start, pos));
+    let column_width = frame.char_width.round().max(1.0) as i64;
+    let measure = |snapshot: &WindowDisplaySnapshot,
+                   publication: Option<&crate::window::geometry::PresentationGeometry>|
+     -> Result<PositionVisibility, Flow> {
+        let top_chrome = if snapshot.has_materialized_regions() {
+            (snapshot.regions.text_body.y - snapshot.regions.outer.y)
+                .round()
+                .max(0.0) as i64
+        } else {
+            snapshot.top_chrome_height()
         };
-        let (row, y) = snapshot.text_body_position(point.row, point.y);
-        let row_height = snapshot
-            .row_metrics(point.row)
-            .map_or(point.height, |row| row.height);
-        let body_height = if snapshot.regions_materialized {
+        let body_height = if snapshot.has_materialized_regions() {
             snapshot.regions.text_body.height.round() as i64
         } else {
             fallback_height - snapshot.top_chrome_height() - snapshot.mode_line_height
         };
-        let top = (-y).max(0);
-        let bottom = (y + row_height - body_height).max(0);
-        let height = (row_height - top - bottom).max(0);
-        if height == 0 {
-            PositionVisibility::NotVisible
-        } else if top == 0 && bottom == 0 {
-            PositionVisibility::Fully { x: point.x, y }
+        if pos.is_none() {
+            // GNU `pos_visible_p (w, -1, ...)` (`src/xdisp.c:1773, 2075-2114`):
+            // `move_it_to` with `MOVE_TO_Y` stops at whichever comes first:
+            //   1. EOB (`IT_EOB`), either at the end of a non-newline-terminated
+            //      final row or on the trailing empty row after a final `\n`;
+            //   2. the start (`to_x = 0`) of the last visible screen line.
+            let last_visible = snapshot.rows.iter().rev().find(|row| {
+                row.start_buffer_pos.is_some() && {
+                    let (_, row_body_y) = snapshot.text_body_position(row.row, row.y);
+                    row_body_y < body_height
+                }
+            });
+            let Some(last_row) = last_visible else {
+                return Ok(PositionVisibility::NotVisible);
+            };
+            let (body_row, last_body_y) = snapshot.text_body_position(last_row.row, last_row.y);
+            let hscroll_px = window_hscroll.saturating_mul(column_width);
+            if beg == end {
+                return Ok(PositionVisibility::Fully {
+                    x: -hscroll_px,
+                    y: top_chrome + last_body_y.max(0),
+                });
+            }
+            if ends_with_newline && last_row.start_buffer_pos == Some(end) {
+                // GNU resets `it.max_ascent = 0` after the final `\n`
+                // (`src/xdisp.c:11206`) while leaving `it.ascent` at that `\n`
+                // glyph's ascent (0 on TTY, font ascent on GUI), so line 2099
+                // reports `current_y + 0 - it.ascent` with `x = -hscroll_px`
+                // (before line-number prefix production).
+                let ascent = if graphical {
+                    snapshot.trailing_newline_ascent.unwrap_or(default_ascent)
+                } else {
+                    0
+                };
+                return Ok(PositionVisibility::Fully {
+                    x: -hscroll_px,
+                    y: top_chrome + last_body_y - ascent,
+                });
+            }
+            let report_x = if !ends_with_newline
+                && last_row
+                    .end_buffer_pos
+                    .is_some_and(|row_end| row_end >= end)
+                && let Some(eob_point) = snapshot.point_for_buffer_pos(end)
+                && eob_point.row == last_row.row
+            {
+                eob_point.x
+            } else {
+                -hscroll_px
+            };
+            let top = (-last_body_y).max(0);
+            let bottom = (last_body_y + last_row.height - body_height).max(0);
+            let height = (last_row.height - top - bottom).max(0);
+            let window_y = top_chrome + last_body_y.max(0);
+            return if height == 0 {
+                Ok(PositionVisibility::NotVisible)
+            } else if top == 0 && bottom == 0 {
+                Ok(PositionVisibility::Fully {
+                    x: report_x,
+                    y: window_y,
+                })
+            } else {
+                Ok(PositionVisibility::Partially {
+                    x: report_x,
+                    y: window_y,
+                    top,
+                    bottom,
+                    height,
+                    row: body_row,
+                })
+            };
+        }
+        let target_pos = pos;
+        let point = target_pos.and_then(|pos| snapshot.point_for_buffer_pos(pos));
+        let (x, row, body_y, row_height) = if let Some(point) = point {
+            // The left-truncation marker standing on a position the hscroll
+            // hides is not that position's glyph; answer as hidden so the
+            // caller re-walks for the hidden point, as GNU walks every call.
+            if point.role == crate::window::DisplayPointRole::OverlaidMarker
+                && target_pos.is_some_and(|pos| snapshot.position_hidden_by_hscroll(pos))
+            {
+                return Ok(PositionVisibility::NotVisible);
+            }
+            let x = rewalk.map_or(point.x, |rewalk| {
+                rewalk.reported_x(
+                    point.x,
+                    row_gutter_x(snapshot, point.row, column_width),
+                    |previous| {
+                        let hidden = snapshot.position_hidden_by_hscroll(previous);
+                        // Multi-glyph items (`^M`, display-table vectors,
+                        // display strings) publish one point per glyph with
+                        // the same `buffer_pos`: GNU's re-walk checks whether
+                        // `previous` started past column 0 and ends at its
+                        // final glyph's right edge.
+                        let mut first_on_row: Option<crate::window::DisplayPointSnapshot> = None;
+                        let mut last_on_row: Option<crate::window::DisplayPointSnapshot> = None;
+                        for candidate in snapshot.iter_row_points(point.row) {
+                            if candidate.buffer_pos == previous && candidate.role.is_position() {
+                                if first_on_row.is_none() {
+                                    first_on_row = Some(candidate.clone());
+                                }
+                                last_on_row = Some(candidate);
+                            }
+                        }
+                        if let (Some(first), Some(last)) = (first_on_row, last_on_row) {
+                            let mut combined = last;
+                            combined.col = first.col.saturating_sub(snapshot.line_number_cols);
+                            Some(PreviousPoint::from_display_point(&combined, hidden))
+                        } else {
+                            snapshot.point_for_buffer_pos(previous).map(|mut prev| {
+                                prev.col = prev.col.saturating_sub(snapshot.line_number_cols);
+                                PreviousPoint::from_display_point(&prev, hidden)
+                            })
+                        }
+                    },
+                )
+            });
+            let (row, body_y) = snapshot.text_body_position(point.row, point.y);
+            let row_height = snapshot
+                .row_metrics(point.row)
+                .map_or(point.height, |row| row.height);
+            (x, row, body_y, row_height)
+        } else if let (Some(target), Some(publication)) = (target_pos, publication)
+            && !snapshot.position_hidden_by_hscroll(target)
+        {
+            // Presented GUI snapshots can represent a position hidden by
+            // invisibility or a replacing display property via `HiddenOnRow`.
+            match resolve_presented_buffer_position(publication, wid, target)
+                .map_err(geometry_query_flow)?
+            {
+                PresentedBufferPosition::Visible(presented) => {
+                    let body = presented.in_text_body();
+                    (
+                        body.x().get().round() as i64,
+                        presented.row(),
+                        body.y().get().round() as i64,
+                        presented.height().get().round().max(1.0) as i64,
+                    )
+                }
+                PresentedBufferPosition::NotVisible | PresentedBufferPosition::Unavailable => {
+                    return Ok(PositionVisibility::NotVisible);
+                }
+            }
         } else {
-            PositionVisibility::Partially {
-                x: point.x,
-                y: y.max(0),
+            return Ok(PositionVisibility::NotVisible);
+        };
+        let top = (-body_y).max(0);
+        let bottom = (body_y + row_height - body_height).max(0);
+        let height = (row_height - top - bottom).max(0);
+        // GNU `pos_visible_p` (`src/xdisp.c:1815-1816, 2063-2065`) reports Y
+        // relative to the window's top edge, clamped below `window_top_y =
+        // WINDOW_TAB_LINE_HEIGHT + WINDOW_HEADER_LINE_HEIGHT`, so feeding
+        // `(X, Y)` directly into `Fposn_at_x_y` lands in the text area rather
+        // than on any header-line or tab-line.
+        let window_y = top_chrome + body_y.max(0);
+        if height == 0 {
+            Ok(PositionVisibility::NotVisible)
+        } else if top == 0 && bottom == 0 {
+            Ok(PositionVisibility::Fully { x, y: window_y })
+        } else {
+            Ok(PositionVisibility::Partially {
+                x,
+                y: window_y,
                 top,
                 bottom,
                 height,
                 row,
-            }
+            })
         }
     };
-    if let Some(snapshot) = eval.fresh_window_display_snapshot(fid, wid, buffer_id) {
-        let visibility = measure(snapshot);
+    let retained_valid = retained_rows_answer_for_live_window(eval, window)?;
+    if retained_valid
+        && let Some(frame) = eval.frame_manager().get(fid)
+        && let Some(snapshot) = frame.redisplay_snapshot(wid)
+    {
+        let publication = frame
+            .effective_window_system()
+            .is_some()
+            .then(|| frame.completed_presentation_geometry())
+            .flatten();
+        let visibility = measure(snapshot, publication)?;
         // A position the hscroll hides has no point in the snapshot; GNU
         // still reports it (left of the text area), so re-walk for it below
         // as GNU re-walks for every call.
         let hidden = matches!(visibility, PositionVisibility::NotVisible)
             && pos.is_some_and(|pos| snapshot.position_hidden_by_hscroll(pos));
         if !hidden {
-            return Ok(Some(visibility));
+            return Ok(Some(ResolvedPositionVisibility {
+                visibility,
+                computed: None,
+                source: PositionGeometrySource::Redisplay,
+            }));
         }
     }
     let scope = pos.map_or(crate::window::WindowLayoutQueryScope::Viewport, |target| {
@@ -8748,10 +10999,36 @@ fn live_position_visibility(
         matches!(&outcome, crate::window::WindowLayoutQueryOutcome::Failed(_)),
     )?;
     match outcome {
-        crate::window::WindowLayoutQueryOutcome::Ready(query) => {
-            Ok(query.into_geometry().as_ref().map(measure))
+        crate::window::WindowLayoutQueryOutcome::Ready(query) => match query.into_geometry() {
+            Some(geometry) => {
+                let visibility = measure(&geometry, None)?;
+                Ok(Some(ResolvedPositionVisibility {
+                    visibility,
+                    computed: Some(geometry),
+                    source: PositionGeometrySource::Redisplay,
+                }))
+            }
+            None => Ok(None),
+        },
+        crate::window::WindowLayoutQueryOutcome::Unavailable => {
+            if !retained_valid
+                && let Some(frame) = eval.frame_manager().get(fid)
+                && let Some(snapshot) = frame.redisplay_snapshot(wid)
+            {
+                let publication = frame
+                    .effective_window_system()
+                    .is_some()
+                    .then(|| frame.active_presentation_geometry())
+                    .flatten();
+                let visibility = measure(snapshot, publication)?;
+                return Ok(Some(ResolvedPositionVisibility {
+                    visibility,
+                    computed: None,
+                    source: PositionGeometrySource::Presented,
+                }));
+            }
+            Ok(None)
         }
-        crate::window::WindowLayoutQueryOutcome::Unavailable => Ok(None),
         crate::window::WindowLayoutQueryOutcome::LayoutBusy => Err(signal(
             LispCondition::Error,
             vec![Value::string(
@@ -8777,6 +11054,7 @@ struct ExactVisibleMetrics {
     height: i64,
     row: i64,
     col: i64,
+    posn_string: Value,
 }
 
 impl ExactVisibleMetrics {
@@ -8833,6 +11111,7 @@ fn exact_metrics_from_point(
         height: (point.height().get().round() as i64).max(1),
         row: point.row(),
         col: point.column(),
+        posn_string: Value::NIL,
     }
 }
 
@@ -8852,6 +11131,7 @@ fn exact_metrics_from_redisplay_point(
         height: point.height.max(1),
         row: body_row,
         col: point.col,
+        posn_string: Value::NIL,
     }
 }
 
@@ -8929,6 +11209,7 @@ fn approximate_point_at_coords(
                             height: 0,
                             row: query_row,
                             col: query_col,
+                            posn_string: Value::NIL,
                         },
                         ApproxMatrixPosition {
                             row: query_row,
@@ -8965,6 +11246,7 @@ fn approximate_point_at_coords(
                     height: 0,
                     row: query_row,
                     col: query_col,
+                    posn_string: Value::NIL,
                 },
                 ApproxMatrixPosition {
                     row: query_row,
@@ -9000,6 +11282,7 @@ fn approximate_point_at_coords(
             height: 0,
             row: query_row,
             col: query_col,
+            posn_string: Value::NIL,
         },
         matrix_position,
     ))
@@ -9055,93 +11338,6 @@ fn resolve_presented_buffer_position(
             | GeometryQueryError::InvalidGeometry(_)),
         ) => Err(error),
     }
-}
-
-/// Resolve exact `posn` geometry, recomputing the window when redisplay has
-/// left nothing behind.
-///
-/// GNU never faces this question: `Fposn_at_point` goes through
-/// `Fpos_visible_in_window_p` -> `pos_visible_p`, which runs `start_display`
-/// from `w->start` and `move_it_to` on *every* call (src/xdisp.c:1772-1774),
-/// and `buffer_posn_from_coords` does the same (src/dispnew.c:6277-6286). The
-/// only glyph-matrix read in that whole path fills in the WIDTH/HEIGHT cell of
-/// the posn and is guarded — `if (it_vpos < w->current_matrix->nrows &&
-/// row->enabled_p) ... else { *width = *height = 0; }` — so a window that has
-/// never been displayed costs GNU one cell of a ten-element list, measured:
-/// cold, `emacs -nw` answers `(83 (20 . 0) 0 nil 83 (20 . 0) nil (0 . 0)
-/// (0 . 0))` where warm it answers `... (1 . 0)`.
-///
-/// This port serves the same query from the retained redisplay snapshot, which
-/// is the same rows and cheaper, so it stays the preferred source. When there
-/// is none, ask the frontend to run the canonical row producer for this one
-/// window rather than answering nil — that is the same seam `(window-end
-/// WINDOW t)` already uses, and its rule is the rule here: there is no second
-/// approximation algorithm.
-fn resolve_exact_visible_metrics_with_layout(
-    eval: &mut neovm_eval::emacs_core::eval::Context,
-    window: Option<&Value>,
-    pos: Option<&Value>,
-) -> Result<Option<(WindowId, ExactVisibleMetrics)>, Flow> {
-    let Some((fid, wid)) = resolve_live_window_identity(&eval.frame_manager(), window)? else {
-        return Ok(None);
-    };
-    // Prefer retained rows only while they are still VALID for the live
-    // window.  Their columns are window-relative and therefore meaningless
-    // without the horizontal origin they were produced at; see the freshness
-    // note in `compute_live_window_geometry`.
-    let retained_rows_valid = retained_rows_answer_for_live_window(eval, window)?;
-    if retained_rows_valid
-        && let Some(found) = resolve_exact_visible_metrics(
-            &eval.frame_manager(),
-            &eval.edit.buffers,
-            window,
-            pos,
-            PositionGeometrySource::Redisplay,
-        )?
-    {
-        return Ok(Some(found));
-    }
-    let Some(pos_lisp) =
-        resolve_live_target_position(&eval.frame_manager(), &eval.edit.buffers, fid, wid, pos)?
-    else {
-        return Ok(None);
-    };
-    if let Some(geometry) = compute_live_window_geometry_scope(
-        eval,
-        fid,
-        wid,
-        crate::window::WindowLayoutQueryScope::Position { target: pos_lisp },
-    )? {
-        return Ok(geometry.point_for_buffer_pos(pos_lisp).map(|point| {
-            (
-                wid,
-                with_tty_posn_extent(
-                    exact_metrics_from_redisplay_point(&geometry, &point),
-                    eval.frame_manager()
-                        .get(fid)
-                        .is_some_and(|frame| frame.effective_window_system().is_none()),
-                    eval.frame_manager().get(fid),
-                    wid,
-                    &point,
-                ),
-            )
-        }));
-    }
-    if retained_rows_valid {
-        return Ok(None);
-    }
-    // No recompute was available.  Rows that are merely STALE are still the
-    // closest thing to GNU's unconditional re-walk that exists here, so they
-    // answer rather than nothing -- which is exactly what they did before the
-    // preference above, so the freshness gate can only replace a stale answer
-    // with a recomputed one and never with silence.
-    resolve_exact_visible_metrics(
-        &eval.frame_manager(),
-        &eval.edit.buffers,
-        window,
-        pos,
-        PositionGeometrySource::Presented,
-    )
 }
 
 /// Whether the retained row map for WINDOW still describes the live window.
@@ -9367,13 +11563,33 @@ fn make_text_area_position(window_id: WindowId, metrics: ExactVisibleMetrics) ->
         Value::fixnum(metrics.point.as_i64()),
         Value::cons(Value::fixnum(metrics.x), Value::fixnum(metrics.y)),
         Value::fixnum(0),
-        Value::NIL,
+        metrics.posn_string,
         Value::fixnum(metrics.point.as_i64()),
         Value::cons(Value::fixnum(metrics.col), Value::fixnum(metrics.row)),
         Value::NIL,
         Value::cons(Value::fixnum(metrics.dx), Value::fixnum(metrics.dy)),
         Value::cons(Value::fixnum(object_width), Value::fixnum(object_height)),
     ])
+}
+
+fn materialize_display_string_posn(
+    eval: &neovm_eval::emacs_core::eval::Context,
+    snapshot: &WindowDisplaySnapshot,
+    output_row: i64,
+    x: i64,
+    col: i64,
+    buffer_pos: LispCharPos1,
+) -> Value {
+    let Some((root, charpos)) = snapshot
+        .display_strings
+        .lookup(output_row, x, col, buffer_pos)
+    else {
+        return Value::NIL;
+    };
+    let Ok(materialized) = eval.materialize(root) else {
+        return Value::NIL;
+    };
+    Value::cons(materialized.value(), Value::fixnum(i64::from(charpos)))
 }
 
 fn validate_posn_pixel_coordinate(value: Value) -> Result<i64, Flow> {
@@ -10212,6 +12428,13 @@ fn resolve_posn_at_xy_window(
 }
 
 /// `(posn-at-point &optional POS WINDOW)` evaluator-backed variant.
+///
+/// Follows GNU `Fposn_at_point` (`src/keyboard.c:13059-13102`): ask
+/// `pos-visible-in-window-p` for `(X Y [RTOP ...])`, reject `X < -1`
+/// (hscrolled out of view; `-1` is permitted for an overflowing R2L newline),
+/// adjust negative `Y` by `RTOP` when partially visible, and build the posn
+/// through `posn-at-x-y` over the same visibility snapshot so no second layout
+/// walk is run.
 #[doc(hidden)]
 pub fn builtin_posn_at_point(
     eval: &mut neovm_eval::emacs_core::eval::Context,
@@ -10223,32 +12446,49 @@ pub fn builtin_posn_at_point(
         args.get(1),
         crate::emacs_core::window_cmds::WindowDomain::Live,
     )?;
-    let Some((window_id, metrics)) =
-        resolve_exact_visible_metrics_with_layout(eval, args.get(1), args.first())?
+    let on_initial_frame = resolve_live_window_identity(&eval.frame_manager(), args.get(1))?
+        .and_then(|(fid, _)| eval.frame_manager().get(fid))
+        .is_some_and(|frame| frame.initial);
+    if on_initial_frame {
+        let symbol_mode = eval.symbol_mode();
+        if let Some(pos) = args.first()
+            && !pos.is_nil()
+            && !pos.is_t()
+            && !pos.is_symbol_named("t", symbol_mode)
+        {
+            neovm_edit::emacs_core::buffer::expect_integer_or_marker_in_buffers(
+                &eval.edit.buffers,
+                pos,
+            )?;
+        }
+        return Ok(Value::NIL);
+    }
+    let Some(resolved) = live_position_visibility_with_snapshot(eval, args.get(1), args.first())?
     else {
         return Ok(Value::NIL);
     };
-    // GNU `Fposn_at_point` (src/keyboard.c:13073-13097) builds the posn from
-    // `pos-visible-in-window-p's (X Y): "Point invisible due to hscrolling?
-    // X can be -1 when a newline in a R2L line overflows into the left
-    // fringe", so X < -1 answers nil, and X = -1 goes through
-    // `posn-at-x-y' like any other coordinate.
-    if metrics.x < -1 {
+    let (x, mut y, aux_rtop) = match resolved.visibility {
+        PositionVisibility::NotVisible => return Ok(Value::NIL),
+        PositionVisibility::Fully { x, y } => (x, y, None),
+        PositionVisibility::Partially { x, y, top, .. } => (x, y, Some(top)),
+    };
+    // Point invisible due to hscrolling? X can be -1 when a newline in an
+    // R2L line overflows into the left fringe (`src/keyboard.c:13088-13097`).
+    if x < -1 {
         return Ok(Value::NIL);
     }
-    if metrics.x == -1 {
-        let window = args.get(1).copied().unwrap_or(Value::NIL);
-        return builtin_posn_at_x_y(
-            eval,
-            vec![
-                Value::fixnum(metrics.x),
-                Value::fixnum(metrics.y),
-                window,
-                Value::NIL,
-            ],
-        );
+    if let Some(rtop) = aux_rtop
+        && y < 0
+    {
+        y = y.saturating_add(rtop);
     }
-    Ok(make_text_area_position(window_id, metrics))
+    let window = args.get(1).copied().unwrap_or(Value::NIL);
+    posn_at_x_y_impl(
+        eval,
+        resolved.computed.as_ref(),
+        resolved.source,
+        vec![Value::fixnum(x), Value::fixnum(y), window, Value::NIL],
+    )
 }
 
 /// `(posn-at-x-y X Y &optional FRAME-OR-WINDOW WHOLE)` evaluator-backed variant.
@@ -10277,8 +12517,7 @@ pub fn builtin_posn_at_x_y(
         }
         None => (None, PositionGeometrySource::Presented),
     };
-    let (frames, buffers) = eval.frame_manager_and_buffers_mut();
-    posn_at_x_y_impl(frames, buffers, computed.as_ref(), source, args)
+    posn_at_x_y_impl(eval, computed.as_ref(), source, args)
 }
 
 /// Run the canonical row producer when the live window has no current rows.
@@ -10514,11 +12753,72 @@ impl TextAreaClick {
         self,
         metrics: ExactVisibleMetrics,
         point: &crate::window::DisplayPointSnapshot,
+        tty_cell_grid: bool,
     ) -> ExactVisibleMetrics {
+        // GNU `buffer_posn_from_coords` (`src/dispnew.c:6347-6348`):
+        // `*dx = to_x - it.current_x; *dy = *y - it.current_y;`.
+        // On a terminal cell grid (`column_width == 1`), multi-cell glyphs such
+        // as TAB emit one 1-column glyph per cell, so a click within the
+        // glyph's horizontal span lands on `it.current_x == click_x` (`dx = 0`)
+        // while clicks left of the glyph (e.g. in the line-number gutter) or on
+        // EOL/EOB boundaries still report `click_x - glyph_x`.
+        // GNU `move_it_in_display_line_to` (`src/xdisp.c:10185`) skips
+        // `maybe_produce_line_number` when `to_x == it->first_visible_x`
+        // (`self.x == 0`), so clicking x=0 of a line-numbered row stops before
+        // the gutter with both `dx = 0` and `col = 0`.
+        let at_gutter_col0 = self.x == 0 && metrics.x > 0;
+        let dx = if at_gutter_col0 {
+            0
+        } else if tty_cell_grid
+            && point.role == crate::window::DisplayPointRole::Glyph
+            && self.x >= metrics.x
+            && self.x < metrics.x.saturating_add(point.width.max(1))
+        {
+            0
+        } else {
+            self.x.saturating_sub(metrics.x)
+        };
+        let col = if at_gutter_col0 {
+            0
+        } else {
+            point.column_for_click(self.x, self.column_width)
+        };
         ExactVisibleMetrics {
             x: self.x,
             y: self.y,
-            col: point.column_for_click(self.x, self.column_width),
+            dx,
+            dy: self.y.saturating_sub(metrics.y),
+            col,
+            ..metrics
+        }
+    }
+
+    fn apply_presented(
+        self,
+        metrics: ExactVisibleMetrics,
+        point: crate::window::geometry::SnapshotPointGeometry,
+    ) -> ExactVisibleMetrics {
+        // GNU `buffer_posn_from_coords` (`src/dispnew.c:6347-6348`) and
+        // `move_it_in_display_line_to` (`src/xdisp.c:10185`): when `to_x == 0`
+        // (`self.x == 0`) on a line-numbered row, GNU skips
+        // `maybe_produce_line_number`, so both `dx` and `col` are 0.
+        let at_gutter_col0 = self.x == 0 && metrics.x > 0;
+        let dx = if at_gutter_col0 {
+            0
+        } else {
+            self.x.saturating_sub(metrics.x)
+        };
+        let col = if at_gutter_col0 {
+            0
+        } else {
+            point.column_for_click(self.x, self.column_width)
+        };
+        ExactVisibleMetrics {
+            x: self.x,
+            y: self.y,
+            dx,
+            dy: self.y.saturating_sub(metrics.y),
+            col,
             ..metrics
         }
     }
@@ -10672,8 +12972,7 @@ fn make_frame_position(frame_id: FrameId, x: i64, y: i64) -> Value {
 }
 
 fn posn_at_x_y_impl(
-    frames: &mut crate::window::FrameManager,
-    buffers: &mut neovm_edit::buffer::BufferManager,
+    eval: &mut neovm_eval::emacs_core::eval::Context,
     computed: Option<&WindowDisplaySnapshot>,
     source: PositionGeometrySource,
     args: Vec<Value>,
@@ -10682,16 +12981,20 @@ fn posn_at_x_y_impl(
     let x = validate_posn_pixel_coordinate(*args.first().unwrap())?;
     let y = validate_posn_pixel_coordinate(*args.get(1).unwrap())?;
     let whole = args.get(3).is_some_and(|v| v.is_truthy());
-    let Some((fid, wid, window_relative_input)) = resolve_posn_at_xy_window(frames, args.get(2))?
+    let Some((fid, wid, window_relative_input)) =
+        resolve_posn_at_xy_window(eval.frame_manager(), args.get(2))?
     else {
         return Ok(Value::NIL);
     };
-    let Some(frame) = frames.get(fid) else {
+    let Some(frame) = eval.frame_manager().get(fid) else {
         return Ok(Value::NIL);
     };
     let Some(window_ref) = frame.find_window(wid) else {
         return Ok(Value::NIL);
     };
+
+    let column_width = frame.char_width.max(1.0).round() as i64;
+    let line_height = frame.char_height.max(1.0).round() as i64;
 
     if computed.is_none() && frame.effective_window_system().is_some() {
         let publication = match source {
@@ -10704,22 +13007,24 @@ fn posn_at_x_y_impl(
                 vec![Value::string("GUI frame has no presented geometry")],
             )
         })?;
-        let query = if window_relative_input {
-            if whole {
-                crate::window::geometry::WindowCoordinateQuery::in_whole_window(
+        let (frame_x, frame_y) = if window_relative_input {
+            let win_geom = publication
+                .resolve(crate::window::geometry::WindowGeometryQuery::new(
                     publication.presentation(),
                     wid,
-                    x,
-                    y,
-                )
+                ))
+                .map_err(geometry_query_flow)?;
+            let outer_origin = win_geom.outer_in_frame().origin();
+            let body_origin = win_geom.text_body_origin_in_window();
+            let left_offset = if whole {
+                0
             } else {
-                crate::window::geometry::WindowCoordinateQuery::in_text_body(
-                    publication.presentation(),
-                    wid,
-                    x,
-                    y,
-                )
-            }
+                body_origin.x().get().round() as i64
+            };
+            (
+                outer_origin.x().get().round() as i64 + left_offset + x,
+                outer_origin.y().get().round() as i64 + y,
+            )
         } else {
             let point = match map_live_frame_coordinate_to_presentation(frame, publication, x, y)
                 .map_err(geometry_query_flow)?
@@ -10727,21 +13032,92 @@ fn posn_at_x_y_impl(
                 PresentedFrameCoordinate::Content(point) => point,
                 PresentedFrameCoordinate::Expose => return Ok(Value::NIL),
             };
-            crate::window::geometry::WindowCoordinateQuery::in_frame(
-                publication.presentation(),
-                wid,
-                point,
-            )
+            (point.x().round() as i64, point.y().round() as i64)
         };
-        return match publication.resolve(query) {
-            Ok(point) => Ok(make_text_area_position(
-                wid,
-                exact_metrics_from_point(point),
-            )),
-            Err(crate::window::geometry::GeometryQueryError::CoordinateNotVisible { .. }) => {
-                Ok(Value::NIL)
+
+        let Some(hit) = frame.coordinate_hit_with(frame_x, frame_y, None) else {
+            return Ok(make_frame_position(fid, frame_x, frame_y));
+        };
+
+        return match hit.coordinate {
+            crate::window::WindowCoordinate::ChromeLine {
+                line,
+                window_x,
+                window_y,
+            } => {
+                let unfilled = WindowDisplaySnapshot::default();
+                let retained = frame.redisplay_snapshot(hit.window).unwrap_or(&unfilled);
+                let window_height = hit.geometry.bottom_y - hit.geometry.top_y;
+                let chrome = retained.chrome_line_hit(
+                    line,
+                    window_x,
+                    window_y,
+                    window_height,
+                    line_height,
+                    column_width,
+                );
+                Ok(make_chrome_line_position(
+                    hit.window, line, window_x, window_y, chrome,
+                ))
             }
-            Err(error) => Err(geometry_query_flow(error)),
+            crate::window::WindowCoordinate::Buffer {
+                part,
+                window_x,
+                window_y,
+                at,
+            } => {
+                let (report_x, report_y) = match part {
+                    crate::window::WindowPart::Text => (at.text_area_x(), at.text_area_y()),
+                    crate::window::WindowPart::LeftMargin
+                    | crate::window::WindowPart::RightMargin
+                    | crate::window::WindowPart::LeftFringe
+                    | crate::window::WindowPart::RightFringe => (window_x, at.text_area_y()),
+                    _ => (window_x, window_y),
+                };
+                let query = crate::window::geometry::WindowCoordinateQuery::in_text_body(
+                    publication.presentation(),
+                    hit.window,
+                    at.text_area_x(),
+                    at.window_y(),
+                );
+                match publication.resolve(query) {
+                    Ok(point) => {
+                        let click = TextAreaClick::new(report_x, report_y, column_width);
+                        let mut metrics =
+                            click.apply_presented(exact_metrics_from_point(point), point);
+                        if part == crate::window::WindowPart::Text
+                            && let Some(snapshot) = match source {
+                                PositionGeometrySource::Redisplay => {
+                                    frame.redisplay_snapshot(hit.window)
+                                }
+                                PositionGeometrySource::Presented => frame
+                                    .active_window_presentation(hit.window)
+                                    .map(|presented| presented.display_snapshot()),
+                            }
+                        {
+                            let output_row = snapshot
+                                .body_rows
+                                .iter()
+                                .find(|row| row.body_row == point.row())
+                                .map(|row| row.output_row)
+                                .unwrap_or(point.row());
+                            metrics.posn_string = materialize_display_string_posn(
+                                eval,
+                                snapshot,
+                                output_row,
+                                point.in_text_body().x().get().round() as i64,
+                                point.column(),
+                                point.buffer_pos(),
+                            );
+                        }
+                        Ok(make_window_part_position(hit.window, part, metrics))
+                    }
+                    Err(crate::window::geometry::GeometryQueryError::CoordinateNotVisible {
+                        ..
+                    }) => Ok(Value::NIL),
+                    Err(error) => Err(geometry_query_flow(error)),
+                }
+            }
         };
     }
 
@@ -10751,21 +13127,33 @@ fn posn_at_x_y_impl(
     // window and which part they land on. The window the caller named is an
     // ORIGIN for the conversion, not the answer -- which is why a Y one row
     // past a window with no mode line answers the minibuffer window below it.
-    let column_width = frame.char_width.max(1.0).round() as i64;
-    let line_height = frame.char_height.max(1.0).round() as i64;
     let (frame_x, frame_y) = if window_relative_input {
-        let bounds = *window_ref.bounds();
-        let left_offset = if whole {
-            0
+        let active_snapshot = computed.or_else(|| frame.redisplay_snapshot(wid));
+        if let Some(snapshot) = active_snapshot
+            && snapshot.has_materialized_regions()
+        {
+            let outer = snapshot.regions.outer;
+            let left_offset = if whole {
+                0
+            } else {
+                (snapshot.regions.text_body.x - outer.x).round().max(0.0) as i64
+            };
+            (
+                outer.x.round() as i64 + left_offset + x,
+                outer.y.round() as i64 + y,
+            )
         } else {
-            computed
-                .or_else(|| frame.redisplay_snapshot(wid))
-                .map_or(0, |snapshot| snapshot.text_area_left_offset)
-        };
-        (
-            bounds.x.round() as i64 + left_offset + x,
-            bounds.y.round() as i64 + y,
-        )
+            let bounds = *window_ref.bounds();
+            let left_offset = if whole {
+                0
+            } else {
+                active_snapshot.map_or(0, |snapshot| snapshot.text_area_left_offset)
+            };
+            (
+                bounds.x.round() as i64 + left_offset + x,
+                bounds.y.round() as i64 + y,
+            )
+        }
     } else {
         (x, y)
     };
@@ -10835,8 +13223,23 @@ fn posn_at_x_y_impl(
             if let Some(snapshot) = snapshot {
                 let click = TextAreaClick::new(report_x, report_y, column_width);
                 if let Some(point) = snapshot.point_at_coords(at) {
-                    let mut metrics =
-                        click.apply(exact_metrics_from_redisplay_point(snapshot, &point), &point);
+                    let tty_cell_grid =
+                        frame.effective_window_system().is_none() && column_width == 1;
+                    let mut metrics = click.apply(
+                        exact_metrics_from_redisplay_point(snapshot, &point),
+                        &point,
+                        tty_cell_grid,
+                    );
+                    if part == crate::window::WindowPart::Text {
+                        metrics.posn_string = materialize_display_string_posn(
+                            eval,
+                            snapshot,
+                            point.row,
+                            point.x,
+                            point.col,
+                            point.buffer_pos,
+                        );
+                    }
                     if part == crate::window::WindowPart::Text
                         && frame.effective_window_system().is_none()
                         && frame.posn_object_extent_mode().enabled()
@@ -10844,7 +13247,7 @@ fn posn_at_x_y_impl(
                         let first_visible_x = frame.find_window(hit.window).map_or(0, |window| {
                             let at_eob = window
                                 .buffer_id()
-                                .and_then(|buffer| buffers.get(buffer))
+                                .and_then(|buffer| eval.buffer_manager().get(buffer))
                                 .is_some_and(|buffer| {
                                     point.buffer_pos == buffer.point_max_lisp_char_pos()
                                 });
@@ -10878,7 +13281,8 @@ fn posn_at_x_y_impl(
             // Use the identity `resolve_posn_at_xy_window` already produced
             // for this call.  Re-resolving `args.get(2)` here would apply the
             // window-only rule to a FRAME-OR-WINDOW argument.
-            let Some(ctx) = live_window_display_context_for(frames, buffers, fid, wid)? else {
+            let (frames, mut buffers) = eval.frame_manager_and_buffer_view_mut();
+            let Some(ctx) = live_window_display_context_for(frames, &mut buffers, fid, wid)? else {
                 return Ok(Value::NIL);
             };
             let (metrics, matrix_position) =
@@ -10887,8 +13291,12 @@ fn posn_at_x_y_impl(
                         (metrics, matrix_position)
                     }
                     Some(ApproxPointAtCoords::NeedsAllText) => {
-                        let Some(ctx) =
-                            live_window_display_context_with_all_text(frames, buffers, fid, wid)?
+                        let Some(ctx) = live_window_display_context_with_all_text(
+                            frames,
+                            &mut buffers,
+                            fid,
+                            wid,
+                        )?
                         else {
                             return Ok(Value::NIL);
                         };
@@ -10909,7 +13317,8 @@ fn posn_at_x_y_impl(
             let matrix_column = matrix_position.column;
             let mut metrics =
                 TextAreaClick::new(report_x, report_y, column_width).apply_to_metrics(metrics);
-            if part == crate::window::WindowPart::Text
+            if let Some(frame) = frames.get(fid)
+                && part == crate::window::WindowPart::Text
                 && frame.effective_window_system().is_none()
                 && frame.posn_object_extent_mode().enabled()
             {
@@ -10992,11 +13401,12 @@ fn snapshot_request_from_args(
             Some("text-faces") => SnapshotFormat::TextFaces,
             Some("json") => SnapshotFormat::Json,
             Some("json-geometry") => SnapshotFormat::JsonGeometry,
+            Some("display-debug") => SnapshotFormat::DisplayDebug,
             _ => {
                 return Err(signal(
                     "error",
                     vec![Value::string(format!(
-                        "Invalid frame snapshot format: {value} (use text, text-faces, json or json-geometry)"
+                        "Invalid frame snapshot format: {value} (use text, text-faces, json, json-geometry or display-debug)"
                     ))],
                 ));
             }
@@ -11005,18 +13415,23 @@ fn snapshot_request_from_args(
     Ok(SnapshotRequest { target, format })
 }
 
-/// Force a full redisplay, then run the frontend snapshot hook.
+/// Force a full redisplay (except for `DisplayDebug`, which inspects the live
+/// unhealed state without redisplaying), then run the frontend snapshot hook.
 ///
-/// The redisplay first is essential: `redisplay_with_force` performs the
-/// marker/point syncs, `pre-redisplay-function`, and auto-hscroll that
-/// layout correctness depends on (GNU `redisplay_internal` preamble). The
-/// hook then lays out the target frames on demand and serializes. The
-/// take/call/reinstall dance mirrors `redisplay_fn` (eval.rs).
+/// For layout snapshot formats, redisplay first is essential:
+/// `redisplay_with_force` performs the marker/point syncs,
+/// `pre-redisplay-function`, and auto-hscroll that layout correctness depends
+/// on (GNU `redisplay_internal` preamble). For `DisplayDebug`, forcing a
+/// redisplay would heal stale-frame / cursor-lag bugs before capturing them,
+/// so it is deliberately skipped. The take/call/reinstall dance mirrors
+/// `redisplay_fn` (eval.rs).
 fn run_frame_snapshot(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     request: &SnapshotRequest,
 ) -> Result<String, Flow> {
-    eval.redisplay_with_force(true)?;
+    if !matches!(request.format, SnapshotFormat::DisplayDebug) {
+        eval.redisplay_with_force(true)?;
+    }
     let Some(mut hook) = eval.frame_snapshot_fn.take() else {
         return Err(signal(
             "error",
@@ -11206,20 +13621,21 @@ pub fn builtin_buffer_text_pixel_size(
     // X-LIMIT nil means WINDOW's body width here too and the row edge is the
     // window's.  There is no display line to rewind to: the measurement starts
     // at the accessible portion's start.
+    let body_edge = eval.frame_manager().get(fid).and_then(|frame| {
+        let window = frame.find_window(window_id)?;
+        window_body_row_edge(
+            &eval.frame_manager(),
+            fid,
+            window,
+            is_terminal,
+            char_width,
+            line_wrap,
+        )
+    });
     let edge = match x_limit {
         Some(pixels) => Some(RowEdge::new(pixels as f32, line_wrap)),
         None if args.get(2).is_some_and(|limit| limit.is_t()) => None,
-        None => eval.frame_manager().get(fid).and_then(|frame| {
-            let window = frame.find_window(window_id)?;
-            window_body_row_edge(
-                &eval.frame_manager(),
-                fid,
-                window,
-                is_terminal,
-                char_width,
-                line_wrap,
-            )
-        }),
+        None => body_edge,
     };
     let metrics = TextMeasurement {
         frame: fid,
@@ -11230,6 +13646,8 @@ pub fn builtin_buffer_text_pixel_size(
         cell,
         columns: CharColumnWidth::DisplayWidth,
         edge,
+        rewind_edge: body_edge,
+        explicit_x_limit: x_limit.is_some(),
         y_limit: y_limit.map(|pixels| pixels as f32),
     }
     .measure(eval)?;

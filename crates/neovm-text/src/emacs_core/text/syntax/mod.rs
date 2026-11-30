@@ -699,7 +699,7 @@ fn syntax_code_object(code: usize) -> Option<Value> {
     }
     ensure_syntax_code_objects()
         .as_vector_data()
-        .and_then(|values| values.get(code).copied())
+        .and_then(|values| values.get(code))
 }
 
 // ===========================================================================
@@ -1607,7 +1607,7 @@ pub fn word_motion_with_table<H: TextHost>(
                     region.range().start()
                 };
                 let _ = eval
-                    .buffers_mut()
+                    .buffers_view_mut()
                     .goto_buffer_emacs_byte_pos(current_id, limit);
             }
             completed = false;
@@ -1644,7 +1644,7 @@ pub fn word_motion_with_table<H: TextHost>(
                     buffer_char_to_emacs_byte_pos(buf, CharPos0::new(zero_based))
                 };
                 let _ = eval
-                    .buffers_mut()
+                    .buffers_view_mut()
                     .goto_buffer_emacs_byte_pos(current_id, byte);
                 handled = true;
             }
@@ -1670,7 +1670,7 @@ pub fn word_motion_with_table<H: TextHost>(
                 )
             };
             let _ = eval
-                .buffers_mut()
+                .buffers_view_mut()
                 .goto_buffer_emacs_byte_pos(current_id, byte);
             if !ok {
                 completed = false;
@@ -1707,7 +1707,9 @@ pub fn forward_word_destination<H: TextHost>(
         let (dest, _) = word_motion_with_table(eval, count, honor, wbtable);
         // word_motion_with_table moves point as it scans; restore it.
         if let (Some(id), Some(saved)) = (current_id, saved) {
-            let _ = eval.buffers_mut().goto_buffer_emacs_byte_pos(id, saved);
+            let _ = eval
+                .buffers_view_mut()
+                .goto_buffer_emacs_byte_pos(id, saved);
         }
         dest
     } else {
@@ -3121,7 +3123,7 @@ fn ensure_standard_syntax_table_object() -> EvalResult {
 #[cfg(any(test, feature = "test-support"))]
 #[cfg_attr(feature = "test-support", visibility::make(pub))]
 fn current_buffer_syntax_table_object_in_buffers(
-    buffers: &mut BufferManager,
+    buffers: neovm_edit::buffer::BufferManagerMut<'_>,
 ) -> Result<Value, Flow> {
     current_buffer_syntax_table_object_in_buffers_with_symbols(
         buffers,
@@ -3137,27 +3139,26 @@ pub fn sync_current_buffer_syntax_table_state<H: TextHost>(ctx: &mut H) -> Resul
     // motion/parse code reads `buf.slots[BUFFER_SLOT_SYNTAX_TABLE.index()]`
     // directly via `SyntaxTable::for_buffer`. Matches GNU
     // `set_buffer_internal`.
-    let _ = current_buffer_syntax_table_object_in_buffers_with_symbols(ctx.buffers_mut(), mode)?;
+    let _ =
+        current_buffer_syntax_table_object_in_buffers_with_symbols(ctx.buffers_view_mut(), mode)?;
     Ok(())
 }
 
 fn set_current_buffer_syntax_table_object_in_buffers(
-    buffers: &mut BufferManager,
+    mut buffers: neovm_edit::buffer::BufferManagerMut<'_>,
     table: Value,
 ) -> Result<(), Flow> {
     use neovm_edit::buffer::buffer::BUFFER_SLOT_SYNTAX_TABLE;
     let current_id = buffers
         .current_buffer_id()
         .ok_or_else(|| signal("error", vec![Value::string("No current buffer")]))?;
-    let buf = buffers
-        .get_mut(current_id)
-        .ok_or_else(|| signal("error", vec![Value::string("No current buffer")]))?;
     // Mirrors GNU `Fset_syntax_table` (`syntax.c:1030-1042`):
     //     bset_syntax_table (current_buffer, table);
     //     SET_PER_BUFFER_VALUE_P (current_buffer,
     //                             PER_BUFFER_VAR_IDX (syntax_table), 1);
-    buf.slots_mut()[BUFFER_SLOT_SYNTAX_TABLE.index()] = table;
-    buf.set_slot_local_flag(BUFFER_SLOT_SYNTAX_TABLE, true);
+    buffers
+        .set_buffer_slot_local(current_id, BUFFER_SLOT_SYNTAX_TABLE, table)
+        .ok_or_else(|| signal("error", vec![Value::string("No current buffer")]))?;
     Ok(())
 }
 
@@ -3831,34 +3832,8 @@ impl<'a> SyntaxPropByteRun<'a> {
         // in the test-support build too.
         #[cfg(any(test, feature = "test-support"))]
         SYNTAX_BYTE_RUN_REFILLS.with(|c| c.set(c.get() + 1));
-        // Byte-run memo: a hit answers with zero conversions and no interval
-        // lookup. Only sound when the resolver's coalescing preconditions
-        // hold (no aliases / no default fallback) — the same guard the
-        // char-side coalescing uses.
-        let coalesce = resolver.supports_presence_coalescing();
-        if coalesce && let Some((start, end, value)) = buf.syntax_byte_run_memo_lookup(byte_pos) {
-            self.run.set(start as usize, end as usize, value);
-            return value;
-        }
-        let char_pos = buf.emacs_byte_pos_to_char_pos_clamped(byte_pos);
-        let (plist, start, _end) = buf.interval_plist_run_at_char_pos(char_pos);
-        let value = plist.and_then(|plist| resolver.resolve_interval_plist(plist));
-        // See `coalesced_syntax_run_end`: extend over face-only splits.
-        let end = coalesced_syntax_run_end(buf, char_pos, &resolver);
-        let end_byte = buffer_char_to_emacs_byte_pos(buf, end).get();
-        // The run starts where the interval does, as the char-addressed twin's
-        // does. Starting it at the position that missed made every step of a
-        // BACKWARD walk (`forward-comment` with a negative count, `char_quoted`,
-        // regexp look-behind) miss again: elb-smie refilled 6M times.
-        let start_byte = if start < char_pos {
-            buffer_char_to_emacs_byte_pos(buf, start).get()
-        } else {
-            byte_pos.get()
-        };
+        let (start_byte, end_byte, value) = buf.resolve_syntax_byte_run(byte_pos, &resolver);
         self.run.set(start_byte, end_byte, value);
-        if coalesce {
-            buf.syntax_byte_run_memo_store(start_byte as u64, end_byte as u64, value);
-        }
         value
     }
 }
@@ -4962,67 +4937,10 @@ impl<'a> SyntaxPropRange<'a> {
         pos: usize,
         resolver: CharPropertyResolver<'_>,
     ) -> Option<Value> {
-        // Cross-scan memo first: font-lock and indentation drive thousands of
-        // SHORT parses per command over the same region, and every scan's
-        // per-scan cache starts cold. A hit hands back the resolved run with
-        // no interval descent and no coalescing walk — the same amortization
-        // the byte-addressed refill already has. Guarded by the resolver's
-        // coalescing preconditions like the byte side.
-        let coalesce = resolver.supports_presence_coalescing();
-        if coalesce && let Some((start, end, value)) = buf.syntax_char_run_memo_lookup(pos) {
-            self.run.set(start as usize, end as usize, value);
-            self.note_descriptor(pos, value);
-            return value;
-        }
-        let char_pos = offset_char_pos(CharPos0::ZERO, pos);
-        let (plist, start, _end) = buf.interval_plist_run_at_char_pos(char_pos);
-        let value = plist.and_then(|plist| resolver.resolve_interval_plist(plist));
-        let end = coalesced_syntax_run_end(buf, char_pos, &resolver);
-        self.run.set(start.get(), end.get(), value);
-        if coalesce {
-            buf.syntax_char_run_memo_store(start.get() as u64, end.get() as u64, value);
-        }
+        let (start, end, value) = buf.resolve_syntax_char_run(pos, &resolver);
+        self.run.set(start, end, value);
         self.note_descriptor(pos, value);
         value
-    }
-}
-
-/// End of the run over which the resolved `syntax-table` property is provably
-/// constant from `char_pos`: walk interval boundaries comparing only the keys
-/// resolution reads (the property, `category`, and its aliases), bounded to a
-/// fixed lookahead. Font-lock splits buffers into dense `face`-only intervals,
-/// so the RESOLVED run is typically far longer than the raw interval — this
-/// turns a per-interval root descent into a per-lookahead cursor walk.
-fn coalesced_syntax_run_end(
-    buf: &Buffer,
-    char_pos: CharPos0,
-    resolver: &CharPropertyResolver<'_>,
-) -> CharPos0 {
-    const COALESCE_LOOKAHEAD_CHARS: usize = 4096;
-    let total = buf.accessible_char_region().end();
-    let cap = CharPos0::new(
-        char_pos
-            .get()
-            .saturating_add(COALESCE_LOOKAHEAD_CHARS)
-            .min(total.get()),
-    );
-    let end = if resolver.supports_presence_coalescing() {
-        // Common case: race through `face`-only intervals on the cached
-        // presence bit; prop-bearing intervals are never merged.
-        buf.syntax_prop_free_run_end_at_char_pos(char_pos, cap)
-    } else {
-        // Aliases widen the key set and `default-text-properties` makes a
-        // key-free interval resolve differently from a gap: fall back to the
-        // raw single-interval run.
-        let (_, _, end) = buf.interval_plist_run_at_char_pos(char_pos);
-        end
-    };
-    // Degenerate cap (scan sitting at the region end): keep the run non-empty
-    // so the per-char fast path cannot loop on refills.
-    if end <= char_pos {
-        CharPos0::new(char_pos.get() + 1)
-    } else {
-        end
     }
 }
 
@@ -5495,7 +5413,7 @@ pub(crate) fn builtin_syntax_table<H: TextHost>(eval: &mut H, args: Vec<Value>) 
 pub fn builtin_syntax_table_0<H: TextHost>(eval: &mut H) -> EvalResult {
     let mode = eval.symbol_mode();
     let args: [Value; 0] = [];
-    builtin_syntax_table_in_buffers_with_symbols(eval.buffers_mut(), &args, mode)
+    builtin_syntax_table_in_buffers_with_symbols(eval.buffers_view_mut(), &args, mode)
 }
 
 /// `(set-syntax-table TABLE)` — install TABLE for current buffer and return it.
@@ -5516,7 +5434,7 @@ pub(crate) fn builtin_set_syntax_table<H: TextHost>(eval: &mut H, args: Vec<Valu
 pub fn builtin_set_syntax_table_1<H: TextHost>(eval: &mut H, table: Value) -> EvalResult {
     let mode = eval.symbol_mode();
     let args: [Value; 1] = [table];
-    builtin_set_syntax_table_in_buffers_with_symbols(eval.buffers_mut(), &args, mode)
+    builtin_set_syntax_table_in_buffers_with_symbols(eval.buffers_view_mut(), &args, mode)
 }
 
 // ===========================================================================
@@ -5527,7 +5445,7 @@ pub fn builtin_set_syntax_table_1<H: TextHost>(eval: &mut H, table: Value) -> Ev
 #[doc(hidden)]
 pub fn builtin_modify_syntax_entry<H: TextHost>(eval: &mut H, args: Vec<Value>) -> EvalResult {
     let mode = eval.symbol_mode();
-    modify_syntax_entry_in_buffers_with_symbols(eval.buffers_mut(), &args, mode)
+    modify_syntax_entry_in_buffers_with_symbols(eval.buffers_view_mut(), &args, mode)
 }
 
 /// `(char-syntax CHAR)` — return the syntax class designator char.
@@ -5726,7 +5644,7 @@ pub fn expect_forward_comment_count(args: &[Value]) -> Result<i64, Flow> {
 
 #[doc(hidden)]
 pub fn forward_comment_in_buffers(
-    buffers: &mut BufferManager,
+    mut buffers: neovm_edit::buffer::BufferManagerMut<'_>,
     count: i64,
     props: SyntaxProperties<'_>,
     escape_policy: CommentEndEscapePolicy,
@@ -6799,7 +6717,7 @@ fn scan_backward_comment_fence(
 
 #[doc(hidden)]
 pub fn builtin_backward_prefix_chars_in_buffers(
-    buffers: &mut BufferManager,
+    mut buffers: neovm_edit::buffer::BufferManagerMut<'_>,
     args: &[Value],
     props: SyntaxProperties<'_>,
 ) -> EvalResult {
@@ -6987,7 +6905,7 @@ pub(crate) fn builtin_forward_sexp<H: TextHost>(eval: &mut H, args: Vec<Value>) 
         .current_buffer_id()
         .ok_or_else(|| signal("error", vec![Value::string("No current buffer")]))?;
     let _ = eval
-        .buffers_mut()
+        .buffers_view_mut()
         .goto_buffer_emacs_byte_pos(current_id, new_pos);
     Ok(Value::NIL)
 }
@@ -7034,7 +6952,7 @@ pub(crate) fn builtin_backward_sexp<H: TextHost>(eval: &mut H, args: Vec<Value>)
         .current_buffer_id()
         .ok_or_else(|| signal("error", vec![Value::string("No current buffer")]))?;
     let _ = eval
-        .buffers_mut()
+        .buffers_view_mut()
         .goto_buffer_emacs_byte_pos(current_id, new_pos);
     Ok(Value::NIL)
 }
@@ -8076,7 +7994,7 @@ pub fn builtin_parse_partial_sexp_6<H: TextHost>(
         let current_id = buf.id();
         let stop_byte = lisp_pos_to_byte(buf, LispCharPos1::new(stop_pos));
         let _ = eval
-            .buffers_mut()
+            .buffers_view_mut()
             .goto_buffer_emacs_byte_pos(current_id, stop_byte);
         return Ok(state.into_value());
     }
@@ -8168,7 +8086,7 @@ pub fn builtin_parse_partial_sexp_6<H: TextHost>(
     let current_id = buf.id();
     let stop_byte = lisp_pos_to_byte(buf, LispCharPos1::new(stop_pos));
     let _ = eval
-        .buffers_mut()
+        .buffers_view_mut()
         .goto_buffer_emacs_byte_pos(current_id, stop_byte);
     Ok(state)
 }
@@ -8273,7 +8191,7 @@ pub fn builtin_skip_syntax_forward_2<H: TextHost>(
             }
             // The scan consumed the whole window: advance and continue.
             let _ = eval
-                .buffers_mut()
+                .buffers_view_mut()
                 .goto_buffer_emacs_byte_pos(current_id, EmacsBytePos::new(window_end_byte));
         }
         stop
@@ -8298,7 +8216,7 @@ pub fn builtin_skip_syntax_forward_2<H: TextHost>(
         .current_buffer_id()
         .ok_or_else(|| signal("error", vec![Value::string("No current buffer")]))?;
     let _ = eval
-        .buffers_mut()
+        .buffers_view_mut()
         .goto_buffer_emacs_byte_pos(current_id, new_pos);
 
     // Return number of characters skipped (Emacs convention).
@@ -8365,7 +8283,7 @@ pub fn builtin_skip_syntax_backward_2<H: TextHost>(
         .current_buffer_id()
         .ok_or_else(|| signal("error", vec![Value::string("No current buffer")]))?;
     let _ = eval
-        .buffers_mut()
+        .buffers_view_mut()
         .goto_buffer_emacs_byte_pos(current_id, new_pos);
 
     // Return negative number of characters skipped.

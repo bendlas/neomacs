@@ -667,7 +667,6 @@ impl Context {
             "treesit-extra-load-path",
             "treesit-auto-install-grammar",
             "treesit-enabled-modes",
-            "treesit-language-remap-alist",
             "treesit-load-name-override-list",
             "treesit-languages-require-line-column-tracking",
             "treesit-major-mode-remap-alist",
@@ -678,6 +677,13 @@ impl Context {
         ] {
             obarray.seed_value(name, Value::NIL);
             obarray.make_special(name);
+        }
+        // GNU `src/treesit.c:5431-5442`: `treesit-language-remap-alist` is
+        // `DEFVAR_LISP` + `Fmake_variable_buffer_local`, default nil.
+        {
+            let id = neovm_value::intern::intern("treesit-language-remap-alist");
+            obarray.make_symbol_localized(id, Value::NIL);
+            obarray.set_blv_local_if_set(id, true);
         }
         // GNU `frame.c` initializes these global minor-mode variables in C:
         //   Vmenu_bar_mode = Qt
@@ -2375,8 +2381,8 @@ impl Context {
             redisplay_fn: None,
             mode_line_display_flow: None,
             redisplay_prepare_fn: None,
-            font_shape_fn: None,
-            font_glyph_metrics_fn: None,
+            font_driver: None,
+            no_safe_handled_frame: None,
             gstring_shape_cache: world.global.gstring_shape_cache,
             display_idle_maintenance_fn: None,
             scroll_preview_fn: None,
@@ -2545,7 +2551,16 @@ impl Context {
         // provenance root; installation and every later access derive from it.
         let tagged_heap =
             neovm_value::tagged::gc::AliasableBox::new(neovm_value::tagged::gc::TaggedHeap::new());
-        neovm_value::tagged::gc::set_tagged_heap_root(tagged_heap.root());
+        // Refuse a second active Context on this thread unless the slot is
+        // empty, already names this root, or holds the armed test-fallback
+        // harness heap. `WorldStorageBuilder::build` later reinstalls this
+        // same root, and a bare-heap test nest calls `set_tagged_heap_root`
+        // directly.
+        // SAFETY: this Context owns the AliasableBox. The root stays live
+        // until the Context clears it, and no heap reference is live yet.
+        unsafe {
+            neovm_value::tagged::gc::install_tagged_heap_root_refusing_foreign(tagged_heap.root())
+        };
 
         // Clear any caches that hold heap-allocated Values (tagged pointers) from a
         // previous heap. Critical for test isolation when multiple Contexts
@@ -2623,6 +2638,13 @@ impl Context {
             special_event_map,
             Value::symbol("focus-out"),
             Value::symbol("handle-focus-out"),
+            neovm_value::tagged::SymbolMode::Bare,
+        );
+        // GNU `src/keyboard.c:14605-14606` binds `move-frame` to `handle-move-frame`.
+        list_keymap_define(
+            special_event_map,
+            Value::symbol("move-frame"),
+            Value::symbol("handle-move-frame"),
             neovm_value::tagged::SymbolMode::Bare,
         );
         // GNU's `dbus-event' entry (src/keyboard.c:14576-14579) is inside
@@ -2836,9 +2858,14 @@ impl Context {
 /// panics loudly in production, rather than corrupting silently.
 impl Drop for Context {
     fn drop(&mut self) {
-        // A Green World's main thread ends its other threads first.
-        self.green_teardown();
-        self.green_release_seat();
+        // A Green World's main thread ends its other threads first. Skip slab
+        // access if a parallel OwnerSlabLease is still marked active (for
+        // example after `std::mem::forget(lease)` or during an unwind) so
+        // `Drop` never aliases or aborts on double-panic.
+        if !self.owner.is_parallel_lease_active() {
+            self.green_teardown();
+            self.green_release_seat();
+        }
         super::data::dynamic_module_registry::retire_dynamic_module_registry(
             &self.dynamic_module_registry,
         );
@@ -2854,7 +2881,9 @@ impl Drop for Context {
             super::ConditionSnapshotAdmission::Dormant,
         );
         admission.unregister(&mut self.tagged_heap);
-        neovm_value::tagged::gc::clear_tagged_heap_if_installed(&self.tagged_heap);
+        // SAFETY: `Context::drop` is tearing down this Context; no eval door
+        // can run on it after drop begins.
+        unsafe { neovm_value::tagged::gc::clear_tagged_heap_if_installed(&self.tagged_heap) };
     }
 }
 

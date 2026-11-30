@@ -42,7 +42,7 @@ use crate::frame_face_arena::FrameFaceAttempt;
 use crate::incremental_layout::chrome_memo::{
     CHROME_MEMO_HITS, CHROME_MEMO_VERIFY_MISMATCHES, ChromeMemo, ChromeMemoMode,
     ChromeRowFingerprint, ChromeRowInputs, ChromeSourceBindings, ChromeSourceSpan,
-    chrome_memo_mode, chrome_source_projection_mode, encode_symbol_values, record_fingerprint,
+    chrome_memo_mode, chrome_source_projection_mode, encode_symbol_values,
 };
 use crate::neovm_bridge::LayoutVar;
 use crate::output::builder::DisplayOutputBuilder;
@@ -137,37 +137,12 @@ pub(crate) struct ChromeGenerationRecord {
     pub(crate) uses_column: bool,
 }
 
-// Which windows actually GENERATED chrome this layout, and what that
-// generation established. Two consumers at commit time: acknowledging the
-// chrome dirty flag per window (a window that skipped must NOT be
-// acknowledged, or its flag is eaten), and carrying `uses_column` into the
-// retained matrix so the NEXT frame's skip decision can consult it.
-thread_local! {
-    static CHROME_GENERATION_RECORD: std::cell::RefCell<HashMap<i64, ChromeGenerationRecord>> =
-        std::cell::RefCell::new(HashMap::new());
-}
-
-/// Reset the per-redisplay chrome generation record. Called with
-/// [`reset_mode_line_eval_count`] at the start of `layout_frame_rust`.
-pub(crate) fn reset_chrome_generation_record() {
-    CHROME_GENERATION_RECORD.with(|record| record.borrow_mut().clear());
-}
-
-fn record_chrome_generated(window_id: i64, uses_column: bool) {
-    CHROME_GENERATION_RECORD.with(|record| {
-        let mut record = record.borrow_mut();
-        let entry = record.entry(window_id).or_default();
-        // All three chrome formats generate together, so OR the flag: a column
-        // anywhere in a window's chrome pins that window.
-        entry.uses_column |= uses_column;
-    });
-}
-
-/// The windows whose chrome was generated this layout, with what it
-/// established. Read once at layout commit.
-pub(crate) fn chrome_generation_record() -> Vec<(i64, ChromeGenerationRecord)> {
-    CHROME_GENERATION_RECORD.with(|record| record.borrow().iter().map(|(k, v)| (*k, *v)).collect())
-}
+// Which windows actually GENERATED chrome this layout lives in the engine's
+// `PassRecords`: it is semantic pass output, not per-thread scratch. Two
+// consumers at commit time: acknowledging the chrome dirty flag per window (a
+// window that skipped must NOT be acknowledged, or its flag is eaten), and
+// carrying `uses_column` into the retained matrix so the NEXT frame's skip
+// decision can consult it.
 
 fn record_mode_line_eval(kind: WindowChromeKind) {
     match kind {
@@ -734,14 +709,13 @@ impl<'face, 'params> WindowChromeRowsRenderRequest<'face, 'params> {
             if kind == WindowChromeKind::TabLine && params.tab_line_height > 0.0 {
                 let (chrome_tab_policy, status_line_symbol_values) = inputs_for_row(kind);
                 let tab_line_y = regions.tab_line.map_or(regions.outer.y, |bounds| bounds.y);
-                let tab_line_text = eval_status_line_format_output(
-                    state.evaluator,
+                let tab_line_text = state.format_chrome_row_output(
                     WindowChromeKind::TabLine,
                     params.window_id,
                     params.buffer_id,
                     target_cols,
-                )
-                .unwrap_or_else(|| ModeLineDisplayOutput::from_root_string(Value::string("")));
+                    || ModeLineDisplayOutput::from_root_string(Value::string("")),
+                );
                 if state.evaluator.has_mode_line_display_flow() {
                     return WindowChromeRowsRenderOutcome::SourceInvalidated;
                 }
@@ -787,14 +761,13 @@ impl<'face, 'params> WindowChromeRowsRenderRequest<'face, 'params> {
                 let (chrome_tab_policy, status_line_symbol_values) = inputs_for_row(kind);
                 // The header line sits directly below the (measured) tab line.
                 let header_line_y = regions.outer.y + measured.tab_line_height;
-                let header_line_text = eval_status_line_format_output(
-                    state.evaluator,
+                let header_line_text = state.format_chrome_row_output(
                     WindowChromeKind::HeaderLine,
                     params.window_id,
                     params.buffer_id,
                     target_cols,
-                )
-                .unwrap_or_else(|| ModeLineDisplayOutput::from_root_string(Value::string("")));
+                    || ModeLineDisplayOutput::from_root_string(Value::string("")),
+                );
                 if state.evaluator.has_mode_line_display_flow() {
                     return WindowChromeRowsRenderOutcome::SourceInvalidated;
                 }
@@ -845,19 +818,18 @@ impl<'face, 'params> WindowChromeRowsRenderRequest<'face, 'params> {
                 // real height.
                 let mode_line_y = window_bottom - self.mode_line_height;
                 let mode_line_text = {
-                    let result = eval_status_line_format_output(
-                        state.evaluator,
+                    let result = state.format_chrome_row_output(
                         WindowChromeKind::ModeLine,
                         params.window_id,
                         params.buffer_id,
                         target_cols,
-                    )
-                    .unwrap_or_else(|| {
-                        ModeLineDisplayOutput::from_root_string(Value::string(format!(
-                            " {} ",
-                            self.buffer_name
-                        )))
-                    });
+                        || {
+                            ModeLineDisplayOutput::from_root_string(Value::string(format!(
+                                " {} ",
+                                self.buffer_name
+                            )))
+                        },
+                    );
                     tracing::debug!(
                         "mode-line eval result: {:?} (len={})",
                         result
@@ -912,7 +884,7 @@ impl<'face, 'params> WindowChromeRowsRenderRequest<'face, 'params> {
 
         WindowChromeRowsRenderOutcome::Rendered {
             metrics: measured,
-            lisp_admission: if final_row.is_none() {
+            lisp_admission: if final_row.is_none() || state.eval_mode.is_exhaustion_snapshot() {
                 crate::attempt_freshness::LayoutLispAdmission::NativeOnly
             } else {
                 crate::attempt_freshness::LayoutLispAdmission::MayHaveEntered
@@ -1361,6 +1333,75 @@ impl<'face> WindowChromeDisplayRowRequest<'face> {
     }
 }
 
+/// Plain-value cache of the most recent non-flow chrome outputs evaluated for
+/// each `(window, chrome kind)` during one logical frame attempt's retry
+/// passes. Values are rooted in the frame attempt's `ScratchGcRootScope`.
+#[derive(Default)]
+pub(crate) struct CapturedChromeOutputs {
+    entries: rustc_hash::FxHashMap<
+        (
+            neomacs_display_protocol::types::DisplayWindowId,
+            WindowChromeKind,
+        ),
+        ModeLineDisplayOutput,
+    >,
+    captures: usize,
+}
+
+impl CapturedChromeOutputs {
+    pub(crate) fn record(
+        &mut self,
+        key: (
+            neomacs_display_protocol::types::DisplayWindowId,
+            WindowChromeKind,
+        ),
+        output: ModeLineDisplayOutput,
+    ) {
+        self.captures += 1;
+        self.entries.insert(key, output);
+    }
+
+    pub(crate) fn get(
+        &self,
+        key: &(
+            neomacs_display_protocol::types::DisplayWindowId,
+            WindowChromeKind,
+        ),
+    ) -> Option<&ModeLineDisplayOutput> {
+        self.entries.get(key)
+    }
+
+    pub(crate) const fn captures(&self) -> usize {
+        self.captures
+    }
+}
+
+pub(crate) enum WindowChromeEvalMode<'a> {
+    Converging {
+        captured: Option<&'a mut CapturedChromeOutputs>,
+    },
+    ExhaustionSnapshot {
+        captured: &'a CapturedChromeOutputs,
+    },
+}
+
+impl WindowChromeEvalMode<'_> {
+    pub(crate) fn reborrow(&mut self) -> WindowChromeEvalMode<'_> {
+        match self {
+            Self::Converging { captured } => WindowChromeEvalMode::Converging {
+                captured: captured.as_deref_mut(),
+            },
+            Self::ExhaustionSnapshot { captured } => {
+                WindowChromeEvalMode::ExhaustionSnapshot { captured }
+            }
+        }
+    }
+
+    pub(crate) const fn is_exhaustion_snapshot(&self) -> bool {
+        matches!(self, Self::ExhaustionSnapshot { .. })
+    }
+}
+
 pub(crate) struct WindowChromeRowsRenderState<'state, 'services, 'face> {
     output: TextWindowOutputTarget<'state>,
     output_emitter: &'state mut WindowOutputEmitter,
@@ -1369,6 +1410,9 @@ pub(crate) struct WindowChromeRowsRenderState<'state, 'services, 'face> {
     /// `NEOMACS_CHROME_MEMO`: the previous frame's rows this frame's
     /// evaluations may render from.
     memo: Option<&'state ChromeMemo>,
+    eval_mode: WindowChromeEvalMode<'state>,
+    /// Chrome generation and row fingerprints for the engine running this pass.
+    pass_records: &'state mut crate::pass_records::PassRecords,
 }
 
 impl<'state, 'services, 'face> WindowChromeRowsRenderState<'state, 'services, 'face> {
@@ -1378,6 +1422,8 @@ impl<'state, 'services, 'face> WindowChromeRowsRenderState<'state, 'services, 'f
         evaluator: &'state mut Context,
         render_services: ChromeRowRenderServices<'services, 'face>,
         memo: Option<&'state ChromeMemo>,
+        eval_mode: WindowChromeEvalMode<'state>,
+        pass_records: &'state mut crate::pass_records::PassRecords,
     ) -> Self {
         Self {
             output,
@@ -1385,6 +1431,65 @@ impl<'state, 'services, 'face> WindowChromeRowsRenderState<'state, 'services, 'f
             evaluator,
             render_services,
             memo,
+            eval_mode,
+            pass_records,
+        }
+    }
+
+    fn format_chrome_row_output(
+        &mut self,
+        kind: WindowChromeKind,
+        window_id: i64,
+        buffer_id: u64,
+        target_cols: usize,
+        fallback: impl FnOnce() -> ModeLineDisplayOutput,
+    ) -> ModeLineDisplayOutput {
+        let key = (
+            neomacs_display_protocol::types::DisplayWindowId::new(window_id),
+            kind,
+        );
+        match &mut self.eval_mode {
+            WindowChromeEvalMode::Converging { captured } => {
+                let output = eval_status_line_format_output(
+                    self.evaluator,
+                    self.pass_records,
+                    kind,
+                    window_id,
+                    buffer_id,
+                    target_cols,
+                )
+                .unwrap_or_else(fallback);
+                if !self.evaluator.has_mode_line_display_flow()
+                    && let Some(captured) = captured.as_deref_mut()
+                {
+                    // Root the flattened string and every source span in the
+                    // enclosing frame-attempt ScratchGcRootScope so they
+                    // survive GC between converging retries and an eventual
+                    // ExhaustionSnapshot pass.
+                    neovm_core::emacs_core::eval::push_scratch_gc_root(output.value());
+                    for span in output.source_spans() {
+                        neovm_core::emacs_core::eval::push_scratch_gc_root(span.source());
+                    }
+                    captured.record(key, output.clone());
+                }
+                output
+            }
+            WindowChromeEvalMode::ExhaustionSnapshot { captured } => {
+                if let Some(previous) = captured.get(&key) {
+                    self.pass_records.record_chrome_generated(window_id, false);
+                    previous.clone()
+                } else {
+                    eval_status_line_format_output_inhibit_lisp(
+                        self.evaluator,
+                        self.pass_records,
+                        kind,
+                        window_id,
+                        buffer_id,
+                        target_cols,
+                    )
+                    .unwrap_or_else(fallback)
+                }
+            }
         }
     }
 
@@ -1431,7 +1536,11 @@ impl<'state, 'services, 'face> WindowChromeRowsRenderState<'state, 'services, 'f
             self.evaluator,
             neovm_core::window::WindowId(request.window_id),
         );
-        let memo_mode = chrome_memo_mode();
+        let memo_mode = if self.eval_mode.is_exhaustion_snapshot() {
+            ChromeMemoMode::Off
+        } else {
+            chrome_memo_mode()
+        };
         let (memo_hit, source_bindings, primitive_reuse) = if memo_mode.enabled() {
             self.memoize_chrome_row(
                 &request,
@@ -1532,7 +1641,8 @@ impl<'state, 'services, 'face> WindowChromeRowsRenderState<'state, 'services, 'f
                 "chrome memo"
             );
         }
-        record_fingerprint(request.window_id as i64, request.kind, fingerprint);
+        self.pass_records
+            .record_fingerprint(request.window_id as i64, request.kind, fingerprint);
         (hit, bindings, primitive_reuse)
     }
 
@@ -1694,19 +1804,25 @@ pub(crate) fn eval_status_line_format_value(
     buffer_id: u64,
     target_cols: usize,
 ) -> Option<Value> {
-    eval_status_line_format_output(evaluator, kind, window_id, buffer_id, target_cols)
-        .map(ModeLineDisplayOutput::into_value)
+    let mut pass_records = crate::pass_records::PassRecords::default();
+    eval_status_line_format_output(
+        evaluator,
+        &mut pass_records,
+        kind,
+        window_id,
+        buffer_id,
+        target_cols,
+    )
+    .map(ModeLineDisplayOutput::into_value)
 }
 
-fn eval_status_line_format_output(
+fn resolve_status_line_format_value(
     evaluator: &mut Context,
     kind: WindowChromeKind,
     window_id: i64,
     buffer_id: u64,
-    target_cols: usize,
-) -> Option<ModeLineDisplayOutput> {
+) -> Value {
     let format_var = kind.format_var();
-    let format_symbol = format_var.name();
     evaluator.setup_thread_locals();
     // GNU Emacs (xdisp.c:28187): format-mode-line reads the format
     // variable from the TARGET buffer, not the caller's current
@@ -1715,7 +1831,7 @@ fn eval_status_line_format_output(
     let window_format_value = evaluator
         .frame_manager()
         .window_parameter(WindowId(window_id as u64), &Value::symbol(format_var));
-    let format_value = window_format_value
+    window_format_value
         .filter(|value| !value.is_nil())
         .unwrap_or_else(|| {
             evaluator
@@ -1735,7 +1851,18 @@ fn eval_status_line_format_output(
                     )
                     .unwrap_or(Value::NIL)
                 })
-        });
+        })
+}
+
+fn eval_status_line_format_output(
+    evaluator: &mut Context,
+    pass_records: &mut crate::pass_records::PassRecords,
+    kind: WindowChromeKind,
+    window_id: i64,
+    buffer_id: u64,
+    target_cols: usize,
+) -> Option<ModeLineDisplayOutput> {
+    let format_value = resolve_status_line_format_value(evaluator, kind, window_id, buffer_id);
     // GNU `display_mode_line` (xdisp.c:27911) runs the mode-line
     // walker in `MODE_LINE_DISPLAY` mode, which makes `%-` expand to
     // dashes filling the remaining row width. Our layout engine is the
@@ -1763,7 +1890,40 @@ fn eval_status_line_format_output(
         Value::make_buffer(BufferId(buffer_id)),
         target_cols,
     );
-    record_chrome_generated(
+    pass_records.record_chrome_generated(
+        window_id,
+        neovm_core::emacs_core::xdisp::column_spec_consumed(),
+    );
+    if rendered
+        .value()
+        .as_runtime_string_owned()
+        .is_some_and(|s| !s.is_empty())
+    {
+        Some(rendered)
+    } else {
+        None
+    }
+}
+
+fn eval_status_line_format_output_inhibit_lisp(
+    evaluator: &mut Context,
+    pass_records: &mut crate::pass_records::PassRecords,
+    kind: WindowChromeKind,
+    window_id: i64,
+    buffer_id: u64,
+    target_cols: usize,
+) -> Option<ModeLineDisplayOutput> {
+    let format_value = resolve_status_line_format_value(evaluator, kind, window_id, buffer_id);
+    neovm_core::emacs_core::xdisp::reset_column_spec_consumed();
+    let rendered =
+        neovm_core::emacs_core::xdisp::format_mode_line_for_display_with_sources_inhibit_lisp(
+            evaluator,
+            format_value,
+            Value::make_window(window_id as u64),
+            Value::make_buffer(BufferId(buffer_id)),
+            target_cols,
+        );
+    pass_records.record_chrome_generated(
         window_id,
         neovm_core::emacs_core::xdisp::column_spec_consumed(),
     );
@@ -1861,7 +2021,7 @@ impl TabBarDisplayBuildRequest {
         Self { frame_id }
     }
 
-    fn build(self, evaluator: &mut Context, gc_roots: &ScratchGcRootScope) -> Option<BuiltTabBar> {
+    fn build(self, evaluator: &mut Context, gc_roots: &ScratchGcRootScope) -> Option<TabBarBuild> {
         evaluator.setup_thread_locals();
         if !evaluator.obarray().fboundp("tab-bar-make-keymap-1") {
             return None;
@@ -1872,10 +2032,16 @@ impl TabBarDisplayBuildRequest {
                 Self::make_keymap(evaluator)
                     .inspect(|keymap| gc_roots.root(*keymap))
                     .and_then(|keymap| TabBarDisplaySource::from_keymap(evaluator, keymap))
-                    .and_then(|source| source.into_built_tab_bar(evaluator))
+                    .and_then(|source| {
+                        if source.entries.is_empty() {
+                            Some(TabBarBuild::NoItems)
+                        } else {
+                            source.into_built_tab_bar(evaluator).map(TabBarBuild::Items)
+                        }
+                    })
             })
             .flatten();
-        if let Some(tab_bar) = &result {
+        if let Some(TabBarBuild::Items(tab_bar)) = &result {
             gc_roots.root(tab_bar.text);
             for item in &tab_bar.source_items {
                 gc_roots.root(item.caption);
@@ -1930,7 +2096,7 @@ impl TabBarDisplaySource {
                 });
             }
         }
-        (!display_entries.is_empty()).then_some(Self {
+        Some(Self {
             entries: display_entries,
         })
     }
@@ -2610,11 +2776,21 @@ impl Drop for ScratchGcRootScope {
     }
 }
 
+/// The tab-bar keymap of a frame, as redisplay builds it.
+#[derive(Clone)]
+pub(crate) enum TabBarBuild {
+    /// Items to lay out.
+    Items(BuiltTabBar),
+    /// The keymap has no tab-bar items (`tab-bar-format` nil): GNU's
+    /// desired tab-bar string is empty and measures 0 px.
+    NoItems,
+}
+
 pub(crate) fn build_tab_bar_display(
     evaluator: &mut Context,
     frame_id: u64,
     gc_roots: &ScratchGcRootScope,
-) -> Option<BuiltTabBar> {
+) -> Option<TabBarBuild> {
     TabBarDisplayBuildRequest::new(frame_id).build(evaluator, gc_roots)
 }
 
@@ -2704,10 +2880,11 @@ pub(crate) fn window_chrome_row_height_for_face_at_scale(
 #[path = "display_status_line/tests/display_status_line_test.rs"]
 mod tests;
 
-/// Carrier park: reset the per-redisplay chrome counters and records.
+/// Carrier park: reset the per-thread chrome eval counters. Generation and
+/// fingerprint records live on the engine pass lease, not in thread-local
+/// storage.
 pub(crate) fn reset_carrier_tls() {
     reset_mode_line_eval_count();
-    reset_chrome_generation_record();
 }
 
 /// Debug-only carrier TLS fingerprint.
@@ -2715,7 +2892,6 @@ pub(crate) fn reset_carrier_tls() {
 pub(crate) fn carrier_tls_fingerprint(h: &mut u64) {
     let counts = MODE_LINE_EVAL_COUNT.with(std::cell::Cell::get) as u64
         ^ ((HEADER_LINE_EVAL_COUNT.with(std::cell::Cell::get) as u64) << 8)
-        ^ ((TAB_LINE_EVAL_COUNT.with(std::cell::Cell::get) as u64) << 16)
-        ^ ((CHROME_GENERATION_RECORD.with(|r| r.borrow().len()) as u64) << 24);
+        ^ ((TAB_LINE_EVAL_COUNT.with(std::cell::Cell::get) as u64) << 16);
     *h = (*h ^ counts).wrapping_mul(0x0000_0100_0000_01b3);
 }
