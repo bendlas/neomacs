@@ -1176,6 +1176,9 @@ pub(super) struct RenderApp {
     pub(super) startup_input: Option<super::gpu_startup::StartupInputReplay>,
     /// Last usable editor area for recreating a window during GPU startup.
     pub(super) pending_content_size: super::startup::InitialWindowSize,
+    /// Configured primary surface size winit reported while GPU startup was
+    /// pending; renderer-ready adopts it as the window's configured size.
+    pub(super) pending_configured_surface_size: super::startup::PendingConfiguredSurfaceSize,
     /// The size, in Emacs pixels, the primary window was first asked for.
     /// Emacs assumes it until renderer-ready publishes a configured size that
     /// differs (`xg_frame_resized`, `src/gtkutil.c` 1144-1171; PGTK
@@ -1446,6 +1449,7 @@ impl RenderApp {
             gpu_startup: None,
             startup_input: None,
             pending_content_size: super::startup::InitialWindowSize { width, height },
+            pending_configured_surface_size: super::startup::PendingConfiguredSurfaceSize::none(),
             requested_content_size: None,
             gpu_startup_cancelled: Default::default(),
             startup_error: None,

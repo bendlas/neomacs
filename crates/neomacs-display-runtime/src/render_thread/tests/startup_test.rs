@@ -116,6 +116,38 @@ fn ready_publication_follows_xg_frame_resized() {
 }
 
 #[test]
+fn ready_surface_size_adopts_a_configure_observed_during_gpu_startup() {
+    use winit::dpi::PhysicalSize;
+
+    let mut pending = PendingConfiguredSurfaceSize::none();
+    let live = PhysicalSize::new(672, 663);
+    // No configure during startup: renderer-ready samples the live surface.
+    assert_eq!(pending.take_ready_size(live), live);
+
+    // A window manager announced the configured size (EXWM answers the
+    // client's ConfigureRequest with a synthetic ConfigureNotify) while the
+    // X server still reports the creation size.  The announcement wins.
+    let announced = PhysicalSize::new(1280, 715);
+    pending.observe(announced);
+    assert_eq!(pending.take_ready_size(live), announced);
+    // Consumed by renderer-ready: a later ready (device-loss rebuild) falls
+    // back to the live surface instead of re-publishing the old observation.
+    assert_eq!(pending.take_ready_size(announced), announced);
+
+    // A zero dimension is not a usable configure and never replaces the last
+    // usable observation.
+    pending.observe(announced);
+    pending.observe(PhysicalSize::new(0, 715));
+    pending.observe(PhysicalSize::new(1280, 0));
+    assert_eq!(pending.take_ready_size(live), announced);
+
+    // Cancelling startup discards the observation for the next attempt.
+    pending.observe(announced);
+    pending.clear();
+    assert_eq!(pending.take_ready_size(live), live);
+}
+
+#[test]
 fn the_renderer_wait_ends_at_the_map_timeout_while_the_window_is_unmapped() {
     let state = crate::render_thread::ImageRenderState::default();
     let start = std::time::Instant::now();

@@ -10,6 +10,7 @@ use std::{cell::RefCell, rc::Rc};
 use std::{collections::VecDeque, ops::ControlFlow as CommandFlow};
 use winit::{
     application::ApplicationHandler,
+    dpi::PhysicalSize,
     event::WindowEvent,
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     window::WindowId,
@@ -29,6 +30,44 @@ impl InitialWindowSize {
         if width != 0 && height != 0 {
             *self = Self { width, height };
         }
+    }
+}
+
+/// The configured primary surface size renderer-ready adopts.
+///
+/// The last ConfigureNotify-derived surface size observed while GPU startup
+/// was pending is the authoritative configured size: GNU handles every
+/// ConfigureNotify (`src/xterm.c` `handle_one_xevent`), including a window
+/// manager's synthetic reply to a ConfigureRequest (EXWM sends one for each
+/// managed client before its own ConfigureWindow is applied). A live surface
+/// query at renderer-ready can still return the creation size, and winit
+/// deduplicates later same-size configures, so a deferred observation would
+/// otherwise be lost. Without such an observation (or with a zero-size one),
+/// renderer-ready samples the live surface as before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PendingConfiguredSurfaceSize(Option<PhysicalSize<u32>>);
+
+impl PendingConfiguredSurfaceSize {
+    pub(super) const fn none() -> Self {
+        Self(None)
+    }
+
+    /// Record a surface size observed while startup is pending. A zero
+    /// dimension is not a usable configure and keeps the previous one.
+    pub(super) fn observe(&mut self, size: PhysicalSize<u32>) {
+        if size.width != 0 && size.height != 0 {
+            self.0 = Some(size);
+        }
+    }
+
+    /// Consume the observation for renderer-ready, falling back to the live
+    /// surface size when startup saw no usable configure.
+    pub(super) fn take_ready_size(&mut self, live: PhysicalSize<u32>) -> PhysicalSize<u32> {
+        self.0.take().unwrap_or(live)
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.0 = None;
     }
 }
 
