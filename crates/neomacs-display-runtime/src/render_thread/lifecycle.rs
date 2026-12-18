@@ -1468,6 +1468,7 @@ impl RenderApp {
 
     pub(super) fn observe_pending_content(&mut self, surface: winit::dpi::PhysicalSize<u32>) {
         if let Some(pending) = &self.gpu_startup {
+            self.pending_configured_surface_size.observe(surface);
             let window = pending.window();
             let (decorated, transparent_titlebar) = {
                 let chrome = self.frame_windows.primary_window().unwrap().chrome();
@@ -1513,6 +1514,7 @@ impl RenderApp {
 
     pub(super) fn cancel_gpu_startup(&mut self) {
         self.startup_input = None;
+        self.pending_configured_surface_size.clear();
         if let Some(pending) = self.gpu_startup.take() {
             // While a native window exists these fields track its observed
             // surface. A new creation consumes editor dimensions instead;

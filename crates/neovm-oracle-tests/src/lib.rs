@@ -460,6 +460,7 @@ mod r#while;
 mod window_live_geometry;
 mod window_operations_comprehensive;
 mod window_recenter_scroll_margin;
+mod window_restore_killed_buffer;
 mod window_system_common_preload;
 mod window_text_pixel_size_space_height;
 mod window_tree_generative;

@@ -3,6 +3,8 @@ use neomacs_gui_tests::{
     DisplayHarness, GuiBackend, GuiRunOptions, GuiScenario, GuiTestPlan, ProcessGuiCommandRunner,
 };
 use std::{fs, path::PathBuf, time::Duration};
+#[cfg(target_os = "linux")]
+use x11_dl::xlib;
 
 #[cfg(target_os = "linux")]
 fn apply_gpu_driver_environment(
@@ -14,6 +16,68 @@ fn apply_gpu_driver_environment(
         .envs(display_environment.iter().map(|(key, value)| (key, value)))
         .env("VK_DRIVER_FILES", driver_files)
         .env("VK_ICD_FILENAMES", driver_files);
+}
+
+/// Deliver a synthetic `ConfigureNotify` (send_event = True) to `window` from
+/// a throwaway Xlib connection to the test's owned X server, the way a window
+/// manager echoes an assigned geometry back to a client.
+#[cfg(target_os = "linux")]
+fn send_synthetic_configure_notify(
+    session_env: &[(String, String)],
+    window: u64,
+    width: u32,
+    height: u32,
+) -> Result<(), String> {
+    use std::ffi::CString;
+
+    let display_name = session_env
+        .iter()
+        .find(|(key, _)| key == "DISPLAY")
+        .map(|(_, value)| value.clone())
+        .ok_or("owned display has no DISPLAY")?;
+    // XOpenDisplay authenticates with XAUTHORITY from the process environment.
+    // SAFETY: this test's process has not spawned Xlib helper threads.
+    unsafe {
+        match session_env.iter().find(|(key, _)| key == "XAUTHORITY") {
+            Some((_, value)) => std::env::set_var("XAUTHORITY", value),
+            None => std::env::remove_var("XAUTHORITY"),
+        }
+    }
+    let display_c = CString::new(display_name).map_err(|error| error.to_string())?;
+    let xlib = xlib::Xlib::open().map_err(|error| error.to_string())?;
+    // SAFETY: short-lived Display opened, used, and closed on this thread.
+    unsafe {
+        let dpy = (xlib.XOpenDisplay)(display_c.as_ptr());
+        if dpy.is_null() {
+            return Err("XOpenDisplay failed for the owned display".into());
+        }
+        // x/y 0/0 is the window's current position, so winit observes only a
+        // size change (EXWM sends position unchanged by this point as well).
+        let mut event = xlib::XEvent {
+            configure: xlib::XConfigureEvent {
+                type_: xlib::ConfigureNotify,
+                serial: 0,
+                send_event: 1,
+                display: dpy,
+                event: window,
+                window,
+                x: 0,
+                y: 0,
+                width: width as std::os::raw::c_int,
+                height: height as std::os::raw::c_int,
+                border_width: 0,
+                above: 0,
+                override_redirect: 0,
+            },
+        };
+        let sent = (xlib.XSendEvent)(dpy, window, 0, xlib::StructureNotifyMask, &mut event);
+        (xlib.XFlush)(dpy);
+        (xlib.XCloseDisplay)(dpy);
+        if sent == 0 {
+            return Err("XSendEvent could not deliver the synthetic ConfigureNotify".into());
+        }
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -87,6 +151,13 @@ fn resize_during_gpu_discovery_reaches_lisp_after_completion() {
 
 #[cfg(target_os = "linux")]
 #[test]
+// Prerequisites: requires release binary/pdump, Vulkan ICD, procfs wait channels and Xvfb.
+fn window_manager_configure_notify_during_gpu_discovery_reaches_lisp_after_completion() {
+    check_pending_gpu(GpuStartupAction::AnnounceConfigureAndComplete);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 // Prerequisites: requires release binary/pdump, Vulkan ICD, procfs wait channels, Xvfb and xdotool.
 fn keyboard_input_during_gpu_discovery_reaches_lisp_after_completion() {
     check_pending_gpu(GpuStartupAction::KeyboardAndComplete);
@@ -106,6 +177,7 @@ enum GpuStartupAction {
     LoseDisplay,
     CloseWindow,
     ResizeAndComplete,
+    AnnounceConfigureAndComplete,
     KeyboardAndComplete,
     ImageSizeWhilePending,
 }
@@ -142,6 +214,7 @@ fn check_pending_gpu(action: GpuStartupAction) {
         GpuStartupAction::LoseDisplay => GuiBackend::LinuxWayland,
         GpuStartupAction::CloseWindow
         | GpuStartupAction::ResizeAndComplete
+        | GpuStartupAction::AnnounceConfigureAndComplete
         | GpuStartupAction::KeyboardAndComplete
         | GpuStartupAction::ImageSizeWhilePending => GuiBackend::LinuxX11,
     };
@@ -173,6 +246,7 @@ fn check_pending_gpu(action: GpuStartupAction) {
     let driver = if matches!(
         action,
         GpuStartupAction::ResizeAndComplete
+            | GpuStartupAction::AnnounceConfigureAndComplete
             | GpuStartupAction::KeyboardAndComplete
             | GpuStartupAction::ImageSizeWhilePending
     ) {
@@ -274,6 +348,7 @@ fn check_pending_gpu(action: GpuStartupAction) {
             if matches!(
                 action,
                 GpuStartupAction::ResizeAndComplete
+                    | GpuStartupAction::AnnounceConfigureAndComplete
                     | GpuStartupAction::KeyboardAndComplete
                     | GpuStartupAction::ImageSizeWhilePending
             ) {
@@ -370,27 +445,44 @@ fn check_pending_gpu(action: GpuStartupAction) {
                         || artifacts.join("key-observed").is_file(),
                     );
                 }
-                let mut change = Command::new("xdotool");
-                match action {
-                    GpuStartupAction::CloseWindow => {
-                        change.args(["windowclose", window]);
+                if matches!(action, GpuStartupAction::AnnounceConfigureAndComplete) {
+                    // EXWM answers a managed client's ConfigureRequest with a
+                    // synthetic ConfigureNotify carrying the geometry it
+                    // assigned and only afterwards applies its own
+                    // ConfigureWindow. Deliver just the announcement here: the
+                    // X window keeps its creation size while the client is
+                    // told to adopt 901x603.
+                    let window_id: u64 = window
+                        .trim()
+                        .parse()
+                        .map_err(|error| format!("unparsable window id {window}: {error}"))?;
+                    send_synthetic_configure_notify(session.env(), window_id, 901, 603)?;
+                } else {
+                    let mut change = Command::new("xdotool");
+                    match action {
+                        GpuStartupAction::CloseWindow => {
+                            change.args(["windowclose", window]);
+                        }
+                        GpuStartupAction::ResizeAndComplete
+                        | GpuStartupAction::KeyboardAndComplete => {
+                            change.args(["windowsize", window, "901", "603"]);
+                        }
+                        GpuStartupAction::LoseDisplay
+                        | GpuStartupAction::ImageSizeWhilePending
+                        | GpuStartupAction::AnnounceConfigureAndComplete => {
+                            unreachable!()
+                        }
                     }
-                    GpuStartupAction::ResizeAndComplete | GpuStartupAction::KeyboardAndComplete => {
-                        change.args(["windowsize", window, "901", "603"]);
+                    for (key, value) in session.env() {
+                        change.env(key, value);
                     }
-                    GpuStartupAction::LoseDisplay | GpuStartupAction::ImageSizeWhilePending => {
-                        unreachable!()
+                    if !change
+                        .status()
+                        .map_err(|error| error.to_string())?
+                        .success()
+                    {
+                        return Err("xdotool could not change the owned native window".into());
                     }
-                }
-                for (key, value) in session.env() {
-                    change.env(key, value);
-                }
-                if !change
-                    .status()
-                    .map_err(|error| error.to_string())?
-                    .success()
-                {
-                    return Err("xdotool could not change the owned native window".into());
                 }
             }
             if let Some(driver) = &driver {
@@ -450,7 +542,12 @@ fn check_pending_gpu(action: GpuStartupAction) {
     let _ = child.kill();
     let _ = child.wait();
     fs::remove_file(manifest).unwrap();
-    if result.is_ok() && matches!(action, GpuStartupAction::ResizeAndComplete) {
+    if result.is_ok()
+        && matches!(
+            action,
+            GpuStartupAction::ResizeAndComplete | GpuStartupAction::AnnounceConfigureAndComplete
+        )
+    {
         assert!(
             fs::read_to_string(artifacts.join("stderr.log"))
                 .unwrap()
