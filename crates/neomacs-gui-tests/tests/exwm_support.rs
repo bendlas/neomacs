@@ -1541,3 +1541,169 @@ fn exwm_shutdown_prompt_accepts_answer_while_client_has_focus() {
     }
     ctx.stop_running();
 }
+
+fn exwm_type_text(ctx: &mut ExwmTestContext, text: &str, what: &str) {
+    let typed = ctx.run_x_tool("xdotool", &["type", "--delay", "80", text]);
+    assert!(
+        typed.status_success && !typed.timed_out,
+        "exwm-shutdown-prompt: xdotool type failed while answering {what}"
+    );
+}
+
+/// A second shutdown prompt must stay answerable when a second frame grabs
+/// focus while it is being displayed.  GNU's `do_switch_frame`
+/// (`move_minibuffers_onto_frame` / `zip_minibuffer_stacks`) moves the active
+/// minibuffer onto the newly selected frame's minibuffer window; when the old
+/// frame's selected window was its minibuffer window, the new frame's
+/// minibuffer window becomes selected too.
+///
+/// Scenario ("two conditions"): EXWM's X-window prompt, then a "Save file ...?"
+/// prompt for a modified buffer, then the "Active processes exist" prompt, with
+/// a second frame that receives focus during the first non-EXWM prompt (the
+/// multi-monitor setup whose second frame is de-initialized).  The prompt's
+/// typed answer must land in the (moved) minibuffer rather than in a regular
+/// buffer, and each prompt must be answerable.
+#[test]
+fn exwm_shutdown_prompts_accept_answers_with_second_frame() {
+    let Some(mut ctx) = ExwmTestContext::new("exwm-shutdown-second-frame") else {
+        return;
+    };
+    for tool in ["xterm", "xwininfo", "xdotool"] {
+        if find_on_path(tool).is_none() {
+            let message = format!("exwm-shutdown-second-frame: skipping; missing `{tool}` on PATH");
+            if std::env::var_os("NEOMACS_REQUIRE_EXWM").is_some_and(|value| value == "1") {
+                panic!("{message}");
+            }
+            eprintln!("{message}");
+            return;
+        }
+    }
+    let out_path = ctx.artifact_path("exwm-shutdown-second-frame.out");
+    let out_arg = out_path.display().to_string();
+    let probe = ctx.fixture("exwm-shutdown-prompt-probe.el");
+    let args = exwm_args(&probe.display().to_string());
+    ctx.start_gui_process(
+        "exwm-shutdown-second-frame",
+        &args,
+        &[
+            ("EXWM_SHUTDOWN_PROMPT_OUT", &out_arg),
+            ("EXWM_SHUTDOWN_PROMPT_UNSAVED", "1"),
+            ("EXWM_SHUTDOWN_PROMPT_SECOND_FRAME", "1"),
+            ("RUST_LOG", "warn"),
+        ],
+    );
+    if !exwm_prompt_log_line(&mut ctx, &out_path, "READY", Duration::from_secs(20)) {
+        let probe_log = fs::read_to_string(&out_path).unwrap_or_default();
+        let stderr = ctx.read_named_stderr("exwm-shutdown-second-frame");
+        panic!(
+            "exwm-shutdown-second-frame: probe never reported READY\n--- probe ---\n{probe_log}\n--- stderr ---\n{stderr}"
+        );
+    }
+    ctx.require_have_running("exwm-shutdown-second-frame");
+    if !exwm_prompt_log_line(&mut ctx, &out_path, "SECOND-FRAME", Duration::from_secs(10)) {
+        let probe_log = fs::read_to_string(&out_path).unwrap_or_default();
+        let stderr = ctx.read_named_stderr("exwm-shutdown-second-frame");
+        panic!(
+            "exwm-shutdown-second-frame: the second frame was never created\n--- probe ---\n{probe_log}\n--- stderr ---\n{stderr}"
+        );
+    }
+    thread::sleep(Duration::from_secs(2));
+
+    // Wait for the managed xterm so the shutdown flow reaches EXWM's prompt.
+    let mut xterm_found = false;
+    ctx.wait_until(Duration::from_secs(12), |ctx| {
+        let tree_path = ctx.artifact_path("second-frame-xwininfo-tree.txt");
+        let tree = ctx.run_x_tool_to_file_with_timeout(
+            "xwininfo",
+            &["-root", "-tree"],
+            &tree_path,
+            Duration::from_secs(5),
+        );
+        if tree.status_success && !tree.timed_out {
+            let tree_text = fs::read_to_string(&tree_path).unwrap_or_default();
+            if parse_xterm_id_from_tree(&tree_text).is_some() {
+                xterm_found = true;
+                return true;
+            }
+        }
+        false
+    });
+    assert!(
+        xterm_found,
+        "exwm-shutdown-second-frame: no managed xterm window appeared\n--- probe ---\n{}",
+        fs::read_to_string(&out_path).unwrap_or_default()
+    );
+    thread::sleep(Duration::from_secs(2));
+    for (key, what) in [("super+r", "s-r"), ("ctrl+x", "C-x"), ("ctrl+c", "C-c")] {
+        let sent = ctx.run_x_tool("xdotool", &["key", "--clearmodifiers", key]);
+        assert!(
+            sent.status_success && !sent.timed_out,
+            "exwm-shutdown-second-frame: xdotool {what} failed"
+        );
+        thread::sleep(Duration::from_millis(300));
+    }
+    if !exwm_prompt_log_lines(
+        &mut ctx,
+        &out_path,
+        "PROMPT-SETUP",
+        1,
+        Duration::from_secs(10),
+    ) {
+        let probe_log = fs::read_to_string(&out_path).unwrap_or_default();
+        ctx.stop_running();
+        panic!(
+            "exwm-shutdown-second-frame: the EXWM shutdown prompt never opened\n--- probe ---\n{probe_log}"
+        );
+    }
+    exwm_type_yes_and_return(&mut ctx, "the EXWM kill-terminal prompt");
+
+    // "Save file ...?" (map-y-or-n-p: its remapped keys exit the minibuffer).
+    if !exwm_prompt_log_lines(
+        &mut ctx,
+        &out_path,
+        "PROMPT-SETUP",
+        2,
+        Duration::from_secs(10),
+    ) {
+        let probe_log = fs::read_to_string(&out_path).unwrap_or_default();
+        ctx.stop_running();
+        panic!(
+            "exwm-shutdown-second-frame: the save-file shutdown prompt never opened\n--- probe ---\n{probe_log}"
+        );
+    }
+    exwm_type_text(&mut ctx, "y", "the save-file shutdown prompt");
+    thread::sleep(Duration::from_millis(500));
+
+    // "Active processes exist; kill them and exit anyway?" after a frame switch.
+    if !exwm_prompt_log_lines(
+        &mut ctx,
+        &out_path,
+        "PROMPT-SETUP",
+        3,
+        Duration::from_secs(10),
+    ) {
+        let probe_log = fs::read_to_string(&out_path).unwrap_or_default();
+        ctx.stop_running();
+        panic!(
+            "exwm-shutdown-second-frame: the active-process shutdown prompt never opened \
+             after the frame switch\n--- probe ---\n{probe_log}"
+        );
+    }
+    exwm_type_yes_and_return(&mut ctx, "the active-process shutdown prompt");
+
+    let exited = matches!(
+        ctx.wait_for_exit(Duration::from_secs(15)),
+        WaitOutcome::Exited { exit_code: Some(0) }
+    );
+    let probe_log = fs::read_to_string(&out_path).unwrap_or_default();
+    let stderr = ctx.read_named_stderr("exwm-shutdown-second-frame");
+    if !exited {
+        let focused_now = xdotool_focused_window_class(&ctx);
+        ctx.stop_running();
+        panic!(
+            "exwm-shutdown-second-frame: answering the shutdown prompts with a second frame \
+             did not exit Neomacs (focused-class-now={focused_now:?})\n--- probe ---\n{probe_log}\n--- stderr ---\n{stderr}"
+        );
+    }
+    ctx.stop_running();
+}

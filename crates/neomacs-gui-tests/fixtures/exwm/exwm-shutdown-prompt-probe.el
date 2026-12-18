@@ -147,6 +147,24 @@
             (sleep-for 0.1)))
         (unless (and (boundp 'exwm--root) exwm--root)
           (error "EXWM did not initialize"))
+        ;; A modified visiting buffer adds the "Save file ...?" prompt
+        ;; between EXWM's prompt and the active-process prompt (the "two
+        ;; conditions").  `EXWM_SHUTDOWN_PROMPT_UNSAVED' enables it.
+        (when (getenv "EXWM_SHUTDOWN_PROMPT_UNSAVED")
+          (with-current-buffer (get-buffer-create "unsaved-shutdown.txt")
+            (insert "unsaved shutdown probe\n")
+            (setq buffer-file-name
+                  (expand-file-name (concat (make-temp-file "exwm-shutdown-unsaved-") ".txt")))
+            (set-buffer-modified-p t)))
+        ;; A second frame models the multi-monitor / second-frame setup whose
+        ;; minibuffer window receives the prompt after a frame switch.
+        ;; `EXWM_SHUTDOWN_PROMPT_SECOND_FRAME' enables it.
+        (when (getenv "EXWM_SHUTDOWN_PROMPT_SECOND_FRAME")
+          (run-with-timer
+           0.5 nil
+           (lambda ()
+             (let ((frame (make-frame '((name . "exwm-shutdown-second")))))
+               (exsp--log "SECOND-FRAME %S live=%S" frame (frame-live-p frame))))))
         (exsp--log "READY")
         (start-process-shell-command
          "exwm-shutdown-xterm" nil "exec xterm -title exwm-shutdown-xterm"))

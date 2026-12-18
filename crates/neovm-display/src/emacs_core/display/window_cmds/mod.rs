@@ -5765,6 +5765,36 @@ pub(crate) fn select_window(
             vec![Value::symbol("window-live-p"), window_value(wid)],
         ));
     }
+    // GNU `select_window' switches frames through `Fselect_frame' ->
+    // `do_switch_frame', which moves an active minibuffer onto the newly
+    // selected frame's minibuffer window (`move_minibuffers_onto_frame`).
+    // When the old frame's selected window is its minibuffer window (the
+    // active prompt is selected), `do_switch_frame`'s
+    // `select_mini_window_flag` then selects the new frame's minibuffer
+    // window instead of the requested window (src/frame.c:2024-2052).
+    let mut wid = wid;
+    {
+        let window_frame = eval.frame_manager().find_window_frame_id(wid);
+        let selected = eval.frame_manager().selected_frame().map(|frame| frame.id);
+        if let (Some(window_frame), Some(selected)) = (window_frame, selected)
+            && window_frame != selected
+        {
+            let old_was_minibuffer = eval
+                .frame_manager()
+                .get(selected)
+                .is_some_and(|frame| frame.minibuffer_window == Some(frame.selected_window));
+            let moved = eval.move_minibuffers_onto_frame(selected, window_frame, false);
+            if moved
+                && old_was_minibuffer
+                && let Some(minibuffer_window) = eval
+                    .frame_manager()
+                    .get(window_frame)
+                    .and_then(|frame| frame.minibuffer_window)
+            {
+                wid = minibuffer_window;
+            }
+        }
+    }
     let old_selected = eval
         .frame_manager()
         .selected_frame()
