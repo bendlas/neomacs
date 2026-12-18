@@ -78,6 +78,7 @@ mod window_commands;
 mod window_events;
 #[cfg(any(target_os = "linux", test))]
 mod x11_monitors;
+mod x11_pointer_root_focus;
 
 pub use crate::window_identity::WindowIdentity;
 #[cfg(test)]

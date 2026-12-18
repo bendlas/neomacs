@@ -52,6 +52,14 @@ impl RenderApp {
             } => {
                 if primary {
                     self.handle_cursor_moved(window_id, position);
+                    if let Some(window) = self
+                        .frame_windows
+                        .get_by_winit(window_id)
+                        .and_then(|window_state| window_state.window().cloned())
+                    {
+                        self.x11_pointer_root_focus
+                            .on_pointer_entered(window.as_ref());
+                    }
                 }
                 Ok(())
             }
@@ -61,6 +69,13 @@ impl RenderApp {
             }
             WindowEvent::PointerLeft { .. } => {
                 self.handle_cursor_left(window_id);
+                if let Some(window) = self
+                    .frame_windows
+                    .get_by_winit(window_id)
+                    .and_then(|window_state| window_state.window().cloned())
+                {
+                    self.x11_pointer_root_focus.on_pointer_left(window.as_ref());
+                }
                 Ok(())
             }
             WindowEvent::MouseWheel {
@@ -288,6 +303,7 @@ impl RenderApp {
                     emacs_fid,
                     is_primary
                 );
+                self.x11_pointer_root_focus.on_window_destroyed(window_id);
                 if is_primary {
                     self.lifecycle_flags.request_shutdown(
                         super::state::RenderShutdownReason::NativeWindowDestroyed,
@@ -318,6 +334,17 @@ impl RenderApp {
             }
 
             WindowEvent::Focused(focused) => {
+                if !focused
+                    && let Some(window) = self
+                        .frame_windows
+                        .get_by_winit(window_id)
+                        .and_then(|window_state| window_state.window().cloned())
+                {
+                    // X11 delivers keys to the window under the pointer when
+                    // the server focuses the root window (EXWM's exit): take
+                    // the focus back while the pointer is over this window.
+                    self.x11_pointer_root_focus.on_focus_lost(window.as_ref());
+                }
                 #[cfg(target_os = "linux")]
                 if focused {
                     self.retry_pending_wayland_selections(

@@ -1336,3 +1336,208 @@ fn exwm_grabbed_key_requeue_runs_without_pointer_event() {
     ctx.require_have_running("exwm-interactive-input");
     ctx.stop_running();
 }
+
+// ---------------------------------------------------------------------------
+// Shutdown prompt under EXWM
+// ---------------------------------------------------------------------------
+
+fn exwm_prompt_log_count(out_path: &Path, needle: &str) -> usize {
+    fs::read_to_string(out_path)
+        .map(|text| text.lines().filter(|line| line.contains(needle)).count())
+        .unwrap_or(0)
+}
+
+fn exwm_prompt_log_line(
+    ctx: &mut ExwmTestContext,
+    out_path: &Path,
+    needle: &str,
+    timeout: Duration,
+) -> bool {
+    ctx.wait_until(timeout, |_| exwm_prompt_log_count(out_path, needle) > 0)
+}
+
+fn exwm_prompt_log_lines(
+    ctx: &mut ExwmTestContext,
+    out_path: &Path,
+    needle: &str,
+    count: usize,
+    timeout: Duration,
+) -> bool {
+    ctx.wait_until(timeout, |_| {
+        exwm_prompt_log_count(out_path, needle) >= count
+    })
+}
+
+fn exwm_type_yes_and_return(ctx: &mut ExwmTestContext, what: &str) {
+    let typed = ctx.run_x_tool("xdotool", &["type", "--delay", "80", "yes"]);
+    assert!(
+        typed.status_success && !typed.timed_out,
+        "exwm-shutdown-prompt: xdotool type failed while answering {what}"
+    );
+    thread::sleep(Duration::from_millis(300));
+    let ret = ctx.run_x_tool("xdotool", &["key", "Return"]);
+    assert!(
+        ret.status_success && !ret.timed_out,
+        "exwm-shutdown-prompt: xdotool Return failed while answering {what}"
+    );
+}
+/// EXWM's `exwm--confirm-kill-emacs` asks a `yes-or-no-p` in the minibuffer
+/// when `save-buffers-kill-terminal` would destroy managed X windows.  The
+/// xterm client holds X input focus at that moment, so the answer must reach
+/// the prompt and the editor must exit.
+#[test]
+fn exwm_shutdown_prompt_accepts_answer_while_client_has_focus() {
+    let Some(mut ctx) = ExwmTestContext::new("exwm-shutdown-prompt") else {
+        return;
+    };
+    for tool in ["xterm", "xwininfo", "xdotool"] {
+        if find_on_path(tool).is_none() {
+            let message = format!("exwm-shutdown-prompt: skipping; missing `{tool}` on PATH");
+            if std::env::var_os("NEOMACS_REQUIRE_EXWM").is_some_and(|value| value == "1") {
+                panic!("{message}");
+            }
+            eprintln!("{message}");
+            return;
+        }
+    }
+    let out_path = ctx.artifact_path("exwm-shutdown-prompt.out");
+    let out_arg = out_path.display().to_string();
+    let probe = ctx.fixture("exwm-shutdown-prompt-probe.el");
+    let args = exwm_args(&probe.display().to_string());
+    ctx.start_gui_process(
+        "exwm-shutdown-prompt",
+        &args,
+        &[("EXWM_SHUTDOWN_PROMPT_OUT", &out_arg), ("RUST_LOG", "warn")],
+    );
+    let ready = exwm_prompt_log_line(&mut ctx, &out_path, "READY", Duration::from_secs(20));
+    if !ready {
+        let probe_log = fs::read_to_string(&out_path).unwrap_or_default();
+        let stderr = ctx.read_named_stderr("exwm-shutdown-prompt");
+        panic!(
+            "exwm-shutdown-prompt: probe never reported READY\n--- probe ---\n{probe_log}\n--- stderr ---\n{stderr}"
+        );
+    }
+    ctx.require_have_running("exwm-shutdown-prompt");
+    thread::sleep(Duration::from_secs(2));
+
+    // Discover the managed xterm window, as the grabbed-key test does.
+    let mut window = None;
+    let discover_deadline = Instant::now() + Duration::from_secs(12);
+    let found = ctx.wait_until(Duration::from_secs(12), |ctx| {
+        let remaining = discover_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        let tree_path = ctx.artifact_path("xwininfo-tree.txt");
+        let tree = ctx.run_x_tool_to_file_with_timeout(
+            "xwininfo",
+            &["-root", "-tree"],
+            &tree_path,
+            remaining,
+        );
+        if Instant::now() > discover_deadline {
+            return false;
+        }
+        if tree.status_success && !tree.timed_out {
+            let tree_text = fs::read_to_string(&tree_path).unwrap_or_default();
+            if let Some(id) = parse_xterm_id_from_tree(&tree_text) {
+                window = Some(id);
+                return true;
+            }
+        }
+        false
+    });
+    let window = match (found, window) {
+        (true, Some(window)) => window,
+        _ => {
+            let probe_log = fs::read_to_string(&out_path).unwrap_or_default();
+            let stderr = ctx.read_named_stderr("exwm-shutdown-prompt");
+            let tree_path = ctx.artifact_path("xwininfo-tree.txt");
+            let tree_text = fs::read_to_string(&tree_path).unwrap_or_default();
+            panic!(
+                "exwm-shutdown-prompt: no managed xterm window appeared\n--- probe ---\n{probe_log}\n--- tree ---\n{tree_text}\n--- stderr ---\n{stderr}"
+            );
+        }
+    };
+    thread::sleep(Duration::from_secs(2));
+    let focused_class = xdotool_focused_window_class(&ctx);
+    assert_eq!(
+        focused_class.as_deref(),
+        Some("XTerm"),
+        "exwm-shutdown-prompt: xterm must hold X input focus (focused class: {focused_class:?}, window: {window})"
+    );
+
+    // Return the xterm to line-mode (EXWM's s-r binding), then ask Emacs to
+    // quit with C-x C-c, which goes through EXWM's confirmation prompt.
+    let reset = ctx.run_x_tool("xdotool", &["key", "--clearmodifiers", "super+r"]);
+    assert!(
+        reset.status_success && !reset.timed_out,
+        "exwm-shutdown-prompt: xdotool super+r failed"
+    );
+    thread::sleep(Duration::from_millis(500));
+    let ctrl_x = ctx.run_x_tool("xdotool", &["key", "--clearmodifiers", "ctrl+x"]);
+    assert!(
+        ctrl_x.status_success && !ctrl_x.timed_out,
+        "exwm-shutdown-prompt: xdotool ctrl+x failed"
+    );
+    thread::sleep(Duration::from_millis(300));
+    let ctrl_c = ctx.run_x_tool("xdotool", &["key", "ctrl+c"]);
+    assert!(
+        ctrl_c.status_success && !ctrl_c.timed_out,
+        "exwm-shutdown-prompt: xdotool ctrl+c failed"
+    );
+
+    let prompted =
+        exwm_prompt_log_line(&mut ctx, &out_path, "PROMPT-SETUP", Duration::from_secs(10));
+    let probe_log = fs::read_to_string(&out_path).unwrap_or_default();
+    let focused_at_prompt = xdotool_focused_window_class(&ctx);
+    eprintln!(
+        "exwm-shutdown-prompt: prompted={prompted} focused-class-at-prompt={focused_at_prompt:?}\n--- probe ---\n{probe_log}"
+    );
+    assert!(
+        prompted,
+        "exwm-shutdown-prompt: the shutdown prompt never opened\n--- probe ---\n{probe_log}"
+    );
+
+    // Answer EXWM's "[EXWM] N X window(s) will be destroyed" prompt: "yes" + Return.
+    exwm_type_yes_and_return(&mut ctx, "the EXWM kill-terminal prompt");
+
+    // EXWM's advice then runs `exwm-wm-mode -1` (which sets X input focus to
+    // the root window) before `save-buffers-kill-emacs` asks about the still
+    // running xterm process: "Active processes exist; kill them and exit
+    // anyway? ".  With the X focus at the root window the X server delivers
+    // keys by pointer position; the prompt must still receive the answer.
+    let second_prompted = exwm_prompt_log_lines(
+        &mut ctx,
+        &out_path,
+        "PROMPT-SETUP",
+        2,
+        Duration::from_secs(10),
+    );
+    let probe_log = fs::read_to_string(&out_path).unwrap_or_default();
+    if !second_prompted {
+        let focused_now = xdotool_focused_window_class(&ctx);
+        ctx.stop_running();
+        panic!(
+            "exwm-shutdown-prompt: the active-process shutdown prompt never opened after \
+             EXWM set X input focus to the root window (focused-class-now={focused_now:?})\n--- probe ---\n{probe_log}"
+        );
+    }
+    exwm_type_yes_and_return(&mut ctx, "the active-process shutdown prompt");
+
+    let exited = matches!(
+        ctx.wait_for_exit(Duration::from_secs(15)),
+        WaitOutcome::Exited { exit_code: Some(0) }
+    );
+    let probe_log = fs::read_to_string(&out_path).unwrap_or_default();
+    let stderr = ctx.read_named_stderr("exwm-shutdown-prompt");
+    if !exited {
+        let focused_now = xdotool_focused_window_class(&ctx);
+        ctx.stop_running();
+        panic!(
+            "exwm-shutdown-prompt: answering the active-process shutdown prompt did not exit \
+             Neomacs (focused-class-now={focused_now:?})\n--- probe ---\n{probe_log}\n--- stderr ---\n{stderr}"
+        );
+    }
+    ctx.stop_running();
+}

@@ -1287,6 +1287,10 @@ pub(super) struct RenderApp {
     pub(super) monitor_refresh_gate: super::monitor_tracker::MonitorRefreshGate,
     #[cfg(target_os = "linux")]
     pub(super) linux_monitor_tracker: super::lifecycle::LinuxMonitorTracker,
+    /// X11 keyboard focus while the server focuses the root window (EXWM's
+    /// exit, a session without a window manager): mirrors the server's
+    /// pointer-follows-focus delivery, which winit's X11 backend drops.
+    pub(super) x11_pointer_root_focus: super::x11_pointer_root_focus::X11PointerRootFocus,
     pub(super) debug_first_frame_readback_pending: bool,
     pub(super) debug_surface_readback_frames_remaining: u32,
     pub(super) lifecycle_flags: RenderLifecycle,
@@ -1507,6 +1511,8 @@ impl RenderApp {
             monitor_refresh_gate: super::monitor_tracker::MonitorRefreshGate::for_platform(),
             #[cfg(target_os = "linux")]
             linux_monitor_tracker: super::lifecycle::LinuxMonitorTracker::default(),
+            x11_pointer_root_focus:
+                super::x11_pointer_root_focus::X11PointerRootFocus::default(),
             debug_first_frame_readback_pending: std::env::var_os(
                 "NEOMACS_DEBUG_FIRST_FRAME_READBACK",
             )
